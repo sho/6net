@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/sho/6net/client/internal/exitcodes"
@@ -694,6 +695,28 @@ func TestAnInstallRefusesADaemonStartedOnAnotherDirectoryThanItsUnitNames(t *tes
 	}
 }
 
+// The directory of a daemon that cannot be told from the one in hand is
+// printed without the terminal's controls, in the reason as well.
+func TestADaemonsDirectoryThatCannotBeToldIsPrintedSafely(t *testing.T) {
+	opts, runner, _ := replacing(t, "linux")
+	loop := filepath.Join(t.TempDir(), "loop\x1b[2J\a")
+	if err := os.Symlink(loop, loop); err != nil {
+		t.Fatal(err)
+	}
+	opts.Process = startedWith("/usr/local/bin/6net", "serve", "--state-dir", loop)
+	err := Install(context.Background(), opts, runner)
+	says(t, err, "which its unit names, cannot be told", "Nothing was written, and nothing was stopped")
+	if strings.ContainsAny(err.Error(), "\x1b\a") {
+		t.Errorf("the refusal carries the terminal's controls: %q", err.Error())
+	}
+	if !errors.Is(err, syscall.ELOOP) {
+		t.Errorf("Install = %v, and the reason is no longer in it", err)
+	}
+	if len(runner.calls) != 0 {
+		t.Errorf("commands were run:\n%v", runner.argv())
+	}
+}
+
 // What the text of a unit names after `--state-dir`, and when that cannot be
 // read for certain.
 func TestTheDirectoriesAUnitNames(t *testing.T) {
@@ -736,9 +759,9 @@ func TestTheDirectoriesAUnitNames(t *testing.T) {
 
 		// Go's flag package reads one dash as two, and the last one given
 		// is the one the daemon runs on.
-		"one dash":                {"linux", "ExecStart=/b serve -state-dir /A", []string{"/A"}, true},
-		"one dash, one word":      {"linux", "ExecStart=/b serve -state-dir=/A", []string{"/A"}, true},
-		"two dashes and then one": {"linux", "ExecStart=/b serve --state-dir /B -state-dir /A", []string{"/B", "/A"}, true},
+		"one dash":                                 {"linux", "ExecStart=/b serve -state-dir /A", []string{"/A"}, true},
+		"one dash, one word":                       {"linux", "ExecStart=/b serve -state-dir=/A", []string{"/A"}, true},
+		"two dashes and then one":                  {"linux", "ExecStart=/b serve --state-dir /B -state-dir /A", []string{"/B", "/A"}, true},
 		"one dash and then two, as one word each":  {"linux", "ExecStart=/b serve -state-dir=/A --state-dir=/B", []string{"/A", "/B"}, true},
 		"one dash, in a comment as well":           {"linux", "# -state-dir /old\nExecStart=/b serve --state-dir /a", []string{"/old", "/a"}, true},
 		"one dash, nothing after it":               {"linux", "ExecStart=/b serve -state-dir", nil, false},

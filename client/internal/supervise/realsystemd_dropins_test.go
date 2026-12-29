@@ -34,8 +34,7 @@ func startsWith(t *testing.T) string {
 // makes of the same files: each row is put on the machine, systemd is told
 // to read its units, and it is asked for the command it starts the service
 // with, and to enable the unit, as an install does. Where the command is no
-// longer the unit's own, or the unit is not enabled, the install must refuse
-// (but for a file systemd cannot parse, which it does not look for).
+// longer the unit's own, or the unit is not enabled, the install must refuse.
 // Where neither is so, the install must go on, except in the rows marked as
 // ones where releases of systemd differ or where a file is refused because
 // it cannot be read as systemd reads it.
@@ -59,9 +58,6 @@ func TestRealSystemdReadsADropInAsTheInstallDoes(t *testing.T) {
 		// the unit's own command: another release reads it as ExecStart,
 		// or the file cannot be read as systemd reads it.
 		may bool
-		// unparsed is a file systemd reads no command from and refuses to
-		// enable the unit for, which an install does not look for.
-		unparsed bool
 	}{
 		{name: "a drop-in that sets it", files: []file{{at: etc + "override.conf", text: sets}}},
 		{name: "one that adds a command", files: []file{{at: etc + "override.conf", text: "[Service]\nExecStart=/usr/local/bin/6net serve --state-dir /srv/elsewhere\n"}}},
@@ -79,7 +75,10 @@ func TestRealSystemdReadsADropInAsTheInstallDoes(t *testing.T) {
 		{name: "the key in [Install]", files: []file{{at: etc + "override.conf", text: "[Install]\nExecStart=\nExecStart=/x\n"}}},
 		{name: "the key before any section", files: []file{{at: etc + "override.conf", text: "ExecStart=\nExecStart=/x\n[Service]\nEnvironment=A=b\n"}}},
 		{name: "the key on a line an Environment= runs on into", files: []file{{at: etc + "override.conf", text: "[Service]\nEnvironment=A=b \\\nExecStart=\n"}}},
-		{name: "after a heading that does not end", files: []file{{at: etc + "override.conf", text: "[Service]\nEnvironment=A=b\n[Unit\nExecStart=\n"}}, unparsed: true},
+		{name: "after a heading that does not end", files: []file{{at: etc + "override.conf", text: "[Service]\nEnvironment=A=b\n[Unit\nExecStart=\n"}}},
+		{name: "a heading that does not end, by the newer systemd's reading", may: true, files: []file{{at: etc + "override.conf", text: "# a comment \\\n[Unit\n[Service]\nEnvironment=A=b\n"}}},
+		{name: "a heading that does not end, by the older systemd's reading", may: true, files: []file{{at: etc + "override.conf", text: "[Service]\nEnvironment=A=b \\\n# a comment\n[Unit\n"}}},
+		{name: "a heading that does not end, for every unit named 6net-", files: []file{{at: prefix + "override.conf", text: "[Unit\n"}}},
 		{name: "a name that starts with a dot", files: []file{{at: etc + ".a.conf", text: sets}}},
 		{name: "a name that does not end in .conf", files: []file{{at: etc + "override.conf.bak", text: sets}}},
 		{name: "a vendor's, masked by a link to /dev/null", files: []file{{at: etc + "override.conf", link: "/dev/null"}, {at: vendor + "override.conf", text: sets}}},
@@ -160,9 +159,7 @@ func TestRealSystemdReadsADropInAsTheInstallDoes(t *testing.T) {
 			switch {
 			case changed && err == nil:
 				t.Errorf("systemd starts the service with\n\t%s\nand not with the unit's own\n\t%s\nand an install with an enrollment would go on", now, own)
-			case row.unparsed && (enabled || err != nil):
-				t.Errorf("a file systemd does not parse: it enables the unit: %t, and the install says: %v", enabled, err)
-			case !enabled && err == nil && !row.unparsed:
+			case !enabled && err == nil:
 				t.Errorf("systemd does not enable the unit (%s), and an install with an enrollment would go on", strings.TrimSpace(string(said)))
 			case !changed && enabled && err != nil && !row.may:
 				t.Errorf("systemd starts the service with the unit's own command, and the install is refused: %v", err)
@@ -171,7 +168,8 @@ func TestRealSystemdReadsADropInAsTheInstallDoes(t *testing.T) {
 	}
 }
 
-// One of the unit's own drop-ins that is a link to nothing or a directory:
+// One of the unit's own drop-ins that is a link to nothing, a directory or a
+// file with a heading that does not end:
 // systemd runs the service with it there and does not enable the unit. An
 // install enables the unit once the service is stopped and the enrollment
 // staged, so it is refused before that, with the daemon still running on its
@@ -184,6 +182,7 @@ func TestRealSystemdInstallRefusesADropInThatIsNoFileUnderARunningService(t *tes
 	}{
 		"a link to nothing":   {file{link: "/nonexistent/sixnet-test"}, "is a link that leads nowhere"},
 		"a directory":         {file{dir: true}, "is a directory"},
+		"an unclosed heading": {file{text: "[Unit\n"}, "has a section heading that does not end"},
 		"a link to /dev/null": {file{link: "/dev/null"}, ""},
 	} {
 		t.Run(name, func(t *testing.T) {

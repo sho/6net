@@ -14,7 +14,7 @@ defmodule Sixnet.Overlay.MachineAdmissionConcurrencyTest do
   alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.Nodes
-  alias Sixnet.Overlay.Render.Store
+  alias Sixnet.Overlay.RenderMark
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.AfterCommit
   alias Sixnet.Repo
@@ -179,54 +179,56 @@ defmodule Sixnet.Overlay.MachineAdmissionConcurrencyTest do
     end)
   end
 
-  test "revocation waiting on render does not hold the node row needed by the render mark", %{
-    scope: scope
-  } do
-    node =
-      Sandbox.unboxed_run(Repo, fn ->
-        machine = machine_fixture(%{organization: network_of(scope)})
-        {:ok, node} = act(:admit, :node, scope, machine)
-        node
-      end)
-
-    parent = self()
-
-    renderer =
-      Task.async(fn ->
+  # A render's mark names the node, and its insert takes a lock on the node's
+  # row. A revocation waits for the render's lock before it writes that row, and
+  # holds nothing of it meanwhile. It is made to wait where the render has its
+  # lock alone, and where it has its snapshot too.
+  for {moment, statement} <- [
+        {"its lock", "SELECT pg_advisory_lock"},
+        {"its snapshot", ~s(SELECT o0."id" FROM "oban_jobs")}
+      ] do
+    test "revocation waiting on render does not hold the node row needed by the render mark, " <>
+           "where the render has #{moment}",
+         %{scope: scope} do
+      node =
         Sandbox.unboxed_run(Repo, fn ->
-          AfterCommit.transact(fn ->
-            Store.lock!(Repo)
-            send(parent, {:render_locked, self()})
+          machine = machine_fixture(%{organization: network_of(scope)})
+          {:ok, node} = act(:admit, :node, scope, machine)
+          node
+        end)
 
-            receive do
-              :render ->
-                assert :ok = RenderWorker.perform(%Oban.Job{args: %{"node_id" => node.id}})
-                {:ok, :rendered}
-            after
-              5_000 -> flunk("render was not released")
-            end
+      parent = self()
+      renderer = render_stopped_after(unquote(statement), node)
+
+      revoker =
+        Task.async(fn ->
+          Sandbox.unboxed_run(Repo, fn ->
+            send(parent, :revoke_started)
+            result = Nodes.revoke(scope, node, "concurrent removal")
+            send(parent, :revoke_finished)
+            result
           end)
         end)
+
+      assert_receive :revoke_started, 5_000
+      assert Enum.any?(1..200, fn _ -> waits_for_advisory_lock?() or Process.sleep(25) != :ok end)
+      refute_receive :revoke_finished, 100
+
+      # Nobody has the row: it can be locked at once, in the strongest way.
+      Sandbox.unboxed_run(Repo, fn ->
+        assert Repo.one(from(n in Node, where: n.id == ^node.id, lock: "FOR UPDATE NOWAIT"))
       end)
 
-    assert_receive {:render_locked, render_pid}, 5_000
+      send(renderer.pid, :go_on)
+      assert :ok = Task.await(renderer, 5_000)
+      assert {:ok, %Node{status: :revoked}} = Task.await(revoker, 5_000)
+      assert_receive :revoke_finished
 
-    revoker =
-      Task.async(fn ->
-        Sandbox.unboxed_run(Repo, fn ->
-          send(parent, :revoke_started)
-          result = Nodes.revoke(scope, node, "concurrent removal")
-          send(parent, :revoke_finished)
-          result
-        end)
+      # The mark is the render's: it read the node as it was, with no place.
+      Sandbox.unboxed_run(Repo, fn ->
+        assert Repo.get_by!(RenderMark, node_id: node.id).outcome == :ungranted
       end)
-
-    assert_receive :revoke_started, 5_000
-    refute_receive :revoke_finished, 100
-    send(render_pid, :render)
-    assert {:ok, :rendered} = Task.await(renderer, 5_000)
-    assert {:ok, %Node{status: :revoked}} = Task.await(revoker, 5_000)
-    assert_receive :revoke_finished
+    end
   end
 
   defp act(:admit, :mint, scope, machine) do
@@ -239,5 +241,55 @@ defmodule Sixnet.Overlay.MachineAdmissionConcurrencyTest do
       name: "race",
       head_node_id: "race-#{machine.id}"
     })
+  end
+
+  # A render of the node, stopped when it has run the first statement that
+  # begins with `statement`, until it is told to go on.
+  defp render_stopped_after(statement, node) do
+    parent = self()
+    handler = {__MODULE__, make_ref()}
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:sixnet, :repo, :query],
+        fn _event, _measurements, %{query: query}, _config ->
+          if Process.get(handler) == :armed and String.starts_with?(query, statement) do
+            Process.put(handler, :spent)
+            send(parent, {:stopped, self()})
+
+            receive do
+              :go_on -> :ok
+            after
+              10_000 -> raise "render was not released"
+            end
+          end
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    task =
+      Task.async(fn ->
+        Process.put(handler, :armed)
+
+        Sandbox.unboxed_run(Repo, fn ->
+          RenderWorker.perform(%Oban.Job{id: 0, args: %{"node_id" => node.id}})
+        end)
+      end)
+
+    pid = task.pid
+    assert_receive {:stopped, ^pid}, 5_000
+    task
+  end
+
+  defp waits_for_advisory_lock? do
+    Sandbox.unboxed_run(Repo, fn ->
+      Repo.query!("""
+      SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+      """).rows
+    end) != [[0]]
   end
 end

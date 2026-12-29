@@ -51,10 +51,13 @@ defmodule Sixnet.Overlay.RenderWorker do
   running has cancelled the jobs behind it and may not have committed yet:
   to everyone else they still read as waiting, and that render may have read
   its rows before the caller's fact committed. Such a job is locked by the
-  render that cancelled it, so the lookup takes `FOR KEY SHARE SKIP LOCKED`:
-  it passes over a job a render holds and a new one is inserted. It also
-  passes over a job a queue is fetching or the stager is moving at that
-  moment, which costs a render with nothing to write.
+  render that cancelled it, so the lookup takes `FOR UPDATE SKIP LOCKED`: it
+  passes over a job a render holds and a new one is inserted. And it writes
+  the job it joins, unchanged, for the render that has fixed its moment and not
+  yet cancelled: its cancel is refused, and it starts over at a later moment
+  ("One moment" below). The lookup also passes over a job a queue is fetching
+  or the stager is moving at that moment, which costs a render with nothing
+  to write.
 
   The sandbox hides this rule from an ordinary test. There every
   `Repo.transaction` of a test runs inside the one transaction the sandbox
@@ -77,8 +80,8 @@ defmodule Sixnet.Overlay.RenderWorker do
 
   One job per transaction is more jobs than there are renders to do. So a
   render, once it holds the lock and before it reads a row, cancels every
-  other job that is waiting for its node. Each of those had committed before
-  the first row is read, so the rows carry its fact.
+  other job that is waiting for its node. Each of those had committed by the
+  moment the render reads ("One moment" below), so the rows carry its fact.
 
   What that saves depends on the queue. A hundred facts queued while every
   slot is busy cost one render. A burst that finds slots free costs about one
@@ -115,17 +118,34 @@ defmodule Sixnet.Overlay.RenderWorker do
 
   ## One global lock, taken before the first row is read
 
-  `perform/1` opens one transaction, takes the `overlay:render` lock through
-  `Store.lock!/1` — the lock has one home and this is not a second — and only
-  then loads anything. The lock precedes the LOAD and not just the write,
-  because "did this World move?" is decided against rows read under it: a
-  render that loaded its facts, waited on the lock while another render
-  committed, and then compared against a document written since would decide
-  about a state that no longer exists. Everything from the first read to the
-  last write is inside it.
+  `perform/1` takes the `overlay:render` lock through
+  `Store.locked_snapshot/1` — the lock has one home and this is not a second —
+  and only then opens its one transaction and loads anything. The lock precedes
+  the LOAD and not just the write, because "did this World move?" is decided
+  against rows read under it: a render that loaded its facts, waited on the
+  lock while another render committed, and then compared against a document
+  written since would decide about a state that no longer exists. Everything
+  from the first read to the last write is inside it.
 
   That lock is also what makes `overlay_changes.seq` commit-ordered and
   gap-free, which is the property the head's cursor rests on. See `Store`.
+
+  ## One moment
+
+  **A render reads one snapshot of the database, taken once it holds the
+  lock.** The lock holds off other renders and not the facts: a grant, a
+  service or a policy commits whenever it likes. A load is some twenty
+  statements. Were each to see what had committed when it began, a fact
+  between two of them would be in one part of the inputs and not in another: a
+  path in a network whose gateway was not loaded, which the renderer raises
+  on, or an old policy beside new tags, which it would draw. So the
+  transaction is a `Sixnet.Snapshot`, and both documents say what was so at
+  one moment.
+
+  A fact that commits after that moment is in no part of the render. The job
+  the fact queued is not seen either, so it is not cancelled, and it renders
+  the fact. The render does not start over to take the fact in: while one
+  gateway is given many networks in a row, it might never finish.
 
   ## What it renders nothing for
 
@@ -354,9 +374,9 @@ defmodule Sixnet.Overlay.RenderWorker do
   alias Sixnet.Overlay.ReachGrants
   alias Sixnet.Overlay.Render
   alias Sixnet.Overlay.Render.Store
-  alias Sixnet.AfterCommit
-  alias Sixnet.Tenants
   alias Sixnet.Repo
+  alias Sixnet.Snapshot
+  alias Sixnet.Tenants
 
   @telemetry [:sixnet, :overlay, :render]
 
@@ -386,19 +406,13 @@ defmodule Sixnet.Overlay.RenderWorker do
   def perform(%Oban.Job{id: job_id, args: %{"node_id" => node_id}}) do
     started = System.monotonic_time(:millisecond)
 
-    # `AfterCommit.transact/1` and not `Repo.transact/1`: `Store.put_world/4`
-    # announces that the change stream moved, and this frame is the outermost
-    # one — the hint has to be flushed after THIS commit, not left on the
-    # queue for whatever calls `AfterCommit` next.
-    #
-    # The lock, then the jobs waiting behind this one, and only then the
-    # render, which reads its first row after both. `render/1` takes the lock
-    # again, which is free: advisory transaction locks are re-entrant.
+    # The lock and the clock, then the jobs waiting behind this one, whose
+    # statement fixes the moment all of this reads, and only then the render.
+    # The hints that `Store`'s writes leave are sent once it has committed.
     result =
-      AfterCommit.transact(fn ->
-        Store.lock!(Repo)
+      Store.locked_snapshot(fn rendered_at ->
         absorb(node_id, job_id)
-        render(node_id)
+        render(node_id, rendered_at)
       end)
 
     {written, outcome} = report(result)
@@ -548,19 +562,44 @@ defmodule Sixnet.Overlay.RenderWorker do
   #
   # Outside a transaction a job a render holds is one that render has
   # cancelled and not yet committed. It reads as waiting and will never run,
-  # so it is passed over and a job is inserted in its place. A transaction's
-  # own jobs are held by nobody: no other transaction can see them.
+  # so it is passed over and a job is inserted in its place. One that nothing
+  # holds is written, with nothing changed: a render whose moment is from
+  # before that may not cancel it, since the database refuses it a row that
+  # changed, and starts over at a moment that has the caller's facts. A
+  # transaction's own jobs are held by nobody: no other transaction can see
+  # them.
   defp joinable(repo, node_ids, queued_in) do
-    waiting = waiting() |> where([job], node_id(job) in ^node_ids) |> order_by(desc: :id)
+    waiting = where(waiting(), [job], node_id(job) in ^node_ids)
 
-    waiting =
-      if queued_in,
-        do: where(waiting, [job], fragment("?->>'queued_in'", job.meta) == ^queued_in),
-        else: lock(waiting, "FOR KEY SHARE SKIP LOCKED")
+    jobs =
+      if queued_in do
+        waiting
+        |> where([job], fragment("?->>'queued_in'", job.meta) == ^queued_in)
+        |> order_by(desc: :id)
+        |> repo.all()
+      else
+        repo |> touched(waiting) |> Enum.sort_by(& &1.id, :desc)
+      end
 
-    for job <- repo.all(waiting), into: %{} do
+    for job <- jobs, into: %{} do
       {job.args["node_id"], %{job | conflict?: true}}
     end
+  end
+
+  # These jobs, less any that is held, each written again as it is.
+  defp touched(repo, waiting) do
+    free = waiting |> select([job], %{id: job.id}) |> lock("FOR UPDATE SKIP LOCKED")
+
+    {_count, jobs} =
+      from(job in Oban.Job,
+        join: free in subquery(free),
+        on: free.id == job.id,
+        update: [set: [priority: job.priority]],
+        select: job
+      )
+      |> repo.update_all([])
+
+    jobs
   end
 
   # Postgres takes 65,535 parameters in one statement and an insert sends
@@ -596,11 +635,13 @@ defmodule Sixnet.Overlay.RenderWorker do
   end
 
   # Cancels every render of this node that is waiting, which the one that
-  # calls this is not: it is executing. `perform/1` calls it under the render
-  # lock and before the first row is read, and never after: a job seen here
-  # was committed before this statement, so every read below it sees that
-  # job's fact, and a job that commits later is not seen and keeps its own
-  # render. See "What a render absorbs" in the moduledoc.
+  # calls this is not: it is executing. `perform/1` calls it in the render's
+  # snapshot: a job seen here had committed by the moment the rows are read at,
+  # so they carry its fact, and a job that commits later is not seen and keeps
+  # its own render. It is the snapshot's first statement, because a job that a
+  # queue took or a sweep joined since the moment has the render start over
+  # (`Sixnet.Snapshot`), and here that costs no load. See "What a render
+  # absorbs" in the moduledoc.
   #
   # `SKIP LOCKED`, so this waits for nobody: a job a queue is fetching, or the
   # stager is moving, is left to run. Two statements and not one `UPDATE` over
@@ -718,7 +759,7 @@ defmodule Sixnet.Overlay.RenderWorker do
   @spec home_alone(Ecto.UUID.t(), Ecto.UUID.t()) :: %{String.t() => map() | nil}
   def home_alone(node_id, tenant_id) do
     {:ok, home} =
-      Repo.transact(fn ->
+      Snapshot.transact(fn ->
         {:ok, home(Repo.get!(Node, node_id), Store.clock(Repo), tenant_id)}
       end)
 
@@ -783,17 +824,13 @@ defmodule Sixnet.Overlay.RenderWorker do
     |> ClaimExpiry.view(now)
   end
 
-  # The lock first, then the clock, then the first row. See the moduledoc for
-  # why the lock precedes the load; the clock is between the two because that
-  # is the only instant a watermark can honestly claim — everything that had
-  # committed by then is visible to every query below it, and nothing read
-  # below it can be older. `Store.clock/1` is the database's, and the same one
-  # the render's own liveness gate is judged against, so a path that expires
-  # mid-render expires by one clock rather than two.
-  defp render(node_id) do
-    Store.lock!(Repo)
-    rendered_at = Store.clock(Repo)
-
+  # The clock is from between the lock and the snapshot
+  # (`Store.locked_snapshot/1`), because that is an instant a watermark can
+  # honestly claim: everything that had committed by then is visible to every
+  # query below. It is the database's, and the same one the render's own
+  # liveness gate is judged against, so a path that expires mid-render expires
+  # by one clock rather than two.
+  defp render(node_id, rendered_at) do
     with {:ok, written} <- documents(Repo.get!(Node, node_id), rendered_at),
          {:ok, _mark} <- Store.mark_rendered(Repo, node_id, rendered_at, outcome(written)) do
       {:ok, written}
@@ -1174,9 +1211,8 @@ defmodule Sixnet.Overlay.RenderWorker do
 
   # ── The write ─────────────────────────────────────────────────────────────
 
-  # The lock is already held — `render/1` took it before the load — and
-  # `Store`'s writes take it again, which is free: advisory transaction locks
-  # are re-entrant.
+  # The lock is already held, from before the load, and `Store`'s writes take
+  # it again, which is free: a session is given a lock it has.
   defp write(%Node{} = node, inputs) do
     with {:ok, world} <- write_world(node, inputs),
          {:ok, config} <- write_config(node, inputs) do

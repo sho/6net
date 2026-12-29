@@ -41,9 +41,8 @@ var installService = func(ctx context.Context, svc sixnet.Service, placeBinary s
 //
 // Each refusal it words is made by reading, before anything is written or
 // stopped, so "nothing was changed" is true of the unit and the directory
-// both. Every other error is returned as it is, the library's refusal of a
-// used enrollment after the daemon was stopped (UsedEnrollmentError.Late)
-// among them.
+// both. Every other error is returned as it is, the library's refusals after
+// the daemon was stopped (Late) among them.
 func installSays(err error) error {
 	var used *supervise.UsedEnrollmentError
 	if errors.As(err, &used) && used.Copy != "" && !used.Late {
@@ -61,7 +60,7 @@ func installSays(err error) error {
 			used.StateDir, terminal.Text(used.NodeID), beside, terminal.Text(used.EnrollmentID), used.Copy)}
 	}
 	var would *supervise.WouldReplaceError
-	if !errors.As(err, &would) {
+	if !errors.As(err, &would) || would.Late {
 		return err
 	}
 	keep := "To keep it as the device it is, run `sudo 6net install` again once that enrollment has run out."

@@ -28,8 +28,9 @@ defmodule Sixnet.Overlay.UserGrantWorker do
   a deploy, a database restart, or a writer that holds a lock for a while.
   Three attempts spanned about 36 seconds, and did not.
 
-  After the tenth the job is discarded, and nothing queues another until the
-  person's memberships or devices next change.
+  After the tenth the job is discarded. The next is queued as the person's
+  memberships or devices change, or by the links' sweep where a place that is to
+  be theirs is a link's still (`Sixnet.Overlay.OrgLinks.sweep/2`).
 
   The grants are one transaction (`Sixnet.Overlay.UserGrants.reconcile/1`),
   so one organization that refuses fails the whole run: the person's grants

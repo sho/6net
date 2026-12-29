@@ -579,14 +579,14 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
       actor = Actor.system(:overlay_membership, network_id: ctx.acme)
       {:ok, _ended} = Grants.deactivate(actor, guest!(ctx.phone, ctx.acme), "membership ended")
 
+      assert %{made: 1} = OrgLinks.sweep(Actor.system(:link_sweep))
+
       # The owner joins the consumer, with a device of their own there that
-      # serves `ssh` to their other devices.
+      # serves `ssh` to their other devices. Their reconcile has not run.
       call!(ctx.cred, :put, "/networks/#{ctx.acme}/members/#{ctx.ops}", 200)
       tablet = node!(ctx.acme, %{user_id: ctx.ops})
       put = "/networks/#{ctx.acme}/nodes/#{tablet}/services/22"
       call!(ctx.cred, :put, put, 200, %{kind: "ssh", approve: true}, acting(ctx.ops))
-
-      assert %{made: 1} = OrgLinks.sweep(Actor.system(:link_sweep))
 
       # Back, and still the link's.
       link = ctx.link
@@ -1101,8 +1101,9 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
 
     # No call of `/api/v1` can meet this: each holds the lock a place is made
     # under from before it asks about the place until it has written. A
-    # declaration made beside them can, for a node with no place yet.
-    test "a place made by a link after a declaration asked about it: the service waits, and opens nothing",
+    # declaration made beside them can, for a node with no place yet, and it
+    # asks again once it has that lock.
+    test "a place made by a link after a declaration asked about it: the declaration is refused, and nothing is written",
          ctx do
       late = node!(ctx.partner, %{machine_id: machine!(ctx.cred, ctx.partner)})
       consumer = Repo.get!(Network, ctx.acme)
@@ -1140,14 +1141,9 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
       :telemetry.detach(handler)
       assert_received {^handler, {:ok, %NodeGrant{link_id: link}}}
       assert link == ctx.link
-      assert {:ok, %NodeService{id: id, status: :declared}} = declared
+      assert declared == {:error, :node_not_active}
+      refute Repo.exists?(from(s in NodeService, where: s.node_id == ^late))
 
-      approval = "/networks/#{ctx.acme}/services/#{id}/approval"
-
-      assert %{"error" => "node_not_active"} =
-               call!(ctx.cred, :put, approval, 409, %{}, acting(ctx.ada))
-
-      assert %{"error" => "node_not_active"} = reach(ctx, 409, explicit(ctx.laptop, id))
       settle()
       assert admits(late, guest_address(guest!(late, ctx.acme))) == []
       refute Enum.any?(config(late)["services"], &(&1["org"] == ctx.acme_slug))

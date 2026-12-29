@@ -142,6 +142,68 @@ func TestAnIdentityEarnedMeanwhileWithAnotherEnrollmentIsReplacedAndNamed(t *tes
 	}
 }
 
+// An install that was not told to replace an identity refuses one the daemon
+// earned meanwhile with another enrollment, as it refuses one it finds at the
+// first look: nothing is staged beside it, and the daemon is started again on
+// it.
+func TestAnIdentityEarnedMeanwhileWithAnotherEnrollmentIsNotStagedBeside(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		for _, from := range []string{"the environment", "a file in the person's directory"} {
+			t.Run(goos+", "+from, func(t *testing.T) {
+				grace(t, 0)
+				opts, runner := served(t, goos)
+				_, origin, _ := offers[from](t, &opts)
+				expires := mintedEnrollment().ExpiresAt
+				if from != "the environment" {
+					expires = enrollment().ExpiresAt
+				}
+				out := &strings.Builder{}
+				opts.Out = out
+				node, held := joinsBeforeTheStop(t, opts, runner, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr_before"})
+				person := everythingOrNone(t, opts.SourceStateDir)
+				resume, freeAtResume := commandsOf(t, opts).resume, false
+				joined := runner.before
+				runner.before = func(line string) error {
+					if line == resume {
+						freeAtResume = free(t, opts.StateDir)
+					}
+					return joined(line)
+				}
+
+				err := Install(context.Background(), opts, runner)
+				would := wouldReplace(t, err)
+				if want := (WouldReplaceError{StateDir: opts.StateDir, NodeID: node.NodeID, Offered: origin, ExpiresAt: expires, Late: true}); *would != want {
+					t.Errorf("the refusal carries %+v, want %+v", *would, want)
+				}
+				says(t, err, "Nothing in "+opts.StateDir+" was changed: the identity of node "+node.NodeID+" is whole",
+					"which this install had stopped, was started again on the identity it had",
+					"run the install again with no enrollment on offer")
+				for _, not := range []string{"nothing was stopped", "nothing was changed"} {
+					if strings.Contains(err.Error(), not) {
+						t.Errorf("the refusal says %q, and the unit was written and the service stopped:\n%v", not, err)
+					}
+				}
+				if strings.Contains(out.String(), "is now supervised") || strings.Contains(out.String(), "staged") {
+					t.Errorf("the refused install printed the summary of one that went through:\n%s", out)
+				}
+				if got := ranLast(runner); got != resume {
+					t.Errorf("the last command was %q, want %q", got, resume)
+				}
+				if !freeAtResume {
+					t.Error("the directory was still held when the service was started again: its daemon would have ended busy")
+				}
+				whole(t, opts.StateDir, *node)
+				if got := everything(t, opts.StateDir); got != *held {
+					t.Errorf("the state directory changed:\n%s\nwas:\n%s", got, *held)
+				}
+				if got := everythingOrNone(t, opts.SourceStateDir); got != person {
+					t.Errorf("the person's directory changed:\n%s\nwas:\n%s", got, person)
+				}
+			})
+		}
+	}
+}
+
 // What is by the identity's name when the directory is held and cannot be
 // read is not discarded, and nothing is staged beside it. The service is
 // started again.

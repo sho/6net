@@ -37,6 +37,26 @@ defmodule SixnetAccounts.Orgs.SlugTest do
     assert byte_size(Slug.new(String.duplicate("a", 500))) == 63
   end
 
+  test "a slug of the form of an id is not one the control API accepts, and none is made" do
+    id = "0195c0de-aaaa-7000-8000-00000000000a"
+    refute Slug.valid?(id)
+    refute Slug.valid?("00000000-0000-0000-0000-000000000000")
+
+    # Near it, and a slug.
+    assert Slug.valid?(String.slice(id, 0, 35))
+    assert Slug.valid?(id <> "0")
+    assert Slug.valid?("0" <> id)
+    assert Slug.valid?(String.slice(id, 0, 35) <> "g")
+    assert Slug.valid?(String.replace(id, "-", ""))
+    assert Slug.valid?("acme-k7q2x")
+    refute Slug.valid?(String.upcase(id))
+
+    # A name that is an id, or most of one, is folded to a slug that is not.
+    for name <- [id, String.slice(id, 0, 23), "0195c0de-aaaa-7000-8000"], _again <- 1..50 do
+      assert Slug.valid?(Slug.new(name))
+    end
+  end
+
   test "two of the same name differ" do
     assert Slug.new("Acme") != Slug.new("Acme")
     assert Slug.new("Acme") =~ ~r/\Aacme-[a-z2-9]{5}\z/

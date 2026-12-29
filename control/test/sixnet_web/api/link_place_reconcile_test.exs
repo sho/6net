@@ -5,10 +5,11 @@ defmodule SixnetWeb.Api.LinkPlaceReconcileTest do
   link do (docs/policy.md, "Links between organisations").
 
   So its place there is the link's to make and to end, and not its owner's
-  memberships': `Sixnet.Overlay.UserGrants`, which makes a person's devices'
-  places follow the person, neither ends that place where the person is no
-  member nor brings it back where they are one. A person who is exported is
-  ordinarily no member of the organisation they are exported to.
+  memberships' in other organisations: `Sixnet.Overlay.UserGrants`, which
+  makes a person's devices' places follow the person, does not end that place
+  where the person is no member. A person who is exported is ordinarily no
+  member of the organisation they are exported to. What becomes of the place
+  when they are one is `SixnetWeb.Api.PlaceChangesHandsTest`'s.
 
   Nor is such a place one the device is served from: whether the control
   channel is refused because an organisation is closed is asked of the
@@ -101,14 +102,6 @@ defmodule SixnetWeb.Api.LinkPlaceReconcileTest do
 
   defp sweep, do: OrgLinks.sweep(Actor.system(:link_sweep))
 
-  # A link's place whose row says that a membership's end ended it, as the rows
-  # of an installation may: an ended place is the link's whatever ended it.
-  defp ended_by_a_membership!(ctx, host) do
-    actor = Actor.system(:overlay_membership, network_id: ctx.acme)
-    {:ok, _ended} = Grants.deactivate(actor, guest!(host, ctx.acme), "membership ended")
-    :ok
-  end
-
   describe "a place a link made is not ended by its owner's memberships" do
     test "the scene: both exported devices are in the consumer by the link", ctx do
       for host <- [ctx.phone, ctx.server], do: stands!(ctx, host)
@@ -148,19 +141,6 @@ defmodule SixnetWeb.Api.LinkPlaceReconcileTest do
       for host <- [ctx.phone, ctx.server], do: stands!(ctx, host)
     end
 
-    test "the owner joining the consumer and leaving it again leaves it, in the request", ctx do
-      member(ctx, ctx.acme, ctx.ops)
-      assert :ok = perform_job(UserGrantWorker, %{user_id: ctx.ops})
-      for host <- [ctx.phone, ctx.server], do: stands!(ctx, host)
-
-      assert %{status: status} = no_member(ctx, ctx.acme, ctx.ops)
-      assert status in 200..299
-
-      # The link and the export stand, and so does the place they made.
-      for host <- [ctx.phone, ctx.server], do: stands!(ctx, host)
-      assert %{made: 0, ended: 0, refused: 0, failed: 0} = sweep()
-    end
-
     test "another device of the owner's joining leaves it", ctx do
       tablet = node!(ctx.partner, %{user_id: ctx.ops})
       assert {:ok, %{ended: []}} = UserGrants.reconcile(ctx.ops)
@@ -172,30 +152,31 @@ defmodule SixnetWeb.Api.LinkPlaceReconcileTest do
   end
 
   describe "a place a link made that is active is answered as it stands" do
-    # What a registration's grant comes to, for a machine's device and for a
-    # person's whose owner is a member there: the place that is there already,
-    # and not a job with nothing left to grant.
-    test "to the grant a registration owes, and nothing is written", ctx do
-      member(ctx, ctx.acme, ctx.ops)
-
-      for host <- [ctx.server, ctx.phone] do
-        assert outcome(host, ctx.acme) == :granted
-        stands!(ctx, host)
-      end
+    # What a registration's grant comes to for a machine's device: the place
+    # that is there already, and not a job with nothing left to grant.
+    test "to the grant a registration owes a machine's device, and nothing is written", ctx do
+      assert outcome(ctx.server, ctx.acme) == :granted
+      stands!(ctx, ctx.server)
     end
 
-    test "to whoever asks for it", ctx do
+    test "to whoever asks for a machine's", ctx do
       actor = Actor.system(:overlay_head, network_id: ctx.acme)
       consumer = Repo.get!(Network, ctx.acme)
+      %NodeGrant{id: id, host_index: index, link_id: link} = grant(ctx.server, ctx.acme)
 
-      for host <- [ctx.server, ctx.phone] do
-        %NodeGrant{id: id, host_index: index, link_id: link} = grant(host, ctx.acme)
+      assert {:ok, %NodeGrant{id: ^id, host_index: ^index, link_id: ^link, status: :active}} =
+               Grants.ensure(actor, Repo.get!(Node, ctx.server), consumer)
 
-        assert {:ok, %NodeGrant{id: ^id, host_index: ^index, link_id: ^link, status: :active}} =
-                 Grants.ensure(actor, Repo.get!(Node, host), consumer)
+      stands!(ctx, ctx.server)
+    end
 
-        stands!(ctx, host)
-      end
+    test "and a person's who is no member there is not theirs to ask for", ctx do
+      actor = Actor.system(:overlay_head, network_id: ctx.acme)
+      [node, consumer] = [Repo.get!(Node, ctx.phone), Repo.get!(Network, ctx.acme)]
+
+      assert {:error, :obsolete} = Grants.ensure(actor, node, consumer)
+      assert outcome(ctx.phone, ctx.acme) == :obsolete
+      stands!(ctx, ctx.phone)
     end
 
     # Runs the job and answers the outcome it reports.
@@ -380,48 +361,7 @@ defmodule SixnetWeb.Api.LinkPlaceReconcileTest do
     end
   end
 
-  describe "a place a link made is not brought back by its owner's memberships" do
-    # An ended place is still the link's, whatever ended it and whatever has
-    # become of the link: its owner's memberships bring none back.
-    test "ended as a membership's end, its link revoked since, it stays ended when its owner joins the consumer",
-         ctx do
-      ended_by_a_membership!(ctx, ctx.phone)
-      call!(ctx.cred, :delete, "/networks/#{ctx.partner}/links/#{ctx.link_id}", 200)
-      before = story(ctx.phone, ctx.acme)
-      assert {"deactivated", "membership ended"} = List.last(before)
-
-      member(ctx, ctx.acme, ctx.ops)
-      assert :ok = perform_job(UserGrantWorker, %{user_id: ctx.ops})
-      assert {:ok, %{ensured: [], ended: []}} = UserGrants.reconcile(ctx.ops)
-
-      # Nor does the grant a registration of the device would owe there.
-      job = %{node_id: ctx.phone, organization_id: ctx.acme, registered_event_id: nil}
-      assert :ok = perform_job(GrantWorker, job)
-
-      assert story(ctx.phone, ctx.acme) == before
-      gone!(ctx, ctx.phone)
-      assert %{made: 0, ended: 0} = sweep()
-      assert story(ctx.phone, ctx.acme) == before
-    end
-
-    test "ended as a membership's end under a link that stands, it is the sweep that brings it back",
-         ctx do
-      link = ctx.link_id
-      ended_by_a_membership!(ctx, ctx.phone)
-      before = story(ctx.phone, ctx.acme)
-
-      member(ctx, ctx.acme, ctx.ops)
-      assert {:ok, %{ensured: [], ended: []}} = UserGrants.reconcile(ctx.ops)
-      assert story(ctx.phone, ctx.acme) == before
-      gone!(ctx, ctx.phone)
-
-      assert %{made: 1, ended: 0} = sweep()
-      assert story(ctx.phone, ctx.acme) == before ++ [{"reactivated", nil}]
-      assert %NodeGrant{status: :active, link_id: ^link} = guest!(ctx.phone, ctx.acme)
-      settle()
-      assert %{"allowed" => true} = check(ctx, ctx.phone)
-    end
-
+  describe "a place that has ended" do
     test "a machine's, ended with its link: the grant a registration owes does not bring it back",
          ctx do
       call!(ctx.cred, :delete, "/networks/#{ctx.partner}/links/#{ctx.link_id}", 200)

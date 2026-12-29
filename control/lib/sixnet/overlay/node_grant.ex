@@ -17,6 +17,10 @@ defmodule Sixnet.Overlay.NodeGrant do
   filter. `dns_label` is the node's name in this organization, unique within
   it, and the label S2's renderer puts in the world document's `names`.
 
+  `link_id` is how the node comes to be there: by a link another organization
+  exports it over, or, where it is nil, in its own right
+  (`Sixnet.Overlay.Grants`, "A place is its device's own or a link's").
+
   Every column here is a projection of `Sixnet.Overlay.NodeGrantEvent`.
   Nothing else writes them, and `mix ledger.rebuild --ledger
   overlay_node_grants` rewrites all of them from the stream.
@@ -47,6 +51,15 @@ defmodule Sixnet.Overlay.NodeGrant do
 
     timestamps()
   end
+
+  @doc """
+  The tags the node has in this organization, for whatever reads them. A place
+  that is a link's has none: the row may hold some from when the node was there
+  in its own right, and they are what it has when it is so again.
+  """
+  @spec tags(t()) :: [String.t()]
+  def tags(%__MODULE__{link_id: nil, tags: tags}), do: tags || []
+  def tags(%__MODULE__{}), do: []
 
   @doc false
   def changeset(node_grant, attrs) do

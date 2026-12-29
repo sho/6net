@@ -42,6 +42,8 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
   alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.NodeClaims
+  alias Sixnet.Overlay.OrgLink
   alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.Platform
   alias Sixnet.Overlay.Policies
@@ -258,6 +260,7 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
     {Warnings, :check_platform_machines, :naming_platform_machines},
     {Warnings, :check_gateway, :naming_the_gateway},
     {OrgLinks, :compute_provider_exports, :compile_exports},
+    {OrgLinks, :exports_of, :compile_exports},
     {Policies, :gateway_report, :compile},
     {Policies, :gateway_report, :compile},
     {Policies, :gateway_report, :naming_the_gateway},
@@ -266,7 +269,8 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
     {Policies, :machine_report, :compile},
     {Policies, :machine_report, :naming_platform_machines},
     {Policies, :machines_known, :machines_beside_the_gateway},
-    {Policies, :naming_the_moved, :naming_the_gateway}
+    {Policies, :naming_the_moved, :naming_the_gateway},
+    {Policies, :edges_to, :compile}
   ]
 
   # The same, read from the source: a call written `Compiler.name(`, or the
@@ -868,6 +872,26 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
          fn -> export!(one, old) end,
          &({:compile_exports, :known} in &1 and
              Enum.all?(&1, fn {_called, fact} -> fact in [:known, :elsewhere] end))},
+        # What it exports of the devices of a person who has left a network it
+        # is linked to.
+        {"a device left to a link", [{OrgLinks, :exports_of, :compile_exports}],
+         fn ->
+           link = Repo.get_by!(OrgLink, provider_org_id: one.network, status: :active)
+           consumer = Repo.get!(Network, link.consumer_org_id)
+           actor = Actor.system(:test, network_id: consumer.id)
+           owner = NodeClaims.live_for(one.laptop, consumer.tenant_id).user_id
+
+           {:ok, :ok} =
+             Repo.transact(fn ->
+               {:ok, OrgLinks.take_over(actor, [one.laptop], consumer, owner)}
+             end)
+         end, &(&1 == [compile_exports: :known])},
+        # What the policy opens to an address, for the report of the places
+        # that change hands.
+        {"the edges to an address", [{Policies, :edges_to, :compile}],
+         fn ->
+           {:ok, _edges} = Policies.edges_to(Repo.get!(Network, one.network), [])
+         end, once},
         # Of the gateway alone: it compiles as if there were no such machine,
         # and says so by handing an empty set. Two policies are stored.
         {"the gateway's report",

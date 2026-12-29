@@ -23,10 +23,14 @@ defmodule Sixnet.Overlay.LinkSweepWorkerTest do
   alias Sixnet.Overlay.LinkSweepWorker
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.Policies
+  alias Sixnet.Overlay.UserGrantWorker
   alias Sixnet.Repo
+  alias Sixnet.Subjects.Membership
+  alias Sixnet.Subjects.Subject
 
   @sweep [:sixnet, :overlay, :link_sweep]
   @refused [:sixnet, :overlay, :link_guest, :refused]
@@ -379,6 +383,113 @@ defmodule Sixnet.Overlay.LinkSweepWorkerTest do
       {:ok, job} = Oban.insert(LinkSweepWorker.new(%{"links" => 1}))
       assert :ok = LinkSweepWorker.perform(job)
       assert_received {@sweep, %{links: 1}, %{next: ^one}}
+    end
+  end
+
+  describe "the people whose device's place is to become their own" do
+    # 500 whose reconcile is discarded each time, and one after them in the
+    # order they are taken.
+    test "are 500 a pass, in turn: after 500 whose reconcile always fails, the second pass has the next" do
+      ctx = linked!()
+      failing = members_with_a_links_place!(ctx, 500)
+      [last] = members_with_a_links_place!(ctx, 1)
+      assert last > Enum.max(failing)
+      Repo.delete_all(Oban.Job)
+
+      assert queued_by_a_pass() == Enum.sort(failing)
+      second = queued_by_a_pass()
+      assert last in second
+      assert length(second) == 500
+
+      # And round: whoever a pass left out, the next has.
+      third = queued_by_a_pass()
+      assert length(third) == 500
+      assert Enum.uniq(second ++ third) |> length() == 501
+    end
+
+    test "all of them at each pass, where one pass reaches them all" do
+      ctx = linked!()
+      people = Enum.sort(members_with_a_links_place!(ctx, 3))
+      Repo.delete_all(Oban.Job)
+
+      assert queued_by_a_pass() == people
+      assert queued_by_a_pass() == people
+      assert %{owners_next: nil} = sweep(owners: 3)
+      assert %{owners_next: next} = sweep(owners: 2)
+      assert next == Enum.at(people, 1)
+    end
+
+    # Whom one run of the job queues a reconcile for. Then the job is done, and
+    # each reconcile has failed for the last time.
+    defp queued_by_a_pass do
+      {:ok, job} = Oban.insert(LinkSweepWorker.new(%{}))
+      assert :ok = LinkSweepWorker.perform(job)
+      completed!(job)
+
+      waiting = from(j in Oban.Job, where: j.worker == ^inspect(UserGrantWorker))
+
+      people =
+        Repo.all(
+          from(j in waiting,
+            where: j.state == "available",
+            select: fragment("?->>'user_id'", j.args)
+          )
+        )
+
+      Repo.update_all(waiting, set: [state: "discarded", discarded_at: DateTime.utc_now()])
+      Enum.sort(people)
+    end
+
+    # Members of the consumer, each with a device that had a place there by the
+    # link and has it no longer. Rows alone, as no writer makes so many quickly.
+    defp members_with_a_links_place!(ctx, count) do
+      now = DateTime.utc_now()
+      tenant = ctx.acme_org.tenant_id
+      first = Repo.aggregate(NodeGrant, :max, :host_index) + 1
+
+      rows =
+        for index <- first..(first + count - 1) do
+          {UUIDv7.generate(), UUIDv7.generate(), index}
+        end
+
+      insert = fn schema, row ->
+        stamped = &Map.merge(%{id: UUIDv7.generate(), inserted_at: now, updated_at: now}, &1)
+        {^count, _} = Repo.insert_all(schema, Enum.map(rows, &stamped.(row.(&1))))
+      end
+
+      # The planner has no statistics of rows this transaction wrote, and a
+      # nested loop over them takes seconds, for which every other test that
+      # places a gateway would wait.
+      Repo.query!("SET LOCAL enable_nestloop = off")
+
+      insert.(Subject, fn {person, _node, _index} ->
+        %{id: person, kind: "user", label: "one of many", tenant_id: tenant}
+      end)
+
+      insert.(Membership, fn {person, _node, _index} ->
+        %{organization_id: ctx.acme, user_id: person}
+      end)
+
+      insert.(Node, fn {person, node, _index} ->
+        %{id: node, name: "one of many", user_id: person, status: :active}
+      end)
+
+      insert.(NodeClaim, fn {person, node, _index} ->
+        %{node_id: node, tenant_id: tenant, name: "one", user_id: person, claimed_at: now}
+      end)
+
+      insert.(NodeGrant, fn {_person, node, index} ->
+        %{
+          node_id: node,
+          organization_id: ctx.acme,
+          host_index: index,
+          dns_label: "one-#{index}.partner",
+          status: :inactive,
+          link_id: ctx.link_id
+        }
+      end)
+
+      Enum.map(rows, &elem(&1, 0))
     end
   end
 

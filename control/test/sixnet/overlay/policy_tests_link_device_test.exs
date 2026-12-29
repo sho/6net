@@ -13,16 +13,21 @@ defmodule Sixnet.Overlay.PolicyTestsLinkDeviceTest do
   """
 
   use SixnetWeb.ConnCase, async: true
+  use Oban.Testing, repo: Sixnet.Repo
 
   import Ecto.Query
   import Sixnet.OrgLinkFixtures
   import SixnetWeb.ApiHelpers
 
+  alias Sixnet.Actor
   alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Render
   alias Sixnet.Overlay.Roster
+  alias Sixnet.Overlay.UserGrantWorker
   alias Sixnet.Repo
 
   # The port the other side exports, and one that a `link:` rule asks for and
@@ -214,6 +219,151 @@ defmodule Sixnet.Overlay.PolicyTestsLinkDeviceTest do
 
   # The device by its names, as a source is written.
   defp sources(ctx), do: [ctx.address | tl(ctx.names)]
+
+  # A person's device is a link's while they are no member of the consumer, and
+  # the organisation's own while they are. A test asked just after its place
+  # changed hands is answered as the place is now, as its World is.
+  describe "a person's device that a link brings" do
+    setup :a_persons_phone
+
+    test "is the organisation's own once they join, and the link's once they leave", ctx do
+      the_links!(ctx)
+
+      joins!(ctx)
+      its_own!(ctx)
+
+      left!(ctx)
+      the_links!(ctx)
+
+      joins!(ctx)
+      its_own!(ctx)
+    end
+
+    test "is its own once they join, where the link's place had ended", ctx do
+      call!(ctx.cred, :delete, "/networks/#{ctx.partner}/links/#{ctx.link_id}", 200)
+      settle()
+      assert %NodeGrant{status: :inactive} = guest!(ctx.host, ctx.acme)
+      answered!(ctx, [ctx.link, ctx.link_name | ctx.by_address], [])
+
+      joins!(ctx)
+      its_own!(ctx)
+    end
+
+    test "is the link's once an export names it, where its own place had ended", ctx do
+      provider = fn document ->
+        call!(ctx.cred, :put, "/networks/#{ctx.partner}/policy", 200, %{policy: document})
+      end
+
+      joins!(ctx)
+      provider.(export_nothing())
+      left!(ctx)
+      assert %NodeGrant{status: :inactive, link_id: nil} = guest!(ctx.host, ctx.acme)
+
+      export!(ctx)
+      the_links!(ctx)
+    end
+
+    test "is the link's until a join is reconciled, and its own once the sweep has asked", ctx do
+      call!(ctx.cred, :put, "/networks/#{ctx.acme}/members/#{ctx.ops_id}", 200)
+      Repo.delete_all(Oban.Job)
+      the_links!(ctx)
+
+      OrgLinks.sweep(Actor.system(:link_sweep))
+      assert_enqueued(worker: UserGrantWorker, args: %{user_id: ctx.ops_id})
+      reconciled!(ctx)
+      its_own!(ctx)
+    end
+  end
+
+  # `ops`, who is in the provider alone, and their phone, which it exports.
+  defp a_persons_phone(ctx) do
+    phone = node!(ctx.partner, %{user_id: ctx.ops_id})
+    tag!(ctx, phone)
+    settle()
+
+    guest = guest!(phone, ctx.acme)
+    address = guest_address(guest)
+    own_name = Repo.get!(Node, phone).name
+    assert guest.dns_label == "#{own_name}.#{ctx.partner_org.slug}"
+
+    policy = %{
+      "hosts" => %{"all" => whole(ctx.acme_org), "theirs" => address},
+      "acls" => [
+        opens("all:41000"),
+        opens("*:41001"),
+        opens("[#{address}]:41002"),
+        opens("theirs:41003"),
+        opens("#{guest.dns_label}:41004"),
+        opens("#{own_name}:41004"),
+        opens("link:#{ctx.partner_org.slug}/*:#{@exported},#{@beyond}")
+      ]
+    }
+
+    save!(ctx, policy, 200)
+
+    %{
+      host: phone,
+      guest: guest,
+      address: address,
+      policy: policy,
+      link: "link:#{ctx.partner_org.slug}/#{own_name}",
+      by_address: ["[#{address}]", "theirs"],
+      link_name: guest.dns_label,
+      own_name: own_name
+    }
+  end
+
+  defp joins!(ctx) do
+    call!(ctx.cred, :put, "/networks/#{ctx.acme}/members/#{ctx.ops_id}", 200)
+    reconciled!(ctx)
+  end
+
+  defp reconciled!(ctx),
+    do: assert(:ok = perform_job(UserGrantWorker, %{user_id: ctx.ops_id}))
+
+  # The removal reconciles before it answers.
+  defp left!(ctx) do
+    answer = call(ctx.cred, :delete, "/networks/#{ctx.acme}/members/#{ctx.ops_id}")
+    assert answer.status in 200..299
+  end
+
+  # A `link:` rule reaches it and no other does, and it reaches nothing.
+  defp the_links!(ctx) do
+    settle()
+    assert %NodeGrant{status: :active, link_id: link} = place = guest!(ctx.host, ctx.acme)
+    assert {link, place.dns_label} == {ctx.link_id, ctx.link_name}
+    assert given(ctx) == [@exported]
+    answered!(ctx, [ctx.link, ctx.link_name | ctx.by_address], given(ctx))
+
+    assert gives(ctx) == []
+    reaches!(ctx, [ctx.address, "theirs", ctx.link_name], [])
+  end
+
+  # The organisation's own rules reach it and a `link:` rule does not, and it
+  # reaches what they open.
+  defp its_own!(ctx) do
+    settle()
+    assert %NodeGrant{status: :active, link_id: nil} = place = guest!(ctx.host, ctx.acme)
+    assert {guest_address(place), place.dns_label} == {ctx.address, ctx.own_name}
+    assert given(ctx) == [41_000, 41_001, 41_002, 41_003, 41_004]
+    answered!(ctx, [ctx.own_name | ctx.by_address], given(ctx))
+    answered!(ctx, [ctx.link], [])
+
+    assert gives(ctx) == [41_000, 41_001]
+    reaches!(ctx, [ctx.address, "theirs", ctx.own_name], gives(ctx))
+  end
+
+  # The ports the device is admitted on at the laptop, by the laptop's World.
+  defp gives(ctx),
+    do: given(%{ctx | host: ctx.ada_laptop, address: ctx.laptop, laptop: ctx.address})
+
+  # The same, asked of a test with the device as its source, by each name.
+  defp reaches!(ctx, sources, open) do
+    for source <- sources, port <- @ports, target = "[#{ctx.laptop}]:#{port}" do
+      reached = if port in open, do: :passes, else: [target]
+      assert {source, port, answer(ctx, source, [target], [])} == {source, port, reached}
+    end
+  end
 
   # A range names no link's device. One with room in it is answered as the
   # room is, wherever in it the links' devices stand, and one with none is
