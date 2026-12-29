@@ -346,10 +346,24 @@ never chose.
 - Such a name: it logs each tenant and word at `error` and the service does
   not start. `bin/migrate` asks the same after the migrations have run and
   fails in the same way, so a deploy stops there first.
-- The database cannot be asked: the start goes on, as it does today without a
-  database, and says so. It asks again after 2 seconds, then after twice as
-  long each time, up to once a minute, until it is answered. Then it does one
-  of the two things above, and on a clash stops the service with status 1.
+- The database cannot be asked, because there is no connection to it or it
+  says it cannot answer now (it is starting or shutting down, has no
+  connection or no room left, or cancelled the statement): the start goes on,
+  as it does today without a database, and says so. It asks again after 2
+  seconds, then after twice as long each time, up to once a minute, until it
+  is answered, and each time it is not it logs a warning with how many times
+  it has asked and the error: `asked 7 times, and the database still cannot be
+  asked whether a tenant's kind of service bears a name the control plane
+  defines (…); asking again in 60000 ms`. Answered, it does one of the two
+  things above, and on a clash stops the service with status 1.
+- The database refuses the statement for any other reason, such as a missing
+  column or permission: the service cannot tell that no such name is there.
+  At the start it logs the error at `error` and does not start, and
+  `bin/migrate` fails in the same way. Where the start had gone on without a
+  database and the refusal comes at a later asking, the service is running
+  and is not stopped for it: it logs the error at `error` each time, with how
+  many times it has asked, and goes on asking at the same intervals until it
+  is answered.
 
 So no name is added to the control plane's own kinds while tenants can define
 theirs. A release that must add one first renames or removes every tenant's
