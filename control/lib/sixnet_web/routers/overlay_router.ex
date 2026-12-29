@@ -533,6 +533,10 @@ defmodule SixnetWeb.OverlayRouter do
   defp described(conn, {:ok, described}), do: json(conn, 200, described)
   defp described(conn, {:error, :refused}), do: json(conn, 403, %{error: :refused})
 
+  # As the attach answers it.
+  defp described(conn, {:error, :organization_closed}),
+    do: json(conn, 409, %{error: :organization_closed})
+
   defp attached(conn, {:ok, attached}), do: json(conn, 200, attached)
 
   defp attached(conn, {:error, reason}) when reason in [:refused, :compromised],

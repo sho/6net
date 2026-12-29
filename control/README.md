@@ -1763,11 +1763,12 @@ the same body and the same credential. The answer is 200 with:
 
 It uses nothing and records nothing but a log line for each answer. It
 answers only for an enrolment the attach could still take: issued, not
-expired, used by no device, and not a runtime's, a computer's or the
-platform's. A used or expired enrolment's string says nothing about its
-person. It is 401 as above, 403 `refused` for a wrong nonce, no such
-enrolment, or one that can no longer be presented, all three alike, and 422
-`invalid_request`. Like the exchange and the attach, it is not rate limited.
+expired, used by no device, not a runtime's, a computer's or the platform's,
+and for a network that is open. A used or expired enrolment's string says
+nothing about its person. It is 401 as above, 403 `refused` for a wrong nonce,
+no such enrolment, or one that can no longer be presented, all three alike, 409
+`organization_closed` while the network is closed, and 422 `invalid_request`.
+Like the exchange and the attach, it is not rate limited.
 
 Each tenant sees the device as its own, with its own owner and name for it, and
 nothing that says another has it. That covers every call above, `world`
