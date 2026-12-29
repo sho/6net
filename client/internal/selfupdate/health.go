@@ -48,9 +48,21 @@ const DefaultSustain = 20 * time.Second
 // place away, and going back to the binary before would not give it one. A
 // status that says the device was revoked is never counted, and neither is
 // one that carries a daemon's last word (state.Stopped): the daemon that
-// wrote either has ended, and does not go on. The word is added to the
-// daemon's last snapshot, which names want and is dated after since where
-// the daemon came up on the new binary, wrote, and ended.
+// wrote either has ended, and does not go on.
+//
+// A last word is said to be this daemon's only where that can be known. The
+// daemon before writes one too, as the restart stops it, and that is dated
+// after since whenever the stop lands a moment later than since was taken.
+// A word is added to the snapshot that is there and changes nothing else in
+// it (state.Store.MarkStopped), so the file under the word says whose it
+// is: where it names want and was written after since, a daemon came up on
+// the binary that is wanted, wrote, and ended. Under any other file, or
+// with no snapshot under it at all, the word may be the daemon before's,
+// and the error is the one for a daemon that has written nothing, with that
+// said after it. (Where the daemon before ran want as well, a snapshot it
+// wrote in the moment between since and its stop reads as this daemon's.
+// An update never installs the release that is running, and a roll-back
+// never goes back to the one that failed.)
 //
 // The time between the two is measured twice: by the times the daemon wrote
 // in its status, and by this process's own clock between seeing the first
@@ -100,8 +112,10 @@ func AwaitHealthy(ctx context.Context, w Watch, want string, since time.Time) er
 		}
 		select {
 		case <-ctx.Done():
-			switch {
-			case err == nil && last.Stopped != nil && last.State != state.StateRevoked && last.Stopped.At.After(since):
+			// A last word since the restart, and whether the file under it
+			// shows it to be this daemon's.
+			word := err == nil && last.Stopped != nil && last.State != state.StateRevoked && last.Stopped.At.After(since)
+			if word && last.Connector == want && last.WrittenAt.After(since) {
 				// The daemon's own account of how it ended, and the last
 				// thing it wrote: what it ended over is in its log, and the
 				// code says what to look for there.
@@ -109,23 +123,30 @@ func AwaitHealthy(ctx context.Context, w Watch, want string, since time.Time) er
 					return fmt.Errorf("the daemon said it was running %s, and then that it stopped (exit code %d)", want, last.Stopped.ExitCode)
 				}
 				return fmt.Errorf("the daemon says it stopped (exit code %d)", last.Stopped.ExitCode)
-			case seen && restarts > 0:
-				return fmt.Errorf("the daemon said it was running %s and did not stay up: it was started again %d time(s) while it was watched", want, restarts)
-			case seen && down:
-				return fmt.Errorf("the daemon said it was running %s, and the supervisor says it is not running", want)
-			case seen && early:
-				return fmt.Errorf("the daemon's status says %s passed between two of its writes, and it was not watched that long", sustain)
-			case seen:
-				return fmt.Errorf("the daemon said it was running %s once, and not again in the %s it was watched for", want, sustain)
-			case err != nil:
-				return fmt.Errorf("the daemon wrote no status to say it is running %s", want)
-			case !last.WrittenAt.After(since):
-				return fmt.Errorf("the daemon has written no status since it was restarted to say it is running %s", want)
-			case last.State == state.StateRevoked:
-				return fmt.Errorf("the daemon says this device was revoked")
-			default:
-				return fmt.Errorf("the daemon says it is running %s, not %s", last.Connector, want)
 			}
+			var said error
+			switch {
+			case seen && restarts > 0:
+				said = fmt.Errorf("the daemon said it was running %s and did not stay up: it was started again %d time(s) while it was watched", want, restarts)
+			case seen && down:
+				said = fmt.Errorf("the daemon said it was running %s, and the supervisor says it is not running", want)
+			case seen && early:
+				said = fmt.Errorf("the daemon's status says %s passed between two of its writes, and it was not watched that long", sustain)
+			case seen:
+				said = fmt.Errorf("the daemon said it was running %s once, and not again in the %s it was watched for", want, sustain)
+			case err != nil:
+				said = fmt.Errorf("the daemon wrote no status to say it is running %s", want)
+			case !last.WrittenAt.After(since):
+				said = fmt.Errorf("the daemon has written no status since it was restarted to say it is running %s", want)
+			case last.State == state.StateRevoked:
+				said = fmt.Errorf("the daemon says this device was revoked")
+			default:
+				said = fmt.Errorf("the daemon says it is running %s, not %s", last.Connector, want)
+			}
+			if word {
+				return fmt.Errorf("%v. The status file holds a daemon's word that it stopped (exit code %d), which may be the word of the daemon before this one", said, last.Stopped.ExitCode)
+			}
+			return said
 		case <-tick.C:
 			if w.Each != nil {
 				w.Each()

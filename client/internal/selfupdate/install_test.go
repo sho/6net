@@ -741,17 +741,20 @@ func TestAwaitHealthyWantsTheSameDaemonToStayUp(t *testing.T) {
 	if err := run(t, func(d *daemon, _ int) { word(d, 75) }); err == nil || !strings.Contains(err.Error(), "the daemon says it stopped (exit code 75)") {
 		t.Errorf("a daemon that only ever says it stopped: %v, want an error that says so", err)
 	}
-	// The word alone, with no status under it: a daemon that came up on the
-	// new binary and ended before it wrote one. The file names the version
-	// that is wanted and has no instant of a status, and is no status.
+	// The word alone, with no status under it, names the version of the
+	// daemon that wrote it and nothing else. Where the daemon before ran
+	// that version too, and had written no status, this is what its stop
+	// leaves, so it is not said to be this daemon's: the error is the one
+	// for a daemon that has written nothing, and gives the word after it.
 	alone := func(d *daemon, _ int) {
 		if err := d.store.SaveStatus(state.Status{Revision: state.NoRevision, Connector: "0.4.0",
 			Stopped: &state.Stopped{At: time.Now(), Reason: state.StoppedFailed, ExitCode: 2}}); err != nil {
 			t.Error(err)
 		}
 	}
-	if err := run(t, alone); err == nil || !strings.Contains(err.Error(), "the daemon says it stopped (exit code 2)") {
-		t.Errorf("a daemon that ended before any status: %v, want an error that says so", err)
+	if err := run(t, alone); err == nil || strings.Contains(err.Error(), "the daemon says it stopped") ||
+		!strings.Contains(err.Error(), "has written no status since it was restarted to say it is running 0.4.0. The status file holds a daemon's word that it stopped (exit code 2), which may be the word of the daemon before this one") {
+		t.Errorf("a word with no status under it: %v, want the error for no status, and the word after it", err)
 	}
 	// One that said it was running and then ended is told apart from one
 	// that never said it ran, and its code is given too. The daemon here
@@ -782,8 +785,38 @@ func TestAwaitHealthyWantsTheSameDaemonToStayUp(t *testing.T) {
 				t.Error(err)
 			}
 		}
-	}); err == nil || !strings.Contains(err.Error(), "has written no status since it was restarted") {
+	}); err == nil || !strings.Contains(err.Error(), "has written no status since it was restarted") || strings.Contains(err.Error(), "word") {
 		t.Errorf("the word of the daemon before, and nothing since: %v", err)
+	}
+	// The order an update makes: since is taken, and then the restart stops
+	// the daemon before, which writes its word as it ends. That word is
+	// dated after since, on a snapshot from before it. With a daemon that
+	// then writes nothing, the word is not said to be this daemon's: the
+	// error is what it is with no word at all, with the word given after
+	// it as one that may be the daemon before's. So it is whether the
+	// daemon before ran another version, or, as after a roll-back onto a
+	// release whose snapshot is still there, the one that is wanted.
+	for name, tc := range map[string]struct {
+		connector string
+		written   time.Duration
+		want      string
+	}{
+		"the daemon before ran another version":                                {"0.3.4", -time.Minute, "has written no status since it was restarted to say it is running 0.4.0"},
+		"the daemon before ran the version that is wanted":                     {"0.4.0", -time.Minute, "has written no status since it was restarted to say it is running 0.4.0"},
+		"the daemon before, of another version, wrote once more as it stopped": {"0.3.4", 0, "the daemon says it is running 0.3.4, not 0.4.0"},
+	} {
+		err := run(t, func(d *daemon, beat int) {
+			if beat == 0 {
+				if err := d.store.SaveStatus(state.Status{WrittenAt: time.Now().Add(tc.written), Revision: 1, Connector: tc.connector, PeerPaths: []state.PeerPath{},
+					Stopped: &state.Stopped{At: time.Now(), Reason: state.StoppedAsked}}); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+		if err == nil || strings.Contains(err.Error(), "the daemon says it stopped") || strings.Contains(err.Error(), "and then that it stopped") ||
+			!strings.Contains(err.Error(), tc.want+". The status file holds a daemon's word that it stopped (exit code 0), which may be the word of the daemon before this one") {
+			t.Errorf("%s, and this one wrote nothing: %v\nwant %q, and the word after it as one that may be the daemon before's", name, err, tc.want)
+		}
 	}
 	// The word of the daemon before, where the release being installed is
 	// the one that was running, does not spoil a daemon that then stays up.
