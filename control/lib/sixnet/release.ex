@@ -696,7 +696,7 @@ defmodule Sixnet.Release do
     lines =
       for {network, in_network} <- chunk_by(services, & &1.network),
           line <-
-            [guest_network(network)] ++
+            [network_line(network)] ++
               for(
                 {device, on_device} <- chunk_by(in_network, &guest_device/1),
                 line <- [device | Enum.flat_map(on_device, &guest_service_lines/1)],
@@ -716,7 +716,7 @@ defmodule Sixnet.Release do
     lines =
       for {network, in_network} <- chunk_by(held, & &1.network),
           line <-
-            [guest_network(network)] ++
+            [network_line(network)] ++
               for(
                 {device, paths} <- chunk_by(in_network, &guest_device/1),
                 line <-
@@ -729,7 +729,7 @@ defmodule Sixnet.Release do
     lines ++ [totals]
   end
 
-  defp guest_network(network),
+  defp network_line(network),
     do: "network #{network.id} (#{network.slug}), tenant #{network.tenant_id}"
 
   # Runs of neighbours with one key, in the order given: the list is sorted.
@@ -781,6 +781,55 @@ defmodule Sixnet.Release do
 
   defp until(%{expires_at: nil}), do: "no expiry"
   defp until(%{expires_at: %DateTime{} = at}), do: "until #{DateTime.to_iso8601(at)}"
+
+  @doc """
+  Lists the devices that were claimed again and carry tags set under an
+  earlier claim. A tag belongs to the claim it was set under and goes with it
+  (docs/policy.md, "Tags"), and a device claimed again under this release
+  starts with none. Run it with the release that carries the rule, before that
+  release serves:
+
+      bin/sixnet eval 'Sixnet.Release.earlier_claim_tags_report()'
+
+  It writes nothing, queues nothing and starts no listener, so it is safe
+  beside the release that is serving. For each network with such a device, and
+  then in a line of totals:
+
+      network <id> (<slug>), tenant <id>
+        <label> (node <id>), claimed again 2026-12-30T10:00:00Z: tag:db, tag:web
+      1 devices carry tags set under an earlier claim, in 1 networks
+
+  This release does not clear them. The network's owner decides for each device:
+  setting its tags, to the same list, to another or to none, makes them the
+  present claim's, and the device is no longer listed.
+  """
+  def earlier_claim_tags_report do
+    tagged = with_services(&Grants.tagged_under_an_earlier_claim/0)
+    IO.puts(Enum.join(earlier_claim_tags_lines(tagged), "\n"))
+  end
+
+  @doc false
+  # The report as lines, for `earlier_claim_tags_report/0` and its test.
+  @spec earlier_claim_tags_lines([Grants.tagged_earlier()]) :: [String.t()]
+  def earlier_claim_tags_lines(tagged) do
+    networks = chunk_by(tagged, & &1.network)
+
+    lines =
+      for {network, devices} <- networks,
+          line <- [network_line(network) | Enum.map(devices, &earlier_claim_tags_line/1)],
+          do: line
+
+    lines ++
+      [
+        "#{length(tagged)} devices carry tags set under an earlier claim, " <>
+          "in #{length(networks)} networks"
+      ]
+  end
+
+  defp earlier_claim_tags_line(device) do
+    "  #{device.label} (node #{device.node_id}), claimed again " <>
+      "#{DateTime.to_iso8601(device.claimed_at)}: #{Enum.join(device.tags, ", ")}"
+  end
 
   @doc """
   Queues a render of every active node. Run it after the relay settings

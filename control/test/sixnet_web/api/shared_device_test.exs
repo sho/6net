@@ -13,23 +13,30 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
   use Oban.Testing, repo: Sixnet.Repo
 
   import Ecto.Query
+  import ExUnit.CaptureIO, only: [capture_io: 1]
   import ExUnit.CaptureLog
   import Sixnet.OverlayFixtures
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Actor
+  alias Sixnet.Ledger
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Credentials
   alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.EnrollmentEvent
+  alias Sixnet.Overlay.LinkSweepWorker
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.NodeKey
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.ReachGrant
+  alias Sixnet.Overlay.UserGrants
+  alias Sixnet.Release
   alias Sixnet.Repo
   alias Sixnet.Subjects.Subject
   alias Sixnet.Tenants
@@ -1427,6 +1434,139 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       revoke!(two, laptop)
       attach!(ctx)
       assert {allowed?.(5432), allowed?.(80)} == {false, true}
+    end
+  end
+
+  test "an export by tag offers a device for as long as the claim the tag was set under", ctx do
+    %{two: two, laptop: laptop} = ctx
+    [provider, consumer] = two.networks
+    # In the provider and not in the consumer: it is there by the link alone.
+    person = member!(two.credential, provider)
+    join = fn -> assert {200, _attached} = attach(laptop, mint!(two, person)) end
+    tag = &call!(two.credential, :put, "/networks/#{provider}/nodes/#{&1}/tags", 200, &2)
+
+    # The writers' second steps and the minute's pass, by hand: a drained
+    # queue would end the place the link gives.
+    in_consumer = fn ->
+      assert :ok = perform_job(LinkSweepWorker, %{})
+
+      for %{"node_id" => id} <-
+            call!(two.credential, :get, "/networks/#{consumer}/nodes", 200)["nodes"],
+          id in [laptop.id, two.server],
+          do: id
+    end
+
+    join.()
+    run_jobs()
+    %{"slug" => slug} = call!(two.credential, :get, "/networks/#{consumer}", 200)
+
+    policy = """
+    {
+      "tagOwners": {"tag:db": ["*"]},
+      "exports": [{"to": "#{slug}", "dst": ["tag:db"], "ip": ["tcp:5432"]}]
+    }
+    """
+
+    call!(two.credential, :put, "/networks/#{provider}/policy", 200, %{policy: policy})
+    offer = %{consumer_slug: slug}
+    %{"token" => token} = call!(two.credential, :post, "/networks/#{provider}/links", 201, offer)
+    call!(two.credential, :post, "/networks/#{consumer}/links/accept", 200, %{token: token})
+
+    # The server's claim is one claim throughout, and so is its export.
+    for id <- [laptop.id, two.server], do: tag.(id, %{tags: ["tag:db"]})
+    assert Enum.sort(in_consumer.()) == Enum.sort([laptop.id, two.server])
+
+    revoke!(two, laptop)
+    assert in_consumer.() == [two.server]
+
+    join.()
+    assert {:ok, %{ensured: [_placed]}} = UserGrants.reconcile(person)
+    assert read(two, "/nodes/#{laptop.id}")["tags"] == []
+    assert in_consumer.() == [two.server]
+
+    tag.(laptop.id, %{tags: ["tag:db"]})
+    assert Enum.sort(in_consumer.()) == Enum.sort([laptop.id, two.server])
+  end
+
+  describe "the report of tags set under an earlier claim" do
+    setup ctx do
+      attach!(ctx)
+      for tenant <- [ctx.one, ctx.two], do: tag!(tenant, ctx.laptop, ["tag:db", "tag:web"])
+      revoke!(ctx.two, ctx.laptop)
+      attach!(ctx)
+      :ok
+    end
+
+    defp report, do: capture_io(fn -> Release.earlier_claim_tags_report() end)
+
+    # The laptop's place in the tenant's first network, carrying tags whose
+    # last `tags_set` is dated before the claim the tenant has on it now.
+    defp tagged_earlier!(tenant, laptop, tags) do
+      [network, _other] = tenant.networks
+      place = Repo.get_by!(NodeGrant, node_id: laptop.id, organization_id: network)
+      claim = NodeClaims.live_for(laptop.id, tenant.id)
+
+      event = %{
+        kind: "tags_set",
+        payload: %{"tags" => tags},
+        occurred_at: DateTime.add(claim.claimed_at, -1, :second)
+      }
+
+      {:ok, _events, %NodeGrant{tags: ^tags} = place} =
+        Ledger.append_now_projected(
+          Repo,
+          NodeGrantEvent.ledger_spec(),
+          place.id,
+          Actor.system(:test),
+          [event],
+          organization_id: network
+        )
+
+      {place, claim}
+    end
+
+    test "is one line where there is none", ctx do
+      assert tags(ctx.one, ctx.laptop) == [["tag:db", "tag:web"], ["tag:db", "tag:web"]]
+      tag!(ctx.two, ctx.laptop, ["tag:db"])
+
+      assert report() == "0 devices carry tags set under an earlier claim, in 0 networks\n"
+    end
+
+    test "names the network, the device, its tags and the claim, and writes nothing", ctx do
+      {place, claim} = tagged_earlier!(ctx.two, ctx.laptop, ["tag:db", "tag:web"])
+      [network, _other] = ctx.two.networks
+      %{"slug" => slug} = read(ctx.two, "")
+
+      written = fn ->
+        for table <- [NodeGrantEvent, NodeEvent, Oban.Job], do: Repo.aggregate(table, :count)
+      end
+
+      before = written.()
+
+      assert report() == """
+             network #{network} (#{slug}), tenant #{ctx.two.id}
+               #{place.dns_label} (node #{ctx.laptop.id}), claimed again \
+             #{DateTime.to_iso8601(claim.claimed_at)}: tag:db, tag:web
+             1 devices carry tags set under an earlier claim, in 1 networks
+             """
+
+      assert written.() == before
+      assert Repo.reload!(place) == place
+    end
+
+    test "no longer lists a device whose tags are set again, to the same list or to none", ctx do
+      for tags <- [["tag:db"], []] do
+        tagged_earlier!(ctx.two, ctx.laptop, ["tag:db"])
+        assert report() =~ "1 devices carry"
+        tag!(ctx.two, ctx.laptop, tags)
+        assert report() =~ "0 devices carry"
+      end
+    end
+
+    test "nor one that has been let go", ctx do
+      tagged_earlier!(ctx.two, ctx.laptop, ["tag:db"])
+      revoke!(ctx.two, ctx.laptop)
+      assert report() =~ "0 devices carry"
     end
   end
 

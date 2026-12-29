@@ -353,6 +353,35 @@ is no event, and a stored World follows the rule from its node's next render.
 The other report, `policy_gateway_report/0`, is of the gateway alone and says
 nothing of such a machine under either release.
 
+### A tag goes with the claim, at the deploy that first has that rule
+
+A tag belongs to the claim it was set under and goes with it (see
+[`docs/policy.md`](../docs/policy.md)). A device that is let go and claimed
+again under this release starts with no tags. One claimed again before it keeps
+the tags it has: the deploy clears nothing.
+
+**Before this release serves, run the report:**
+
+    bin/sixnet eval 'Sixnet.Release.earlier_claim_tags_report()'
+
+It writes nothing. It prints each device that carries tags set under an earlier
+claim, with when it was claimed again:
+
+    network <id> (<slug>), tenant <id>
+      <label> (node <id>), claimed again 2026-12-30T10:00:00Z: tag:db, tag:web
+    1 devices carry tags set under an earlier claim, in 1 networks
+
+- **`0 devices`**: go on.
+- **A device is listed**: tell the network's owner which device and which tags,
+  and ask whether they are meant for it as it is held now. If they are, the
+  owner sets the same list again; if not, sets another or an empty one
+  (`PUT …/nodes/:node_id/tags`, `6net tag set`, `6net tag clear`). Either way
+  the tags are then the present claim's and the device is no longer listed. It
+  does not hold up the deploy.
+
+Run it once more when only this release runs, for a device claimed again in
+between. There is no migration.
+
 ### Rolling back to this release from a later one
 
 A service's kind is stored as a word. A later release may write a word this

@@ -72,6 +72,7 @@ defmodule Sixnet.Overlay.Grants do
   alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.ClaimExpiry
+  alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
@@ -1044,6 +1045,60 @@ defmodule Sixnet.Overlay.Grants do
           other
       end
     end
+  end
+
+  @typedoc "A device whose tags in a network were set under an earlier claim."
+  @type tagged_earlier :: %{
+          network: Network.t(),
+          node_id: Ecto.UUID.t(),
+          label: String.t(),
+          tags: [String.t()],
+          claimed_at: DateTime.t()
+        }
+
+  @doc """
+  The devices whose tags in a network were set before its tenant last claimed
+  them: `claimed_at` is that claim's. A tag goes with the claim it was set
+  under, and `ensure/4` clears it when the place comes back under a later one,
+  so no release with that rule makes such a device. For
+  `Sixnet.Release.earlier_claim_tags_report/0`. Reads only.
+
+  Active places of the device's own: only those can be tagged, and one that has
+  ended is cleared if it comes back. In the order of the network's slug, then
+  the device's label there.
+  """
+  @spec tagged_under_an_earlier_claim() :: [tagged_earlier()]
+  def tagged_under_an_earlier_claim do
+    last_set =
+      from(event in NodeGrantEvent,
+        where: event.node_grant_id == parent_as(:place).id and event.kind == "tags_set",
+        order_by: [desc: event.seq],
+        limit: 1,
+        select: %{occurred_at: event.occurred_at}
+      )
+
+    from(place in NodeGrant,
+      as: :place,
+      join: network in assoc(place, :organization),
+      join: claim in NodeClaim,
+      on:
+        claim.node_id == place.node_id and is_nil(claim.ended_at) and
+          fragment("? IS NOT DISTINCT FROM ?", claim.tenant_id, network.tenant_id),
+      inner_lateral_join: set in subquery(last_set),
+      on: true,
+      where: place.status == :active and is_nil(place.link_id) and place.tags != ^[],
+      where: set.occurred_at < claim.claimed_at,
+      select: %{
+        network: network,
+        node_id: place.node_id,
+        label: place.dns_label,
+        tags: place.tags,
+        claimed_at: claim.claimed_at
+      }
+    )
+    |> Repo.all()
+    # Sorted here and not by the database, whose collation is not this order.
+    |> Enum.sort_by(&{&1.network.slug, &1.label, &1.node_id})
   end
 
   defp normalize_tags(tags) do
