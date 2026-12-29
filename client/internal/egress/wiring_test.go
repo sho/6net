@@ -41,7 +41,7 @@ func TestNewConfigCarriesTheDocumentsDataHalf(t *testing.T) {
 	}
 
 	// Every service, in the document's order and with its state intact:
-	// StartServices is the one that judges kind and approval, so a Config that
+	// reconcile and StartService are the ones that judge kind and approval, so a Config that
 	// pre-filtered would be deciding on the mothership's behalf.
 	wantServices := []ServiceConfig{
 		{Kind: "egress", Org: "acme", Port: 4180, State: "declared"},

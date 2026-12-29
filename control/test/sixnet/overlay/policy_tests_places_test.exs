@@ -11,8 +11,14 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
   A test that names something nothing has is given a device made for it, and
   the device is added to that test's reading. So what can go wrong is a made
   device that a later selector of the same test does not find, or finds
-  without whose it is, and a place lost when one is added. Each is asked here
-  with an answer that hangs on it, and asked both ways round.
+  without whose it is, a place lost when one is added, a device a link brings
+  read as one of the organization's own, and a device made for one test left
+  in the next. Each is asked here with an answer that hangs on it, and asked
+  both ways round.
+
+  A device made for the source is found by every target after it. One made
+  for a target is found by no other target. No rule here names a made device by
+  its label or its address, so a target is answered as it is alone in its test.
   """
 
   use SixnetWeb.ConnCase, async: false
@@ -53,9 +59,144 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
 
     # Not an empty question: a made device found again is a deny, and every
     # place there is is asked for after a device is made.
-    assert Enum.count(cells, &(not &1.accepted?)) == 6
+    assert Enum.count(cells, &(not &1.accepted?)) == 13
     assert asked.found == length(asked.places)
     assert asked.found > 20
+  end
+
+  # A device made for a target used to be found by the targets after it, so a
+  # target's answer hung on the order they were written in. The three
+  # documents are one test's two targets, and one of them alone: a machine
+  # reaches the tag, and not the whole prefix.
+  test "a device made for one target is not found by another" do
+    %{network: network, policy: policy, one: one} = asked(GeneratedInstallation.build(19))
+
+    answer = &answer(network, policy, Render.address(one), &1, &2)
+
+    tag = "tag:ghost:30103"
+    all = "all:30103"
+
+    assert answer.([all], []) == [{"$.tests[0].accept", all}]
+    assert answer.([tag, all], []) == [{"$.tests[0].accept", all}]
+    assert answer.([all, tag], []) == [{"$.tests[0].accept", all}]
+
+    # And the other way: a deny that holds is not refused for what stands
+    # beside it.
+    assert answer.([], [all]) == :passes
+    assert answer.([tag], [all]) == :passes
+    assert answer.([], [tag, all]) == [{"$.tests[0].deny", tag}]
+    assert answer.([], [all, tag]) == [{"$.tests[0].deny", tag}]
+  end
+
+  # A member with no device is one person, whether a rule or a test names them
+  # by their handle or by their id, and whatever stands beside it.
+  test "a member with no device is the same person by handle and by id" do
+    %{network: network, policy: policy, one: one, absent: absent} =
+      asked(GeneratedInstallation.build(21))
+
+    by_handle = "#{absent.handle}:30301"
+    by_id = "user:#{absent.id}:30301"
+
+    # {what the rule names}: the handle, a group that holds it, and the id.
+    for named <- [absent.handle, "group:absent", "user:#{absent.id}"] do
+      rule = %{
+        "action" => "accept",
+        "proto" => "tcp",
+        "src" => ["*"],
+        "dst" => ["#{named}:30301"]
+      }
+
+      policy =
+        policy
+        |> Map.update!("acls", &(&1 ++ [rule]))
+        |> Map.update("groups", %{}, & &1)
+        |> put_in(["groups", "group:absent"], [absent.handle])
+
+      answer = &{named, answer(network, policy, Render.address(one), &1, &2)}
+
+      assert answer.([by_id], []) == {named, :passes}
+      assert answer.([by_handle, by_id], []) == {named, :passes}
+      assert answer.([by_id, by_handle], []) == {named, :passes}
+      assert answer.([], [by_id]) == {named, [{"$.tests[0].deny", by_id}]}
+      assert answer.([by_handle], [by_id]) == {named, [{"$.tests[0].deny", by_id}]}
+      assert answer.([by_id], [by_handle]) == {named, [{"$.tests[0].deny", by_handle}]}
+    end
+  end
+
+  # Every kind of thing a device is made for, each with a rule to it on a port
+  # of its own, and what covers those devices or names their person another
+  # way, all in one test and in several orders. What is open is written out:
+  # each made device at its own port, the member with no device by their id too,
+  # and nothing else at any. The source is a device, or is itself made: then it
+  # is found by every target that covers it, and there is no way from it to
+  # itself.
+  test "a target is answered as it is alone, whatever targets are beside it" do
+    %{network: network, policy: policy, one: one, absent: absent, nowhere: nowhere} =
+      asked(GeneratedInstallation.build(20))
+
+    ghost = "nobody@example.com"
+
+    # {the target, the port a rule opens at it}
+    opened = [
+      {"tag:ghost", 30_201},
+      {"tag:phantom", 30_202},
+      {ghost, 30_203},
+      {absent.handle, 30_204},
+      {"[#{nowhere}]", 30_205},
+      {"ghostbox", 30_206}
+    ]
+
+    covering = ["all", "user:#{made_id(ghost)}", "user:#{absent.id}"]
+
+    rules =
+      for {selector, port} <- opened do
+        %{
+          "action" => "accept",
+          "proto" => "tcp",
+          "src" => ["*"],
+          "dst" => ["#{selector}:#{port}"]
+        }
+      end
+
+    policy =
+      policy
+      |> Map.update!("acls", &(&1 ++ rules))
+      |> Map.update!("tagOwners", &Map.put(&1, "tag:phantom", ["*"]))
+
+    made = Enum.map(opened, &elem(&1, 0))
+    ports = Enum.map(opened, &elem(&1, 1))
+
+    # {the source, the target that is the source and not another like it}. A
+    # tag or a handle named again is another device, and is open as any is.
+    sources = [
+      {Render.address(one), nil},
+      {"ghostbox", "ghostbox"},
+      {nowhere, "[#{nowhere}]"},
+      {"tag:ghost", nil},
+      {ghost, nil}
+    ]
+
+    for {source, itself} <- sources,
+        targets <- [made ++ covering, covering ++ made, Enum.reverse(made) ++ covering] do
+      raws = for target <- targets, port <- ports, do: "#{target}:#{port}"
+
+      open = [
+        "user:#{absent.id}:30204"
+        | for({target, port} <- opened, target != itself, do: "#{target}:#{port}")
+      ]
+
+      failed = fn side ->
+        test = %{"src" => source, side => raws}
+
+        assert {:error, {:invalid_policy, failures}} =
+                 Policies.validate(network, Jason.encode!(Map.put(policy, "tests", [test])))
+
+        Enum.map(failures, &target/1)
+      end
+
+      assert {source, failed.("accept")} == {source, Enum.reject(raws, &(&1 in open))}
+      assert {source, failed.("deny")} == {source, Enum.filter(raws, &(&1 in open))}
+    end
   end
 
   # The saving is a count, not a time: an address is worked out for each
@@ -91,7 +232,7 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
 
   # ── The question ──────────────────────────────────────────────────────────
 
-  # `acme`'s policy with five rules more, each on a port no other rule
+  # `acme`'s policy with six rules more, each on a port no other rule
   # names, and tests: `cells`, each with whether it is accepted. `right` is
   # the policy with every test written as its answer is, and `wrong` with
   # every one written the other way.
@@ -156,7 +297,8 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
         "proto" => "tcp",
         "src" => ["*"],
         "dst" => Enum.map(local, &"[#{Render.address(&1)}]:30102")
-      }
+      },
+      %{"action" => "accept", "proto" => "tcp", "src" => ["*"], "dst" => ["tag:ghost:30103"]}
     ]
 
     grants = [
@@ -165,6 +307,8 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
     ]
 
     ghost = "nobody@example.com"
+    nobody = "user:#{Ecto.UUID.generate()}"
+    whole = whole(network)
 
     # {kind, source, target, the answer}
     made = [
@@ -178,7 +322,13 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
       {"a handle nobody has, to another", ghost, "otherbox:30100", :accepted},
       {"a member with no device, by handle and then by id", absent.handle,
        "user:#{absent.id}:30100", :denied},
-      {"a member with no device, to another", absent.handle, "otherbox:30100", :accepted}
+      {"a member with no device, by id and then by handle", "user:#{absent.id}",
+       "#{absent.handle}:30100", :denied},
+      {"a member with no device, to another", absent.handle, "otherbox:30100", :accepted},
+      # A person or a tag named again as it was is another device of theirs.
+      {"a tag nothing carries, to the tag", "tag:ghost", "tag:ghost:30100", :accepted},
+      {"a handle nobody has, to the handle", ghost, "#{ghost}:30100", :accepted},
+      {"a person nobody is, to the person", nobody, "#{nobody}:30100", :accepted}
     ]
 
     read = [
@@ -202,8 +352,32 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
         Enum.map(guests, &{"a made device, to a device a link brings", "ghostbox", &1, :accepted}) ++
         [{"a made device, to the gateway", "ghostbox", "#{gateway.dns_label}:30100", :denied}]
 
+    # A device a link brings has an address in the organization's prefix, and
+    # no range names it: on the ports open at the links' devices alone, there
+    # is no way to anything the whole prefix names.
+    brought =
+      for port <- [5435, 6001], target <- ["[#{whole}]", "all"] do
+        {"a device, to a range a link's device is in", Render.address(one), "#{target}:#{port}",
+         :denied}
+      end
+
+    # A link target is given no device: where there is no such link there is no
+    # way to it, though a rule opens the port at every device.
+    unlinked = [
+      {"a device, to a link there is not", Render.address(one), "link:nowhere/x:30100", :denied}
+    ]
+
+    # Two tests in a row: the device made for the first is in the range the
+    # second names, and is not there any more.
+    in_a_row = [
+      {"a device, to a tag nothing carries", Render.address(one), "tag:ghost:30103", :accepted},
+      {"a device, to the whole prefix, in the test after", Render.address(one), "all:30103",
+       :denied}
+    ]
+
     cells =
-      for {kind, source, target, answer} <- made ++ read ++ found do
+      for {kind, source, target, answer} <-
+            made ++ read ++ brought ++ unlinked ++ in_a_row ++ found do
         %{kind: kind, source: source, target: target, accepted?: answer == :accepted}
       end
 
@@ -214,8 +388,13 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
       |> Map.update!("grants", &(&1 ++ grants))
       |> Map.update!(
         "hosts",
-        &Map.merge(&1, %{"own" => Render.address(own), "nowhere" => nowhere_too})
+        &Map.merge(&1, %{
+          "own" => Render.address(own),
+          "nowhere" => nowhere_too,
+          "all" => whole
+        })
       )
+      |> Map.update!("tagOwners", &Map.put(&1, "tag:ghost", ["*"]))
 
     tests = fn way ->
       for cell <- cells do
@@ -228,6 +407,10 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
       network: network,
       credential: credential,
       places: places,
+      policy: policy,
+      one: one,
+      absent: absent,
+      nowhere: nowhere,
       cells: cells,
       found: length(found),
       right: Jason.encode!(Map.put(policy, "tests", tests.(:right))),
@@ -250,6 +433,29 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
       String.ends_with?(message, "to be accepted, but it was denied") -> :denied
     end
   end
+
+  # What one test of these targets answers: that it passes, or each failure.
+  defp answer(network, policy, source, accept, deny) do
+    test =
+      Map.reject(
+        %{"src" => source, "accept" => accept, "deny" => deny},
+        fn {_side, targets} -> targets == [] end
+      )
+
+    case Policies.validate(network, Jason.encode!(Map.put(policy, "tests", [test]))) do
+      {:ok, %{tests_passed: 1}} -> :passes
+      {:error, {:invalid_policy, failures}} -> Enum.map(failures, &{&1.path, target(&1)})
+    end
+  end
+
+  # The target a failure is about, as it was written.
+  defp target(%{message: message}) do
+    [_, target] = Regex.run(~r/ -> (.+) \(proto /, message)
+    target
+  end
+
+  defp whole(%Network{overlay_prefix: %Postgrex.INET{address: address, netmask: length}}),
+    do: "#{:inet.ntoa(address)}/#{length}"
 
   defp free(network, index) do
     %Postgrex.INET{address: address} = Prefix.address(network.overlay_prefix, index)

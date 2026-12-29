@@ -1,4 +1,4 @@
-package serve
+package egress
 
 import (
 	"reflect"
@@ -20,8 +20,7 @@ const (
 
 // The config document is the only authority on what this node serves: it never
 // decides it is approved. These cases cover
-// the whole decision — everything else in serve is the plumbing that
-// carries one of them out.
+// the whole decision — Relays is the plumbing that carries one of them out.
 //
 // The decision is over the whole set of approved services, and is about each
 // listener by itself: a node holds services in as many organizations as it has
@@ -68,14 +67,14 @@ func TestReconcileFollowsTheDocumentAndNeverTheNode(t *testing.T) {
 			want:     decision{do: rebind, stop: []listener{acme}},
 		},
 		{
-			name: "the floor is above this binary: advertise nothing, keep serving",
+			name: "the floor is above this binary: keep serving",
 			document: func() *config.Document {
 				d := document(service{kind: "egress", state: "approved", port: 8443})
 				d.CapverFloor = version.NodeCapver + 1
 				return d
 			}(),
 			now:  []listener{acme},
-			want: decision{do: stopAdvertising},
+			want: decision{do: hold},
 		},
 		{
 			name: "the floor is this binary's own: it is met, and the document is carried out",
@@ -101,7 +100,7 @@ func TestReconcileFollowsTheDocumentAndNeverTheNode(t *testing.T) {
 				return d
 			}(),
 			now:  []listener{acme},
-			want: decision{do: stopAdvertising},
+			want: decision{do: hold},
 		},
 		{
 			name:     "nothing approved and nothing bound: nothing to do",

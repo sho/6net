@@ -190,11 +190,10 @@ func leaseOrgSlotsOf(lookup func(string) (string, bool)) (int, error) {
 // leaseSilenceMin is the shortest time VarLeaseSilence may name.
 //
 // A service answers a caller that has ended its side in its own time. And
-// the same time is the limit on a write, where what the gateway sees an end
-// take comes in lumps, each a good part of a buffer (pipe.go): the shorter
-// the limit, the faster an end has to be taking for one lump to arrive
-// inside it, and under a minute that is fast enough to close leases whose
-// ends are reading, at a few kilobytes a second and more.
+// the same time is the limit on a write, where an end whose buffers are full
+// makes room only in steps (pipe.go): the shorter the limit, the faster an
+// end has to be reading for one step to come inside it, and a limit under a
+// minute could close the lease of an end that is reading slowly.
 const leaseSilenceMin = time.Minute
 
 // leaseSilenceOf reads how long a lease may go nowhere. Not set is zero,

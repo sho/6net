@@ -21,6 +21,19 @@ defmodule Sixnet.Overlay.Policy.Tester do
   answer among those: a test may have many targets, and one more does not
   cost another pass over every edge. The question asked of an edge is the
   same either way.
+
+  A device synthesised for the source is found by every target that covers
+  it, as the source. One synthesised for a target is found by no other target,
+  so a target is answered as it would be alone in the test, with two
+  exceptions. Two targets that come to one address, at least one of them by a
+  synthesised device, share an answer: it is asked by address, so an edge to
+  either answers both. And every synthesised device is in the test's one
+  compile, so a rule that names one by its label or its address is resolved
+  among them all.
+
+  A person is one person by either name: a device synthesised for a member's
+  `user:<id>` carries their handle, as one synthesised for the handle carries
+  their id, and a rule that names them either way opens it.
   """
 
   alias Sixnet.Overlay.Network
@@ -170,13 +183,17 @@ defmodule Sixnet.Overlay.Policy.Tester do
   defp augment_for_test(src_sel, targets, state, opts) do
     {src_cidrs, state} = ensure_endpoint(src_sel, :src, state)
 
+    # Every target is looked up among the places and what was made for the
+    # source: no target finds a device made for another. The device is still
+    # one of the test's, and is compiled with the rest, so a rule that names a
+    # made device by its label or its address is resolved among them all.
     {target_map, state} =
       targets
       |> Enum.map(& &1["target"])
       |> Enum.uniq()
       |> Enum.reduce({%{}, state}, fn target, {map, st} ->
         {cidrs, st} = ensure_endpoint(target, {:dst, src_sel, src_cidrs}, st)
-        {Map.put(map, target, cidrs), st}
+        {Map.put(map, target, cidrs), %{st | endpoints: state.endpoints}}
       end)
 
     aug_opts =
@@ -193,7 +210,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
     existing = matching_cidrs(selector, state)
 
     cond do
-      match?({:dst, ^selector, [_single]}, role) and length(existing) == 1 and
+      match?({:dst, ^selector, [_single]}, role) and
           (user_selector?(selector, state) or String.starts_with?(selector, "tag:")) ->
         {cidr, state} = add_synthetic_for_selector(selector, state)
         {[cidr], state}
@@ -310,7 +327,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
         uuid = String.trim_leading(selector, "user:")
 
         add_synthetic_grant(
-          %{user_id: uuid, handle: nil, dns_label: "syn-u", tags: []},
+          %{user_id: uuid, handle: handle_of(uuid, state), dns_label: "syn-u", tags: []},
           nil,
           state
         )
@@ -355,6 +372,12 @@ defmodule Sixnet.Overlay.Policy.Tester do
             )
         end
     end
+  end
+
+  # A member's handle, by their id: `nil` for a person with none, and for an id
+  # that is no member's.
+  defp handle_of(uuid, state) do
+    Enum.find_value(state.subjects_by_handle, fn {handle, %{id: id}} -> id == uuid && handle end)
   end
 
   defp add_synthetic_for_cidr(cidr_str, label, state) do

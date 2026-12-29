@@ -27,15 +27,26 @@ import (
 // whose caller has gone while the service was not reading: the gateway is
 // then waiting to write, and is not told that the caller left.
 //
+// **A write that waits is tried again, ten times in each Silence and once
+// more at the end of it**, and its end is given up only if that last try
+// takes nothing too. A write that is waiting is woken only when a good part
+// of what is queued has gone, so the connection can have room the write was
+// not told of: waiting does not show that there is none, and trying does.
+// Only bytes the connection did not take are tried again, so nothing is sent
+// twice.
+//
+// It is tried all through the wait, and not only at the end, so that
+// progress is counted from about when it was made. An end that has stopped
+// is given up at most Silence, a tenth of it and a second after the
+// gateway's connection last had room.
+//
 // Progress is what the gateway's own connection to an end accepts, and that
-// is not everything the end's program reads. A write that is waiting is
-// woken only when a good part of what is queued has gone, and an end whose
-// buffers are full takes more only in steps. So an end has to take enough
-// for the gateway's connection to accept more within Silence: it is taking
-// slowly and is left alone if it does, and it is closed as not reading if it
-// does not. How much is enough depends on the buffers of the systems at both
-// ends; at ten minutes it is of the order of a hundred bytes a second. It is
-// why Silence may not be set under a minute (leaseSilenceMin).
+// is not everything the end's program reads: an end whose buffers are full
+// makes room only in steps. So an end has to take enough for the gateway's
+// connection to accept more within Silence. How much is enough depends on
+// the buffers of the systems at both ends, and the shorter Silence is the
+// faster an end has to be, which is why it may not be set under a minute
+// (leaseSilenceMin).
 //
 // **Silence is counted from when the gateway took a byte, not from when the
 // far end got it.** A service that has sent a whole answer, which the gateway
@@ -119,7 +130,7 @@ func pipe(caller, service net.Conn, quiet time.Duration, giveUp func(stall)) {
 // fromCaller copies what the caller sends to the service, until the caller's
 // direction ends.
 func (p *piped) fromCaller() {
-	out := watch{set: p.service.SetWriteDeadline, quiet: p.quiet}
+	out := writing(p.service, p.quiet)
 	buf := make([]byte, pipeBuffer)
 
 	var err error
@@ -146,8 +157,8 @@ func (p *piped) fromCaller() {
 // fromService copies what the service sends to the caller, until the
 // service's direction ends or the lease is given up.
 func (p *piped) fromService() {
-	in := watch{set: p.service.SetReadDeadline, quiet: p.quiet}
-	out := watch{set: p.caller.SetWriteDeadline, quiet: p.quiet}
+	in := reading(p.service, p.quiet)
+	out := writing(p.caller, p.quiet)
 	buf := make([]byte, pipeBuffer)
 
 	var err error
@@ -195,18 +206,21 @@ func (p *piped) listen(in *watch, buf []byte) (int, error) {
 }
 
 // write writes all of b to dst. A write that takes nothing for the whole of
-// the limit gives the lease up; one that takes some of it begins again.
-// What a write takes is what dst accepted (the top of this file).
+// the limit, and nothing when it is tried once more after it, gives the
+// lease up; one that takes some of it begins again. What a write takes is
+// what dst accepted (the top of this file).
 func (p *piped) write(dst net.Conn, out *watch, b []byte, why stall) error {
 	// When the wait for the next byte to be taken began. A deadline that
 	// passes early does not begin it again; a byte taken does.
 	var start time.Time
+	// Whether the limit has passed and this is the try after it.
+	var last bool
 
 	for len(b) > 0 {
 		// As in listen: a wait that has begun keeps the deadline over armed
 		// for what is left of it.
 		if p.quiet > 0 && start.IsZero() {
-			start = out.begin()
+			start, last = out.begin(), false
 		}
 
 		n, err := dst.Write(b)
@@ -225,10 +239,16 @@ func (p *piped) write(dst net.Conn, out *watch, b []byte, why stall) error {
 			return io.ErrShortWrite
 		case err == nil:
 		case p.quiet > 0 && timedOut(err):
-			if n == 0 && out.over(start) {
+			// Going round again is what tries the write again.
+			if n > 0 || !out.over(start) {
+				continue
+			}
+			if last {
 				p.stalled(why)
 				return err
 			}
+			last = true
+			out.moment()
 		default:
 			return err
 		}
@@ -261,41 +281,72 @@ func (p *piped) stalled(why stall) {
 	})
 }
 
+// writeTries is how many times in each limit a write that is waiting is
+// tried again.
+const writeTries = 10
+
 // watch is the time limit on one direction of one connection: a read or a
 // write that waits the whole of quiet with nothing done.
 //
-// The connection's deadline is not set again for every read and write. One
-// that is armed is left until it is less than half of quiet away, so it may
-// fire before a wait is quiet old, never after: over is asked, and arms what
-// is left, and the wait goes on without begin being asked again, which
-// would arm the whole of quiet from then.
+// The connection's deadline is never more than step away, and when it passes
+// the read or the write is made again. It is not set again for every read
+// and write: one that is armed is left until it is less than half of step
+// away, so it may fire before a wait is step old, never after. over is asked
+// then, and arms what comes next, and the wait goes on without begin being
+// asked again.
 type watch struct {
 	set   func(time.Time) error
 	quiet time.Duration
+	step  time.Duration
 	until time.Time
+}
+
+// reading is the watch on what is read from conn. A read that is waiting is
+// woken by the first byte there is, so it waits the whole of quiet at once.
+func reading(conn net.Conn, quiet time.Duration) watch {
+	return watch{set: conn.SetReadDeadline, quiet: quiet, step: quiet}
+}
+
+// writing is the watch on what is written to conn. A write that is waiting
+// is not told of all the room there is, so it is tried again at each step.
+func writing(conn net.Conn, quiet time.Duration) watch {
+	return watch{set: conn.SetWriteDeadline, quiet: quiet, step: quiet / writeTries}
 }
 
 // begin is called before a read or a write that may wait, and answers when
 // the wait began.
 func (w *watch) begin() time.Time {
 	now := time.Now()
-	if w.until.Sub(now) < w.quiet/2 {
-		w.until = now.Add(w.quiet)
-		_ = w.set(w.until)
+	if w.until.Sub(now) < w.step/2 {
+		w.arm(now.Add(w.step))
 	}
 	return now
 }
 
 // over reports whether a wait that began at start, and has just timed out
-// with nothing done, has lasted the whole of quiet. If it has not, the rest
-// of it is armed.
+// with nothing done, has lasted the whole of quiet. If it has not, the next
+// step of it is armed, or the rest of it where that is less.
 func (w *watch) over(start time.Time) bool {
-	if time.Since(start) >= w.quiet {
+	now := time.Now()
+	left := w.quiet - now.Sub(start)
+	if left <= 0 {
 		return true
 	}
-	w.until = start.Add(w.quiet)
-	_ = w.set(w.until)
+	w.arm(now.Add(min(left, w.step)))
 	return false
+}
+
+// moment arms the time a write has when it is tried after its limit: a step,
+// and at most a second. What a connection has room for it takes at once, so
+// this is not there to wait in. It is there because a write whose deadline
+// has already passed is not tried at all.
+func (w *watch) moment() {
+	w.arm(time.Now().Add(min(w.step, time.Second)))
+}
+
+func (w *watch) arm(until time.Time) {
+	w.until = until
+	_ = w.set(until)
 }
 
 // timedOut reports whether err is a deadline passing.

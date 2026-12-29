@@ -22,10 +22,13 @@ defmodule Sixnet.Overlay.GatewayBootstrap do
 
   alias Sixnet.Actor
   alias Sixnet.Overlay
+  alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.EnrollmentFlow
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.Nodes
+  alias Sixnet.Overlay.NodeService
   alias Sixnet.Repo
   alias Sixnet.Subjects
   alias Sixnet.Subjects.Subject
@@ -57,6 +60,164 @@ defmodule Sixnet.Overlay.GatewayBootstrap do
       %Node{} = node -> placed(:already_placed, node)
       nil -> join_or_place(path)
     end
+  end
+
+  @doc """
+  Mints the key another node joins with as the gateway's machine, on an
+  installation that has its gateway, or had one (`moved_from/0`): the first
+  step of moving the gateway to another node (`Sixnet.Overlay.GatewayMove`).
+  `path` as for `run/1`.
+
+  The node that joins with it is given nothing by joining. It is the one
+  `Sixnet.Overlay.GatewayMove.begin/1` then names the gateway, so the key is
+  as much a secret as the first gateway's.
+
+    * `{:error, :no_gateway}`: there is no gateway and none was moved from.
+      `run/1` stands the first one up.
+    * `{:error, {:joined, node}}`: a node has joined to take the gateway
+      already, and a second would leave two to choose from. Where it is not
+      the one that was meant, `Sixnet.Overlay.GatewayMove.discard/1` ends it.
+    * `{:error, :file_exists}`: as for `run/1`, and nothing is changed.
+
+  One key is good at a time. A key minted before for the gateway's machine
+  and not yet used is ended first, so a file that was lost is not a key left
+  lying: the run that replaces it is what ends it. Where one could not be
+  ended no other is minted (`{:error, :key_outstanding}`), and a key that
+  finds another beside it once it is minted, which is two runs at once, is
+  ended itself (`{:error, :minted_beside}`): two such runs may leave no key,
+  and never two.
+  """
+  @spec another(Path.t()) ::
+          {:ok, {:minted, %{enrollment_id: Ecto.UUID.t(), expires_at: DateTime.t()}}}
+          | {:error,
+             :no_gateway
+             | {:joined, Node.t()}
+             | :file_exists
+             | :key_outstanding
+             | :minted_beside
+             | term()}
+  def another(path) when is_binary(path) do
+    actor = Actor.system(:gateway_move, network_id: Network.platform_id())
+
+    with %Node{} = gateway <-
+           Overlay.platform_gateway_node() || moved_from() || {:error, :no_gateway},
+         {:ok, machine} <- machine(),
+         nil <- successor(machine, gateway),
+         :ok <- vacant(path),
+         :ok <- supersede(actor, machine),
+         {:ok, {:minted, %{enrollment_id: id}}} = minted <- mint(actor, machine, path),
+         :ok <- alone(actor, machine, id) do
+      minted
+    else
+      %Node{} = joined -> {:error, {:joined, joined}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  The node a move of the gateway goes to: the last to join as the gateway's
+  machine after `gateway`'s own node did, or `nil` when none has. With no
+  `gateway`, the last to join.
+
+  A node that joined before the gateway's is the one a move came from, and is
+  never its successor: a move run twice does not go back. That holds where the
+  gateway's node is revoked too, so `gateway` may be `moved_from/0`'s.
+  """
+  @spec successor(Node.t() | nil) :: Node.t() | nil
+  def successor(gateway) do
+    case Repo.one(standing_machine()) do
+      nil -> nil
+      %Subject{} = machine -> successor(machine, gateway)
+    end
+  end
+
+  defp successor(%Subject{} = machine, gateway) do
+    active = Map.new(Nodes.active_for_machine(machine.id), &{&1.id, &1})
+
+    # Where the gateway's node is on another machine it is not in the list, and
+    # every node of this one joined for a move.
+    machine
+    |> last_joined()
+    |> Enum.take_while(&(is_nil(gateway) or &1 != gateway.id))
+    |> Enum.find_value(&active[&1])
+  end
+
+  # Every node that has joined as the machine, the last first. The revoked are
+  # among them: a gateway that was revoked still says which came after it.
+  defp last_joined(%Subject{id: machine_id}) do
+    Repo.all(
+      from(claim in NodeClaim,
+        where: claim.machine_id == ^machine_id,
+        order_by: [desc: claim.claimed_at, desc: claim.id],
+        select: claim.node_id
+      )
+    )
+  end
+
+  @doc """
+  The node that was the installation's gateway last, where there is none now:
+  the one whose listener was last taken out of the platform's own network. A
+  revocation of the gateway's node takes it out, and so does its removal by
+  hand. `nil` where there has been no gateway.
+  """
+  @spec moved_from() :: Node.t() | nil
+  def moved_from do
+    Repo.one(
+      from(service in NodeService,
+        join: node in Node,
+        on: node.id == service.node_id,
+        where: service.organization_id == ^Network.platform_id(),
+        where: service.kind == :gateway and service.status == :removed,
+        order_by: [desc: service.updated_at, desc: service.id],
+        limit: 1,
+        select: node
+      )
+    )
+  end
+
+  @doc "Whether the node is one that joined as the gateway's machine and is on the network."
+  @spec joined?(Node.t()) :: boolean()
+  def joined?(%Node{id: node_id}) do
+    case Repo.one(standing_machine()) do
+      nil ->
+        false
+
+      %Subject{id: machine_id} ->
+        Enum.any?(Nodes.active_for_machine(machine_id), &(&1.id == node_id))
+    end
+  end
+
+  # Ends the keys minted for the machine that nobody has joined with.
+  # `EnrollmentFlow.abandon/3` answers `:ok` for one it could not end too, so
+  # what is left afterwards is asked.
+  defp supersede(actor, %Subject{} = machine) do
+    for unused <- unused(machine),
+        do: EnrollmentFlow.abandon(actor, unused, "another key was minted in its place")
+
+    if unused(machine) == [], do: :ok, else: {:error, :key_outstanding}
+  end
+
+  # A key minted while this one was is beside it now. Neither run can tell
+  # which the operator means to use, so each ends its own.
+  defp alone(actor, %Subject{} = machine, id) do
+    case Enum.split_with(unused(machine), &(&1.id == id)) do
+      {_mine, []} ->
+        :ok
+
+      {mine, _beside} ->
+        for own <- mine,
+            do: EnrollmentFlow.abandon(actor, own, "another key was minted beside it")
+
+        {:error, :minted_beside}
+    end
+  end
+
+  defp unused(%Subject{id: machine_id}) do
+    Repo.all(
+      from(enrollment in Enrollment,
+        where: enrollment.machine_id == ^machine_id and enrollment.state in [:minting, :issued]
+      )
+    )
   end
 
   defp join_or_place(path) do

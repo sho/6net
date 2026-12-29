@@ -2146,8 +2146,14 @@ a device removed.
   or address. The node says one line for each: `egress: closed <organization>
   [<address>]:<port> and the tunnels open through it: this node's document no
   longer names it`. Another organization's listener on the same node is left
-  alone, with its tunnels, and a listener that cannot be bound leaves the
-  others serving. A relay's work for a request that has no answer yet ends
+  alone, with its tunnels. A listener that cannot be bound leaves the others
+  serving, and the document is applied. The node says once, and again when the
+  reason is another, `egress: <organization> [<address>]:<port> is not bound,
+  and is tried again while this node's document names it: <reason>`, and it
+  tries again on each poll that finds nothing new, which on an idle node is
+  about twice a minute. That line is the only place it is said: `6net status`
+  lists the service as the document has it, approved, and does not say that it
+  is not bound. A relay's work for a request that has no answer yet ends
   when the relay is closed, and its dial to a destination has a time limit:
   ten seconds for each address the name resolved to. The list of IP literals
   in a node's document is given to every relay the node runs, with each
@@ -2162,9 +2168,8 @@ a device removed.
   tunnel that is open is not closed by a change to that list, nor by its host
   being taken off the organization's allowlist: both are asked when a tunnel
   is asked for, and not again. A node below the control plane's version floor
-  binds and closes no listener. This is the daemon's relay; `egress.RunRelay`
-  binds what the first document with an approved service names and does not
-  follow later documents.
+  binds and closes no listener. The daemon and `egress.RunRelay` keep all of
+  this alike: they run one set of relays.
 - **What the dialling end does not close.** A connection a node dialled is
   held to its rules from the first time they admit it, asked as the dial
   begins and as it returns: until then the far end's rules let it in, and
@@ -2225,15 +2230,17 @@ a device removed.
   long it is. A service that says nothing for the whole ten minutes is
   closed, and the lease with it. The same time is the limit on a write: an
   end to which the gateway's own connection takes not one byte more for ten
-  minutes is not reading, and the lease is closed. What the gateway's
-  connection takes is not everything the end's program reads: a write that
-  is waiting is woken only when a good part of what is queued has gone, and
-  an end whose buffers are full takes more only in steps. So an end that is
-  behind has to take enough for the gateway's connection to accept more
-  inside the ten minutes. At ten minutes that is of the order of a hundred
-  bytes a second; the figure depends on the buffers of the systems at both
-  ends, and an end that takes less than it is closed as not reading. The
-  shorter the time, the more an end has to take, which is why
+  minutes is not reading, and the lease is closed. A write that is waiting
+  is tried again every minute (a tenth of the time), and once more when the
+  ten are over, and the lease is closed only if that takes nothing either;
+  so an end that has stopped is closed eleven minutes and a second, at the
+  most, after the gateway's connection last had room. What that connection
+  takes is not everything the end's program reads: an end whose buffers are
+  full makes room only in steps. So an end that is behind has to take enough
+  for the gateway's connection to accept more inside the ten minutes, and
+  one that takes less is closed as not reading. How much is enough depends
+  on the buffers of the systems at both ends. The shorter the time, the
+  faster an end has to be, which is why
   `OVERLAY_LEASE_SILENCE` may not be under a minute. A lease whose caller
   has not ended its direction is not closed for saying nothing, so a
   connection held open and idle stays open. The gateway closes such a lease
@@ -2276,8 +2283,8 @@ a device removed.
     never acknowledged, the system sends that again and gives up by its own
     count, which the gateway does not shorten: on Linux a quarter of an
     hour or more as it comes (`net.ipv4.tcp_retries2`). A write that is
-    waiting on such a caller ends sooner, by the limit on a write, in ten
-    minutes.
+    waiting on such a caller ends sooner, by the limit on a write, in eleven
+    minutes or so.
 - **No organization can take every lease slot.** A gateway carries 64 leases
   at once. The leases to one organization's services may hold 32 of them,
   and the next is answered 429 and nothing else, as a lease is when all 64
@@ -2692,7 +2699,8 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
 - `sixnet/join` — headless foreground `OVERLAY_*` runner (`Run`, `Read`,
   `ReadOrRejoin`, `EnvFromEnrollment`, `EnvFromNode`, optional `Forward`). `Run`
   ends with `sixnet.ErrNodeRevoked` on a revocation, as `Client.Run` does.
-- `sixnet/egress` — approved egress CONNECT relay (`RunRelay`) and loopback
+- `sixnet/egress` — approved egress CONNECT relays (`RunRelay`, which follows
+  each config document as the daemon does) and loopback
   preflight proxy (`RunProxy` with optional `SiteRuntime` forward and
   product-specific `SiteRuntimeSocket`, `ProxyListenAddr`). Both end with
   `sixnet.ErrNodeRevoked` on a revocation, as `Client.Run` does.

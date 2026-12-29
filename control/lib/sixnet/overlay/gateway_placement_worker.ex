@@ -39,8 +39,10 @@ defmodule Sixnet.Overlay.GatewayPlacementWorker do
       gateway before its device exists;
     * a network the gateway was never placed in though a device has a place
       there;
-    * in a move of the gateway, each network whose old listener was removed:
-      it is given the new node, once the platform's own network names it.
+    * a network whose listener was removed on a node that is no longer the
+      gateway: it is given the node the platform's own network names. A move
+      of the gateway leaves none (`Sixnet.Overlay.GatewayMove.out_of/2`
+      places as it removes), so this is a listener removed by hand.
 
   ## What it leaves
 
@@ -50,11 +52,9 @@ defmodule Sixnet.Overlay.GatewayPlacementWorker do
       network is one error line when first found, so an operator who removes
       the listener in 1,500 networks has 1,500 lines from the next pass, and
       one question a pass after that.
-    * **A network whose gateway is another node's.** Replacing it is a swap an
-      operator makes.
-    * **An installation with no gateway**, which includes the time in a move
-      between the old node's listener leaving the platform's own network and
-      the new node's being placed there. Somebody has to say which node the
+    * **A network whose gateway is another node's.** Replacing it is a move,
+      which an operator makes (`Sixnet.Overlay.GatewayMove`).
+    * **An installation with no gateway.** Somebody has to say which node the
       gateway is.
 
   ## Beside an enrolment or a reconcile

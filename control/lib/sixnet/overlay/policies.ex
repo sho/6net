@@ -239,18 +239,29 @@ defmodule Sixnet.Overlay.Policies do
   such a machine, and `from_machine` where it starts at one and ends
   elsewhere. The rule takes those away and nothing else, so anything in
   `elsewhere` or in `opened` is a fault in it and a reason not to deploy.
+
+  With `moved: true` it answers the question before a move of the gateway and
+  not after a deploy: what each stored policy would lose if its
+  organization's gateway were moved to another node now. The two compilations
+  are then as the organization is rendered today, and with its gateway's
+  listener removed, which leaves the node it is on a machine of the
+  platform's that is not the gateway. `machines` is that node alone, and the
+  entries are the ones that name it. The node the gateway moves to has no
+  address in the organization until it is placed, so what a range would give
+  it there is not in the report.
   """
-  @spec platform_machine_report() :: %{
+  @spec platform_machine_report(moved: boolean()) :: %{
           read: non_neg_integer(),
           organizations: [machine_report()],
           unread: [unread()]
         }
-  def platform_machine_report do
+  def platform_machine_report(opts \\ []) do
+    moved? = Keyword.get(opts, :moved, false)
     stored = stored_policies()
 
     {unread, reports} =
       stored
-      |> Enum.map(fn {network, policy} -> machine_report(network, policy) end)
+      |> Enum.map(fn {network, policy} -> machine_report(network, policy, moved?) end)
       |> Enum.split_with(&Map.has_key?(&1, :error))
 
     %{
@@ -265,19 +276,33 @@ defmodule Sixnet.Overlay.Policies do
     }
   end
 
-  defp machine_report(%Network{} = network, %NetworkPolicy{} = policy) do
-    opts = load_eval_opts(network)
-    machines = Compiler.machines_beside_the_gateway(opts)
+  defp machine_report(%Network{} = network, %NetworkPolicy{} = policy, moved?) do
+    loaded = load_eval_opts(network)
+
+    # The compiler's facts before and after what the report is of: the rule
+    # itself, or a move of the gateway under the rule.
+    {was, opts} =
+      if moved? do
+        rendered = %{loaded | services: Enum.map(loaded.services, &as_rendered/1)}
+        {rendered, %{loaded | services: Enum.map(loaded.services, &as_moved/1)}}
+      else
+        {%{loaded | platform_machines: MapSet.new()}, loaded}
+      end
+
+    # The machines the second compilation knows of and the first does not:
+    # every one for the rule, and for a move the gateway's node alone, even
+    # where an earlier move left another.
+    machines = Compiler.machines_beside_the_gateway(opts) -- machines_known(was, moved?)
     at = MapSet.new(machines, & &1.cidr)
 
     now = policy.parsed_policy |> Compiler.compile(opts) |> Enum.uniq()
+    before = policy.parsed_policy |> Compiler.compile(was) |> Enum.uniq()
 
-    before =
+    named =
       policy.parsed_policy
-      |> Compiler.compile(%{opts | platform_machines: MapSet.new()})
-      |> Enum.uniq()
+      |> Compiler.naming_platform_machines(opts)
+      |> naming_the_moved(policy.parsed_policy, was, moved?)
 
-    named = Compiler.naming_platform_machines(policy.parsed_policy, opts)
     closed = before -- now
     {at_machine, others} = Enum.split_with(closed, &MapSet.member?(at, elem(&1, 1)))
     {from_machine, elsewhere} = Enum.split_with(others, &MapSet.member?(at, elem(&1, 0)))
@@ -297,6 +322,22 @@ defmodule Sixnet.Overlay.Policies do
     error ->
       [said | _rest] = error |> Exception.message() |> String.split("\n")
       %{network: network, revision: policy.revision, error: said}
+  end
+
+  # The gateway's listener as a move leaves it on the node it moves from.
+  defp as_moved(%NodeService{kind: :gateway} = listener), do: %{listener | status: :removed}
+  defp as_moved(service), do: service
+
+  defp machines_known(_was, false), do: []
+  defp machines_known(was, true), do: Compiler.machines_beside_the_gateway(was)
+
+  # Of the entries that would name a machine once the gateway is moved, the
+  # ones that name the gateway now.
+  defp naming_the_moved(named, _policy, _was, false), do: named
+
+  defp naming_the_moved(named, policy, was, true) do
+    gateway = MapSet.new(Compiler.naming_the_gateway(policy, was), & &1.path)
+    Enum.filter(named, &MapSet.member?(gateway, &1.path))
   end
 
   @doc """
