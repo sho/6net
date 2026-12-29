@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync"
+	"time"
 )
 
 // ServiceConfig is one entry of the config document's `services` array, reduced
@@ -83,6 +85,9 @@ type ListenerFactory interface {
 // tunnels are force-closed, so the accept loop returns and the close reports
 // drain; the caller then WaitIdles the returned relays so a byte count is not
 // lost to exit.
+//
+// Every relay here lives and ends with the one ctx. A caller that has to end
+// one of them and leave the others serving starts each with StartService.
 func StartServices(ctx context.Context, cfg Config, factory ListenerFactory) ([]*Relay, error) {
 	var relays []*Relay
 
@@ -91,43 +96,112 @@ func StartServices(ctx context.Context, cfg Config, factory ListenerFactory) ([]
 			continue
 		}
 
-		raw, ok := cfg.Addresses[svc.Org]
-		if !ok {
-			return relays, fmt.Errorf(
-				"egress: no overlay address for org %q, which hosts an approved egress service", svc.Org,
-			)
-		}
-		addr, err := netip.ParseAddr(raw)
+		serving, err := StartService(cfg, factory, svc.Org, svc.Port)
 		if err != nil {
-			return relays, fmt.Errorf("egress: address %q for org %q: %w", raw, svc.Org, err)
+			return relays, err
 		}
-
-		ln, err := factory.Listen(addr, uint16(svc.Port))
-		if err != nil {
-			return relays, fmt.Errorf("egress: listen on [%s]:%d: %w", addr, svc.Port, err)
-		}
-
-		relay := &Relay{
-			Admit:        cfg.Admit,
-			Dial:         cfg.Dial,
-			Lookup:       cfg.Lookup,
-			LiteralAllow: cfg.LiteralAllow,
-		}
-		if cfg.Peers != nil {
-			relay.Peers = cfg.Peers(addr)
-		}
-		relays = append(relays, relay)
-
-		go func() {
-			_ = relay.Serve(ln)
-		}()
+		relays = append(relays, serving.Relay)
 
 		go func() {
 			<-ctx.Done()
-			_ = ln.Close()
-			_ = relay.Shutdown(context.Background())
+			serving.Stop()
 		}()
 	}
 
 	return relays, nil
+}
+
+// Serving is one relay that is bound and serving: the relay, and the listener
+// it accepts on.
+type Serving struct {
+	Relay *Relay
+
+	listener net.Listener
+	stop     sync.Once
+
+	// wait is how long Stop waits, where a test wants less than stopWait.
+	wait time.Duration
+}
+
+// Stop closes the listener and every tunnel open through it, ends whatever
+// the relay still had under way for a request, and returns once each tunnel
+// has reported its close. Nothing answers at the address and port from then
+// on, so they can be bound again as soon as Stop has returned.
+//
+// The wait for the reports has a limit, stopWait: a report has two seconds
+// of its own, and whoever stops a relay, to apply a document or to end the
+// node, is not kept longer than that by anything a request was doing.
+func (s *Serving) Stop() {
+	s.stop.Do(func() {
+		_ = s.listener.Close()
+
+		wait := s.wait
+		if wait == 0 {
+			wait = stopWait
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		defer cancel()
+		_ = s.Relay.Shutdown(ctx)
+	})
+}
+
+// stopWait is how long Stop waits for a relay's requests to end and its
+// tunnels to report their close.
+const stopWait = 5 * time.Second
+
+// StartService binds and serves the one approved `egress` service cfg has in
+// org on port, on this node's own address in that org.
+//
+// It is the caller that names the service, and cfg that says whether there is
+// one: a service cfg does not hold, or holds in any state but `approved`, is
+// refused, because serving it would be the node approving its own exit.
+func StartService(cfg Config, factory ListenerFactory, org string, port int) (*Serving, error) {
+	// Before anything is bound: a number that is not a port would be bound
+	// as whatever its low sixteen bits spell.
+	if port < 1 || port > 65535 {
+		return nil, fmt.Errorf("egress: %d is not a port, so no egress service in org %q is served on it", port, org)
+	}
+
+	approved := false
+	for _, svc := range cfg.Services {
+		if svc.Kind == "egress" && svc.State == "approved" && svc.Org == org && svc.Port == port {
+			approved = true
+			break
+		}
+	}
+	if !approved {
+		return nil, fmt.Errorf("egress: no approved egress service in org %q on port %d", org, port)
+	}
+
+	raw, ok := cfg.Addresses[org]
+	if !ok {
+		return nil, fmt.Errorf(
+			"egress: no overlay address for org %q, which hosts an approved egress service", org,
+		)
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return nil, fmt.Errorf("egress: address %q for org %q: %w", raw, org, err)
+	}
+
+	ln, err := factory.Listen(addr, uint16(port))
+	if err != nil {
+		return nil, fmt.Errorf("egress: listen on [%s]:%d: %w", addr, port, err)
+	}
+
+	relay := &Relay{
+		Admit:        cfg.Admit,
+		Dial:         cfg.Dial,
+		Lookup:       cfg.Lookup,
+		LiteralAllow: cfg.LiteralAllow,
+	}
+	if cfg.Peers != nil {
+		relay.Peers = cfg.Peers(addr)
+	}
+
+	go func() {
+		_ = relay.Serve(ln)
+	}()
+
+	return &Serving{Relay: relay, listener: ln}, nil
 }

@@ -156,6 +156,23 @@ defmodule SixnetWeb.Router do
     get "/events", EventsController, :index
   end
 
+  # A tenant's own kinds of service, where a deployment has turned them on.
+  # Where it has not, the first plug answers as no route would.
+  pipeline :tenant_kinds do
+    plug SixnetWeb.Plugs.ServiceKindsEnabled
+    plug :accepts, ["json"]
+    plug SixnetWeb.Plugs.TenantAuth
+  end
+
+  scope "/api/v1", SixnetWeb.Api do
+    pipe_through :tenant_kinds
+
+    get "/service-kinds", ServiceKindController, :index
+    get "/service-kinds/:name", ServiceKindController, :show
+    put "/service-kinds/:name", ServiceKindController, :put
+    delete "/service-kinds/:name", ServiceKindController, :retire
+  end
+
   # One response that goes on until the caller leaves, so it is asked for as
   # the event stream it is.
   pipeline :tenant_stream do

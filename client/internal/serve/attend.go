@@ -2,7 +2,9 @@ package serve
 
 import (
 	"context"
+	"errors"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -174,10 +176,15 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 	handoffs := attach.Watcher{Store: a.Store, HTTP: g, BaseURL: base, Log: logf, Ticks: ticks.attach}
 	reporters.Go(func() { handoffs.Run(ctx) })
 
-	relay := &relayGeneration{}
-	defer relay.stop()
-
 	admit := egress.NewAdmitClient(g, base, a.Identity.NodeCredential)
+
+	relay := &relays{
+		listen: egress.OverlayListeners{Node: a.Session.Node},
+		wire: func(document *config.Document) egress.Config {
+			return egress.NewConfig(document, a.Session.Node, admit)
+		},
+	}
+	defer relay.stopAll()
 
 	forwarder := forwarding(opts, a, logf)
 	if forwarder != nil {
@@ -209,7 +216,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 		}
 
 		g.publish(next)
-		if err := carryOut(ctx, forwarder, document, relay, advertised, a, admit, logf); err != nil {
+		if err := carryOut(ctx, forwarder, document, relay, advertised, logf); err != nil {
 			return err
 		}
 
@@ -264,17 +271,15 @@ func carryOut(
 	ctx context.Context,
 	forwarder *forward.Forwarder,
 	document *config.Document,
-	relay *relayGeneration,
+	relay *relays,
 	advertised *advertisement,
-	a Attendance,
-	admit *egress.AdmitClient,
 	logf func(string, ...any),
 ) error {
 	if forwarder != nil {
 		forwarder.Apply(ctx, document)
 		return nil
 	}
-	return act(ctx, reconcile(document, relay.serving()), document, relay, advertised, a, admit, logf)
+	return act(reconcile(document, relay.serving()), document, relay, advertised, logf)
 }
 
 // forwarding is the forwarder `--forward` asks for, or nil when it asks for
@@ -323,54 +328,54 @@ func offers(opts Options) []report.Service {
 
 // act carries out one decision. Everything here is what reconcile decided, and
 // nothing here decides anything.
+//
+// Whatever the decision, the relays that go on serving are given the literals
+// this document allows: that list is a permission, it changes while a relay
+// runs, and a change to it alone is nothing to rebind for.
 func act(
-	ctx context.Context,
 	d decision,
 	document *config.Document,
-	relay *relayGeneration,
+	relay *relays,
 	advertised *advertisement,
-	a Attendance,
-	admit *egress.AdmitClient,
 	logf func(string, ...any),
 ) error {
-	if d.do != stopAdvertising {
+	if d.do == stopAdvertising {
+		advertised.clear()
+		logf("this connector is below the mothership's capver floor: advertising nothing, serving on")
+	} else {
 		// Whatever this node offers, it goes on offering: a floor that rose and
 		// fell again leaves a node that can advertise once more.
 		advertised.restore()
 	}
 
-	switch d.do {
-	case noop:
-		return nil
+	// Closed before anything is bound: an address and port that one listener
+	// gives up may be the one another is about to take.
+	for _, l := range d.stop {
+		relay.stop(l)
+		logf("egress: closed %s and the tunnels open through it: this node's document no longer names it", l)
+	}
 
-	case stopAdvertising:
-		advertised.clear()
-		logf("this connector is below the mothership's capver floor: advertising nothing, serving on")
-		return nil
-
-	case stopRelay:
-		relay.stop()
-		logf("egress: no longer approved, relay stopped")
-		return nil
-
-	case restartRelay:
-		// Drained before the new generation binds: a rebind that raced its own
-		// teardown would find the address still held by the listener it is
-		// replacing.
-		relay.stop()
-		fallthrough
-
-	case startRelay:
-		cfg := egress.NewConfig(document, a.Session.Node, admit)
-		if err := relay.start(ctx, cfg, a.Session.Node, d.listeners); err != nil {
-			return err
-		}
-		logf("egress: serving %s", bound(d.listeners))
-		return nil
-
-	default:
+	if len(d.start) == 0 && !relay.up() {
 		return nil
 	}
+	cfg := relay.wire(document)
+
+	if relay.allow(cfg.LiteralAllow) {
+		logf("egress: the literals this node's exits may be asked for changed: %d now", len(cfg.LiteralAllow))
+	}
+
+	// One listener that cannot be bound is that listener's failure. The rest
+	// are bound and serve, and the error sends the document back to be tried
+	// again, when only what is still missing is bound.
+	var failed error
+	for _, l := range d.start {
+		if err := relay.start(cfg, l); err != nil {
+			failed = errors.Join(failed, err)
+			continue
+		}
+		logf("egress: serving %s", l)
+	}
+	return failed
 }
 
 // advertisement is what presence says this node offers. The heartbeat loop
@@ -402,54 +407,95 @@ func (s *advertisement) offered() []report.Service {
 	return s.services
 }
 
-// relayGeneration is the relay this node currently runs, and the context that
-// ends it.
+// relays is every relay this node runs: one for each listener, each ended by
+// itself.
 //
-// A generation rather than a relay: a rebind is a stop and a start, because
-// each listener is bound to one port on one address and there is nothing to
-// move — and the generation is the whole set at once, because that is what
-// egress.StartServices binds and what reconcile compares. Its own context,
-// derived from the process's, is what lets a service be withdrawn without
-// taking the node down with it.
-type relayGeneration struct {
-	cancel    context.CancelFunc
-	relays    []*egress.Relay
-	listeners []listener
+// One for each listener, and not one generation for the whole set, because a
+// listener is one organization's exit. Ending them all to change one closed
+// the tunnels of every organization this node is an exit for whenever one of
+// them approved, withdrew or moved its service. A rebind of one listener is
+// still a stop and a start, because a listener is bound to one port on one
+// address and there is nothing to move.
+type relays struct {
+	// listen binds a listener, and wire turns a document into what a relay
+	// is built from. Both are the node's own outside a test.
+	listen egress.ListenerFactory
+	wire   func(*config.Document) egress.Config
+
+	running map[listener]*egress.Serving
+	// literals is the list of the last document acted on, which is the one
+	// every running relay has.
+	literals []string
 }
 
-func (g *relayGeneration) serving() serving {
-	return serving{up: g.cancel != nil, listeners: g.listeners}
+// serving is the listeners that are bound, in the order reconcile compares
+// them in.
+func (r *relays) serving() []listener {
+	listeners := make([]listener, 0, len(r.running))
+	for l := range r.running {
+		listeners = append(listeners, l)
+	}
+	slices.SortFunc(listeners, inOrder)
+	return listeners
 }
 
-// start binds the generation and records the set it was bound with — the set
-// the decision compared, which is the same set StartServices reads back out of
-// the same document, so the next document is compared against what is actually
-// listening.
-func (g *relayGeneration) start(ctx context.Context, cfg egress.Config, node *tsnode.Node, listeners []listener) error {
-	ctx, cancel := context.WithCancel(ctx)
+func (r *relays) up() bool { return len(r.running) > 0 }
 
-	relays, err := egress.StartServices(ctx, cfg, egress.OverlayListeners{Node: node})
+// start binds one listener and serves on it. cfg is the document's, so the
+// service is bound only if that document approves it, on the address that
+// document grants.
+func (r *relays) start(cfg egress.Config, l listener) error {
+	serving, err := egress.StartService(cfg, r.listen, l.org, l.port)
 	if err != nil {
-		cancel()
 		return err
 	}
 
-	g.cancel, g.relays, g.listeners = cancel, relays, listeners
+	if r.running == nil {
+		r.running = map[listener]*egress.Serving{}
+	}
+	r.running[l] = serving
 	return nil
 }
 
-// stop closes the generation's listeners and drains the close reports of any
-// tunnel still open, so a byte count is not lost to a rebind or to exit.
-func (g *relayGeneration) stop() {
-	if g.cancel == nil {
+// stop closes one listener and the tunnels open through it, and waits for
+// their close reports, so a byte count is not lost to a rebind. The others
+// are not touched.
+func (r *relays) stop(l listener) {
+	serving, ok := r.running[l]
+	if !ok {
 		return
 	}
+	serving.Stop()
+	delete(r.running, l)
+}
 
-	g.cancel()
-	for _, relay := range g.relays {
-		relay.WaitIdle()
+// stopAll closes every listener, as the node does when it stops.
+func (r *relays) stopAll() {
+	for _, l := range r.serving() {
+		r.stop(l)
 	}
-	g.cancel, g.relays, g.listeners = nil, nil, nil
+}
+
+// allow gives every running relay the literals a document allows, and says
+// whether that gave any of them another list than it had. A relay started
+// afterwards is started with the same document's list.
+//
+// It is one list for every relay, because a document carries one: the list
+// of the organization this node itself exits through (its `egress` block),
+// whichever organizations its relays serve. A document that carried a list
+// for each organization a relay serves would have to be given out here by
+// organization, each relay its own, and r.literals kept by organization.
+func (r *relays) allow(literals []string) bool {
+	changed := !slices.Equal(r.literals, literals)
+	r.literals = literals
+	if !changed || !r.up() {
+		return false
+	}
+
+	for _, serving := range r.running {
+		serving.Relay.SetLiteralAllow(literals)
+	}
+	return true
 }
 
 // status is what the heartbeat says: this node's own path to the overlay, and

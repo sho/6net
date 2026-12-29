@@ -398,6 +398,76 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
     end
   end
 
+  describe "a service of a kind the tenant defined, under a policy that opens every port" do
+    @printer 9100
+    @without_printer [[0, 9099], [9101, 65_535]]
+
+    setup ctx do
+      open_every_port(ctx)
+      run_queue()
+      assert Renders.stale_node_ids(slack_seconds: 0) == []
+      :ok
+    end
+
+    # Put through the API, and not written to the ledger as the tests above
+    # write a kind with no row: the definition's `reach` goes with the
+    # declaration, and is what says whose the port is.
+    test "with the gateway's reach: every node is queued and named when it is put, the far " <>
+           "ends behind, and again when it is removed",
+         ctx do
+      define!(ctx, "printer", %{reach: "gateway", carry: "socket"})
+      id = put!(ctx, @printer, "printer")
+
+      assert priorities() == %{ctx.node => 0, ctx.other => 1, ctx.gateway => 1}
+      Repo.delete_all(Oban.Job)
+      assert Enum.sort(Renders.stale_node_ids(slack_seconds: 0)) == network(ctx)
+
+      run_all(network(ctx))
+      assert stored(ctx, ctx.node) == @without_printer
+      assert stored(ctx, ctx.other) == @without_printer
+      assert Renders.stale_node_ids(slack_seconds: 0) == []
+
+      call!(ctx.credential, :delete, "#{ctx.base}/services/#{id}", 200)
+      assert priorities() == %{ctx.node => 0, ctx.other => 1, ctx.gateway => 1}
+      Repo.delete_all(Oban.Job)
+      assert Enum.sort(Renders.stale_node_ids(slack_seconds: 0)) == network(ctx)
+
+      run_all(network(ctx))
+      assert stored(ctx, ctx.node) == @open
+      assert stored(ctx, ctx.other) == @open
+    end
+
+    for reach <- ~w(open owner) do
+      test "with reach #{reach}: its host alone, put and removed, and no World but its host's moves",
+           ctx do
+        define!(ctx, "fax", %{reach: unquote(reach)})
+        before = revisions(ctx)
+        id = put!(ctx, @printer, "fax")
+
+        assert queued() == [ctx.node]
+        Repo.delete_all(Oban.Job)
+        assert Renders.stale_node_ids(slack_seconds: 0) == [ctx.node]
+        assert changed_by_rendering_every_node(ctx, before) -- [ctx.node] == []
+
+        before = revisions(ctx)
+        call!(ctx.credential, :delete, "#{ctx.base}/services/#{id}", 200)
+        assert queued() == [ctx.node]
+        Repo.delete_all(Oban.Job)
+        assert Renders.stale_node_ids(slack_seconds: 0) == [ctx.node]
+        assert changed_by_rendering_every_node(ctx, before) -- [ctx.node] == []
+      end
+    end
+
+    defp define!(ctx, name, body),
+      do: call!(ctx.credential, :put, "/service-kinds/#{name}", 200, body)
+
+    defp put!(ctx, port, kind) do
+      path = "#{ctx.base}/nodes/#{ctx.node}/services/#{port}"
+      %{"id" => id} = call!(ctx.credential, :put, path, 200, %{kind: kind})
+      id
+    end
+  end
+
   describe "the port a service shuts" do
     @describetag linked: true
 
