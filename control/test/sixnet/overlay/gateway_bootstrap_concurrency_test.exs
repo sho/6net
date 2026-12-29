@@ -59,8 +59,8 @@ defmodule Sixnet.Overlay.GatewayBootstrapConcurrencyTest do
     assert File.read!(same) =~ "OVERLAY_ENROLLMENT_ID=#{id}\n"
   end
 
-  # The platform's own network is never closed, so its gateway's enrolment does
-  # not take the row lock a close waits for (`Sixnet.Overlay.EnrollmentFlow`).
+  # An enrolment asks whether its network is open without locking the network's
+  # row (`Sixnet.Overlay.EnrollmentFlow`), so it does not wait for one who has.
   test "a gateway enrols while another transaction holds the platform's row", ctx do
     [first, second] = for n <- 1..2, do: Path.join(ctx.tmp_dir, "gateway-#{n}.env")
     assert [{:ok, {:minted, _}}] = at_once([first])

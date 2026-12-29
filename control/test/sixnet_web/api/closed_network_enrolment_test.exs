@@ -1,8 +1,9 @@
 defmodule SixnetWeb.Api.ClosedNetworkEnrolmentTest do
   @moduledoc """
-  An enrolment for a closed network is refused, a machine's as a person's and a
-  computer's are, wherever the close falls: before it is asked for, while the
-  head is making its key, and before a device brings it.
+  A machine's enrolment for a closed network is refused, as a computer's is,
+  wherever the close falls: before it is asked for, while the head is making
+  its key, and before a device brings it. A person has no enrolment there
+  either: the close ended their membership.
   """
 
   # Not async: these revoke nodes that have keys, which takes one lock for the
@@ -164,6 +165,25 @@ defmodule SixnetWeb.Api.ClosedNetworkEnrolmentTest do
       assert enrol(ctx, 404, UUIDv7.generate()) == %{"error" => "not_found"}
     end
 
+    test "places no gateway for a person, who is no member of it", ctx do
+      network = network!(ctx.credential)
+      person = member!(ctx.credential, network)
+      ctx = %{ctx | network: network, base: "/networks/#{network}"}
+      close!(ctx)
+      watch_head()
+      path = "#{ctx.base}/members/#{person}/enrollments"
+
+      assert call!(ctx.credential, :post, path, 404, %{label: "laptop"}) ==
+               %{"error" => "not_found"}
+
+      assert %{"gateway" => nil} = call!(ctx.credential, :get, ctx.base, 200)
+      refute_received {:head, _method, _path, _query}
+
+      reopen!(ctx)
+      call!(ctx.credential, :post, path, 201, %{label: "laptop"})
+      assert %{"gateway" => %{}} = call!(ctx.credential, :get, ctx.base, 200)
+    end
+
     test "is refused at the door that makes the machine, and leaves none behind", ctx do
       close!(ctx)
       actor = Actor.system(:test, network_id: ctx.network)
@@ -308,7 +328,20 @@ defmodule SixnetWeb.Api.ClosedNetworkEnrolmentTest do
       assert written() == before
 
       reopen!(ctx)
-      assert {200, %{"node_credential" => _secret}} = exchange(address(id, other), material)
+      assert {200, given} = exchange(address(id, other), material)
+      assert %{"node_credential" => _secret} = given
+
+      # The same exchange again is answered with what it gave, but not while the
+      # network is closed.
+      close!(ctx)
+      before = written()
+
+      assert exchange(address(id, other), material) ==
+               {401, %{"error" => "organization_closed"}}
+
+      assert written() == before
+      reopen!(ctx)
+      assert exchange(address(id, other), material) == {200, given}
     end
 
     test "of a person's gives the credential their other networks are reached with", ctx do

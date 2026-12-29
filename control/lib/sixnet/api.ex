@@ -402,6 +402,11 @@ defmodule Sixnet.Api do
   Mints the join material for a device of a person who is a member of the
   network. `"label"` names the device.
 
+  Anybody else is `{:error, :not_found}`, and no gateway is placed for them. So
+  is everybody while the network is closed: the close ended their memberships.
+  `{:error, :organization_closed}` is for a member whose network closed while
+  the head was making the key.
+
   `"claim_expires_in"`, whole seconds, gives the tenant's claim on the device
   an expiry that long after the device joins or is attached with this
   material (`Sixnet.Overlay.ClaimExpiry`). Without it the claim never lapses.
@@ -413,6 +418,7 @@ defmodule Sixnet.Api do
          {:ok, person} <- Lookup.live_person(tenant, person_id),
          {:ok, label} <- device_label(attrs["label"]),
          {:ok, expiry} <- claim_expires_in(attrs),
+         %Membership{} <- Subjects.live_membership(network.id, person.id),
          {:ok, gateway} <- Overlay.ensure_gateway(network),
          {:ok, minted} <-
            Overlay.create_enrollment_for_user(
@@ -423,6 +429,7 @@ defmodule Sixnet.Api do
            ) do
       {:ok, %{enrollment: Overlay.join_material(minted, gateway)}}
     else
+      nil -> {:error, :not_found}
       {:error, :subject_not_in_organization} -> {:error, :not_found}
       other -> other
     end

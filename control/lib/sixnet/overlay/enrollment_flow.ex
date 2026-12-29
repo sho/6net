@@ -107,10 +107,12 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
 
   The head is asked between two transactions, so the network is read in both,
   the one that writes `minting` and the one that writes `issued`, each time
-  under the row lock a close waits for (`Sixnet.Overlay.Roster`). A close that
-  commits while the head is answering is met by the second, which issues
-  nothing and withdraws the key: `{:error, :organization_closed}`. So nothing
-  is `issued` for a network after its close.
+  under the organization's enrollment lock, which a close takes too
+  (`begin/2`). A close that commits while the head is answering is met by the
+  second, which issues nothing and withdraws the key:
+  `{:error, :organization_closed}`, for a person too. So nothing is `issued`
+  for a network after its close. The enrollment is ended, or a runtime's is
+  left `minting` for its next mint or the sweeper to end.
 
   One issued before the close gives nobody a device while the network is
   closed: `register/1` binds nothing, `attach/2` claims nothing, and
@@ -206,7 +208,6 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.NodeSubject
-  alias Sixnet.Overlay.Roster
   alias Sixnet.Overlay.UserGrants
   alias Sixnet.Overlay.UserGrantWorker
   alias Sixnet.Overlay.WorldRevision
@@ -556,27 +557,30 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
     with {:ok, begun} <- begin(actor, subject), do: finish(actor, begun)
   end
 
+  # Whether the network is open is asked with the organization's enrollment
+  # lock held, which the mint takes: a refusal undoes the mint. A close takes the
+  # network's row, its members' locks and then this lock, writes `closed_at`
+  # after that, and holds all of them until it commits
+  # (`Roster.close_network/1`). So an enrollment that gets the lock after a close
+  # reads it closed, and one that got it first has only written `minting`:
+  # `issue/4` asks again under the same lock before the key is given to anybody.
+  #
+  # The row itself is not locked here, so a close does not wait for enrollments
+  # to stop: it waits its turn for this lock. A computer's has the row locked by
+  # its caller (`Sixnet.Overlay.enroll_computer/5`).
   defp begin(%Actor{} = actor, subject) do
     nonce = 32 |> :crypto.strong_rand_bytes() |> Base.url_encode64(padding: false)
 
     AfterCommit.transact(fn ->
-      with :ok <- hold_open(actor.network_id),
-           {:ok, enrollment} <-
+      with {:ok, enrollment} <-
              Enrollments.mint(actor, Map.put(subject, :nonce_hash, hash(nonce))),
+           :ok <- open(actor.network_id),
            do: {:ok, %{enrollment: enrollment, nonce: nonce}}
     end)
   end
 
-  # `:ok` while the network is open, and then held open to the end of the
-  # caller's transaction. Before any advisory lock, as a close takes it. The
-  # platform's own network is its gateway's and is never closed, so nothing
-  # waits for its row.
-  defp hold_open(org_id) do
-    if org_id == Network.platform_id(), do: :ok, else: Roster.hold_open(org_id)
-  end
-
-  # The same question without the lock: for a caller that holds it already, or
-  # one whose answer is asked for again under it.
+  # Whether the network is open. The answer lasts for a caller that holds the
+  # organization's enrollment lock; any other is asked again under it.
   defp open(org_id) do
     with {:cancel, reason} <- Network.check_open(org_id), do: {:error, reason}
   end
@@ -851,7 +855,8 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   # The enrollment is re-read under its own lock, because the sweeper may have
   # ended it while the head was answering — and an `issued` appended on top of
   # an `expired` would resurrect an enrollment whose key nobody is waiting for.
-  # The network is asked again too: it may have closed meanwhile.
+  # The network is asked again too, under the lock a close takes (`begin/2`): it
+  # may have closed meanwhile.
   defp issue(
          %Actor{} = actor,
          %Enrollment{id: id, organization_id: org_id} = enrollment,
@@ -859,10 +864,10 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
          expires_at
        ) do
     AfterCommit.transact(fn ->
-      with :ok <- hold_open(org_id),
-           :ok <- NodeSubject.lock(actor, subject(enrollment)),
+      with :ok <- NodeSubject.lock(actor, subject(enrollment)),
            :ok <-
              Ledger.lock_now(EnrollmentEvent.ledger_spec(), id, Repo, organization_id: org_id),
+           :ok <- open(org_id),
            %Enrollment{state: :minting} = minting <- Repo.get(Enrollment, id) do
         Enrollments.issue(actor, minting, key_id, expires_at)
       else
@@ -975,7 +980,6 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
         committed(
           AfterCommit.transact(fn ->
             scope = actor(Repo.get!(Network, org_id))
-            _open_or_closed = hold_open(org_id)
 
             with :ok <- NodeSubject.lock(scope, subject(enrollment)),
                  :ok <-
@@ -1067,7 +1071,6 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
         committed(
           AfterCommit.transact(fn ->
             scope = actor(Repo.get!(Network, org_id))
-            _open_or_closed = hold_open(org_id)
 
             with :ok <- NodeSubject.lock(scope, subject(enrollment)),
                  :ok <-
@@ -1258,7 +1261,6 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
           committed(
             AfterCommit.transact(fn ->
               scope = actor(Repo.get!(Network, org_id))
-              _open_or_closed = hold_open(org_id)
 
               # The same locks in the same order as `exchange/2`, and the node's
               # own last (`Nodes.claim/3`).

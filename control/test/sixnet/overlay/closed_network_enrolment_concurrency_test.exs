@@ -4,8 +4,9 @@ defmodule Sixnet.Overlay.ClosedNetworkEnrolmentConcurrencyTest do
   close's transaction and the enrolment's comes second waits for the first and
   decides by what it left. In a sandboxed test nothing ever waits.
 
-  Each test holds a close that has not committed, starts one step of an
-  enrolment, sees it wait, and lets the close commit.
+  Each test but the last holds a close that has not committed, starts one step
+  of an enrolment, sees it wait, and lets the close commit. The last closes a
+  network that machines are being enrolled into without a pause.
 
   It runs unsandboxed and deletes what it committed.
   """
@@ -14,6 +15,7 @@ defmodule Sixnet.Overlay.ClosedNetworkEnrolmentConcurrencyTest do
 
   import Ecto.Query
   import Sixnet.AccountsFixtures
+  import Sixnet.OverlayFixtures, only: [case_runtime_fixture: 2]
 
   alias Ecto.Adapters.SQL.Sandbox
   alias Sixnet.Actor
@@ -63,6 +65,34 @@ defmodule Sixnet.Overlay.ClosedNetworkEnrolmentConcurrencyTest do
 
     assert answer(mint) == {:error, :organization_closed}
     assert enrollments(ctx) == []
+    refute_received :asked_for_a_key
+  end
+
+  test "a runtime's mint that finds a close under way waits for it, and writes nothing", ctx do
+    runtime = unboxed(fn -> case_runtime_fixture(ctx.actor, %{}) end)
+    close = closing(ctx)
+    mint = start(fn -> EnrollmentFlow.create_for_runtime(ctx.actor, runtime) end)
+    await_blocked(mint)
+    commit(close)
+
+    assert answer(mint) == {:error, :organization_closed}
+    refute_received :asked_for_a_key
+  end
+
+  test "a person's mint that finds a close under way waits for it: they are no member", ctx do
+    person =
+      unboxed(fn ->
+        person = user_fixture()
+        organization_membership_fixture(ctx.network, person)
+        person
+      end)
+
+    close = closing(ctx)
+    mint = start(fn -> EnrollmentFlow.create_for_user(ctx.actor, person, "laptop") end)
+    await_blocked(mint)
+    commit(close)
+
+    assert answer(mint) == {:error, :subject_not_in_organization}
     refute_received :asked_for_a_key
   end
 
@@ -120,6 +150,65 @@ defmodule Sixnet.Overlay.ClosedNetworkEnrolmentConcurrencyTest do
 
     assert answer(exchange) == {:error, :organization_closed}
     assert enrollments(ctx) == [:registered]
+  end
+
+  test "a close does not wait for enrolments to stop", ctx do
+    %{network: network, actor: actor} = ctx
+    counter = :counters.new(1, [])
+
+    Req.Test.stub(Client, fn
+      %{method: "POST"} = conn ->
+        Process.sleep(20)
+        id = "pak-#{ctx.unique}-#{System.unique_integer([:positive])}"
+        Req.Test.json(conn, %{"preAuthKey" => %{"id" => id, "key" => id}})
+
+      conn ->
+        Plug.Conn.send_resp(conn, 200, "{}")
+    end)
+
+    # Fewer than the pool has connections, so that what the close waits for is
+    # a lock and not a connection.
+    at_once = min(8, Repo.config()[:pool_size] - 2)
+
+    machines =
+      unboxed(fn -> for _ <- 1..at_once, do: machine_fixture(%{organization: network}) end)
+
+    enrolling =
+      for machine <- machines do
+        Task.async(fn -> enrol_until_refused(actor, machine, counter) end)
+      end
+
+    await_count(counter, 5 * at_once)
+    close = Task.async(fn -> unboxed(fn -> Roster.close_network(network) end) end)
+
+    # A close takes some milliseconds here, and the database gives a statement
+    # 15 seconds. This is far from both.
+    assert {:ok, {:ok, %Network{closed_at: %DateTime{}}}} = Task.yield(close, 7_000)
+
+    # They were enrolling until it closed, and it is why they stopped.
+    assert enrolling |> Task.await_many(20_000) |> Enum.uniq() == [{:error, :organization_closed}]
+  end
+
+  defp enrol_until_refused(actor, machine, counter) do
+    with {:ok, _minted} <-
+           unboxed(fn -> EnrollmentFlow.create_for_machine(actor, machine) end) do
+      :counters.add(counter, 1, 1)
+      enrol_until_refused(actor, machine, counter)
+    end
+  end
+
+  defp await_count(counter, count, left \\ 4_000) do
+    cond do
+      :counters.get(counter, 1) >= count ->
+        :ok
+
+      left == 0 ->
+        flunk("#{:counters.get(counter, 1)} enrolments, not #{count}")
+
+      true ->
+        Process.sleep(5)
+        await_count(counter, count, left - 1)
+    end
   end
 
   defp register(ctx) do

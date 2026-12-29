@@ -2156,7 +2156,7 @@ defmodule Sixnet.Overlay do
        may create a machine, and a caller who may not enrol one may not leave a
        machine row behind either. Then that the organization is open, or
        `{:error, :organization_closed}`, for the same reason. The mint asks
-       that again, under the lock a close waits for.
+       that again, under a lock a close takes too.
     2. A placed gateway, or `{:error, :no_gateway}`. The precondition of the
        mint rather than a garnish on the answer: a node with no gateway to
        exchange with cannot finish joining, so minting first would burn a
@@ -2219,8 +2219,9 @@ defmodule Sixnet.Overlay do
   open organization or `{:error, :organization_closed}`, a gateway or
   `{:error, :no_gateway}`, then the mint, and only once it has succeeded are
   the nodes that were active before it revoked. A second run of the installer
-  re-enrolls the same machine and replaces the node the first run joined; a mint that fails leaves that node, and the working install, on
-  the network. A replacement that fails ends the new enrollment.
+  re-enrolls the same machine and replaces the node the first run joined; a
+  mint that fails leaves that node, and the working install, on the network. A
+  replacement that fails ends the new enrollment.
   """
   @spec enroll_for_share(Actor.t(), Subject.t()) ::
           {:ok, %{enrollment: map(), replaced: [Ecto.UUID.t()]}} | {:error, term()}
