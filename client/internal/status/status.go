@@ -249,7 +249,13 @@ func Load(store *state.Store, now time.Time) (Snapshot, error) {
 	// the document it just applied, where the cursor is only what a restart
 	// resumes from.
 	snapshot.State = Live
-	snapshot.Revision = last.Revision
+	if !last.WrittenAt.IsZero() {
+		snapshot.Revision = last.Revision
+	}
+	// Otherwise the file is a last word with no snapshot under it
+	// (state.Stopped), which names no document: the identity's cursor is
+	// what is known of the documents this device has applied, and a start
+	// that failed does not make it none.
 	snapshot.Age = age(last.WrittenAt, now)
 	if last.State == state.StateRevoked {
 		// Never Stale: no daemon is meant to be refreshing it.

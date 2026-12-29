@@ -190,9 +190,15 @@ func TestLoadSaysADaemonWithNoPlaceOrNoDocumentStopped(t *testing.T) {
 	if err := bare.MarkStopped("0.1.0", state.Stopped{At: now().Add(-5 * time.Second), Reason: state.StoppedFailed, ExitCode: 2}); err != nil {
 		t.Fatal(err)
 	}
+	// The word alone names no document, and the identity's cursor says the
+	// device has applied four: one start that failed does not make that
+	// none.
 	got, err = Load(bare, now())
-	if err != nil || got.State != Stopped || got.Revision != state.NoRevision || got.Age != 5*time.Second || got.Stopped.ExitCode != 2 {
-		t.Fatalf("Load = %+v, %v; want stopped, with no document", got, err)
+	if err != nil || got.State != Stopped || got.Revision != 4 || got.Age != 5*time.Second || got.Stopped.ExitCode != 2 {
+		t.Fatalf("Load = %+v, %v; want stopped, at the revision the identity holds", got, err)
+	}
+	if said := Render(got); !strings.Contains(said, "revision 4") || strings.Contains(said, "no document applied yet") {
+		t.Errorf("status of a device that has applied documents, after a start that failed:\n%s", said)
 	}
 	if err := bare.ClearStopped(); err != nil {
 		t.Fatal(err)
