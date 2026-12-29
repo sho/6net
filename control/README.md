@@ -1439,7 +1439,7 @@ not a network's.
 
 | Call | What it does |
 |---|---|
-| `PUT /service-kinds/:name` | Defines it: `reach`, and optionally `carry` (`none` when absent) and `port`. 200 with the definition. The same again is 200 and records nothing |
+| `PUT /service-kinds/:name` | Defines it, from the request's body: `reach`, and optionally `carry` and `port`. `carry` is `none` when the body does not say it; said, it is one of its two words, and `null` or `false` is 422 `invalid`. `port` may be left out or `null`. 200 with the definition. The same again is 200 and records nothing |
 | `GET /service-kinds` | `{"kinds": [...]}`: the tenant's own definitions, retired ones included, oldest first. The nine are not listed |
 | `GET /service-kinds/:name` | One of them, or 404 `not_found` |
 | `DELETE /service-kinds/:name` | Retires it, for good. 200 with the definition, also when it was retired already. 404 `not_found` for a name the tenant has not defined |

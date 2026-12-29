@@ -74,12 +74,35 @@ defmodule SixnetWeb.Api.ServiceKindsTest do
                  call!(ctx.credential, :put, "/service-kinds/k_#{reach}", 200, %{reach: reach})
       end
 
-      assert %{"carry" => "none"} =
+      # A port said as null is no port, which is how a definition reads back.
+      assert %{"carry" => "none", "port" => nil} =
                call!(ctx.credential, :put, "/service-kinds/said", 200, %{
                  reach: "open",
-                 carry: nil,
                  port: nil
                })
+    end
+
+    test "the definition is the body's: what the address says after ? is not read", ctx do
+      # With nothing in the body there is no reach, whatever the query says.
+      for query <- ["reach=open", "reach=gateway&carry=socket&port=9100"] do
+        assert call!(ctx.credential, :put, "/service-kinds/asked?#{query}", 422, %{}) ==
+                 %{"error" => "invalid"}
+      end
+
+      assert Repo.all(ServiceKind) == []
+
+      # And beside a body, the body's answers are the definition.
+      assert %{"name" => "asked", "reach" => "open", "carry" => "none", "port" => nil} =
+               call!(
+                 ctx.credential,
+                 :put,
+                 "/service-kinds/asked?reach=gateway&carry=socket&port=9100",
+                 200,
+                 %{reach: "open"}
+               )
+
+      assert [%ServiceKind{name: "asked", reach: :open, carry: :none, port: nil}] =
+               Repo.all(ServiceKind)
     end
 
     test "the same definition again is the one there is, and records nothing", ctx do
@@ -150,6 +173,13 @@ defmodule SixnetWeb.Api.ServiceKindsTest do
             %{reach: ["open"]},
             %{reach: "open", carry: "pipe"},
             %{reach: "open", carry: true},
+            # Said, it is one of its two words: not null, false or nothing.
+            %{reach: "open", carry: nil},
+            %{reach: "open", carry: false},
+            %{reach: "open", carry: ""},
+            %{reach: "open", carry: 0},
+            %{reach: "open", carry: ["none"]},
+            %{reach: "gateway", carry: nil},
             %{reach: "open", port: 0},
             %{reach: "open", port: 65_536},
             %{reach: "open", port: -1},
@@ -643,6 +673,46 @@ defmodule SixnetWeb.Api.ServiceKindsTest do
         assert twin in its_twin.page
         assert {200, nil, nil, nil} = its_twin.allow
       end
+    end
+
+    test "an Allow names one of the nine: a tenant's own word is 422 invalid, wherever it is asked",
+         ctx do
+      define!(ctx, "printer", %{reach: "open"})
+      person = member!(ctx.credential, ctx.network)
+      as_person = acting(person)
+      from = node!(ctx.network, %{user_id: person})
+      node = node!(ctx.network, %{user_id: person})
+
+      # On a port that holds nothing, and on one whose `printer` was removed.
+      id = put!(ctx, node, 9101, %{kind: "printer", approve: true})
+      call!(ctx.credential, :delete, "#{ctx.base}/services/#{id}", 200)
+
+      for port <- [9100, 9101] do
+        refusal = refusal!(ctx, from, node, port)
+        allow = "#{ctx.base}/refusals/#{refusal}/allow"
+
+        for reach <- ~w(all_my_machines this_machine), word <- ~w(printer never_defined) do
+          assert call!(ctx.credential, :post, allow, 422, %{kind: word, reach: reach}, as_person) ==
+                   %{"error" => "invalid"},
+                 "#{port} #{word} #{reach}"
+        end
+      end
+
+      # Nothing was declared by any of them, and the free port takes an `api` by an Allow.
+      assert [%NodeService{id: ^id, kind: "printer", status: :removed}] =
+               Repo.all(NodeService |> where([s], s.node_id == ^node))
+
+      refusal = refusal!(ctx, from, node, 9100)
+
+      assert {200, nil, nil, nil} =
+               ctx.credential
+               |> call(
+                 :post,
+                 "#{ctx.base}/refusals/#{refusal}/allow",
+                 %{kind: "api", reach: "all_my_machines"},
+                 as_person
+               )
+               |> short()
     end
 
     # Each of the nine put on the port of a withdrawn `printer`, without the

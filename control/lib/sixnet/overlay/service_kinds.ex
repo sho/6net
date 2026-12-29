@@ -104,7 +104,8 @@ defmodule Sixnet.Overlay.ServiceKinds do
   @doc """
   Defines a kind: `name`, and `attrs` as the tenant sent them, which are
   `"reach"` (`"open"`, `"owner"` or `"gateway"`), `"carry"` (`"none"`, which it
-  is when absent, or `"socket"`) and `"port"` (the kind's one port, or absent).
+  is when absent, or `"socket"`; said, it is one of the two and nothing else,
+  null included) and `"port"` (the kind's one port; absent or null for none).
 
   Refused, in this order: a name that is not the form of one
   (`:kind_name_invalid`); one of the nine (`:kind_name_reserved`); an answer
@@ -145,11 +146,20 @@ defmodule Sixnet.Overlay.ServiceKinds do
 
   defp answers(attrs) do
     with {:ok, reach} <- word(@reaches, attrs["reach"]),
-         {:ok, carry} <- word(@carries, Map.get(attrs, "carry") || "none"),
+         {:ok, carry} <- carry(attrs),
          {:ok, port} <- port(attrs["port"]) do
       if carry == :socket and reach != :gateway,
         do: {:error, :carry_needs_gateway},
         else: {:ok, %{reach: reach, carry: carry, port: port}}
+    end
+  end
+
+  # `none` where it is not said at all. Said, it is one of its two words:
+  # null and false are neither.
+  defp carry(attrs) do
+    case Map.fetch(attrs, "carry") do
+      :error -> {:ok, :none}
+      {:ok, said} -> word(@carries, said)
     end
   end
 
