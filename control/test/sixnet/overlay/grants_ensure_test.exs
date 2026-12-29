@@ -21,6 +21,7 @@ defmodule Sixnet.Overlay.GrantsEnsureTest do
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Grants.Slot
+  alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
@@ -227,6 +228,18 @@ defmodule Sixnet.Overlay.GrantsEnsureTest do
     assert reach_lock < node_lock,
            "reach_grant_events must be locked before the node's own lock — deriving the " <>
              "platform defaults under node_events would invert the order: #{inspect(tables)}"
+  end
+
+  test "ensure_in_transaction/4 is refused outside a transaction, by its own name", ctx do
+    node = ungranted_node(ctx)
+    {:ok, _prefix} = Overlay.prefix(network_of(ctx.scope))
+    organization = Repo.get!(Network, ctx.scope.network_id)
+
+    assert_raise ArgumentError, ~r/ensure_in_transaction\/4 must run inside a transaction/, fn ->
+      Grants.ensure_in_transaction(ctx.scope, node, organization)
+    end
+
+    refute Repo.get_by(NodeGrant, node_id: node.id)
   end
 
   test "a dotted name mints a dotted label, slugged per segment", %{scope: scope} do

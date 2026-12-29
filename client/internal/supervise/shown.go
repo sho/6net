@@ -522,12 +522,7 @@ func agrees(answer string, want loaded, typed func(property string) (string, err
 	if err != nil {
 		return err
 	}
-	for _, path := range strings.Fields(dropIns) {
-		if !slices.Contains(want.dropIns, path) {
-			return fmt.Errorf("systemd reads a drop-in for the unit that was not read here: %s", path)
-		}
-	}
-	return nil
+	return allRead(dropIns, want.dropIns)
 }
 
 // NoUnitElsewhere is nil when the machine has no unit by this product's name
@@ -683,13 +678,76 @@ func (o Options) running(unit string) (active string, pid int, err error) {
 	return values["ActiveState"][0], pid, nil
 }
 
-// process is the command line a process was started with, as its words:
-// Options.Process, or /proc.
+// programWait is how long a process of the service that does not run the
+// daemon's program yet is given to start it, and programStep how long it is
+// left between two looks. A test shortens them.
+var programWait, programStep = 5 * time.Second, 20 * time.Millisecond
+
+// errProgramNotStarted is a process that systemd made for the service and
+// that has not started the daemon's program in all of programWait.
+var errProgramNotStarted = errors.New("systemd has made the process and has not started the daemon's program in it yet. Run this again")
+
+// errNoCommandLine is a process whose command line is empty.
+var errNoCommandLine = errors.New("it has no command line, as a process that has just ended has none")
+
+// process is the command line the service's process was started with, as its
+// words: Options.Process, or /proc.
+//
+// systemd names a process as the service's from the moment it is made, which
+// is before the daemon's program is started in it, and `systemctl restart`
+// returns in between. Until then the command line is systemd's own
+// (notStarted) and says nothing of the daemon, so it is read again, for
+// programWait.
 func (o Options) process(pid int) ([]string, error) {
-	if o.Process != nil {
-		return o.Process(pid)
+	read, manager := o.Process, managerCommand
+	if read == nil {
+		read = func(pid int) ([]string, error) { return commandLine(pid, os.ReadFile, o.root(), othersHidden) }
 	}
-	return commandLine(pid, os.ReadFile, o.root(), othersHidden)
+	for deadline := time.Now().Add(programWait); ; time.Sleep(programStep) {
+		argv, err := read(pid)
+		switch {
+		case err == nil && !notStarted(argv, manager()):
+			return argv, nil
+		case err == nil:
+			err = errProgramNotStarted
+		case !errors.Is(err, errNoCommandLine):
+			return nil, err
+		}
+		if !time.Now().Before(deadline) {
+			return nil, err
+		}
+	}
+}
+
+// managerCommand is the command line of the machine's first process, and nil
+// where it cannot be read. A test sets it.
+var managerCommand = func() []string {
+	argv, err := commandLine(1, os.ReadFile, true, nil)
+	if err != nil {
+		return nil
+	}
+	return argv
+}
+
+// notStarted reports whether a command line is one that a process of a
+// service has before the service's program is started in it. That is, in
+// turn: the manager's own, whose child the process is; on a newer systemd
+// (257) that of systemd-executor, which sets the process up; and the
+// program's name in brackets, written over the command line that was there:
+// cut short where that one was shorter, and with what is left of it after.
+// A unit starts a program by its whole path, so no daemon's command line
+// begins with a bracket.
+func notStarted(argv, manager []string) bool {
+	if len(argv) == 0 {
+		return false
+	}
+	if len(manager) > 0 && slices.Equal(argv, manager) {
+		return true
+	}
+	if filepath.Base(argv[0]) == "systemd-executor" {
+		return true
+	}
+	return strings.HasPrefix(argv[0], "(")
 }
 
 // commandLine reads a process's command line from /proc by way of read, and
@@ -704,7 +762,7 @@ func commandLine(pid int, read func(string) ([]byte, error), root bool, othersHi
 		return nil, err
 	}
 	if len(raw) == 0 {
-		return nil, errors.New("it has no command line, as a process that has just ended has none")
+		return nil, errNoCommandLine
 	}
 	return strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00"), nil
 }

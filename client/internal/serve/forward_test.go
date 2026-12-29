@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/egress/egresstest"
 	"github.com/sho/6net/client/internal/forward"
 	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/state"
@@ -69,7 +70,8 @@ func followForward(t *testing.T, configs *config.Client, forwarder *forward.Forw
 	ended := make(chan error, 1)
 	go func() {
 		ended <- follow(ctx, configs, forwarder, func(document *config.Document) error {
-			return carryOut(ctx, forwarder, document, &relays{}, &advertisement{}, t.Logf)
+			carryOut(ctx, forwarder, document, nil, &advertisement{}, t.Logf)
+			return nil
 		}, func(*config.Document) {})
 	}()
 	return ended
@@ -128,8 +130,10 @@ func TestAFailedBindIsTriedAgainOnAnUnchangedPoll(t *testing.T) {
 func TestAForwardingNodeRunsNoRelay(t *testing.T) {
 	document := forwardDocument(markedRunner,
 		config.Service{Kind: "egress", Org: "acme", Port: 8443, State: "approved"})
-	if d := reconcile(document, nil); d.do != rebind || len(d.start) != 1 {
-		t.Fatalf("the document asks for %s, so this test proves nothing", d)
+	alone := egresstest.New(t)
+	carryOut(context.Background(), nil, document, alone.Relays, &advertisement{}, t.Logf)
+	if alone.Binds(inAcme, 8443) != 1 {
+		t.Fatal("without the forwarder the document starts no relay, so this test proves nothing")
 	}
 
 	binds := 0
@@ -142,11 +146,9 @@ func TestAForwardingNodeRunsNoRelay(t *testing.T) {
 	}
 	t.Cleanup(forwarder.Stop)
 
-	relay := &relays{}
-	if err := carryOut(context.Background(), forwarder, document, relay, &advertisement{}, t.Logf); err != nil {
-		t.Fatal(err)
-	}
-	if relay.up() {
+	rig := egresstest.New(t)
+	carryOut(context.Background(), forwarder, document, rig.Relays, &advertisement{}, t.Logf)
+	if rig.Binds(inAcme, 8443) != 0 {
 		t.Fatal("a forwarding node started an egress relay")
 	}
 	if binds != 1 {

@@ -568,6 +568,20 @@ defmodule Sixnet.Overlay.EnrollmentFlowTest do
       assert [%NodeKey{active_until: nil}] = keys(ctx.node)
     end
 
+    test "a key on record already is an invalid row, and nothing is kept of it", ctx do
+      first = ctx.callback.node_key
+      open = "nodekey:rotated-#{unique()}"
+      rotation = %{head_node_id: ctx.node.head_node_id, old_key: first, new_key: open}
+      assert :ok = EnrollmentFlow.rotate(rotation)
+      held = keys(ctx.node)
+
+      assert {:error, %Ecto.Changeset{errors: [node_key: {_message, opts}]}} =
+               EnrollmentFlow.rotate(%{rotation | old_key: open, new_key: first})
+
+      assert opts[:constraint] == :unique
+      assert keys(ctx.node) == held
+    end
+
     test "a head node id naming no node is refused", ctx do
       assert {:error, :unknown_node} =
                EnrollmentFlow.rotate(%{
@@ -592,6 +606,72 @@ defmodule Sixnet.Overlay.EnrollmentFlowTest do
                  old_key: ctx.callback.node_key,
                  new_key: "nodekey:rotated-#{unique()}"
                })
+    end
+
+    # A device can register with the head again, under a new node key, before it
+    # has exchanged its nonce. The head reports that as a rotation.
+    test "a node given a new key before its exchange still exchanges", ctx do
+      nonce = "nonce-#{unique()}"
+
+      {:ok, enrollment} =
+        Overlay.mint_enrollment(ctx.scope, %{
+          user_id: ctx.scope.id,
+          nonce_hash: EnrollmentFlow.hash(nonce)
+        })
+
+      {:ok, enrollment} =
+        Overlay.issue_enrollment(
+          ctx.scope,
+          enrollment,
+          "pk-#{unique()}",
+          DateTime.add(DateTime.utc_now(), 600, :second)
+        )
+
+      first = callback(enrollment)
+      {:ok, %{node_id: node_id}} = EnrollmentFlow.register(first)
+      node = Repo.get!(Node, node_id)
+      second_key = "nodekey:second-#{unique()}"
+
+      assert :ok =
+               EnrollmentFlow.rotate(%{
+                 head_node_id: node.head_node_id,
+                 old_key: first.node_key,
+                 new_key: second_key
+               })
+
+      # The enrollment is not moved by a rotation: it is still waiting for its
+      # exchange, and still names the key it was registered under.
+      assert %Enrollment{state: :registered, node_key: registered_key} = reload(enrollment)
+      assert registered_key == first.node_key
+
+      request = %{enrollment_id: enrollment.id, nonce: nonce}
+
+      assert {:ok, %{node_id: ^node_id, node_credential: credential}} =
+               Overlay.node_exchange(Repo.get!(Node, node_id), request)
+
+      assert is_binary(credential)
+      assert reload(enrollment).state == :exchanged
+      assert [%NodeKey{}, %NodeKey{node_key: ^second_key, active_until: nil}] = keys(node)
+
+      # Asked again, it is given what it was given.
+      assert {:ok, %{node_credential: ^credential}} =
+               Overlay.node_exchange(Repo.get!(Node, node_id), request)
+
+      # The head asked again for the registration itself is answered as before.
+      assert {:ok, %{node_id: ^node_id}} = EnrollmentFlow.register(first)
+
+      # Reported as a registration and not as a rotation, the second key is
+      # another node key for a pre-auth key already bound.
+      before = events(enrollment)
+
+      capture_log(fn ->
+        assert {:error, :compromised} =
+                 EnrollmentFlow.register(%{first | node_key: second_key})
+      end)
+
+      assert [%EnrollmentEvent{kind: "compromised"}] = events(enrollment) -- before
+      assert reload(enrollment).state == :exchanged
+      assert Repo.get!(Node, node_id).status == :active
     end
   end
 end

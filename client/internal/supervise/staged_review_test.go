@@ -78,17 +78,18 @@ func TestAnInstallThatStagesRefusesAServiceThatRunsAnotherDirectory(t *testing.T
 }
 
 // The same directory by another name is the same directory: an install given
-// a path that leads to the one the unit names is not refused as another's.
+// a path that leads to the one the unit names, by a link earlier in it, is not
+// refused as another's.
 func TestAnInstallGivenAnotherNameForTheServicesDirectoryStages(t *testing.T) {
 	for _, goos := range []string{"linux", "darwin"} {
 		t.Run(goos, func(t *testing.T) {
 			opts, runner, _ := replacing(t, goos)
-			link := filepath.Join(filepath.Dir(opts.StateDir), "by-another-name")
-			if err := os.Symlink(opts.StateDir, link); err != nil {
+			link := filepath.Join(t.TempDir(), "by-another-name")
+			if err := os.Symlink(filepath.Dir(opts.StateDir), link); err != nil {
 				t.Fatal(err)
 			}
 			runs := opts.StateDir
-			opts.StateDir = link
+			opts.StateDir = filepath.Join(link, filepath.Base(runs))
 			if err := Install(context.Background(), opts, runner); err != nil {
 				t.Fatalf("Install by another name for the same directory: %v", err)
 			}

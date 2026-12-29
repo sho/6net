@@ -1012,7 +1012,7 @@ func TestTheDoorIsAdvertisedForTheOrganizationItsForwardIsFor(t *testing.T) {
 		t.Fatalf("heartbeat = %s, want the door as it always was written", plain)
 	}
 
-	advertised.doorIn(org)
+	advertised.doorIn(org, "")
 	in := report.Service{Kind: "vmrunner", Port: 7470, OrgID: org}
 	if got := advertised.offered(); !slices.Equal(got, []report.Service{in, relay}) {
 		t.Fatalf("it offers %+v, want the door in %s and the relay as it was", got, org)
@@ -1036,9 +1036,94 @@ func TestTheDoorIsAdvertisedForTheOrganizationItsForwardIsFor(t *testing.T) {
 	advertised.restore()
 
 	// A document that no longer says which: as it always was, again.
-	advertised.doorIn("")
+	advertised.doorIn("", "")
 	if got := advertised.offered(); !slices.Equal(got, []report.Service{door, relay}) {
 		t.Fatalf("it offers %+v once no document says where the door is", got)
+	}
+
+	// Withheld, the door is not offered, and what is no door still is. It is
+	// news once, and again for another reason or after it was offered.
+	for _, step := range []struct {
+		org, withheld string
+		news          bool
+		want          []report.Service
+	}{
+		{"", "no place", true, []report.Service{relay}},
+		{"", "no place", false, []report.Service{relay}},
+		{"", "two places", true, []report.Service{relay}},
+		{org, "", false, []report.Service{in, relay}},
+		{"", "two places", true, []report.Service{relay}},
+	} {
+		news := advertised.doorIn(step.org, step.withheld)
+		if got := advertised.offered(); news != step.news || !slices.Equal(got, step.want) {
+			t.Fatalf("doorIn(%q, %q) = %v and it offers %+v, want %v and %+v",
+				step.org, step.withheld, news, got, step.news, step.want)
+		}
+	}
+	if !slices.Equal(advertised.services, []report.Service{door, relay}) {
+		t.Fatalf("what the node offers was written over: %+v", advertised.services)
+	}
+
+	// Where there is no door to offer, its absence is no news.
+	if doorless := (&advertisement{services: []report.Service{relay}}); doorless.doorIn("", "no place") {
+		t.Fatal("a node that offers no door says that none is announced")
+	}
+}
+
+// A forward that names an organization the node has no place in announces no
+// door, and says so once however many documents say the same. The document
+// that gives it the place has the door announced there; the one that ends it
+// has it withheld again, and not declared wherever else the node is.
+func TestAForwardForAnOrganizationTheNodeIsNotInAnnouncesNoDoor(t *testing.T) {
+	const acme, other = "0195c0de-aaaa-7000-8000-00000000000a", "0195c0de-bbbb-7000-8000-00000000000b"
+	without := forwardDocument()
+	without.Grants[0].OrgID = acme
+	with := forwardDocument()
+	with.Grants[0].OrgID = acme
+	with.Grants = append(with.Grants, tsnode.ConfigGrant{
+		OrgID: other, Org: "other", Address: "fd06:6e7:0:2::5", GatewayAddress: "fd06:6e7:0:2::9",
+	})
+
+	for _, c := range []struct {
+		kind, org string
+		says      bool
+	}{{"vmrunner", "other", true}, {"vmrunner", other, true}, {"ssh", "other", false}} {
+		t.Run(c.kind+"@"+c.org, func(t *testing.T) {
+			forwarder := &forward.Forwarder{
+				Spec:   forward.Spec{Kind: c.kind, Socket: "/run/door.sock", Org: c.org},
+				Listen: func(netip.Addr, uint16) (net.Listener, error) { return net.Listen("tcp", "127.0.0.1:0") },
+			}
+			t.Cleanup(forwarder.Stop)
+			advertised := &advertisement{services: offers(Options{Forward: forwarder.Spec})}
+			line := "forward " + forwarder.Spec.String() + ": no door announced, this node has no place in " + c.org
+			var said []string
+			logf := func(format string, args ...any) { said = append(said, fmt.Sprintf(format, args...)) }
+
+			times := 0
+			for i, d := range []*config.Document{without, without, with, without, without} {
+				carryOut(context.Background(), forwarder, d, nil, advertised, logf)
+				var want []report.Service
+				if d == with && c.says {
+					want = []report.Service{{Kind: "vmrunner", Port: 7470, OrgID: other}}
+				}
+				if got := advertised.offered(); !slices.Equal(got, want) {
+					t.Fatalf("document %d: it offers %+v, want %+v", i, got, want)
+				}
+				body, err := json.Marshal(report.Status{Services: advertised.offered()})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(body), "services") != (want != nil) {
+					t.Fatalf("document %d: heartbeat = %s", i, body)
+				}
+				if c.says && (i == 0 || i == 3) {
+					times++
+				}
+				if got := len(slices.DeleteFunc(slices.Clone(said), func(s string) bool { return s != line })); got != times {
+					t.Fatalf("document %d: said %d times that no door is announced, want %d: %q", i, got, times, said)
+				}
+			}
+		})
 	}
 }
 
@@ -1080,9 +1165,7 @@ func TestADocumentCarriedOutSaysWhereTheDoorIsAdvertised(t *testing.T) {
 			advertised := &advertisement{services: offers(Options{Forward: forwarder.Spec})}
 
 			for _, d := range c.documents {
-				if err := carryOut(context.Background(), forwarder, d, &relays{}, advertised, t.Logf); err != nil {
-					t.Fatal(err)
-				}
+				carryOut(context.Background(), forwarder, d, nil, advertised, t.Logf)
 			}
 			want := []report.Service{{Kind: "vmrunner", Port: 7470, OrgID: c.want}}
 			if got := advertised.offered(); !slices.Equal(got, want) {

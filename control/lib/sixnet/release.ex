@@ -9,6 +9,7 @@ defmodule Sixnet.Release do
   alias Sixnet.Overlay.GatewayBootstrap
   alias Sixnet.Overlay.GatewayMove
   alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.ServiceKinds
@@ -995,7 +996,7 @@ defmodule Sixnet.Release do
     lines =
       for {network, in_network} <- chunk_by(services, & &1.network),
           line <-
-            [guest_network(network)] ++
+            [network_line(network)] ++
               for(
                 {device, on_device} <- chunk_by(in_network, &guest_device/1),
                 line <- [device | Enum.flat_map(on_device, &guest_service_lines/1)],
@@ -1015,7 +1016,7 @@ defmodule Sixnet.Release do
     lines =
       for {network, in_network} <- chunk_by(held, & &1.network),
           line <-
-            [guest_network(network)] ++
+            [network_line(network)] ++
               for(
                 {device, paths} <- chunk_by(in_network, &guest_device/1),
                 line <-
@@ -1028,7 +1029,7 @@ defmodule Sixnet.Release do
     lines ++ [totals]
   end
 
-  defp guest_network(network),
+  defp network_line(network),
     do: "network #{network.id} (#{network.slug}), tenant #{network.tenant_id}"
 
   # Runs of neighbours with one key, in the order given: the list is sorted.
@@ -1080,6 +1081,104 @@ defmodule Sixnet.Release do
 
   defp until(%{expires_at: nil}), do: "no expiry"
   defp until(%{expires_at: %DateTime{} = at}), do: "until #{DateTime.to_iso8601(at)}"
+
+  @doc """
+  Lists the devices whose tags were set before their present claim. A tag
+  belongs to the claim it was set under and goes with it (docs/policy.md,
+  "Tags"). Run it with the release that carries the rule, before that release
+  serves:
+
+      bin/sixnet eval 'Sixnet.Release.earlier_claim_tags_report()'
+
+  It writes nothing, queues nothing and starts no listener, so it is safe
+  beside the release that is serving. A line for each such device in each
+  network, and then a line of totals, where a place is one device in one
+  network:
+
+      network <id> (<slug>), tenant <id>
+        <label> (node <id>), claimed again 2026-12-30T10:00:00Z: tag:db, tag:web
+      1 places of 1 devices carry tags set before their present claim, in 1 networks
+
+  The network's owner clears the tags of each, or sets them again. Either makes
+  them the present claim's, and that line is gone. `control/README.md` has the
+  steps.
+  """
+  def earlier_claim_tags_report do
+    tagged = with_services(&Grants.tagged_under_an_earlier_claim/0)
+    IO.puts(Enum.join(earlier_claim_tags_lines(tagged), "\n"))
+  end
+
+  @doc false
+  # The report as lines, for `earlier_claim_tags_report/0` and its test.
+  @spec earlier_claim_tags_lines([Grants.tagged_earlier()]) :: [String.t()]
+  def earlier_claim_tags_lines(tagged) do
+    networks = chunk_by(tagged, & &1.network)
+
+    lines =
+      for {network, devices} <- networks,
+          line <- [network_line(network) | Enum.map(devices, &earlier_claim_tags_line/1)],
+          do: line
+
+    devices = tagged |> Enum.uniq_by(& &1.node_id) |> length()
+
+    lines ++
+      [
+        "#{length(tagged)} places of #{devices} devices carry tags set before " <>
+          "their present claim, in #{length(networks)} networks"
+      ]
+  end
+
+  defp earlier_claim_tags_line(device) do
+    "  #{device.label} (node #{device.node_id}), claimed again " <>
+      "#{DateTime.to_iso8601(device.claimed_at)}: #{Enum.join(device.tags, ", ")}"
+  end
+
+  @doc """
+  Lists the networks whose slug has the form of an id, for each tenant. A new
+  network may not have such a slug, and one that has it keeps it. Run it with
+  the release that carries the rule, before that release serves:
+
+      bin/sixnet eval 'Sixnet.Release.slugs_of_id_form_report()'
+
+  It writes nothing, queues nothing and starts no listener, so it is safe
+  beside the release that is serving. A line for each tenant that has one, a
+  line for each of its networks, closed ones included, and then a line of
+  totals:
+
+      tenant <id>: 2 networks
+        network <id> (<slug>)
+        network <id> (<slug>), closed
+      2 networks of 1 tenants have a slug of the form of an id
+
+  `control/README.md` has the steps.
+  """
+  def slugs_of_id_form_report do
+    networks = with_services(&Network.with_slugs_of_id_form/0)
+    IO.puts(Enum.join(slugs_of_id_form_lines(networks), "\n"))
+  end
+
+  defp slugs_of_id_form_lines(networks) do
+    tenants = chunk_by(networks, & &1.tenant_id)
+
+    lines =
+      for {tenant_id, held} <- tenants,
+          line <- [
+            "tenant #{tenant_id || "none"}: #{length(held)} networks"
+            | Enum.map(held, &slug_of_id_form_line/1)
+          ],
+          do: line
+
+    lines ++
+      [
+        "#{length(networks)} networks of #{length(tenants)} tenants have a slug " <>
+          "of the form of an id"
+      ]
+  end
+
+  defp slug_of_id_form_line(network) do
+    "  network #{network.id} (#{network.slug})" <>
+      if(Network.closed?(network), do: ", closed", else: "")
+  end
 
   @doc """
   Queues a render of every active node. Run it after the relay settings

@@ -1,4 +1,4 @@
-package serve
+package egress
 
 import (
 	"cmp"
@@ -21,18 +21,17 @@ const (
 	// rebind closes the listeners the document no longer names and binds the
 	// ones it newly names. Every other listener is left as it is.
 	rebind
-	// stopAdvertising is the one action that leaves the relays alone. See
-	// reconcile: the paths already up keep carrying traffic; what stops is
-	// this node offering anything new.
-	stopAdvertising
+	// hold is a document from above this binary's floor. See reconcile: no
+	// listener is bound and none is closed, whatever the document names.
+	hold
 )
 
 func (a action) String() string {
 	switch a {
 	case rebind:
 		return "rebind"
-	case stopAdvertising:
-		return "stop advertising"
+	case hold:
+		return "hold"
 	default:
 		return "nothing"
 	}
@@ -41,7 +40,7 @@ func (a action) String() string {
 // listener is one bound relay: this node's own address in the organization that
 // hosts the service, and the port.
 //
-// All three fields, because all three are what egress.StartService binds on —
+// All three fields, because all three are what StartService binds on —
 // it looks the address up by the service's org and listens on exactly that
 // address and port. A re-granted address is as much a rebind as a new port, so
 // a listener that compared only ports would call one of them nothing to do.
@@ -108,19 +107,19 @@ func (l listener) String() string {
 // the same address and port, is in neither list, and what is open through it
 // carries on; a listener it no longer names is closed, with its tunnels.
 //
-// The capver floor is checked first and answers stopAdvertising rather than
-// closing anything: a binary below the mothership's floor is one that must not
+// The capver floor is checked first and answers hold rather than closing
+// anything: a binary below the mothership's floor is one that must not
 // take on anything NEW, and tearing down the paths that are already carrying
 // traffic would turn "this connector is out of date" into an outage. It is the
 // one answer that is about the whole node rather than about its services, which
 // is why it names no listeners.
 //
 // This is pure on purpose: it is the whole of the policy, and the goroutines,
-// listeners and shutdowns that carry it out are in serve's apply, where they
+// listeners and shutdowns that carry it out are in Relays.Apply, where they
 // cannot be reasoned about at a glance.
 func reconcile(document *config.Document, now []listener) decision {
 	if document.CapverFloor > version.NodeCapver {
-		return decision{do: stopAdvertising}
+		return decision{do: hold}
 	}
 
 	approved := approvedEgress(document)
@@ -152,7 +151,7 @@ func reconcile(document *config.Document, now []listener) decision {
 // happened to write. A service in any state but `approved` is not one — a
 // declared service is a request nobody has answered yet.
 //
-// The addresses come off the document's grants exactly as egress.NewConfig
+// The addresses come off the document's grants exactly as NewConfig
 // builds them, so a listener compared here is the one StartService binds. The
 // result is sorted and holds each listener once, so the same set rendered in
 // a different order is the same set and not a rebind.

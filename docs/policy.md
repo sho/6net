@@ -177,9 +177,18 @@ would be alone in the test. There are two exceptions. Two targets that come to
 one address, where at least one has a stand-in, share an answer: a way to that
 address counts for both. And a rule that names a stand-in by its label or its
 address is asked of all the test's stand-ins together. A member with no device
-is the same person by handle and by `user:<id>`, in a rule and in a test. A
-`link:` target gets no stand-in: it passes an `accept` only while the link is
-live and the other side exports that device.
+is the same person by handle and by `user:<id>`, in a rule and in a test.
+
+A device that is there by a link gets no stand-in, however the test names it:
+by `link:<slug>/<name>`, by its address here, by a name in `hosts` for that
+address, or by its own name here. It passes an `accept` only while the link is
+live, the other side exports that device on that port, and a rule with a
+`link:` destination opens it. A rule to `*`, to a prefix or to the address
+does not, and as a test's `src` the device reaches nothing. Its address and
+name stay its own after the link or the export has ended, and are then reached
+by nothing. A prefix in a test names no such device: it is answered by the
+organisation's own devices in it, or, where there are none, by a stand-in at an
+address no link's device has.
 
 ## Selectors
 
@@ -237,6 +246,12 @@ other tags, or none, in another organisation.
 belonged to: it is still matched by their handle, by their groups, by
 `autogroup:member` and by `autogroup:self`, and it still leaves the
 organisation when they do.
+
+**A tag goes when the device is let go.** A device that is let go and joins
+again, for the same person or for another, starts with no tags. One whose
+owner leaves an organisation and comes back has the tags it had there, unless
+it was let go in between, as it is when its owner leaves the last of their
+organisations.
 
 Tags are set through the control API, the sign-in service or the command
 line:

@@ -103,6 +103,55 @@ defmodule Sixnet.Overlay.Policy.Compiler do
         _every_edge -> build_ctx(policy, opts)
       end
 
+    compile_rules(policy, ctx)
+  end
+
+  @typedoc "What `prepare/2` read of an organization, for `compile_from/3`."
+  @opaque prepared :: {map(), map()}
+
+  @doc """
+  Reads `parsed_policy` and an organization once, for a caller that compiles
+  them many times with a few devices more each time: `compile_from/3`. `opts`
+  as for `compile/2`; `:touching` is not read.
+
+  A reading is good for the one save, or the one check, it was made in. It
+  holds the policy and the organization as they were then and nothing tells it
+  that either has changed, so it is not kept past that, nor handed to another.
+  """
+  @spec prepare(map(), map()) :: prepared()
+  def prepare(%{} = policy, opts), do: {policy, build_ctx(policy, opts)}
+
+  @doc """
+  The edges from `sources`, a `MapSet` of CIDRs, each one address as an edge
+  writes it, with the devices in `added` standing beside the organization's
+  own.
+
+  It is what `compile/2` gives, of the policy and the `opts` that were
+  prepared with `added.grants` ahead of their `:grants` and `added.claims`
+  among their `:claims`, once every edge whose source is not in `sources` is
+  taken out: the same edges, as many times each. Nothing is promised of their
+  order.
+
+  An added device is a device of the organization's own like any other: a rule
+  that names it by its address, label, tag, person or handle, or by `*`, finds
+  it. Its node has no service and is no machine of the platform's, unless the
+  prepared `opts` say so of its id.
+
+  Selectors are resolved among every device, the added ones too, and the
+  sources are picked from what a rule's `src` came to. They cannot be picked
+  first: a bare name is a handle where any device has a person of that handle,
+  and a label only where none does.
+  """
+  @spec compile_from(prepared(), %{grants: [NodeGrant.t()], claims: map()}, MapSet.t(String.t())) ::
+          [edge()]
+  def compile_from({policy, ctx}, %{grants: grants, claims: claims}, %MapSet{} = sources) do
+    added =
+      for %NodeGrant{status: :active} = grant <- grants, do: endpoint(grant, claims, ctx.facts)
+
+    compile_rules(policy, Map.merge(ctx, %{endpoints: added ++ ctx.endpoints, from: sources}))
+  end
+
+  defp compile_rules(policy, ctx) do
     acls = Map.get(policy, "acls", [])
     grants = Map.get(policy, "grants", [])
 
@@ -269,8 +318,15 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   # rule from the platform's machine that is no longer the gateway, or never
   # was, opens nothing: the tenant that wrote it for its gateway did not mean
   # the node the gateway moved away from.
-  defp rule_sources(srcs, ctx),
-    do: srcs |> resolve_selectors(ctx, :local) |> Enum.reject(&machine?/1)
+  defp rule_sources(srcs, ctx) do
+    srcs |> resolve_selectors(ctx, :local) |> Enum.reject(&machine?/1) |> compiled_from(ctx)
+  end
+
+  # Of the sources a rule comes to, the ones `compile_from/3` was asked for.
+  defp compiled_from(endpoints, %{from: %MapSet{} = from}),
+    do: Enum.filter(endpoints, &MapSet.member?(from, &1.cidr))
+
+  defp compiled_from(endpoints, _ctx), do: endpoints
 
   # An `acls` destination is a target with its ports; every other entry is the
   # selector itself.
@@ -459,12 +515,15 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   an `ip` entry of a `grants` or an `exports` rule, and those are the three
   the compiler reads.
 
-  `Sixnet.Overlay.Renders` asks the same of the stored policy in SQL, as a
-  path (`Sixnet.Overlay.Renders.port_path/0`), and the two are one question:
-  what queues a network's renders when a service is declared, and what the
-  reconciler says was owed, must name the same ports. So this answers what
-  the path answers of every document, one the parser would never write among
-  them, and a test asks both of documents made at random. What the path does,
+  `Sixnet.Overlay.Renders` asks the same of the stored policy in SQL
+  (`Sixnet.Overlay.Renders.named_ports/1`: every port the document names, as
+  one set of ranges), and the two are one question: what queues a network's
+  renders when a service is declared, and what the reconciler says was owed,
+  must name the same ports. So this answers what that set answers of every
+  document the parser writes, whose ports are whole numbers, and of others
+  too: a test asks both of documents made at random, many of which the parser
+  would never write. The two part only on a number with more digits than a
+  float keeps, which is rounded here and is exact there. What the set holds,
   said here:
 
     * every value under a key `port_ranges` is read, at any depth, in a map
@@ -594,43 +653,15 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     gateway_only_ports = ports_by_node(services, &closed_to_policy?/1)
     closed_ports = ports_by_node(services, &closed_to_the_gateway?/1)
 
-    endpoints =
-      Enum.map(grants, fn %NodeGrant{} = grant ->
-        %Postgrex.INET{address: addr_tuple} =
-          Prefix.address(grant.organization.overlay_prefix, grant.host_index)
+    # What a place is read with, beside its own row and its claim.
+    facts = %{
+      links_by_id: links_by_id,
+      gateway_node_ids: gateway_node_ids,
+      standing_gateway_node_ids: standing_gateway_node_ids,
+      platform_machines: platform_machines
+    }
 
-        addr_str = addr_tuple |> :inet.ntoa() |> to_string()
-        claim = Map.get(claims, grant.node_id, %{})
-        link_info = grant.link_id && Map.get(links_by_id, grant.link_id)
-        provider_slug = link_info && link_info.provider_slug
-
-        # Guest dns_label is "<source_label>.<provider_slug>"; extract source_label.
-        source_label =
-          if provider_slug do
-            String.trim_trailing(grant.dns_label, "." <> provider_slug)
-          else
-            nil
-          end
-
-        %{
-          node_id: grant.node_id,
-          dns_label: grant.dns_label,
-          addr_tuple: addr_tuple,
-          cidr: "#{addr_str}/128",
-          user_id: if(is_nil(grant.link_id), do: Map.get(claim, :user_id), else: nil),
-          handle:
-            if(is_nil(grant.link_id), do: normalize_handle(Map.get(claim, :handle)), else: nil),
-          tags: MapSet.new(grant.tags || []),
-          link_id: grant.link_id,
-          link_provider_slug: provider_slug,
-          link_source_label: source_label,
-          gateway?: MapSet.member?(standing_gateway_node_ids, grant.node_id),
-          platforms?:
-            MapSet.member?(standing_gateway_node_ids, grant.node_id) or
-              MapSet.member?(platform_machines, grant.node_id),
-          gateway_source?: MapSet.member?(gateway_node_ids, grant.node_id)
-        }
-      end)
+    endpoints = Enum.map(grants, &endpoint(&1, claims, facts))
 
     %{
       endpoints: endpoints,
@@ -639,7 +670,45 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       gateway_only_ports: gateway_only_ports,
       closed_ports: closed_ports,
       link_ceilings: link_ceilings,
-      gateway_as_named?: as_named?
+      gateway_as_named?: as_named?,
+      facts: facts
+    }
+  end
+
+  # A place as the rules read it.
+  defp endpoint(%NodeGrant{} = grant, claims, facts) do
+    %Postgrex.INET{address: addr_tuple} =
+      Prefix.address(grant.organization.overlay_prefix, grant.host_index)
+
+    addr_str = addr_tuple |> :inet.ntoa() |> to_string()
+    claim = Map.get(claims, grant.node_id, %{})
+    link_info = grant.link_id && Map.get(facts.links_by_id, grant.link_id)
+    provider_slug = link_info && link_info.provider_slug
+
+    # Guest dns_label is "<source_label>.<provider_slug>"; extract source_label.
+    source_label =
+      if provider_slug do
+        String.trim_trailing(grant.dns_label, "." <> provider_slug)
+      else
+        nil
+      end
+
+    %{
+      node_id: grant.node_id,
+      dns_label: grant.dns_label,
+      addr_tuple: addr_tuple,
+      cidr: "#{addr_str}/128",
+      user_id: if(is_nil(grant.link_id), do: Map.get(claim, :user_id), else: nil),
+      handle: if(is_nil(grant.link_id), do: normalize_handle(Map.get(claim, :handle)), else: nil),
+      tags: MapSet.new(grant.tags || []),
+      link_id: grant.link_id,
+      link_provider_slug: provider_slug,
+      link_source_label: source_label,
+      gateway?: MapSet.member?(facts.standing_gateway_node_ids, grant.node_id),
+      platforms?:
+        MapSet.member?(facts.standing_gateway_node_ids, grant.node_id) or
+          MapSet.member?(facts.platform_machines, grant.node_id),
+      gateway_source?: MapSet.member?(facts.gateway_node_ids, grant.node_id)
     }
   end
 
@@ -682,6 +751,9 @@ defmodule Sixnet.Overlay.Policy.Compiler do
 
   defp compile_grant_rule(_other, _ctx), do: []
 
+  # A rule none of whose sources is asked for has no edge to build.
+  defp compile_target([], _srcs, _target, _caps, %{from: _sources}), do: []
+
   defp compile_target(src_endpoints, srcs, "autogroup:self", caps, ctx) do
     compile_self_dst(src_endpoints, srcs, caps, ctx)
   end
@@ -704,10 +776,9 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   defp self_pairs(src_endpoints, srcs, ctx) do
     sources =
       if Enum.member?(srcs, "autogroup:self") do
-        Enum.filter(
-          ctx.endpoints,
-          &(is_nil(&1.link_id) and not is_nil(&1.user_id) and not &1.platforms?)
-        )
+        ctx.endpoints
+        |> Enum.filter(&(is_nil(&1.link_id) and not is_nil(&1.user_id) and not &1.platforms?))
+        |> compiled_from(ctx)
       else
         Enum.filter(src_endpoints, &(is_nil(&1.link_id) and not is_nil(&1.user_id)))
       end

@@ -46,8 +46,8 @@ defmodule Sixnet.Overlay.Renders do
       service stands (`Sixnet.Overlay.Policy.Compiler.shut_port/1`), so its
       arrival and its end move the rule in every node's copy. A port no rule
       names is in nobody's copy: `names_port?/2` there, and here the same
-      question as a path over the stored policy (`port_path/0`), true of a
-      port any `port_ranges` in it holds. By the
+      question asked of the stored policy (`named_ports/1`), true of a port
+      any `port_ranges` in it holds. By the
       service's kind and the policy as they are now. It reaches the nodes of
       every organization this one exports to over an active link as well,
       whose ceiling is compiled from the same ports.
@@ -188,13 +188,18 @@ defmodule Sixnet.Overlay.Renders do
   #     not read, so it grows with the doors and not with the ledger. No time
   #     bounds it, because the time that matters is each node's own mark; the
   #     comparison against the mark is made per node below, as for every arm.
-  #   * `shut`: of those, the ports a rule of the policy names, to one moment
-  #     for each organization. The policy is walked once for each port, after
-  #     the kinds have left few. The path (`port_path/0`) is true of a port
-  #     that any `port_ranges` anywhere in the stored document holds, and
-  #     `Compiler.names_port?/2` answers the same of every document, one the
-  #     parser would not write among them: a test asks both of documents made
-  #     at random and holds them equal.
+  #   * `named`: the ports the rules of each of those organizations' policies
+  #     name, as one set of ranges for each (`named_ports/1`). A policy is
+  #     walked once, whatever the number of ports its organization's doors
+  #     have held. Asked of each port instead, the policy would be walked
+  #     again for every port a service has ever held, since a removed service
+  #     never leaves `doors`.
+  #   * `shut`: of the doors, those whose port is in its organization's set,
+  #     to one moment for each organization. The set holds a port that any
+  #     `port_ranges` anywhere in the stored document holds, and
+  #     `Compiler.names_port?/2` answers the same of every document the
+  #     parser writes, and of others: a test asks both of documents made at
+  #     random and holds them equal.
   #   * `far_ends`: the organization itself, and every organization it exports
   #     to over an active link. A link to a closed organization is not left
   #     out, as it is where the event is queued: that only names more.
@@ -227,7 +232,48 @@ defmodule Sixnet.Overlay.Renders do
   # the index: the LOWER bound is `expires_at > m.rendered_at - slack`, a value
   # fixed for each outer row, so `reach_grants_expires_at_index` is driven from
   # there and the volatile upper bound only rejects the tail.
-  @port_path "$.**.port_ranges ? (@[0] <= $port && @[1] >= $port)"
+  #
+  # `named_ports/1` reads a document as the path
+  # `$.**.port_ranges ? (@[0] <= $port && @[1] >= $port)` does, which is what
+  # the statement asked of each port before, and gives every port that path
+  # is true of at once:
+  #
+  #   * every value under a key `port_ranges`, at any depth (`strict`, so that
+  #     a value reached through a list is given once and not twice; it is
+  #     silent about what has no such key);
+  #   * of such a value that is a list, each member (`[*]`); any other value
+  #     has none;
+  #   * of a member that is a list of two or more, the span from its first to
+  #     its second. A first or a second that is itself a list stands for any
+  #     of its own members, so the span runs from the least number in the
+  #     first to the greatest in the second. What is no number is in no span,
+  #     and a span whose first is past its second holds no port.
+  #
+  # `-> 0` and `-> 1` of what is no list, or of a list too short, are null, and
+  # a span with a null end holds no port.
+  #
+  # The subqueries are asked only of an end that is a list, which the parser
+  # writes nowhere, and `OFFSET 0` keeps the planner from working out both ends
+  # twice.
+  @named_ports """
+  (SELECT range_agg(numrange(span.first, span.last, '[]'))
+     FROM (SELECT CASE jsonb_typeof(member.value -> 0)
+                    WHEN 'number' THEN (member.value ->> 0)::numeric
+                    WHEN 'array' THEN
+                      (SELECT min((n.value #>> '{}')::numeric)
+                         FROM jsonb_array_elements(member.value -> 0) n
+                        WHERE jsonb_typeof(n.value) = 'number') END AS first,
+                  CASE jsonb_typeof(member.value -> 1)
+                    WHEN 'number' THEN (member.value ->> 1)::numeric
+                    WHEN 'array' THEN
+                      (SELECT max((n.value #>> '{}')::numeric)
+                         FROM jsonb_array_elements(member.value -> 1) n
+                        WHERE jsonb_typeof(n.value) = 'number') END AS last
+             FROM jsonb_path_query(DOCUMENT, 'strict $.**."port_ranges"[*]', '{}', true)
+                    AS member(value)
+           OFFSET 0) span
+    WHERE span.first <= span.last)
+  """
 
   @stale_sql """
   WITH doors AS MATERIALIZED (
@@ -241,15 +287,17 @@ defmodule Sixnet.Overlay.Renders do
        AND e.kind IN ('declared', 'removed')
      GROUP BY s.organization_id, s.port
   ),
+  named AS MATERIALIZED (
+    SELECT np.organization_id,
+           #{String.replace(@named_ports, "DOCUMENT", "np.parsed_policy")} AS ports
+      FROM network_policies np
+     WHERE np.organization_id IN (SELECT d.organization_id FROM doors d)
+  ),
   shut AS MATERIALIZED (
     SELECT d.organization_id, max(d.at) AS at
       FROM doors d
-      JOIN network_policies np ON np.organization_id = d.organization_id
-     WHERE jsonb_path_exists(
-             np.parsed_policy,
-             '#{@port_path}',
-             jsonb_build_object('port', d.port)
-           )
+      JOIN named nm ON nm.organization_id = d.organization_id
+     WHERE d.port::numeric <@ nm.ports
      GROUP BY d.organization_id
   ),
   far_ends AS MATERIALIZED (
@@ -409,17 +457,30 @@ defmodule Sixnet.Overlay.Renders do
   end
 
   @doc """
-  The path the comparison asks of a stored policy, with the port as `$port`:
-  whether any `port_ranges` in the document, wherever it is, holds the port.
+  The ports a stored policy names, as SQL: an expression that is the set of
+  ranges (`nummultirange`) every `port_ranges` in `document` holds, wherever
+  it is, and is null where they hold none. `document` is SQL for a `jsonb`
+  value. A port is named when `port::numeric <@` that set is true.
+
   `Sixnet.Overlay.Policy.Compiler.names_port?/2` is the same question asked of
   the document in memory, and a test holds the two to one answer.
   """
-  @spec port_path() :: String.t()
-  def port_path, do: @port_path
+  @spec named_ports(String.t()) :: String.t()
+  def named_ports(document) when is_binary(document),
+    do: String.replace(@named_ports, "DOCUMENT", document)
 
+  # Without compiling the statement (`jit`). PostgreSQL decides that by its
+  # estimate, and it takes the path that reads a policy for a thousand rows
+  # whatever the policy holds. From a few dozen organizations on it would
+  # compile the statement at every pass, which takes longer than running it
+  # does. The setting is for the transaction, and in a caller's own
+  # transaction it lasts to that one's end.
   defp stale(slack, limit) do
-    %Postgrex.Result{rows: rows} =
-      Ecto.Adapters.SQL.query!(Repo, @stale_sql, [slack, limit])
+    {:ok, %Postgrex.Result{rows: rows}} =
+      Repo.transact(fn ->
+        Ecto.Adapters.SQL.query!(Repo, "SET LOCAL jit = off", [])
+        {:ok, Ecto.Adapters.SQL.query!(Repo, @stale_sql, [slack, limit])}
+      end)
 
     Enum.map(rows, fn [node_id] -> Ecto.UUID.load!(node_id) end)
   end

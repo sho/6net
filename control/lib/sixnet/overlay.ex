@@ -217,11 +217,12 @@ defmodule Sixnet.Overlay do
 
   `Sixnet.Overlay.UserGrants.reconcile/1` is a cascade of the same kind,
   from a membership and a node rather than from a decision: it grants the
-  person's nodes where they belong (`Sixnet.Overlay.Grants.ensure/4`), and
-  first places the platform's gateway in each of those organizations that has
-  none, through `Sixnet.Overlay.Platform.place_gateway/3` — the facts
-  `place_gateway/3` writes, not that door, whose `:overlay_platform_manage` is
-  a role rule no system principal holds.
+  person's nodes where they belong
+  (`Sixnet.Overlay.Grants.ensure_in_transaction/4`), and first places the
+  platform's gateway in each of those organizations that has none, through
+  `Sixnet.Overlay.Platform.place_gateway/3` — the facts `place_gateway/3`
+  writes, not that door, whose `:overlay_platform_manage` is a role rule no
+  system principal holds.
 
   ### The two reads
 
@@ -2153,7 +2154,9 @@ defmodule Sixnet.Overlay do
     1. `:overlay_manage` in the actor's own organization — the same role the
        confirm page takes the decision on. It is checked FIRST because step 3
        may create a machine, and a caller who may not enrol one may not leave a
-       machine row behind either.
+       machine row behind either. Then that the organization is open, or
+       `{:error, :organization_closed}`, for the same reason. The mint asks
+       that again, under a lock a close takes too.
     2. A placed gateway, or `{:error, :no_gateway}`. The precondition of the
        mint rather than a garnish on the answer: a node with no gateway to
        exchange with cannot finish joining, so minting first would burn a
@@ -2183,6 +2186,7 @@ defmodule Sixnet.Overlay do
     organization = acting_in(actor)
 
     with :ok <- manages(actor, organization),
+         :ok <- open(organization),
          {:ok, gateway} <- gateway_endpoint(organization.id),
          {:ok, machine} <- enrolment_machine(actor, subject),
          :ok <- replaceable(machine, organization, replace?),
@@ -2211,12 +2215,13 @@ defmodule Sixnet.Overlay do
   committed meanwhile) is `:subject_not_in_organization`, and an enrollment
   minted before that unshare is ended by it.
 
-  Otherwise like `enroll_machine/3` with `replace: true`, in another order: a
-  gateway or `{:error, :no_gateway}`, then the mint, and only once it has
-  succeeded are the nodes that were active before it revoked. A second run of
-  the installer re-enrolls the same machine and replaces the node the first
-  run joined; a mint that fails leaves that node, and the working install, on
-  the network. A replacement that fails ends the new enrollment.
+  Otherwise like `enroll_machine/3` with `replace: true`, in another order: an
+  open organization or `{:error, :organization_closed}`, a gateway or
+  `{:error, :no_gateway}`, then the mint, and only once it has succeeded are
+  the nodes that were active before it revoked. A second run of the installer
+  re-enrolls the same machine and replaces the node the first run joined; a
+  mint that fails leaves that node, and the working install, on the network. A
+  replacement that fails ends the new enrollment.
   """
   @spec enroll_for_share(Actor.t(), Subject.t()) ::
           {:ok, %{enrollment: map(), replaced: [Ecto.UUID.t()]}} | {:error, term()}
@@ -2231,7 +2236,8 @@ defmodule Sixnet.Overlay do
     # succeeds, so a mint that fails leaves a working install on the network.
     earlier = Nodes.active_for_machine(machine.id)
 
-    with {:ok, gateway} <- gateway_endpoint(organization.id),
+    with :ok <- open(organization),
+         {:ok, gateway} <- gateway_endpoint(organization.id),
          {:ok, minted} <- EnrollmentFlow.create_for_machine(actor, machine),
          {:ok, replaced} <-
            replace_or_abandon(actor, minted, "its replacement failed", fn ->
@@ -2260,8 +2266,9 @@ defmodule Sixnet.Overlay do
   for a computer whose removal has committed:
   `{:error, :organization_closed}` and `{:error, :not_found}`.
 
-  If the second half fails, the new enrollment is ended and the call may be
-  made again. Nodes it had already revoked stay revoked.
+  If the second half fails, as it does when the network closes before the key
+  is issued, the new enrollment is ended and the call may be made again. Nodes
+  it had already revoked stay revoked.
   """
   @spec enroll_computer(Actor.t(), Network.t(), Subject.t(), Subject.t(), keyword()) ::
           {:ok, {:kept, Ecto.UUID.t()} | {:minted, map()}} | {:error, term()}
@@ -2446,6 +2453,9 @@ defmodule Sixnet.Overlay do
       end
     end)
   end
+
+  defp open(%Network{} = organization),
+    do: if(Network.closed?(organization), do: {:error, :organization_closed}, else: :ok)
 
   # A blank string is not a name and not an id. The two arguments are optional
   # on the wire, and "" is what a surface's empty field spells, so it is folded

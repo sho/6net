@@ -1,6 +1,7 @@
 package supervise
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"os"
@@ -74,10 +75,10 @@ func TestADropInsTextIsReadAsSystemdReadsIt(t *testing.T) {
 				t.Errorf("readsAsExecStart = %t, want %t, of:\n%s", got, tc.sets, tc.text)
 			}
 			wantNew, wantOld := tc.sets && tc.only != "old", tc.sets && tc.only != "new"
-			if got := execStartIn(tc.text, true); got != wantNew {
+			if got, _ := parseDropIn(tc.text, true); got != wantNew {
 				t.Errorf("as the newer systemd reads it: %t, want %t", got, wantNew)
 			}
-			if got := execStartIn(tc.text, false); got != wantOld {
+			if got, _ := parseDropIn(tc.text, false); got != wantOld {
 				t.Errorf("as the older systemd reads it: %t, want %t", got, wantOld)
 			}
 		})
@@ -153,6 +154,9 @@ func TestAnInstallReadsTheDropInsSystemdReads(t *testing.T) {
 		// unenabled is a refusal for a drop-in systemd would not enable the
 		// unit with, and says so and nothing of ExecStart.
 		unenabled bool
+		// remedy is what such a refusal says to do, where that is not to
+		// remove the drop-in and nothing else.
+		remedy string
 	}{
 		"the key split from its = by a line end": {files: []file{{at: etc + "override.conf", text: "[Service]\nExecStart\\\n=/usr/local/bin/6net serve --state-dir /srv/elsewhere\n"}},
 			refused: etc + "override.conf", says: "sets ExecStart"},
@@ -189,7 +193,24 @@ func TestAnInstallReadsTheDropInsSystemdReads(t *testing.T) {
 			refused: etc + "override.conf", says: "is a link to a directory", unenabled: true},
 		"something that is no file": {files: []file{{at: etc + "override.conf", link: "/dev/zero"}},
 			refused: etc + "override.conf", says: "cannot be read to see whether it sets ExecStart: it is neither a file nor a link to /dev/null"},
+		"a heading that does not end": {files: []file{{at: etc + "override.conf", text: harmless + "[Unit\nDescription=x\n"}},
+			refused: etc + "override.conf", says: "has a section heading that does not end", unenabled: true, remedy: "End the heading, or remove the drop-in, run `systemctl daemon-reload`"},
+		"a heading that does not end, on the last line, which runs on": {files: []file{{at: etc + "override.conf", text: harmless + "[Unit\\"}},
+			refused: etc + "override.conf", says: "has a section heading that does not end", unenabled: true, remedy: "End the heading, or remove the drop-in, run `systemctl daemon-reload`"},
+		"a vendor's with one, behind one for a shorter name": {files: []file{{at: prefix + "override.conf", text: harmless}, {at: vendor + "override.conf", text: "[Unit\n"}},
+			refused: vendor + "override.conf", says: "has a section heading that does not end", unenabled: true, remedy: "End the heading, or remove the drop-in, run `systemctl daemon-reload`"},
 
+		// The two readings of a comment beside a line that runs on, each with
+		// a heading that only it comes to.
+		"a heading that does not end, by the newer systemd's reading": {files: []file{{at: etc + "override.conf", text: "# a comment \\\n[Unit\n" + harmless}},
+			refused: etc + "override.conf", says: "has a section heading that does not end", unenabled: true, remedy: "End the heading, or remove the drop-in, run `systemctl daemon-reload`"},
+		"a heading that does not end, by the older systemd's reading": {files: []file{{at: etc + "override.conf", text: "[Service]\nEnvironment=A=b \\\n# a comment\n[Unit\n"}},
+			refused: etc + "override.conf", says: "has a section heading that does not end", unenabled: true, remedy: "End the heading, or remove the drop-in, run `systemctl daemon-reload`"},
+
+		"a heading that does not end, for a shorter name":           {files: []file{{at: prefix + "override.conf", text: "[Unit\n"}}},
+		"a heading that does not end, masked":                       {files: []file{{at: etc + "override.conf", text: harmless}, {at: vendor + "override.conf", text: "[Unit\n"}}},
+		"a bracket that is in a value and no heading":               {files: []file{{at: etc + "override.conf", text: "[Service]\nEnvironment=A=b \\\n[Unit\n"}}},
+		"a heading that does not end, in a comment":                 {files: []file{{at: etc + "override.conf", text: "# [Unit\n" + harmless}}},
 		"the key in [Unit]":                                         {files: []file{{at: etc + "override.conf", text: "[Unit]\nExecStart=/x\n"}}},
 		"the key in [Install]":                                      {files: []file{{at: etc + "override.conf", text: "[Install]\nExecStart=/x\n"}}},
 		"the key before a section":                                  {files: []file{{at: etc + "override.conf", text: "ExecStart=/x\n[Service]\nEnvironment=A=b\n"}}},
@@ -240,7 +261,7 @@ func TestAnInstallReadsTheDropInsSystemdReads(t *testing.T) {
 			}
 			says(t, err, "its drop-in "+filepath.Join(opts.Root, tc.refused)+" "+tc.says, "Nothing was written, and nothing was stopped")
 			if tc.unenabled {
-				says(t, err, "`systemctl enable` refuses a unit with such a drop-in", "Remove the drop-in, run `systemctl daemon-reload`")
+				says(t, err, "`systemctl enable` refuses a unit with such a drop-in", cmp.Or(tc.remedy, "Remove the drop-in, run `systemctl daemon-reload`"))
 			}
 			if strings.Contains(err.Error(), "ExecStart") == tc.unenabled {
 				t.Errorf("a refusal for a unit systemd would not enable says so, and only another speaks of ExecStart:\n%v", err)
@@ -436,4 +457,52 @@ func TestADropInsNameIsReadBackFromHowSystemdWritesIt(t *testing.T) {
 			t.Errorf("systemd %s wrote\n\t%s\nwhich was read as\n\t%s\nwant\n\t%s", systemd, tc.answer, strings.Join(got, "\n\t"), strings.Join(want, "\n\t"))
 		}
 	}
+}
+
+// Every command that reads the unit holds the drop-ins systemd lists to the
+// ones that were read here, by the name each file has: a newer systemd writes
+// some names between quotes, and an older one does not print a name with a
+// space in it.
+func TestTheDropInsSystemdListsAreHeldToTheOnesThatWereRead(t *testing.T) {
+	const d = "/etc/systemd/system/6net-connector.service.d/"
+	for name, tc := range map[string]struct {
+		listed  string
+		read    []string
+		refused string
+	}{
+		"none":                           {"", nil, ""},
+		"none listed, one read":          {"", []string{d + "a.conf"}, ""},
+		"two, as they are":               {d + "a.conf " + d + "b.conf", []string{d + "b.conf", d + "a.conf"}, ""},
+		"one that was not read":          {d + "a.conf " + d + "b.conf", []string{d + "a.conf"}, "that was not read here: " + d + "b.conf"},
+		"quoted, with a dollar":          {quoted(d + "a$b.conf"), []string{d + "a$b.conf"}, ""},
+		"quoted, with a backslash":       {quoted(d + `a\x2db.conf`), []string{d + `a\x2db.conf`}, ""},
+		"quoted, with a space":           {quoted(d+"a b.conf") + " " + d + "c.conf", []string{d + "a b.conf", d + "c.conf"}, ""},
+		"quoted, that was not read":      {quoted(d + "a b.conf"), []string{d + "a.conf"}, "that was not read here: " + d + "a b.conf"},
+		"a dollar, in none":              {d + "a$b.conf", []string{d + "a$b.conf"}, ""},
+		"a backslash, in none":           {d + `a\x2db.conf`, []string{d + `a\x2db.conf`}, ""},
+		"a space, by an older systemd":   {"[unprintable]", []string{d + "a b.conf"}, "does not print the name of a drop-in"},
+		"quotes that do not end":         {`"` + d + "a.conf", []string{d + "a.conf"}, "whose name cannot be told from its answer"},
+		"one with a control in its name": {quoted(d + "a\ab.conf"), nil, d + "a\ufffdb.conf"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := allRead(tc.listed, tc.read)
+			if tc.refused == "" {
+				if err != nil {
+					t.Fatalf("allRead = %v", err)
+				}
+				return
+			}
+			says(t, err, tc.refused)
+		})
+	}
+
+	// And through the reader the commands use, with a name in quotes.
+	answer := strings.Replace(recorded(t, "systemd252", "as-written"), "DropInPaths=", "DropInPaths="+quoted(d+"a$b.conf"), 1)
+	want := asInstalled()
+	want.dropIns = []string{d + "a$b.conf"}
+	if err := agrees(answer, want, neverTyped(t)); err != nil {
+		t.Errorf("agrees = %v, with a drop-in that was read", err)
+	}
+	want.dropIns = nil
+	says(t, agrees(answer, want, neverTyped(t)), "that was not read here: "+d+"a$b.conf")
 }

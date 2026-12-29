@@ -353,6 +353,64 @@ is no event, and a stored World follows the rule from its node's next render.
 The other report, `policy_gateway_report/0`, is of the gateway alone and says
 nothing of such a machine under either release.
 
+### A tag goes with the claim, at the deploy that first has that rule
+
+A tag belongs to the claim it was set under and goes with it (see
+[`docs/policy.md`](../docs/policy.md)). A report lists the devices whose tags
+were set before their present claim, and the owner of the network clears them or
+sets them again.
+
+**Before this release serves, run the report:**
+
+    bin/sixnet eval 'Sixnet.Release.earlier_claim_tags_report()'
+
+It writes nothing. It prints a line for each such device in each network, with
+when it was claimed again, and counts them. A place is one device in one
+network, so a device in two networks is two places:
+
+    network <id> (<slug>), tenant <id>
+      <label> (node <id>), claimed again 2026-12-30T10:00:00Z: tag:db, tag:web
+    1 places of 1 devices carry tags set before their present claim, in 1 networks
+
+- **`0 places`**: go on.
+- **A device is listed**: tell the network's owner which device and which tags,
+  and ask whether they are meant for it as it is held now. If not, the owner
+  clears them (`6net tag clear`, or `PUT …/nodes/:node_id/tags` with an empty
+  list), which always works. If they are, the owner sets the list again
+  (`6net tag set`, or the same `PUT`): where the network's policy has a
+  `tagOwners` section, it must still name each tag, and the owner as one who may
+  set it, or the call is 403 `tag_not_allowed`. Either way the device is no
+  longer listed in that network. It does not hold up the deploy.
+
+Run it once more when only this release runs, and do the same with what it
+lists. There is no migration.
+
+### A new slug has not the form of an id, at the deploy that first has that rule
+
+A new network's slug may not have the form of an id (32 hexadecimal digits in
+groups of 8, 4, 4, 4 and 12): creating one is 422 `invalid`, each time it is
+sent. So a tenant that makes networks must refuse the form in its own check of a
+slug, and that check is deployed before this release is.
+
+**Before this release serves, run the report:**
+
+    bin/sixnet eval 'Sixnet.Release.slugs_of_id_form_report()'
+
+It writes nothing and holds up nothing. It lists, for each tenant, the networks
+whose slug has the form, closed ones included, and counts them:
+
+    tenant <id>: 2 networks
+      network <id> (<slug>)
+      network <id> (<slug>), closed
+    2 networks of 1 tenants have a slug of the form of an id
+
+- **`0 networks`**: go on.
+- **A network is listed**: it keeps its slug and is read, renamed, linked, closed
+  and reopened as any other. Tell its tenant that a forward
+  (`--forward vmrunner@…`) names it by its id. It does not hold up the deploy.
+
+There is no migration.
+
 ### Rolling back to this release from a later one
 
 A service's kind is stored as a word. A later release may write a word this
@@ -1241,7 +1299,7 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 
 | Call | What it does |
 |---|---|
-| `PUT /api/v1/networks/:id` | Creates the network with a `name` and `slug`, or renames it. The slug is fixed once made. 409 `network_limit`: the tenant has made all the networks it may, closed ones included. 503 `prefix_space_exhausted`: no prefix is left for any tenant, and sending it again will not help. Neither makes a network, and renaming still works |
+| `PUT /api/v1/networks/:id` | Creates the network with a `name` and `slug`, or renames it. The slug is fixed once made. 422 `invalid` with `fields.slug`: a new slug is not one (lower-case letters, digits and hyphens, 63 at most, begun and ended by a letter or a digit), or has the form of an id (32 hexadecimal digits in groups of 8, 4, 4, 4 and 12), which a device reads as an id; only a new slug is asked. 409 `network_limit`: the tenant has made all the networks it may, closed ones included. 503 `prefix_space_exhausted`: no prefix is left for any tenant, and sending it again will not help. Neither makes a network, and renaming still works |
 | `GET /api/v1/networks/:id` | Reads it, with its address prefix and its `gateway` (`address` and `port`), null until one is placed there |
 | `PUT /api/v1/networks/:id/closure` | Closes it: memberships end, nodes keep their credentials and addresses, and the network carries nothing. Safe to send again |
 | `DELETE /api/v1/networks/:id/closure` | Reopens it and restores the memberships the close ended |
@@ -1251,11 +1309,11 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 | `DELETE /api/v1/networks/:id/members/:person_id` | Ends the membership and withdraws the addresses their nodes had there by it. A device of theirs that is there by a [link](../docs/policy.md#links-between-organisations) keeps its address: that is the link's. A member removed while the network is closed is not restored when it reopens |
 | `PUT /api/v1/networks/:id/subjects/:subject_id` | Creates a `machine`, `runtime` or `computer` (`kind`), or changes its `label`. A `computer` may have a `purpose`, set when it is made: `site_runtime`, for the one that runs the network's [Sites](#a-networks-sites-computer). Naming another later is 409 `purpose_fixed` |
 | `DELETE /api/v1/networks/:id/subjects/:subject_id` | Removes it. A machine's nodes are revoked |
-| `POST /api/v1/networks/:id/subjects/:subject_id/enrollments` | Mints a machine's join material, returned once. A machine with a live node is refused unless `replace` is true, which revokes that node once the new material is minted: if the call fails the node keeps working. The network's gateway is placed with the first enrolment |
+| `POST /api/v1/networks/:id/subjects/:subject_id/enrollments` | Mints a machine's join material, returned once. A machine with a live node is refused unless `replace` is true, which revokes that node once the new material is minted: if the call fails the node keeps working. In a closed network it is 409 `network_closed`, with nothing minted and no node revoked. The network's gateway is placed with the first enrolment |
 | `POST /api/v1/networks/:id/computers/:computer_id/enrollments` | Lets a computer's machine join: see [a computer's node](#a-computers-node) |
 | `DELETE /api/v1/networks/:id/computers/:computer_id/nodes` | Revokes every node of the computer's machines and ends their open enrolments, with an optional `reason`. The computer and its machines stay, and may join again. Works on a removed computer and in a closed network. Answers `computer_id` and the node ids `revoked` |
 | `GET /api/v1/networks/:id/subjects/:subject_id/presence?since=` | Whether a live node of the machine, runtime or computer has joined or been heard from after `since`, an RFC 3339 time (ever, if absent): `seen_since`, and `last_seen_at` or null |
-| `POST /api/v1/networks/:id/members/:person_id/enrollments` | Mints join material for a member's device, named by `label`. With `claim_expires_in`, a number of seconds up to ten years (315360000), the tenant's claim on the device lapses that long after it joins: see [a claim that lapses](#a-claim-that-lapses). Without it the claim never lapses. The machine and computer calls refuse it, 422 `claim_expiry_not_allowed` |
+| `POST /api/v1/networks/:id/members/:person_id/enrollments` | Mints join material for a member's device, named by `label`. Anybody else is 404 `not_found`, as every person is while the network is closed: the close ended the memberships. Where it closes while the key is being made, the answer is 409 `network_closed`. With `claim_expires_in`, a number of seconds up to ten years (315360000), the tenant's claim on the device lapses that long after it joins: see [a claim that lapses](#a-claim-that-lapses). Without it the claim never lapses. The machine and computer calls refuse it, 422 `claim_expiry_not_allowed` |
 | `GET /api/v1/networks/:id/nodes` | Lists the nodes with an address in the network. `presence` is [what the node last reported](#a-node-by-itself), and for the gateway only `last_seen_at`. `registered_at` is when the tenant came to have the node: when it registered, or for a device another tenant enrolled, when it was [attached](#one-device-two-tenants). It is null for the gateway. `enrollment_id` is the enrolment that made that claim, which is the one to [take back](#taking-back-an-enrolment) to let go of the node as the tenant has it now and of no later claim. It is null where no enrolment made the claim, as for the gateway. `claim_expires_at` and `claim_lapsed` are as for [a node by itself](#a-node-by-itself): a device whose claim has lapsed is still listed, with the address it keeps |
 | `GET /api/v1/networks/:id/nodes/:node_id` | Reads one of them |
 | `DELETE /api/v1/networks/:id/nodes/:node_id` | Revokes a node, in every network of the tenant it is in. A device another tenant has too stays in that one's: see [one device, two tenants](#one-device-two-tenants). The platform's gateway is listed too and cannot be revoked |
@@ -1423,6 +1481,7 @@ has one, and an optional `reason` for replacing a node.
 - 201 `{"status": "minted", "enrollment_id": ..., "enrollment": {...}}`: join
   material, returned once. Any other node of the machine is revoked first, so
   if the call then fails the computer has none until the call is sent again.
+- 409 `network_closed`: the network is closed. Nothing is minted.
 
 ### A Desk's door
 
@@ -1463,7 +1522,9 @@ is declared nowhere it would not have been without it, and a heartbeat is
 refused (422 `kind_refused`) exactly when it would have been without it. A
 network named in which the entry would not have been declared (the machine has
 no place there, or its owner there may not declare the kind) declares nothing;
-the heartbeat is still 204. An `org_id` that is not an id is 422
+the heartbeat is still 204, and the log says so when what is left out changes.
+A port that is not a TCP port is 422 `invalid_request` whatever the entry
+names. An `org_id` that is not an id is 422
 `invalid_request`, as any `services` that cannot be read. Nothing is withdrawn
 by it: a service that an earlier heartbeat declared in another network stays as
 it is until it is removed.
