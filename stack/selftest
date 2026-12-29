@@ -133,11 +133,44 @@ try "a marked scenario that fails as expected does not hide another's failure" \
   'known_y_step="the door is shut"' 'known_y="doors do not open, see the README"'
 
 say
+say "devices that join at the same time"
+# A made-up control plane that answers three enrolments at the same moment: each
+# answer is written, and the calls return once all three have been. The devices
+# are then those of a scenario that joins three together.
+mkdir "$RUN/dev" "$RUN/secrets" "$RUN/log"
+: > "$RUN/secrets/tenant-stack.header"
+CONTROL=http://made-up
+curl() {
+  local to="" waited=0
+  while [ $# -gt 0 ]; do
+    [ "$1" != -o ] || to=$2
+    shift
+  done
+  printf '{"enrollment":{"enrollment_id":"%s"}}' "$(basename "$(mktemp "$RUN/asked.XXXXXX")")" > "$to"
+  : > "$RUN/written.$BASHPID"
+  until [ "$(find "$RUN" -name 'written.*' | wc -l)" -ge 3 ] || [ "$waited" -ge 100 ]; do
+    sleep 0.05
+    waited=$((waited + 1))
+  done
+  printf 201
+}
+scenario_x() {
+  launch() { sleep 60 & echo $! > "$RUN/pids/dev-$1"; }
+  joined() { true; }
+  together net-1 who-1 j1 j2 j3
+  [ "$(cat "$RUN"/dev/j?.enrollment | jq -r .enrollment.enrollment_id | sort -u | grep -c .)" = 3 ] ||
+    fail "two of the devices were given one enrolment"
+  ok "three enrolments"
+}
+try "each is given the enrolment that was made for it" \
+  0 "PASS  x  a made-up scenario" -- x
+unset -f curl
+rm -rf "${RUN:?}"/dev/* "$RUN"/asked.* "$RUN"/written.*
+
+say
 say "what a scenario leaves behind"
 
 # A made-up control plane: it writes down what it is asked and answers 200.
-mkdir "$RUN/dev" "$RUN/secrets" "$RUN/log"
-: > "$RUN/secrets/tenant-stack.header"
 api() {
   echo "$1 $2" >> "$RUN/api.calls"
   echo 200 > "$RUN/api.status"
@@ -398,6 +431,21 @@ for refusal in 'authkey is bound to a different machine' 'node key rotation refu
     printf '%s\n' "$said" | sed 's/^/         /'
   fi
 done
+# Which enrolment it was given, and who else was.
+printf '{"enrollment":{"enrollment_id":"e-1"}}' > "$RUN/dev/k1.enrollment"
+printf '{"enrollment":{"enrollment_id":"e-2"}}' > "$RUN/dev/k4.enrollment"
+for wanted in 'e-1, given to no other device' 'e-1, given to k1 and to k5'; do
+  said=$(spent_key k1 2>&1)
+  if printf '%s\n' "$said" | grep -qF "Its enrolment is $wanted"; then
+    printf '   ok  %s\n' "it says that its enrolment is $wanted"
+  else
+    failures=$((failures + 1))
+    printf '   NO  %s\n' "it says that its enrolment is $wanted"
+    printf '%s\n' "$said" | sed 's/^/         /'
+  fi
+  cp "$RUN/dev/k1.enrollment" "$RUN/dev/k5.enrollment"
+done
+rm -f "$RUN"/dev/k?.enrollment
 said=$(spent_key k2 2>&1)
 if [ -n "$said" ]; then
   failures=$((failures + 1))

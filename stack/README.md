@@ -418,26 +418,35 @@ closed in 3 s. A whole `--no-accounts` run, scenario y in it, asked 553 times,
 fails the run if the head was refused at all. The harness still removes a
 scenario's devices as the next begins.
 
-**A device whose registration was never answered was refused its key as
-already used (scenario y).** Twice, in a whole `--no-accounts` run, one of
-scenario y's devices stopped seconds after it was started, with `authkey
-already used` from the head, though its key was made for it alone. A key is for
-one registration. The head keeps a registration before it answers it, and the
-client makes a new node key for each attempt, so a device whose answer did not
-arrive asked again as a new node key with a spent key, and was refused. A test
-of the head gives the same refusal that way. That those two devices lost an
-answer is the likeliest reading of it and is not proven. The head the lock names
-now lets such a device register again, with the key that made its node, while
-that key has not expired and nothing has been heard from the node, three times
-at most in one run of the head.
+**Two devices that joined at the same moment could be given one enrolment
+(scenario y).** Three times, in a whole `--no-accounts` run, one of scenario y's
+devices stopped seconds after it was started, with `authkey already used` from
+the head, though its key was to be its own. The harness kept each answer of the
+control plane in one file and then read it back. Scenario y enrols three devices
+at once, so one could read the answer another had just been given, and two
+devices then had one key. The head refused the second of them, and was right to.
+Three calls answered at the same moment, on a made-up control plane, gave two
+devices one enrolment every time. Those three runs did not say which enrolment a
+device had, so this is the likeliest reading of them and is not proven. Each
+device that joins beside others now has its own answers, and `selftest` holds
+that.
 
-Two cases are left, and in both it is the control plane's answer to the head
-that is lost. The control plane has then recorded a node key that the head has
-not, and the device's next attempt, under another, is refused: with `authkey is
-bound to a different machine` if it was the first registration, and with `node
-key rotation refused by the registry` if it was a later one. A device that
-stops with either of these, or with `authkey already used`, has its own last
-lines and the head's lines for registrations printed where the step fails.
+A device that stops with one of the head's refusals of a key has its own last
+lines printed where the step fails, with its enrolment, whichever other device
+was given the same one, and the head's lines for registrations.
+
+There is another way to the same words, and it is the head's. It keeps a
+registration before it answers it, and the client makes a new node key for each
+attempt, so a device whose answer did not arrive asks again as a new node key
+with a spent key. A test of the head was refused that way. The head the lock
+names lets such a device register again, with the key that made its node, while
+that key has not expired and nothing has been heard from the node, three times at
+most in one run of the head. Two cases are left, and in both it is the control
+plane's answer to the head that is lost. The control plane has then recorded a
+node key that the head has not, and the device's next attempt, under another, is
+refused: with `authkey is bound to a different machine` if it was the first
+registration, and with `node key rotation refused by the registry` if it was a
+later one.
 
 **A device that is refused while its sign-in has lapsed can be late with
 the configuration that follows (scenario s).** The control plane answers a
