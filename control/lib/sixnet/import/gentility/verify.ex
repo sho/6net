@@ -23,6 +23,9 @@ defmodule Sixnet.Import.Gentility.Verify do
     * `revision`, which each side counts for itself.
     * `update`, the connector build to run. It is this image's and not data, so
       a difference is in `notes`.
+    * `gateway_address` on a place in a config, where the source's document
+      carries it on none of its places. The source's renderer did not write
+      it; it is in `notes`, and the places are compared without it.
     * The `gateway` and `egress` of the platform's own nodes. A node in several
       networks is told one gateway and one exit, its home network's. Gentility
       takes the lowest prefix and this service the platform's own network first.
@@ -427,12 +430,14 @@ defmodule Sixnet.Import.Gentility.Verify do
         {:different, [difference("world", nil, "a document")], []}
 
       {{:ok, documents}, stored} ->
+        {config, told} = as_the_source_writes(plain(documents.config), stored.config)
+
         both = [
           differences("world", stored.world, plain(documents.world), moved),
-          differences("config", stored.config, plain(documents.config), moved)
+          differences("config", stored.config, config, moved)
         ]
 
-        both |> Enum.concat() |> judge(stored, plain(documents.config), platform?)
+        both |> Enum.concat() |> judge(stored, config, platform?) |> telling(told)
 
       # The closed network's own document is an empty one, and its config is
       # left as it was. One closed before it was ever rendered has none.
@@ -483,6 +488,32 @@ defmodule Sixnet.Import.Gentility.Verify do
   end
 
   defp home?(path), do: path =~ ~r/\Aconfig\.(gateway\.address|egress)(\.|\z|\[)/
+
+  # A place's `gateway_address` is this image's to write
+  # (`Sixnet.Overlay.Render.config_for/6`), from the gateways the World's
+  # records are already compared by. A source whose documents carry it on no
+  # place wrote them before there was one: the places are then compared
+  # without it, and it is told. A source that writes it is compared whole.
+  @gateway_of_each "nodes are told each organization's gateway on their place there, " <>
+                     "which the source's documents do not carry: config.grants[].gateway_address"
+
+  defp as_the_source_writes(%{"grants" => places} = config, %{"grants" => stored})
+       when is_list(places) and is_list(stored) do
+    if carried?(places) and not carried?(stored),
+      do: {%{config | "grants" => Enum.map(places, &Map.delete(&1, "gateway_address"))}, true},
+      else: {config, false}
+  end
+
+  defp as_the_source_writes(config, _stored), do: {config, false}
+
+  defp carried?(places),
+    do: Enum.any?(places, &(is_map(&1) and is_map_key(&1, "gateway_address")))
+
+  defp telling(judged, false), do: judged
+  defp telling({:same, notes}, true), do: {:same, [@gateway_of_each | notes]}
+
+  defp telling({:different, differences, notes}, true),
+    do: {:different, differences, [@gateway_of_each | notes]}
 
   defp own?(%{"grants" => places} = stored, %{} = config) do
     own = Enum.map(places, & &1["address"])

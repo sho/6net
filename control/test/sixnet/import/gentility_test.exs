@@ -865,6 +865,78 @@ defmodule Sixnet.Import.GentilityTest do
       assert Enum.any?(report.notes, &(&1 =~ ~s(config.update.min_version is "9.9.9")))
     end
 
+    # A source whose renderer is from before a place named its gateway.
+    @without_gateways """
+    UPDATE node_config_revisions
+    SET rendered = jsonb_set(
+      rendered,
+      '{grants}',
+      (SELECT coalesce(jsonb_agg(place - 'gateway_address'), '[]'::jsonb)
+         FROM jsonb_array_elements(rendered->'grants') place)
+    )
+    """
+
+    test "tells of the gateway a place names, where the source's places name none", ctx do
+      %{tenant: tenant} = ctx
+      GentilitySource.query!(@without_gateways)
+
+      import!(tenant)
+      report = verify!(tenant)
+      assert report.ok?
+      assert report.nodes.different == %{}
+      assert Enum.any?(report.notes, &(&1 =~ "config.grants[].gateway_address"))
+    end
+
+    test "which hides no other difference of a place", %{tenant: tenant, there: there} do
+      GentilitySource.query!(@without_gateways)
+
+      GentilitySource.query!(
+        """
+        UPDATE node_config_revisions
+        SET rendered = jsonb_set(rendered, '{grants,0,label}', '"elsewhere"')
+        WHERE node_id = $1
+        """,
+        [Ecto.UUID.dump!(there.runner)]
+      )
+
+      import!(tenant)
+      report = verify!(tenant)
+      refute report.ok?
+      assert Map.keys(report.nodes.different) == [there.runner]
+
+      assert [%{path: "config.grants", source: [gone], target: [new]}] =
+               report.nodes.different[there.runner]
+
+      assert gone["label"] == "elsewhere"
+      # The place as this image writes it, less the key the source never had.
+      refute Map.has_key?(new, "gateway_address")
+    end
+
+    test "and a source that names one on a place is compared whole", ctx do
+      %{tenant: tenant, there: there} = ctx
+
+      GentilitySource.query!(
+        """
+        UPDATE node_config_revisions
+        SET rendered = jsonb_set(rendered, '{grants,0,gateway_address}', '"fd06:6e7:0:1:9::9"')
+        WHERE node_id = $1
+        """,
+        [Ecto.UUID.dump!(there.runner)]
+      )
+
+      import!(tenant)
+      report = verify!(tenant)
+      refute report.ok?
+      assert Map.keys(report.nodes.different) == [there.runner]
+
+      assert [%{path: "config.grants", source: [gone], target: [new]}] =
+               report.nodes.different[there.runner]
+
+      assert gone["gateway_address"] == "fd06:6e7:0:1:9::9"
+      assert new["gateway_address"] =~ "fd06:"
+      refute Enum.any?(report.notes, &(&1 =~ "gateway_address"))
+    end
+
     test "has nothing to check before an import", %{tenant: tenant} do
       assert {:error, [problem]} = Verify.run(tenant.id)
       assert problem =~ "nothing was imported"

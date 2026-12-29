@@ -969,6 +969,98 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       assert length(whole["addresses"]) == 4
     end
 
+    test "in the gateway each of its places names, which is its own network's", ctx do
+      %{laptop: laptop} = ctx
+
+      gateway_in = fn network ->
+        %{node_id: gateway} = Sixnet.Overlay.Grants.gateway_service(network)
+
+        NodeGrant
+        |> Repo.get_by!(node_id: gateway, organization_id: network)
+        |> Repo.preload(:organization)
+        |> Sixnet.Overlay.Render.address()
+      end
+
+      # The device's own document names a gateway on each of its four places,
+      # each network's own, and no two the same.
+      assert {200, whole} = as_device(laptop, :get, "/overlay/self/config", %{})
+      named = Map.new(whole["grants"], &{&1["org_id"], &1["gateway_address"]})
+
+      assert named == Map.new(ctx.one.networks ++ ctx.two.networks, &{&1, gateway_in.(&1)})
+      assert named |> Map.values() |> Enum.uniq() |> length() == 4
+      assert whole["gateway"]["address"] in Map.values(named)
+
+      for {tenant, other} <- both_ways(ctx) do
+        %{"config" => %{"rendered" => config}} = read(tenant, "/nodes/#{laptop.id}/world")
+
+        # Its own networks' gateways, on its own places.
+        assert Map.new(config["grants"], &{&1["org_id"], &1["gateway_address"]}) ==
+                 Map.take(named, tenant.networks)
+
+        # And nowhere in what it is shown, the address of a gateway of the
+        # other's: not on a place, and not as the one gateway of the document.
+        for network <- other.networks do
+          refute_leaks(config, [named[network]])
+        end
+      end
+    end
+
+    # A node is written no config while a network it has a place of its own
+    # in has no gateway, so no document a node holds has a place of its own
+    # without `gateway_address`. A network whose gateway has gone is named
+    # as it was last written, as `gateway` is, until there is one again.
+    test "in the gateway a place names while the other tenant's network waits for one", ctx do
+      %{laptop: laptop, one: one, two: two} = ctx
+
+      document = fn ->
+        assert {200, whole} = as_device(laptop, :get, "/overlay/self/config", %{})
+        whole
+      end
+
+      named = fn config -> Map.new(config["grants"], &{&1["org_id"], &1["gateway_address"]}) end
+      outcome = fn -> Repo.get!(Sixnet.Overlay.RenderMark, laptop.id).outcome end
+
+      gateway! = fn tenant, status ->
+        Repo.update_all(
+          from(service in NodeService,
+            where: service.organization_id in ^tenant.networks and service.kind == :gateway
+          ),
+          set: [status: status]
+        )
+
+        for network <- tenant.networks,
+            do: {:ok, _jobs} = Sixnet.Overlay.RenderWorker.enqueue_organization(network)
+
+        run_jobs()
+      end
+
+      whole = document.()
+      assert outcome.() == :rendered
+
+      assert whole |> named.() |> Map.keys() |> Enum.sort() ==
+               Enum.sort(one.networks ++ two.networks)
+
+      assert Enum.all?(whole["grants"], &is_binary(&1["gateway_address"]))
+
+      # The second tenant's gateways go. The device waits and is written no
+      # config: every place names a gateway still, where it was.
+      gateway!.(two, :declared)
+      assert outcome.() == :awaiting_gateway
+      assert document.() == whole
+
+      # The first tenant is shown its own two, and no address of the other's
+      # gateways, gone or not.
+      %{"config" => %{"rendered" => config}} = read(one, "/nodes/#{laptop.id}/world")
+      assert named.(config) == Map.take(named.(whole), one.networks)
+      refute_leaks(config, for(network <- two.networks, do: named.(whole)[network]))
+
+      # They come back where they were. The render finds nothing to write,
+      # and the document is the one the device held throughout.
+      gateway!.(two, :approved)
+      assert outcome.() == :unchanged
+      assert document.() == whole
+    end
+
     test "in any revision of it, before the attach and since", ctx do
       %{laptop: laptop, one: one, two: two} = ctx
       [marks_one, marks_two] = [marks(one), marks(two)]

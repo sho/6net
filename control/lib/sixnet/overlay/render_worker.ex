@@ -1248,6 +1248,7 @@ defmodule Sixnet.Overlay.RenderWorker do
         now: inputs.now,
         nodes: inputs.nodes,
         gateway: inputs.gateway,
+        gateway_addresses: inputs.gateway_addresses,
         update: NodeUpdate.release()
       }
     )

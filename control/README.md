@@ -1170,6 +1170,23 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 The client chooses these ids, so it can use its own. An id that belongs to
 another tenant answers 404, the same as one that does not exist.
 
+### The gateway of each network a device is in
+
+A device's config names one gateway under `gateway`: its home network's,
+where the device reaches this service. A device in more than one network has
+a gateway in each, and a port that only a network's gateway may reach is that
+network's gateway's. So each entry of `grants` for a place the device holds
+itself carries `gateway_address`, the address of that network's gateway in
+that network. The home network's is the address `gateway` names.
+
+A place the device holds through a link carries none: that network's gateway
+is not the device's. The key is left out, and never null, where there is no
+address to give.
+
+A device built before the key reads past it. No render is queued for it: a
+node's config gains the key at the node's next render, as one new revision,
+and until then the device holds a config that names no gateway but `gateway`.
+
 ### A node by itself
 
 These name no network. They answer for the calling tenant's own claim on the
@@ -1518,6 +1535,11 @@ renewed, closes or is let go of:
   itself uses. Both are null where those networks alone would give it no config.
   Reading them writes nothing: the gateway's `ca_pem` is null until a render
   has made the root.
+- `gateway_address` on each of the tenant's places is the stored one: where
+  that network's gateway was when the revision was written. It is the
+  tenant's own network's and no other tenant's claim moves it, so a change to
+  it is counted like any other change to a place. The tenant is shown its own
+  places only, and so no other tenant's gateway.
 - `revision` and `at` number and date the changes to what this tenant is shown,
   and `?revision=` takes that number. A change to `gateway` or `egress` alone
   is not counted, nor is a change of the World's shape alone.
