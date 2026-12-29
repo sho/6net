@@ -406,9 +406,9 @@ func TestADocumentThatNamesNoGatewayOnAPlace(t *testing.T) {
 	})
 }
 
-// An organization is named by its id or by its slug. A slug can be renamed:
-// a forward that names the id stays, and one that names the old slug has no
-// organization of that name to be the door of.
+// An organization is named by its id or by its slug. A forward that names
+// the id is that organization's whatever the document calls it, and one that
+// names a slug has no organization to be the door of once no place bears it.
 func TestANamedForwardFindsItsOrganizationByItsIdOrItsSlug(t *testing.T) {
 	renamed := func() *config.Document {
 		d := two(door("vmrunner", "platform"), door("vmrunner", "elsewhere"))
@@ -417,7 +417,7 @@ func TestANamedForwardFindsItsOrganizationByItsIdOrItsSlug(t *testing.T) {
 		return d
 	}
 
-	t.Run("by id, across a rename", func(t *testing.T) {
+	t.Run("by id, whatever the document calls it", func(t *testing.T) {
 		h := named(t, elseID)
 		h.apply(two(door("vmrunner", "platform"), door("vmrunner", "elsewhere")))
 		h.boundAt(elseAddress)
@@ -436,7 +436,7 @@ func TestANamedForwardFindsItsOrganizationByItsIdOrItsSlug(t *testing.T) {
 		}
 	})
 
-	t.Run("by slug, across a rename", func(t *testing.T) {
+	t.Run("by slug, once no place bears it", func(t *testing.T) {
 		h := named(t, "elsewhere")
 		h.apply(two(door("vmrunner", "platform"), door("vmrunner", "elsewhere")))
 		h.boundAt(elseAddress)
@@ -455,7 +455,7 @@ func TestANamedForwardFindsItsOrganizationByItsIdOrItsSlug(t *testing.T) {
 		}
 	})
 
-	t.Run("an id is looked for before a slug", func(t *testing.T) {
+	t.Run("a name of the form of an id is the organization of that id", func(t *testing.T) {
 		// An organization whose slug is another's id: the id is the one meant.
 		h := named(t, elseID)
 		d := two(door("vmrunner", "platform"), door("vmrunner", "elsewhere"))
@@ -471,6 +471,19 @@ func TestANamedForwardFindsItsOrganizationByItsIdOrItsSlug(t *testing.T) {
 		h.unbound("this node has no place in nowhere")
 	})
 
+	t.Run("a word a place's label bears names no organization", func(t *testing.T) {
+		// The label is the machine's name in the organization, and no name
+		// of the organization.
+		for _, label := range []string{"runner-7", "0195c0de-cccc-7000-8000-00000000000c"} {
+			h := named(t, label)
+			d := two(door("vmrunner", "platform"), door("vmrunner", "elsewhere"))
+			d.Grants[0].Label = "home-label"
+			d.Grants[1].Label = label
+			h.apply(d)
+			h.unbound("this node has no place in " + label)
+		}
+	})
+
 	t.Run("a place held through a link names no gateway, and is nobody's door", func(t *testing.T) {
 		h := named(t, "elsewhere")
 		d := two(door("vmrunner", "platform"), door("vmrunner", "elsewhere"))
@@ -478,6 +491,166 @@ func TestANamedForwardFindsItsOrganizationByItsIdOrItsSlug(t *testing.T) {
 		h.apply(d)
 		h.unbound("the server names no gateway for elsewhere")
 	})
+}
+
+// A name is read as an id or as a slug by its form, and never as both. An
+// organization chooses its slug, and a slug may have the form of an id, so a
+// name read both ways could be answered by an organization that chose
+// another's id for its slug.
+func TestANameIsReadAsAnIdOrAsASlugByItsFormAndNeverAsBoth(t *testing.T) {
+	// The forward names elsewhere by its id. The other organization the
+	// machine is in bears that text as its slug, and has a door of the kind.
+	both := func() *config.Document {
+		d := two(door("vmrunner", "platform"), door("vmrunner", "elsewhere"))
+		d.Grants[0].Org = elseID
+		d.Services[0].Org = elseID
+		return d
+	}
+	// The same once the machine's place in elsewhere has gone.
+	lapsed := func() *config.Document {
+		d := both()
+		d.Grants = d.Grants[:1]
+		d.Services = d.Services[:1]
+		return d
+	}
+
+	t.Run("an id whose place goes is not read as the other's slug, while it runs", func(t *testing.T) {
+		h := named(t, elseID)
+		h.apply(both())
+		h.boundAt(elseAddress)
+		h.peer.Store(netip.MustParseAddr(elseGateway))
+		held := h.connect()
+		if _, err := roundTrip(held, "before"); err != nil {
+			t.Fatalf("its gateway: %v", err)
+		}
+
+		h.apply(lapsed())
+		if !closed(held) {
+			t.Fatal("a connection was kept once the organization named had gone")
+		}
+		if binds := h.binds(); len(binds) != 1 {
+			t.Fatalf("bound %v, want only the door it had", binds)
+		}
+		if said := h.said(); !strings.Contains(said[len(said)-1], "this node has no place in "+elseID) {
+			t.Fatalf("log = %q, want why nothing is bound", said)
+		}
+
+		// And through whatever the other organization does after.
+		for range 3 {
+			h.apply(lapsed())
+		}
+		if binds := h.binds(); len(binds) != 1 {
+			t.Fatalf("bound %v, want only the door it had", binds)
+		}
+	})
+
+	t.Run("nor at a start", func(t *testing.T) {
+		h := named(t, elseID)
+		h.apply(lapsed())
+		h.unbound("this node has no place in " + elseID)
+	})
+
+	// The mirror: the forward names an organization by a slug that has the
+	// form of an id, and the other organization bears that text as its id.
+	// The name is an id, so it is the other's and never the first's: the
+	// first is named by its own id and no other way.
+	shaped := func() *config.Document {
+		d := two(door("vmrunner", "platform"), door("vmrunner", "elsewhere"))
+		d.Grants[1].Org = platformID
+		d.Services[1].Org = platformID
+		return d
+	}
+
+	t.Run("a slug of the form of an id names the organization of that id", func(t *testing.T) {
+		h := named(t, platformID)
+		h.apply(shaped())
+		h.boundAt(nodeAddress)
+		if !h.from(gatewayAddress) {
+			t.Fatal("the gateway of the organization of that id was not let in")
+		}
+		if h.from(elseGateway) {
+			t.Fatal("the gateway of the organization that bears the text as its slug reached the socket")
+		}
+	})
+
+	t.Run("and nothing where no organization has that id", func(t *testing.T) {
+		h := named(t, platformID)
+		d := shaped()
+		d.Grants = d.Grants[1:]
+		d.Services = d.Services[1:]
+		d.Gateway.Address = elseGateway
+		h.apply(d)
+		h.unbound("this node has no place in " + platformID)
+	})
+
+	t.Run("an organization whose slug has that form is named by its own id", func(t *testing.T) {
+		h := named(t, elseID)
+		h.apply(shaped())
+		h.boundAt(elseAddress)
+	})
+
+	t.Run("a name of any other form is never an id", func(t *testing.T) {
+		// An id that is no id's form is nobody's name; the slug is.
+		d := two(door("vmrunner", "platform"), door("vmrunner", "elsewhere"))
+		d.Grants[0].OrgID = "elsewhere"
+		h := named(t, "elsewhere")
+		h.apply(d)
+		h.boundAt(elseAddress)
+
+		d = two(door("vmrunner", "platform"), door("vmrunner", "elsewhere"))
+		d.Grants[0].OrgID = "acme"
+		h = named(t, "acme")
+		h.apply(d)
+		h.unbound("this node has no place in acme")
+	})
+
+	t.Run("the form", func(t *testing.T) {
+		for word, want := range map[string]bool{
+			platformID:                              true,
+			"00000000-0000-0000-0000-000000000000":  true,
+			"ffffffff-ffff-ffff-ffff-ffffffffffff":  true,
+			"0195c0de-aaaa-7000-8000-00000000000":   false,
+			"0195c0de-aaaa-7000-8000-00000000000aa": false,
+			"0195c0deaaaa-7000-8000-00000000000a0":  false,
+			"0195c0de-aaaa-7000-8000a00000000000a":  false,
+			"0195c0de-aaaa-7000-8000-00000000000g":  false,
+			"0195C0DE-AAAA-7000-8000-00000000000A":  false,
+			"0195c0de-aaaa-7000-8000-000000-0000a":  false,
+			"0195c0de-aaaa-7000-8000-0000000-0000a": false,
+			"--------------------------------aaaa":  false,
+			"0195c0de_aaaa_7000_8000_00000000000a":  false,
+			"acme":                                  false,
+			"":                                      false,
+		} {
+			if got := idWord(word); got != want {
+				t.Errorf("idWord(%q) = %v, want %v", word, got, want)
+			}
+		}
+	})
+}
+
+// A port that is no TCP port is nobody's door.
+func TestADoorIsBoundOnNoPortThatIsNotATCPPort(t *testing.T) {
+	for _, port := range []int{-1, 0, 65536, 70000, 1 << 20} {
+		for _, org := range []string{"", "elsewhere"} {
+			h := named(t, org)
+			held := door("vmrunner", "platform")
+			if org != "" {
+				held = door("vmrunner", org)
+			}
+			held.Port = port
+			h.apply(two(held))
+			h.unbound("is not a TCP port")
+		}
+	}
+	// The last that is one.
+	h := named(t, "")
+	held := door("vmrunner", "platform")
+	held.Port = 65535
+	h.apply(two(held))
+	if binds := h.binds(); len(binds) != 1 || binds[0].Port() != 65535 {
+		t.Fatalf("bound %v, want port 65535", binds)
+	}
 }
 
 // The gateway of the door's organization can move. What was let in as the

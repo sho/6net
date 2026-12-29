@@ -70,11 +70,17 @@ func DefaultProduct() ProductConfig { return product.Default() }
 // service, named by its id or its slug. The kind is any word the control
 // plane takes for a kind of service; site_runtime has SiteRuntimeForwardFor.
 //
+// The organization's name is read as an id or as a slug by its form, never as
+// both. A name of the form of an id (thirty-two lower-case hexadecimal digits
+// in groups of 8, 4, 4, 4 and 12, a hyphen between) is looked for among the
+// ids of the node's organizations and nowhere else; any other name among
+// their slugs and nowhere else. An organization whose slug has the form of an
+// id is named by its id only.
+//
 // A forward that names no organization is the home organization's: the one
 // whose gateway the node's config names. On a machine that is in more than
-// one organization the home can change, when the older claim on the machine
-// ends, and such a forward then follows it. A program that means one
-// organization names it.
+// one organization the home can change, and such a forward then follows it.
+// A program that means one organization names it.
 func ParseForward(value string) (ForwardSpec, error) { return forward.Parse(value) }
 
 // SiteRuntimeForward returns the default forward specification used by Sites guests.

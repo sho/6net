@@ -159,6 +159,15 @@ func TestServeRefusesUserspaceTrafficItCannotCarry(t *testing.T) {
 		{"serve", "--userspace", "--forward", "printer@Acme=/run/printer.sock"},
 		{"serve", "--userspace", "--forward", "printer@=/run/printer.sock"},
 		{"serve", "--userspace", "--forward", "printer"},
+		// Given and empty is not "not given": a unit whose variable is unset
+		// starts no device that forwards nothing.
+		{"serve", "--userspace", "--forward", ""},
+		{"serve", "--userspace", "--forward="},
+		{"serve", "--userspace", "--forward", "", "--forward-shares"},
+		{"daemon", "--userspace", "--forward", ""},
+		// One forward a process.
+		{"serve", "--userspace", "--forward", "printer=/run/printer.sock", "--forward", "printer=/run/other.sock"},
+		{"serve", "--userspace", "--forward", "", "--forward", "printer=/run/printer.sock"},
 		{"serve", "--userspace", "--forward", "site_runtime=/run/6net-sites/http.sock"},
 		{"join", "--userspace", "--forward", "printer=/run/printer.sock", "--origin", "https://control.example", "-"},
 	} {

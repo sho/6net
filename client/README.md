@@ -1634,16 +1634,27 @@ Unix socket on this machine.
 - **Which organisation.** `KIND=SOCKET` is for the device's home organisation,
   the one whose gateway its config names. `KIND@ORG=SOCKET` is for the
   organisation named, by its id or its slug, and for no other. On a device
-  that is in more than one organisation the home can change, when the claim
-  that made one home ends, and a forward that names none then follows it: a
-  program that means one organisation should name it, and by its id if its
-  slug may be renamed.
+  that is in more than one organisation the home can change, and a forward
+  that names none then follows it: a program that means one organisation
+  should name it.
+- **How the name is read.** As an id or as a slug by its form, never as both.
+  A name of the form of an id (`0195c0de-aaaa-7000-8000-00000000000a`:
+  thirty-two lower-case hexadecimal digits in groups of 8, 4, 4, 4 and 12) is
+  looked for among the ids of the device's organisations and nowhere else.
+  Any other name is looked for among their slugs and nowhere else. An
+  organisation whose slug has the form of an id is named by its id only.
+- **A forward that names no organisation was bound wherever its service
+  was.** It took the one service of its kind the config marked, in whichever
+  organisation that was. It is now the home organisation's alone, so a device
+  whose approved service is in another of its organisations binds nothing
+  until the forward names that organisation.
 - An organisation other than the home is served only by a control plane that
   tells the device where that organisation's gateway is (`gateway_address` on
   the device's place there). Until it does, a forward that names such an
   organisation binds nothing and says so.
-- One forward a process. A device that forwards runs no relay and does not
-  take `--forward-shares`.
+- One forward a process: `--forward` given twice is refused, and so is one
+  given with an empty value, which is not the same as none. A device that
+  forwards runs no relay and does not take `--forward-shares`.
 - Only a `vmrunner` is announced by the device itself, on port 7470. A
   service of any other kind is declared through the control plane's API.
 

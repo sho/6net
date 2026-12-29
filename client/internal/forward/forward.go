@@ -18,7 +18,8 @@
 //   - A forward that names no organization is the home organization's, the
 //     one whose gateway the document names under `gateway`.
 //   - A forward that names one (`<kind>@<org>=<socket>`, by the
-//     organization's id or its slug) is that organization's.
+//     organization's id or its slug) is that organization's. The name is
+//     read as an id or as a slug by its form, never as both (idWord).
 //
 // Nothing that stands in another organization is read: not its entries, not
 // its gateway. Only the door's own organization's gateway is let in.
@@ -193,6 +194,36 @@ func orgWord(word string) bool {
 	return true
 }
 
+// idWord is whether a name has the form of an organization's id: thirty-two
+// lower-case hexadecimal digits in groups of eight, four, four, four and
+// twelve, with a hyphen between.
+//
+// A forward's name is read one way and never both. A name of this form is an
+// id, and is looked for among the ids of the organizations the node has a
+// place in and nowhere else; any other name is a slug, and is looked for among
+// their slugs and nowhere else. An organization chooses its slug, and a slug
+// may have this form, so a name read both ways could be answered by an
+// organization that chose another's id as its slug. Such an organization is
+// named by its own id and no other way.
+func idWord(word string) bool {
+	if len(word) != 36 {
+		return false
+	}
+	for i, c := range []byte(word) {
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // socketPath is an absolute, clean path with nothing in it that ends a line.
 func socketPath(socket string) bool {
 	return filepath.IsAbs(socket) && filepath.Clean(socket) == socket && !strings.ContainsAny(socket, "\x00\r\n")
@@ -339,34 +370,34 @@ func (f *Forwarder) marked(document *config.Document, grant tsnode.ConfigGrant, 
 // inside that organization's prefix, and `gateway` is the home's.
 func (f *Forwarder) place(document *config.Document) (tsnode.ConfigGrant, netip.Prefix, string) {
 	if f.Spec.Org != "" {
-		for _, match := range []func(tsnode.ConfigGrant) bool{
-			func(grant tsnode.ConfigGrant) bool { return grant.OrgID == f.Spec.Org },
-			func(grant tsnode.ConfigGrant) bool { return grant.Org == f.Spec.Org },
-		} {
-			var found []tsnode.ConfigGrant
-			for _, grant := range document.Grants {
-				if match(grant) {
-					found = append(found, grant)
-				}
-			}
-			switch len(found) {
-			case 0:
-				continue
-			case 1:
-				prefix, err := prefixOf(found[0].Address)
-				if err != nil {
-					return found[0], prefix, notOurs(found[0])
-				}
-				return found[0], prefix, ""
-			default:
-				// Which of them is meant cannot be told, and a door is bound
-				// for one organization.
-				return tsnode.ConfigGrant{}, netip.Prefix{}, fmt.Sprintf(
-					"this node has %d places that answer to %s, and none is picked: name the organization by its id",
-					len(found), f.Spec.Org)
+		// One name, one reading, decided by its form before any document is
+		// looked at: see idWord.
+		named := func(grant tsnode.ConfigGrant) string { return grant.Org }
+		if idWord(f.Spec.Org) {
+			named = func(grant tsnode.ConfigGrant) string { return grant.OrgID }
+		}
+		var found []tsnode.ConfigGrant
+		for _, grant := range document.Grants {
+			if named(grant) == f.Spec.Org {
+				found = append(found, grant)
 			}
 		}
-		return tsnode.ConfigGrant{}, netip.Prefix{}, "this node has no place in " + f.Spec.Org
+		switch len(found) {
+		case 0:
+			return tsnode.ConfigGrant{}, netip.Prefix{}, "this node has no place in " + f.Spec.Org
+		case 1:
+			prefix, err := prefixOf(found[0].Address)
+			if err != nil {
+				return found[0], prefix, notOurs(found[0])
+			}
+			return found[0], prefix, ""
+		default:
+			// Which of them is meant cannot be told, and a door is bound
+			// for one organization.
+			return tsnode.ConfigGrant{}, netip.Prefix{}, fmt.Sprintf(
+				"this node has %d places that answer to %s, and none is picked: name the organization by its id",
+				len(found), f.Spec.Org)
+		}
 	}
 
 	gateway, err := netip.ParseAddr(document.Gateway.Address)
