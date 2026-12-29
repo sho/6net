@@ -28,6 +28,7 @@ defmodule Sixnet.Application do
       {DNSCluster, query: Application.get_env(:sixnet, :dns_cluster_query) || :ignore},
       {Phoenix.PubSub, name: Sixnet.PubSub},
       {Oban, Application.fetch_env!(:sixnet, Oban)},
+      Sixnet.Overlay.LeftOut,
       # Traffic: one process holds what has been reported and not yet
       # written; one per network, started on demand, holds its live bytes.
       Sixnet.Overlay.Traffic.Coverage,

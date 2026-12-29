@@ -273,9 +273,14 @@ func carryOut(
 	if forwarder != nil {
 		forwarder.Apply(ctx, document)
 		// The door is advertised for the organization the forward is for,
-		// as this document places it. Read off every document, since the
-		// home a forward that names none follows can change.
-		advertised.doorIn(forwarder.OrgID(document))
+		// as this document places it, and not at all where the forward names
+		// one the node has no place in. Read off every document, since a
+		// place can come and go, and so can the home that a forward that
+		// names none follows.
+		orgID, withheld := forwarder.Announced(document)
+		if advertised.doorIn(orgID, withheld) {
+			logf("forward %s: no door announced, %s", forwarder.Spec, withheld)
+		}
 		return
 	}
 	if below := exits.Apply(document); below {
@@ -339,18 +344,31 @@ func offers(opts Options) []report.Service {
 // has said which. Until one has, and where the document carries no id for
 // that place, the door is advertised without it, and the mothership declares
 // it in every organization the node is in, as it always did.
+//
+// withheld is why the door is not advertised at all, and empty while it is:
+// the forward names an organization the node has no place in.
 type advertisement struct {
 	mu       sync.Mutex
 	services []report.Service
 	cleared  bool
 	door     string
+	withheld string
 }
 
-func (s *advertisement) doorIn(orgID string) {
+// doorIn takes what a document says of the door (forward.Forwarder.Announced).
+// It answers whether a door this node would offer is now withheld for a reason
+// it was not withheld for before, so that is said once and not once a
+// document.
+func (s *advertisement) doorIn(orgID, withheld string) (news bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.door = orgID
+	news = withheld != "" && withheld != s.withheld && slices.ContainsFunc(s.services, isDoor)
+	s.door, s.withheld = orgID, withheld
+	return news
 }
+
+// isDoor is whether a service offered is a forward's door.
+func isDoor(service report.Service) bool { return service.Kind == forward.KindRunner }
 
 func (s *advertisement) clear() {
 	s.mu.Lock()
@@ -370,13 +388,16 @@ func (s *advertisement) offered() []report.Service {
 	if s.cleared {
 		return nil
 	}
-	if s.door == "" {
+	if s.door == "" && s.withheld == "" {
 		return s.services
 	}
 	// A copy: the entries are read by the heartbeat while this is written.
 	offered := slices.Clone(s.services)
+	if s.withheld != "" {
+		return slices.DeleteFunc(offered, isDoor)
+	}
 	for i := range offered {
-		if offered[i].Kind == forward.KindRunner {
+		if isDoor(offered[i]) {
 			offered[i].OrgID = s.door
 		}
 	}

@@ -194,23 +194,31 @@ func orgWord(word string) bool {
 	return true
 }
 
-// OrgID is the id of the organization this forward's door is for, as the
-// node's place there carries it in the document: the organization named, or
-// the home for a forward that names none. It is "" where the node has no such
-// place, where the place carries no id (a control service from before a place
-// did), and where what it carries has not the form of one.
+// Announced is what the node's heartbeat says of this forward's door, so that
+// the door is declared where the forward is and nowhere else.
 //
-// It is what the node's heartbeat says of the door it advertises, so that the
-// door is declared where the forward is and nowhere else.
-func (f *Forwarder) OrgID(document *config.Document) string {
+// orgID is the id of the organization the door is for, as the node's place
+// there carries it in the document: the organization named, or the home for a
+// forward that names none. It is "" where the place carries no id (a control
+// service from before a place did), where what it carries has not the form of
+// one, and where the home cannot be told: the door is then announced without
+// it.
+//
+// withheld is why no door is announced at all, or "". The door of a forward
+// that names an organization is announced only while the document gives the
+// node one place there, at an address of 6net's.
+func (f *Forwarder) Announced(document *config.Document) (orgID, withheld string) {
 	if document == nil {
-		return ""
+		return "", ""
 	}
 	grant, _, why := f.place(document)
-	if why != "" || !idWord(grant.OrgID) {
-		return ""
+	switch {
+	case why != "" && f.Spec.Org != "":
+		return "", why
+	case why != "" || !idWord(grant.OrgID):
+		return "", ""
 	}
-	return grant.OrgID
+	return grant.OrgID, ""
 }
 
 // idWord is whether a name has the form of an organization's id: thirty-two

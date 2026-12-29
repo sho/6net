@@ -268,6 +268,129 @@ defmodule SixnetWeb.Api.AdvertisedWhereTest do
     end
   end
 
+  # The lines that say what a heartbeat left out.
+  defp left_out(fun),
+    do:
+      fun
+      |> logged()
+      |> String.split("\n")
+      |> Enum.filter(&(&1 =~ "where it may not be declared"))
+
+  test "what is left out is logged when it changes, and not on every beat", ctx do
+    [nowhere, elsewhere] = for _ <- 1..2, do: network!(ctx.one.credential)
+    beat = fn services -> left_out(fn -> assert {204, nil} = beats(ctx.host, services) end) end
+    first = [door(%{org_id: nowhere})]
+
+    assert [line] = beat.(first)
+    assert line =~ "node #{ctx.host.id} advertised vmrunner for organization #{nowhere}, where"
+    assert beat.(first) == []
+    assert beat.(first) == []
+
+    # Another organization, and then the first again: each is a change.
+    assert [line] = beat.([door(%{org_id: elsewhere})])
+    assert line =~ "organization #{elsewhere}"
+    assert [_line] = beat.(first)
+
+    # One more left out is a change, said whole; the same two the other way
+    # round is none.
+    relay = %{kind: "egress", port: 8443, org_id: elsewhere}
+    assert [line] = beat.([relay | first])
+
+    assert line =~
+             "advertised egress for organization #{elsewhere}, vmrunner for organization #{nowhere}, where"
+
+    assert beat.(first ++ [relay]) == []
+
+    # A beat that leaves out nothing says nothing, and what is left out after
+    # it is news; so it is after a beat that advertises nothing at all.
+    for between <- [[door(%{org_id: ctx.one.network})], []] do
+      assert beat.(between) == []
+      assert [_line] = beat.(first)
+      assert beat.(first) == []
+    end
+  end
+
+  test "what one node leaves out is news though another left out the same", ctx do
+    other = join!(ctx.one, machine_enrollment!(ctx.one))
+    services = [door(%{org_id: network!(ctx.one.credential)})]
+
+    for host <- [ctx.host, other] do
+      assert [line] = left_out(fn -> assert {204, nil} = beats(host, services) end)
+      assert line =~ "node #{host.id} advertised"
+    end
+
+    for host <- [ctx.host, other],
+        do: assert(left_out(fn -> assert {204, nil} = beats(host, services) end) == [])
+  end
+
+  test "what is left out is said when a place ends, though the heartbeat is the same", ctx do
+    services = [door(%{org_id: ctx.two.network})]
+    beat = fn -> left_out(fn -> assert {204, nil} = beats(ctx.host, services) end) end
+    assert beat.() == []
+
+    Repo.update_all(
+      from(g in NodeGrant,
+        where: g.node_id == ^ctx.host.id and g.organization_id == ^ctx.two.network
+      ),
+      set: [status: :inactive]
+    )
+
+    assert [line] = beat.()
+    assert line =~ "organization #{ctx.two.network}"
+    assert beat.() == []
+  end
+
+  test "a heartbeat that leaves out hundreds writes one line, which names twenty", ctx do
+    services = for port <- 1..300, do: door(%{port: port, org_id: UUIDv7.generate()})
+    beat = fn -> left_out(fn -> assert {204, nil} = beats(ctx.host, services) end) end
+
+    assert [line] = beat.()
+    assert length(String.split(line, "vmrunner for organization ")) == 21
+    assert line =~ " and 280 more, where"
+    assert beat.() == []
+  end
+
+  test "a service left out does not keep what comes after it from being declared", ctx do
+    nowhere = door(%{org_id: UUIDv7.generate()})
+    assert {204, nil} = beats(ctx.host, [nowhere, %{kind: "egress", port: 8443}])
+    assert declared(ctx.host) == %{}
+
+    assert declared(ctx.host, "egress") ==
+             %{ctx.one.network => :declared, ctx.two.network => :declared}
+  end
+
+  test "a port that is none is refused, whichever organization the entry names, or none", ctx do
+    refused = {422, %{"error" => "invalid_request"}}
+    third = tenant!("https://three.example")
+
+    for port <- [-1, 0, 65_536, 70_000, 2 ** 31, 2 ** 63, -(2 ** 31) - 1],
+        member <- [
+          %{},
+          %{org_id: nil},
+          %{org_id: ctx.one.network},
+          %{org_id: ctx.two.network},
+          %{org_id: third.network},
+          %{org_id: UUIDv7.generate()},
+          %{org_id: "acme"}
+        ] do
+      entry = door(Map.put(member, :port, port))
+      assert beats(ctx.host, [entry]) == refused, inspect(entry)
+      assert declared(ctx.host) == %{}
+    end
+
+    for port <- [1, 65_535],
+        do: assert({204, nil} = beats(ctx.host, [door(%{port: port, org_id: UUIDv7.generate()})]))
+
+    # What comes before it in the heartbeat is declared, and what comes after
+    # it is not, as it is where the entry names no organization.
+    nowhere = door(%{port: 0, org_id: UUIDv7.generate()})
+    relay = %{kind: "egress", port: 8443}
+    assert beats(ctx.host, [nowhere, relay]) == refused
+    assert declared(ctx.host, "egress") == %{}
+    assert beats(ctx.host, [relay, nowhere]) == refused
+    assert map_size(declared(ctx.host, "egress")) == 2
+  end
+
   test "a member that is no id is refused as a heartbeat whose services cannot be read", ctx do
     {status, answer} = beats(ctx.host, "none")
     assert {status, answer} == {422, %{"error" => "invalid_request"}}
