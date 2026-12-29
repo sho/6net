@@ -122,13 +122,82 @@ defmodule Sixnet.Overlay.ServiceKindsTest do
     end
 
     test "a database that cannot be asked is said to be that, and never read as no clash" do
-      for repo <- [Refusing, Raising] do
-        assert ServiceKinds.clashes(repo) == {:error, :unreachable}
+      for {repo, said} <- [
+            {Refusing, "connection refused"},
+            {Raising, "connection not available"}
+          ] do
+        assert {:error, {:unreachable, %DBConnection.ConnectionError{message: ^said}}} =
+                 ServiceKinds.clashes(repo)
 
-        assert_raise RuntimeError, ~r/could not be asked/, fn ->
+        assert_raise RuntimeError, ~r/could not be asked.*: #{said}/, fn ->
           ServiceKinds.refuse_clashes!(repo)
         end
       end
+    end
+
+    defmodule Saying do
+      # A server that answers the statement with the SQLSTATE the test names.
+      def query(_statement, _params) do
+        {:error,
+         %Postgrex.Error{
+           postgres: %{
+             pg_code: Process.get(:sqlstate),
+             code: :stubbed,
+             message: "the server says"
+           }
+         }}
+      end
+    end
+
+    test "a server that cannot answer now cannot be asked; one that refuses the statement has refused it" do
+      for {sqlstate, why} <- [
+            # Connection exception, insufficient resources, operator intervention.
+            {"08006", :unreachable},
+            {"08P01", :unreachable},
+            {"53300", :unreachable},
+            {"53100", :unreachable},
+            {"57P01", :unreachable},
+            {"57P03", :unreachable},
+            {"57014", :unreachable},
+            # The statement itself: no such column, not allowed, not understood,
+            # and whatever else is not one of those three classes.
+            {"42703", :failed},
+            {"42501", :failed},
+            {"42601", :failed},
+            {"25006", :failed},
+            {"XX000", :failed},
+            {"0A000", :failed}
+          ] do
+        Process.put(:sqlstate, sqlstate)
+        assert {:error, {^why, %Postgrex.Error{}}} = ServiceKinds.clashes(Saying), sqlstate
+
+        assert_raise RuntimeError, ~r/could not be asked.*: .*the server says/, fn ->
+          ServiceKinds.refuse_clashes!(Saying)
+        end
+      end
+
+      # An error that says nothing of the server is no connection's.
+      defmodule Mute do
+        def query(_statement, _params), do: {:error, %Postgrex.Error{message: "no such type"}}
+      end
+
+      assert {:error, {:failed, %Postgrex.Error{}}} = ServiceKinds.clashes(Mute)
+    end
+
+    test "the real statement, refused by the real database: a column that is not there" do
+      Repo.query!("ALTER TABLE service_kinds RENAME COLUMN name TO name_before")
+
+      assert {:error, {:failed, %Postgrex.Error{postgres: %{code: :undefined_column}}}} =
+               ServiceKinds.clashes()
+
+      assert_raise RuntimeError, ~r/could not be asked.*name/, fn ->
+        ServiceKinds.refuse_clashes!()
+      end
+
+      capture_log(fn ->
+        assert {:stop, {:name_check_refused, said}} = NameCheck.init([])
+        assert said =~ "name"
+      end)
     end
   end
 
@@ -155,6 +224,12 @@ defmodule Sixnet.Overlay.ServiceKindsTest do
         end)
       end
     end
+
+    # What `clashes/1` answers where it was not answered, with what was said.
+    defp unreachable(said),
+      do: {:error, {:unreachable, %DBConnection.ConnectionError{message: said}}}
+
+    defp refused(said), do: {:error, {:failed, %Postgrex.Error{message: said}}}
 
     defp start(answers, opts \\ []) do
       test = self()
@@ -202,7 +277,7 @@ defmodule Sixnet.Overlay.ServiceKindsTest do
     end
 
     test "not answered at start: the start goes on, and it asks until it is answered with no clash" do
-      unreachable = {:error, :unreachable}
+      unreachable = unreachable("connection refused")
 
       log =
         capture_log([level: :info], fn ->
@@ -213,8 +288,19 @@ defmodule Sixnet.Overlay.ServiceKindsTest do
         end)
 
       assert log =~ "[warning] the database could not be asked"
-      assert log =~ "starting, and asking again until it answers"
+      assert log =~ "(connection refused); starting, and asking again until it answers"
       assert log =~ "no tenant's kind of service bears a name the control plane defines"
+
+      # Each time it was not answered again it said so, with the count, the
+      # error and the wait: the second and third of the four times it asked.
+      assert log =~
+               "[warning] asked 2 times, and the database still cannot be asked whether a " <>
+                 "tenant's kind of service bears a name the control plane defines " <>
+                 "(connection refused); asking again in 10 ms"
+
+      assert log =~ "[warning] asked 3 times"
+      assert log =~ "(connection refused); asking again in 20 ms"
+      refute log =~ "asked 4 times"
 
       # Asked four times and no more, and nothing was stopped.
       for _ <- 1..4, do: assert_received(:asked)
@@ -228,7 +314,7 @@ defmodule Sixnet.Overlay.ServiceKindsTest do
       log =
         capture_log(fn ->
           assert {:ok, pid} =
-                   start([{:error, :unreachable}, {:error, :unreachable}, {:ok, [clash]}])
+                   start([unreachable("tcp closed"), unreachable("tcp closed"), {:ok, [clash]}])
 
           ref = Process.monitor(pid)
           assert_receive :stopped, 1_000
@@ -247,7 +333,7 @@ defmodule Sixnet.Overlay.ServiceKindsTest do
 
     test "it waits twice as long each time, and no longer than the longest" do
       capture_log(fn ->
-        {:ok, state} = NameCheck.init(ask: fn -> {:error, :unreachable} end, first_wait: 2_000)
+        {:ok, state} = NameCheck.init(ask: fn -> unreachable("no route") end, first_wait: 2_000)
 
         waits =
           state
@@ -261,6 +347,73 @@ defmodule Sixnet.Overlay.ServiceKindsTest do
         # The wait before each next question, after the first of two seconds.
         assert waits == [4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000]
       end)
+    end
+
+    test "a statement the database refuses at start: the error is logged and the start refused" do
+      log =
+        capture_log(fn ->
+          assert {:error, {{:name_check_refused, "permission denied for table service_kinds"}, _}} =
+                   start([refused("permission denied for table service_kinds")])
+        end)
+
+      assert log =~
+               "[error] the database refused the question whether a tenant's kind of service " <>
+                 "bears a name the control plane defines: permission denied for table " <>
+                 "service_kinds; a release does not start while it cannot tell"
+
+      # Asked once, and never again: asking again would be refused again.
+      assert_received :asked
+      refute_receive :asked, 60
+      refute_received :stopped
+    end
+
+    test "not answered at start, then refused: logged at error each time with the count, asked again, and nothing is stopped" do
+      refused = refused("column \"name\" does not exist")
+
+      log =
+        capture_log([level: :info], fn ->
+          assert {:ok, pid} =
+                   start([unreachable("tcp closed"), refused, refused, {:ok, []}])
+
+          ref = Process.monitor(pid)
+          assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 1_000
+        end)
+
+      for {asked, wait} <- [{2, 10}, {3, 20}] do
+        assert log =~
+                 "[error] the database refused the question whether a tenant's kind of service " <>
+                   "bears a name the control plane defines: column \"name\" does not exist; " <>
+                   "asked #{asked} times, asking again in #{wait} ms"
+      end
+
+      # A system that serves is not stopped for an error that is not a clash,
+      # and the check went on until it was answered.
+      refute_received :stopped
+      refute log =~ "stopping"
+      assert log =~ "no tenant's kind of service bears a name the control plane defines"
+      for _ <- 1..4, do: assert_received(:asked)
+      refute_receive :asked, 60
+    end
+
+    test "refused at a retry and then answered with a clash: the clash does what a clash does" do
+      clash = {Ecto.UUID.generate(), "api"}
+
+      log =
+        capture_log(fn ->
+          assert {:ok, pid} =
+                   start([
+                     unreachable("tcp closed"),
+                     refused("permission denied"),
+                     {:ok, [clash]}
+                   ])
+
+          ref = Process.monitor(pid)
+          assert_receive :stopped, 1_000
+          assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 1_000
+        end)
+
+      assert log =~ "[error] tenant #{elem(clash, 0)} has defined a kind of service named \"api\""
+      assert log =~ "[error] stopping"
     end
 
     test "it asks the real statement, on or off: a clash in the table refuses the start" do
