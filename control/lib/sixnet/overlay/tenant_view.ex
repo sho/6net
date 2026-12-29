@@ -175,6 +175,10 @@ defmodule Sixnet.Overlay.TenantView do
   Both documents of a device another tenant has too, as this tenant reads
   them: the newest, or the ones it numbers `revision`. A document it has no
   such revision of is nil. See the moduledoc.
+
+  It is several reads. Call it in a `Sixnet.Snapshot`, as
+  `Sixnet.Api.Inspection.world/4` does: a revision is cut by the networks the
+  tenant has, and the two are to be of one moment.
   """
   @spec own(Ecto.UUID.t(), Ecto.UUID.t(), :current | pos_integer()) ::
           %{world: revision(), config: revision()}

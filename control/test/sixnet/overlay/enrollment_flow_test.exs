@@ -582,6 +582,90 @@ defmodule Sixnet.Overlay.EnrollmentFlowTest do
       assert keys(ctx.node) == held
     end
 
+    test "a key on record is answered alike, and with the same queries, whosever it is", ctx do
+      {:ok, %{node_id: other_id}} = EnrollmentFlow.register(callback(issued(ctx.scope)))
+      other = Repo.get!(Node, other_id)
+      [%NodeKey{node_key: others_first}] = keys(other)
+      others_open = "nodekey:other-#{unique()}"
+      first = ctx.callback.node_key
+      open = "nodekey:rotated-#{unique()}"
+
+      for {node, old_key, new_key} <- [
+            {other, others_first, others_open},
+            {ctx.node, first, open}
+          ] do
+        assert :ok =
+                 EnrollmentFlow.rotate(%{
+                   head_node_id: node.head_node_id,
+                   old_key: old_key,
+                   new_key: new_key
+                 })
+      end
+
+      held = {keys(ctx.node), keys(other)}
+
+      answers =
+        for new_key <- [first, others_first, others_open] do
+          {{:error, changeset}, queries} =
+            queries(fn ->
+              EnrollmentFlow.rotate(%{
+                head_node_id: ctx.node.head_node_id,
+                old_key: open,
+                new_key: new_key
+              })
+            end)
+
+          assert {keys(ctx.node), keys(other)} == held
+          {changeset.errors, changeset.action, queries}
+        end
+
+      assert [{errors, :insert, [_ | _] = queries}] = Enum.uniq(answers)
+
+      # It is read before any key is written: none is deleted or put back.
+      assert Enum.any?(queries, &(&1 =~ ~r/^SELECT .* FROM "node_keys"/))
+      refute Enum.any?(queries, &(&1 =~ ~r/^(DELETE FROM|INSERT INTO) "node_keys"/))
+
+      # And it is the error the index itself gives.
+      [mine | _] = keys(ctx.node)
+
+      assert {:error, %Ecto.Changeset{errors: ^errors}} =
+               %NodeKey{}
+               |> NodeKey.changeset(%{
+                 node_id: other.id,
+                 node_key: mine.node_key,
+                 active_from: ~U[2020-01-01 00:00:00.000000Z],
+                 active_until: ~U[2020-01-02 00:00:00.000000Z]
+               })
+               |> Repo.insert()
+    end
+
+    # What the call answers, and the queries this process made for it.
+    defp queries(fun) do
+      test = self()
+      handler = {__MODULE__, make_ref()}
+
+      :telemetry.attach(
+        handler,
+        [:sixnet, :repo, :query],
+        fn _event, _measurements, %{query: query}, _config ->
+          if self() == test, do: send(test, {handler, query})
+        end,
+        nil
+      )
+
+      answer = fun.()
+      :telemetry.detach(handler)
+      {answer, drained(handler)}
+    end
+
+    defp drained(handler) do
+      receive do
+        {^handler, query} -> [query | drained(handler)]
+      after
+        0 -> []
+      end
+    end
+
     test "a head node id naming no node is refused", ctx do
       assert {:error, :unknown_node} =
                EnrollmentFlow.rotate(%{

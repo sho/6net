@@ -1,6 +1,7 @@
 package supervise
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -213,14 +214,14 @@ func TestAProcessThatHasNotStartedTheDaemonYetIsReadAgain(t *testing.T) {
 	slowStart(t, time.Minute, manager...)
 	for _, argv := range [][]string{asUnit, {"/usr/lib/systemd/systemd", "--user"}, {"/srv/(6net)", "serve"}, {"/bin/sh", "-c", "(true)"}} {
 		looks := 0
-		got, err := Options{Process: func(int) ([]string, error) { looks++; return argv, nil }}.process(77)
+		got, err := Options{Process: func(int) ([]string, error) { looks++; return argv, nil }}.process(t.Context(), 77)
 		if err != nil || looks != 1 || !slices.Equal(got, argv) {
 			t.Errorf("%q read as %q (%v) in %d looks, want one", argv, got, err, looks)
 		}
 	}
 	// And so is one that cannot be read.
 	looks := 0
-	if _, err := (Options{Process: func(int) ([]string, error) { looks++; return nil, os.ErrPermission }}).process(77); !errors.Is(err, os.ErrPermission) || looks != 1 {
+	if _, err := (Options{Process: func(int) ([]string, error) { looks++; return nil, os.ErrPermission }}).process(t.Context(), 77); !errors.Is(err, os.ErrPermission) || looks != 1 {
 		t.Errorf("a process that cannot be read: %v in %d looks, want one", err, looks)
 	}
 }
@@ -228,7 +229,7 @@ func TestAProcessThatHasNotStartedTheDaemonYetIsReadAgain(t *testing.T) {
 // With nothing to stand in for it, the daemon's command line is read from
 // /proc, and a process that is not there is one that cannot be read.
 func TestTheDaemonsCommandLineIsReadFromProc(t *testing.T) {
-	argv, err := Options{}.process(os.Getpid())
+	argv, err := Options{}.process(t.Context(), os.Getpid())
 	if _, statErr := os.Stat("/proc/self/cmdline"); statErr != nil {
 		if err == nil {
 			t.Fatalf("read %v on a machine with no /proc", argv)
@@ -238,7 +239,7 @@ func TestTheDaemonsCommandLineIsReadFromProc(t *testing.T) {
 	if err != nil || len(argv) == 0 || argv[0] != os.Args[0] || len(argv) != len(os.Args) {
 		t.Fatalf("this process read as %q (%v), and it was started as %q", argv, err, os.Args)
 	}
-	if argv, err := (Options{}).process(1 << 30); err == nil {
+	if argv, err := (Options{}).process(t.Context(), 1<<30); err == nil {
 		t.Fatalf("a process that is not there read as %q", argv)
 	}
 }
@@ -362,4 +363,34 @@ func TestAUnitSystemdStillHoldsAfterItsFileWasRemovedIsNoService(t *testing.T) {
 	if err := NoUnitElsewhere(o); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("the unit %s appeared", unitPath)) {
 		t.Fatalf("a unit that is there, asked about as if it were not: %v", err)
 	}
+}
+
+// An install that is called off while it waits for the service's process to
+// start the daemon's program does not wait on.
+func TestTheWaitForTheDaemonsProgramEndsWithTheInstall(t *testing.T) {
+	slowStart(t, time.Minute)
+	opts, runner, node := replacing(t, "linux")
+	asked := 0
+	opts.Show = saysRunning("active", "77", &asked)
+	calledOff := errors.New("called off")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	looks := 0
+	opts.Process = func(int) ([]string, error) {
+		if looks++; looks == 2 {
+			cancel(calledOff)
+		}
+		return []string{"(6net)"}, nil
+	}
+	unit, before := unitText(t, opts), everything(t, opts.StateDir)
+	began := time.Now()
+
+	err := Install(ctx, opts, runner)
+	if !errors.Is(err, calledOff) {
+		t.Fatalf("Install = %v, want %v", err, calledOff)
+	}
+	if took := time.Since(began); took > 30*time.Second {
+		t.Errorf("it took %s, and was called off at the second look", took)
+	}
+	says(t, err, "Nothing was written, and nothing was stopped")
+	nothingDone(t, opts, runner, unit, before, node)
 }

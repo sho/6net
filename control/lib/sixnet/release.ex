@@ -9,6 +9,7 @@ defmodule Sixnet.Release do
   alias Sixnet.Overlay.GatewayBootstrap
   alias Sixnet.Overlay.GatewayMove
   alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.GrantWorker
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.Policies
@@ -1275,6 +1276,50 @@ defmodule Sixnet.Release do
 
     ["  #{place.label} (node #{place.node_id}), by a link from #{place.from}: #{stops}"] ++
       shown(edges, &["    " <> edge(&1)], "    ")
+  end
+
+  @doc """
+  Lists the machines and runtimes that are registered in an open network and
+  have no place there, and with `queue: true` queues a grant for each:
+
+      bin/sixnet eval 'Sixnet.Release.machines_without_a_place()'
+      bin/sixnet eval 'Sixnet.Release.machines_without_a_place(queue: true)'
+
+  Without `queue: true` it writes nothing. It starts no listener, so it is safe
+  beside the release that is serving, which does the grants. It prints, for
+  each network:
+
+      network <id> (<slug>), tenant <id>
+        <name> (node <id>)
+      1 without a place, in 1 networks
+
+  and with `queue: true` a last line that says how many grants it queued. A
+  machine that registered a moment ago is listed until its own grant has run. A
+  closed network is not listed: its reopening queues the grants. It is safe to
+  run again: a machine that has its place by then is given nothing more.
+  """
+  def machines_without_a_place(opts \\ []) do
+    {owed, queued} =
+      with_services(fn ->
+        owed = Enum.sort_by(GrantWorker.owed(), &{&1.network.slug, &1.name, &1.node_id})
+
+        if Keyword.get(opts, :queue, false) do
+          {:ok, jobs} = GrantWorker.enqueue_owed(owed)
+          {owed, ["queued #{length(jobs)} grants"]}
+        else
+          {owed, []}
+        end
+      end)
+
+    networks = chunk_by(owed, & &1.network)
+
+    lines =
+      for {network, nodes} <- networks,
+          line <- [network_line(network) | Enum.map(nodes, &"  #{&1.name} (node #{&1.node_id})")],
+          do: line
+
+    totals = "#{length(owed)} without a place, in #{length(networks)} networks"
+    IO.puts(Enum.join(lines ++ [totals] ++ queued, "\n"))
   end
 
   @doc """

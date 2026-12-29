@@ -75,6 +75,9 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 				// staged says the enrollment was staged by then.
 				staged bool
 				linux  bool
+				// staging has it change with everything asked and the
+				// enrollment about to be written.
+				staging bool
 				// another has a directory there, and no link, and nowhere a
 				// link that leads nowhere.
 				another, nowhere bool
@@ -85,6 +88,8 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 				"as the service is stopped, to nowhere":  {at: "stop", nowhere: true},
 				"with the lock taken":                    {clock: true},
 				"with the lock taken, another directory": {clock: true, another: true},
+				"as it is staged":                        {staging: true, staged: true},
+				"as it is staged, another directory":     {staging: true, staged: true, another: true},
 				"once it is staged":                      {chown: 2, linux: true, staged: true},
 				"once it is staged, another directory":   {chown: 2, linux: true, staged: true, another: true},
 			} {
@@ -112,6 +117,7 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 					other, own := everythingOrNone(t, e.other), everything(t, opts.StateDir)
 					chowns, stopped, freeAtResume := 0, false, false
 					var lines []string
+					ranBefore := 0
 					runner.before = func(line string) error {
 						lines = append(lines, line)
 						if strings.HasPrefix(line, "chown ") {
@@ -131,6 +137,10 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 							e.swap(t)
 						}
 						return now
+					}
+					if when.staging {
+						beforeStaging = func() { e.swap(t); ranBefore = len(lines) }
+						t.Cleanup(func() { beforeStaging = nil })
 					}
 					out := &strings.Builder{}
 					opts.Out = out
@@ -155,8 +165,18 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 					says(t, err, "Run install again once "+opts.StateDir+" is the state directory itself")
 					if when.staged {
 						says(t, err, "The enrollment was staged by then", "is left stopped")
-						if got := lines[len(lines)-1]; !strings.HasPrefix(got, "chown ") {
-							t.Errorf("the last command was %q, want nothing after the directory was given away", got)
+						// It is in the directory that was held, whatever the
+						// name led to as it was written.
+						if got := loadEnrollment(t, e.was); got != mintedEnrollment() {
+							t.Errorf("the directory that was held has %+v staged, want %+v", got, mintedEnrollment())
+						}
+						last := lines[len(lines)-1]
+						if when.staging {
+							if len(lines) != ranBefore {
+								t.Errorf("ran %q once it was staged, want nothing: the name leads to the other directory", lines[ranBefore:])
+							}
+						} else if !strings.HasPrefix(last, "chown ") {
+							t.Errorf("the last command was %q, want nothing after the directory was given away", last)
 						}
 						return
 					}
@@ -252,4 +272,76 @@ func TestAnInstallWithNothingToStageLooksAtTheDirectoryAgain(t *testing.T) {
 		t.Errorf("the other directory changed:\n%s\nwas:\n%s", got, other)
 	}
 	whole(t, e.was, node)
+}
+
+// A discard that stops part of the way is not called one that changed nothing
+// by a listing of another directory, which the state directory's name leads
+// to by then. The service is left stopped.
+func TestADiscardThatStopsPartWayIsNotToldByAnotherDirectory(t *testing.T) {
+	for _, link := range []bool{true, false} {
+		t.Run(fmt.Sprintf("a link %t", link), func(t *testing.T) {
+			opts, runner, _ := replacing(t, "linux")
+			inTheWayOfTheDiscard(t, opts.StateDir)
+			e := elsewhere(t, opts.StateDir, link)
+			other := everything(t, e.other)
+			beforeDiscard = func() { e.swap(t) }
+			t.Cleanup(func() { beforeDiscard = nil })
+
+			err := Install(t.Context(), opts, runner)
+			if !e.done {
+				t.Fatal("the name was not changed")
+			}
+			says(t, err, "discarding the identity in "+opts.StateDir, "Part of the identity of node node_01 is gone, so io.6net.connector is left stopped")
+			if strings.Contains(err.Error(), "was changed") {
+				t.Errorf("the refusal says nothing was changed:\n%v", err)
+			}
+			if got := ranLast(runner); got != "systemctl stop 6net-connector" {
+				t.Errorf("the last command was %q, want the stop", got)
+			}
+			if _, err := os.Lstat(filepath.Join(e.was, state.TSNetDir)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("the test did not stop the discard part of the way: %v", err)
+			}
+			if got := strings.ReplaceAll(everything(t, e.now()), e.now(), e.other); got != other {
+				t.Errorf("the other directory changed:\n%s\nwas:\n%s", got, other)
+			}
+		})
+	}
+}
+
+// Staging that fails in a directory its name no longer leads to, with no
+// identity discarded: the refusal says that the name leads elsewhere, and
+// says nothing of what the service is started on that it does not know.
+func TestStagingThatFailsWithTheNameElsewhereSaysSo(t *testing.T) {
+	for _, link := range []bool{true, false} {
+		t.Run(fmt.Sprintf("a link %t", link), func(t *testing.T) {
+			opts, runner := served(t, "linux")
+			opts.LookupEnv = environment(minted(t))
+			if err := os.MkdirAll(opts.StateDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			e := elsewhere(t, opts.StateDir, link)
+			other := everything(t, e.other)
+			beforeStaging = func() {
+				e.swap(t)
+				// Nothing can be made in a directory that was removed.
+				if err := os.RemoveAll(e.was); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Cleanup(func() { beforeStaging = nil })
+
+			err := Install(t.Context(), opts, runner)
+			if !errors.Is(err, state.ErrReplaced) {
+				t.Errorf("Install = %v, want %v", err, state.ErrReplaced)
+			}
+			says(t, err, "staging the enrollment in "+opts.StateDir, "Its daemon starts on the directory that name leads to",
+				"Run install again once "+opts.StateDir+" is the state directory itself")
+			if strings.Contains(err.Error(), "on what the directory held") {
+				t.Errorf("the refusal says the service is on what was held:\n%v", err)
+			}
+			if got := strings.ReplaceAll(everything(t, e.now()), e.now(), e.other); got != other {
+				t.Errorf("the other directory changed:\n%s\nwas:\n%s", got, other)
+			}
+		})
+	}
 }

@@ -367,7 +367,7 @@ defmodule Sixnet.Overlay.OrgEgressLedgerTest do
     String.starts_with?(query, "SELECT") and String.contains?(query, "node_services")
   end
 
-  # The same telemetry capture `Sixnet.Ledger.LockOrderTest` uses: read the
+  # The same telemetry capture `Sixnet.Overlay.LockOrderTest` uses: read the
   # SQL one caller emits and assert the order it emits it in.
   defp capture_queries(fun) do
     test_pid = self()

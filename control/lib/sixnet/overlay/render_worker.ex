@@ -712,6 +712,8 @@ defmodule Sixnet.Overlay.RenderWorker do
 
   Call it in a transaction. It mints the CA's root where there is none, as any
   render does, so a caller that must not write makes the transaction read-only.
+  Its reads are of one moment only if the caller's transaction reads one, or if
+  nothing else is writing.
   """
   @spec preview(Ecto.UUID.t()) ::
           {:ok, %{world: map(), config: map()}} | {:closed, map()} | {:skip, atom()}

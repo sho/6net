@@ -11,6 +11,9 @@ defmodule Sixnet.Overlay.RenderSnapshotConcurrencyTest do
   The sandbox cannot show it. A change made there is made in the render's own
   transaction, which sees its own writes at any isolation. So this runs
   unsandboxed and deletes what it committed.
+
+  What a tenant is answered of a node's documents is held to the same
+  (`Sixnet.Api.Inspection.world/4`).
   """
 
   use ExUnit.Case, async: false
@@ -22,6 +25,7 @@ defmodule Sixnet.Overlay.RenderSnapshotConcurrencyTest do
 
   alias Ecto.Adapters.SQL.Sandbox
   alias Sixnet.Actor
+  alias Sixnet.Api
   alias Sixnet.HeldRenderLock
   alias Sixnet.Overlay
   alias Sixnet.Overlay.CAKey
@@ -30,14 +34,19 @@ defmodule Sixnet.Overlay.RenderSnapshotConcurrencyTest do
   alias Sixnet.Overlay.Grants.Slot
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.Platform
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.RenderMark
   alias Sixnet.Overlay.RenderWorker
+  alias Sixnet.Overlay.TenantRevision
+  alias Sixnet.Overlay.TenantRevisionMark
   alias Sixnet.Repo
   alias Sixnet.Snapshot
   alias Sixnet.Subjects.Subject
+  alias Sixnet.Tenants
+  alias Sixnet.Tenants.Tenant
 
   # A render says each time that a tenant has no login origin.
   @moduletag capture_log: true
@@ -63,15 +72,20 @@ defmodule Sixnet.Overlay.RenderSnapshotConcurrencyTest do
           nodes: Repo.all(from(n in Node, select: n.id)),
           subjects: Repo.all(from(s in Subject, select: s.id)),
           networks: Repo.all(from(n in Network, select: n.id)),
+          tenants: Repo.all(from(t in Tenant, select: t.id)),
           prefix: Repo.one(from(n in Network, where: n.id == ^platform, select: n.overlay_prefix))
         }
       end)
 
     on_exit(fn ->
       unboxed(fn ->
+        # A tenant's numbers name their node with no foreign key.
+        Repo.delete_all(from(r in TenantRevision, where: r.node_id not in ^was.nodes))
+        Repo.delete_all(from(m in TenantRevisionMark, where: m.node_id not in ^was.nodes))
         Repo.delete_all(from(n in Node, where: n.id not in ^was.nodes))
         Repo.delete_all(from(s in Subject, where: s.id not in ^was.subjects))
         Repo.delete_all(from(n in Network, where: n.id not in ^was.networks))
+        Repo.delete_all(from(t in Tenant, where: t.id not in ^was.tenants))
         Repo.delete_all(from(s in Slot, where: s.organization_id == ^platform))
         Repo.delete_all(CAKey)
 
@@ -208,6 +222,56 @@ defmodule Sixnet.Overlay.RenderSnapshotConcurrencyTest do
           assert seen in [open, closed]
           assert shown.() == closed
           unboxed(fn -> {:ok, _} = Overlay.reopen_network(Repo.get!(Network, one.id)) end)
+        end
+      )
+    end
+  end
+
+  # After each statement of the answer in turn, as of a render.
+  describe "a change that commits after any one statement of what a tenant is answered" do
+    setup %{old: old} do
+      [mine, theirs] = for name <- ~w(mine theirs), do: tenant!(name, old)
+      %{mine: mine, theirs: theirs}
+    end
+
+    test "is in the whole answer or in none of it: a network the device is given a place in",
+         %{old: old, mine: mine} do
+      gains_networks(old, mine, device!(mine))
+    end
+
+    test "is in the whole answer or in none of it where another tenant has the device too",
+         %{old: old, mine: mine, theirs: theirs} do
+      device = device!(mine)
+      unboxed(fn -> claimed!(theirs, device) end)
+      gains_networks(old, mine, device)
+    end
+
+    # The answer goes by whether another has the device, and by what is stored
+    # for it once another has. A claim is never undone, so each is of a device
+    # of its own.
+    test "is in the whole answer or in none of it: another tenant's claim on the device",
+         %{mine: mine, theirs: theirs} do
+      # The change is made in a process of its own.
+      {:ok, devices} = Agent.start_link(fn -> nil end)
+
+      fresh = fn ->
+        device = device!(mine)
+        before = answer(mine, device)
+        Agent.update(devices, fn _last -> {device, before} end)
+      end
+
+      current = fn -> Agent.get(devices, & &1) end
+      fresh.()
+
+      after_each_statement(
+        fn -> answer(mine, elem(current.(), 0)) end,
+        fn -> claimed!(theirs, elem(current.(), 0)) end,
+        fn seen ->
+          {device, before} = current.()
+          later = answer(mine, device)
+          assert later != before
+          assert seen in [before, later]
+          fresh.()
         end
       )
     end
@@ -548,12 +612,101 @@ defmodule Sixnet.Overlay.RenderSnapshotConcurrencyTest do
     {:ok, %{steps: [%{result: :removed}]}} = GatewayMove.out_of(network.id)
   end
 
+  # A tenant with a network and a person in it.
+  defp tenant!(name, gateway) do
+    {:ok, tenant, _credential} = unboxed(fn -> Tenants.create("#{name}-#{unique()}") end)
+    person = UUIDv7.generate()
+    unboxed(fn -> {:ok, _person} = Api.put_person(tenant, person, %{"label" => name}) end)
+
+    %{
+      tenant: tenant,
+      person: person,
+      network: unboxed(fn -> joined!(tenant, person, gateway) end)
+    }
+  end
+
+  # Another network of the tenant's, with the person in it.
+  defp joined!(tenant, person, gateway) do
+    id = UUIDv7.generate()
+    names = %{"name" => "Network", "slug" => "net-#{unique()}"}
+    {:ok, :created, network} = Api.put_network(tenant, id, names)
+    {:ok, _membership} = Api.add_member(tenant, id, person)
+    {:ok, _placed} = Platform.place_gateway(actor(), gateway, network)
+    Repo.get!(Network, id)
+  end
+
+  # A device of the person's in the tenant's network, with its documents.
+  defp device!(%{person: person, network: network}) do
+    unboxed(fn ->
+      owner = %{name: "box", head_node_id: "hn-#{unique()}", user_id: person}
+      {:ok, device} = Overlay.enroll_node(acting_in(network), owner)
+      placed!(device, network)
+      device
+    end)
+  end
+
+  defp placed!(device, network) do
+    {:ok, _grant} = Overlay.grant_address(acting_in(network), device, network)
+    rendered!(device)
+  end
+
+  # The device is the other tenant's as well, and is rendered with its place there.
+  defp claimed!(%{person: person, network: network}, device) do
+    {:ok, _node} = Nodes.claim(acting_in(network), device, %{name: "box", user_id: person})
+    placed!(device, network)
+  end
+
+  defp acting_in(network), do: Actor.system(:test, network_id: network.id)
+
+  # What the tenant is answered of the device's documents.
+  defp answer(%{tenant: tenant, network: network}, device, revision \\ nil) do
+    unboxed(fn ->
+      {:ok, documents} = Api.Inspection.world(tenant, network.id, device.id, revision)
+      documents
+    end)
+  end
+
+  # Each answer is the one from before the tenant's new network or the one from
+  # after it, and the World it gave a number to is the one of that number. The
+  # network is closed again before the next: a place more is a read more.
+  defp gains_networks(gateway, mine, device) do
+    truth = fn -> answer(mine, device) end
+    placed = fn documents -> length(documents.world.rendered["addresses"]) end
+    first = truth.()
+
+    after_each_statement(
+      truth,
+      fn -> placed!(device, joined!(mine.tenant, mine.person, gateway)) end,
+      fn seen ->
+        later = truth.()
+        assert answer(mine, device, to_string(seen.world.revision)).world == seen.world
+        unboxed(fn -> left!(mine, device) end)
+        {seen, later, truth.()}
+      end
+    )
+    |> Enum.reduce(first, fn {seen, later, closed}, before ->
+      assert placed.(later) == placed.(before) + 1
+      assert seen in [before, later]
+      closed
+    end)
+  end
+
+  # Every network of the tenant's but its first is closed.
+  defp left!(%{tenant: tenant, network: network}, device) do
+    others =
+      from(n in Network,
+        where: n.tenant_id == ^tenant.id and n.id != ^network.id and is_nil(n.closed_at)
+      )
+
+    for other <- Repo.all(others), do: {:ok, _closed} = Overlay.close_network(other)
+    rendered!(device)
+  end
+
+  defp perform!(node), do: unboxed(fn -> rendered!(node) end)
+
   # A job no queue has, which is in no table.
-  defp perform!(node),
-    do:
-      unboxed(fn ->
-        :ok = RenderWorker.perform(%Oban.Job{id: 0, args: %{"node_id" => node.id}})
-      end)
+  defp rendered!(node),
+    do: :ok = RenderWorker.perform(%Oban.Job{id: 0, args: %{"node_id" => node.id}})
 
   defp render!(node) do
     perform!(node)
