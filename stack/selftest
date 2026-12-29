@@ -340,7 +340,7 @@ try "nothing says when the gateway was gone: it fails, and says so" \
 unset withdrawn
 
 say
-say "a device the head refused its key as already used"
+say "a device the head refused with a key made for it alone"
 # A made-up head's log: two registrations, a map, a warning; and two devices
 # that stopped, one of them for this.
 cat > "$RUN/log/head.log" << 'LOG'
@@ -383,6 +383,21 @@ if printf '%s\n' "$said" | grep -qF 'path=/machine/map'; then
 else
   printf '   ok  %s\n' "nothing else of the head's log is printed"
 fi
+# The two refusals that follow an answer the control plane gave and the head
+# did not get.
+for refusal in 'authkey is bound to a different machine' 'node key rotation refused by the registry'; do
+  printf '%s\n' 'a made-up line before it' \
+    "6net: tsnode: joining http://127.0.0.1:1: tsnet.Up: backend: $refusal" > "$RUN/log/dev-k3.log"
+  said=$(spent_key k3 2>&1)
+  if printf '%s\n' "$said" | grep -qF 'a made-up line before it' &&
+    printf '%s\n' "$said" | grep -qF 'elapsed=3.2 method=POST path=/machine/register'; then
+    printf '   ok  %s\n' "as much is said for: $refusal"
+  else
+    failures=$((failures + 1))
+    printf '   NO  %s\n' "as much is said for: $refusal"
+    printf '%s\n' "$said" | sed 's/^/         /'
+  fi
+done
 said=$(spent_key k2 2>&1)
 if [ -n "$said" ]; then
   failures=$((failures + 1))
