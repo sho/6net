@@ -19,6 +19,7 @@ defmodule Sixnet.Overlay.PolicyTestsTimeTest do
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Policy.Tester
   alias Sixnet.Repo
+  alias Sixnet.TracedCalls
 
   @budget Tester.budget_ms()
 
@@ -274,12 +275,23 @@ defmodule Sixnet.Overlay.PolicyTestsTimeTest do
       do: Process.put(:now, Process.get(:now) + 60_000)
   end
 
-  # With no clock handed in it is the machine's, and it has only just begun.
-  test "a save and a check are timed without being asked to be", ctx do
-    assert {:ok, %{tests_passed: 1}} = Policies.validate(ctx.network, policy([passing()]))
+  # A request hands in no clock. The machine's is asked then, as often as one
+  # handed in is.
+  test "with no clock handed in, a save and a check are timed by the machine's", ctx do
+    document = policy([passing()])
 
-    assert {:ok, _policy, _meta} =
-             Policies.set(Actor.system(:test), ctx.network, policy([passing()]), [])
+    for ask <- [
+          fn -> Policies.validate(ctx.network, document) end,
+          fn -> Policies.set(Actor.system(:test), ctx.network, document, []) end
+        ] do
+      calls = TracedCalls.during([{System, :monotonic_time, 1}], ask)
+
+      readings =
+        for %{caller: {Tester, _, _}, arguments: [unit], returned: at} <- calls, do: {unit, at}
+
+      assert [{:millisecond, first}, _, _, _, {:millisecond, last}] = readings
+      assert last in first..(first + @budget)
+    end
   end
 
   # The sign-in service stops waiting for a policy call after `@read_ms`, and
