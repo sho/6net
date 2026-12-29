@@ -34,10 +34,32 @@ var installService = func(ctx context.Context, svc sixnet.Service, placeBinary s
 // stopped between exchanging it and clearing it leaves it beside the
 // identity it bought.
 //
-// The refusal is made by reading, before anything is written or stopped, so
-// "nothing was changed" is true of the unit and the directory both. Every
-// other error is returned as it is.
+// Where it is known, the library says that instead, and this command words
+// that too (supervise.UsedEnrollmentError): the daemon's record of how its
+// identity came to be held names the enrollment. There is nothing to wait
+// for then, and the copy is deleted.
+//
+// Each refusal it words is made by reading, before anything is written or
+// stopped, so "nothing was changed" is true of the unit and the directory
+// both. Every other error is returned as it is, the library's refusal of a
+// used enrollment after the daemon was stopped (UsedEnrollmentError.Late)
+// among them.
 func installSays(err error) error {
+	var used *supervise.UsedEnrollmentError
+	if errors.As(err, &used) && used.Copy != "" && !used.Late {
+		beside := "the enrollment that identity was claimed with, which is used up"
+		if used.Uncertain {
+			beside = "an enrollment that may have been presented for that identity, and may be used up: whether the control plane took it was not recorded"
+		}
+		return &installRefused{cause: err, said: fmt.Sprintf(
+			"%s holds the identity of this device, node %s, and %s (%s). "+
+				"A daemon that is stopped between joining and removing its enrollment leaves both. "+
+				"`6net install` does not put that enrollment in the device's place, and nothing was changed.\n"+
+				"To keep it as the device it is, delete %s and run `sudo 6net install` again.\n"+
+				"To make this machine a new device, run `sudo 6net leave` first (or `6net logout`, for a device `6net login` added), "+
+				"then enroll it again and run `sudo 6net install`.",
+			used.StateDir, terminal.Text(used.NodeID), beside, terminal.Text(used.EnrollmentID), used.Copy)}
+	}
 	var would *supervise.WouldReplaceError
 	if !errors.As(err, &would) {
 		return err
