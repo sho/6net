@@ -160,6 +160,35 @@ defmodule SixnetWeb.Api.ComputerCallsTest do
       assert status(node) == :revoked
     end
 
+    # A computer can register with the head again, under a new node key, before
+    # it trades. The enrolment goes on naming the key it was registered under,
+    # and that is the key a kept node is known by.
+    test "replaces a node that was given a new key before it traded", ctx do
+      material = enrol(ctx, 201)["enrollment"]
+      "hskey-auth-" <> ordinal = material["preauth_key"]
+      %{head_node_id: head_node_id} = register!(material)
+      held = "nodekey:second-#{ordinal}"
+
+      assert :ok =
+               Sixnet.Overlay.EnrollmentFlow.rotate(%{
+                 head_node_id: head_node_id,
+                 old_key: "nodekey:#{ordinal}",
+                 new_key: held
+               })
+
+      # It trades as any node does.
+      node = join!(%{"enrollment" => material})
+      assert status(node) == :active
+      assert Repo.get!(Enrollment, material["enrollment_id"]).state == :exchanged
+
+      # The key it was registered under is the one that says kept.
+      assert %{"status" => "kept"} = enrol(ctx, 200, %{node_key: "nodekey:#{ordinal}"})
+
+      # With the key it was given since, the node is replaced.
+      assert %{"status" => "minted"} = enrol(ctx, 201, %{node_key: held})
+      assert status(node) == :revoked
+    end
+
     test "under a key mints once, and a kept answer is replayed too", ctx do
       key = &%{"idempotency-key" => &1}
       body = %{machine_id: ctx.machine}
