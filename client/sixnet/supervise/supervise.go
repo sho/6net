@@ -45,6 +45,13 @@ var (
 	// holding another, which the error names. A service whose daemon the
 	// table shows on no other directory is not refused. Linux only.
 	ErrDaemonElsewhere = internal.ErrDaemonElsewhere
+	// ErrJoinBegun is an Install with Options.ReplaceIdentity refused because
+	// the state directory holds no identity yet, the enrollment on offer is
+	// staged there already, and a daemon has begun to join with it. It is
+	// made before anything is written or stopped, or, when the join began
+	// while the install ran, with the daemon stopped and before the state
+	// directory is changed: the service is then started again.
+	ErrJoinBegun = internal.ErrJoinBegun
 )
 
 type (

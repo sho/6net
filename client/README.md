@@ -2725,14 +2725,15 @@ directory held:
 
 1. It refuses what it can refuse by reading or by asking: a second identity
    without `ReplaceIdentity`, an enrollment that was used already for the
-   identity that is there, an enrollment that has run out or has less
-   than a minute left, a binary or a directory root would not run a daemon
-   from, a unit that is masked, a service that is installed to run the
-   daemon on another state directory, or whose unit does not say on which, a
-   daemon that was started on another directory than its unit names, a state
-   directory on a file system that takes no locks, and a state directory
-   that something other than the service's own process holds. Nothing is
-   written, and nothing is stopped.
+   identity that is there, one a daemon has begun to join with, where the
+   install was told to replace an identity and there is none yet, an
+   enrollment that has run out or has less than a minute left, a binary or a
+   directory root would not run a daemon from, a unit that is masked, a
+   service that is installed to run the daemon on another state directory, or
+   whose unit does not say on which, a daemon that was started on another
+   directory than its unit names, a state directory on a file system that
+   takes no locks, and a state directory that something other than the
+   service's own process holds. Nothing is written, and nothing is stopped.
 2. It places the binary, makes the directories and gives them to the account
    the daemon runs as, writes the unit, and has systemd read it.
 3. It stops the service, when the service has a daemon or is between two
@@ -2740,10 +2741,11 @@ directory held:
 4. It takes the state directory's lock. A stop that returned says less: the
    lock is the proof that the daemon, and anything else that runs the
    device, has let go.
-5. It reads the identity and its record again, now that nothing else can
-   change them, and refuses an enrollment the daemon has used, or may have
-   used, since step 1. Then it looks at the enrollment again, for the time
-   the stop took, and wants a minute of life left.
+5. It reads the identity and its record again, now that no daemon is
+   changing them, and refuses an enrollment the daemon has used, may have
+   used, or has begun to join with since step 1. Then it looks at the
+   enrollment again, for the time the stop took, and wants a minute of life
+   left.
 6. It discards the identity, when it was told to.
 7. It stages the enrollment, gives it to the account the daemon runs as, and
    clears it from where it came.
@@ -2784,6 +2786,17 @@ been written, nothing in the state directory was changed, and a service that
 was stopped for the install is started again, on the identity it earned. What
 is by the identity's name then and cannot be read as one is a refusal as
 well, and is not discarded.
+
+A daemon that has begun to join and has no identity yet is not on that
+record. The pre-auth key in an enrollment is used once, and what the join
+earned with it is kept in the state directory (`tailscale`): a daemon that is
+stopped there goes on from it when it is started again on the same
+enrollment. So an install with `ReplaceIdentity`, over a directory that holds
+no identity, does not discard that directory for the enrollment that is
+staged beside it already: it is refused with `supervise.ErrJoinBegun`
+(`errors.Is`), at step 1 or at step 5. A service that is running goes on with
+the join. Without `ReplaceIdentity` the same install goes through, and the
+join goes on from what it kept; another enrollment goes through with it.
 
 What says an enrollment was used is the record the daemon keeps of how its
 identity came to be held (`claims.json` in the state directory), which names
@@ -3086,6 +3099,7 @@ daemon can come up on, and the error says what is left and what to run.
 | 1, a refusal | As it was. Nothing was written anywhere. | As it was. | Plain. |
 | 1, the enrollment was used already for the identity that is there, or may have been, by the daemon's record | As it was. Nothing was written anywhere. | As it was. | `*supervise.UsedEnrollmentError`, plain: 1. Delete the copy it names, or unset the variables, and the same install keeps the identity. |
 | 1, the enrollment in the environment carries no date, and the date on its copy staged in this directory has passed | As it was. Nothing was written anywhere. | As it was. | `*supervise.OutdatedEnrollmentError`, plain: 1. With an identity, unset the variables to keep it. Otherwise mint another. |
+| 1, told to replace, with no identity there, the enrollment is staged already and a daemon has begun to join with it | As it was. Nothing was written anywhere. | As it was. | `supervise.ErrJoinBegun`, plain: 1. |
 | 1, the identity is a link, is no regular file, or has a second name | As it was. Nothing was written anywhere. | As it was. | `state.ErrNodeNotAFile`, plain: 1. |
 | 1, the state directory is on a file system that takes no locks | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `state.ErrNoLocks`, 2. |
 | 1, the state directory is held and the service has no process: it is stopped, or between two starts. Or it is held and the supervisor cannot be asked whether the service has one. Or, on Linux, it is held and every process the lock table names for it is known to be no process of the service | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `state.ErrBusy`, 75. |
@@ -3096,6 +3110,7 @@ daemon can come up on, and the error says what is left and what to run.
 | 4, the directory is still held after the stop | As it was. | Told to start again if it was stopped. Its daemon cannot take the directory either: it ends, and the supervisor starts it again, until the directory is free. The error says that, and not that the service is back on anything. | `state.ErrBusy`, 75. Plain when the service could not be started again: the error then gives the command that starts it. |
 | 4, the install is called off (its context ends) during the stop | As it was. | Started again, once the supervisor has let the service go. On macOS that is waited for on a context of the install's own, for up to 30 seconds, whatever became of the caller's. A label launchd still holds after that is the stop refused, the row for step 3. | Plain. |
 | 5, the enrollment was used for the identity that is there, or may have been, since step 1 | As it was: the identity is whole. | Started again. | `*supervise.UsedEnrollmentError` with `Late`, plain: 1. Delete the copy it names, or unset the variables. |
+| 5, told to replace, with no identity there, a daemon has begun to join with the enrollment since step 1 | As it was. | Started again. | `supervise.ErrJoinBegun`, plain: 1. |
 | 5, what is by the identity's name cannot be read as one | As it was. | Started again. | Plain. |
 | 5, the enrollment has under a minute left | As it was. | Started again. | Plain. |
 | 6, before anything was removed | As it was. | Started again. | Plain. |

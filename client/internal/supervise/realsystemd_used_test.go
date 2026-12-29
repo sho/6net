@@ -3,8 +3,10 @@
 package supervise
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -127,5 +129,54 @@ func TestRealSystemdInstallRefusesAnEnrollmentThatWasUsedWhileItRan(t *testing.T
 				t.Errorf("the state directory changed:\n%s\nwas:\n%s", got, before)
 			}
 		})
+	}
+}
+
+// Told to replace, with no identity there yet: a daemon that begins to join
+// with the enrollment on offer while the install runs keeps what the join has
+// kept, and is started again to go on from it.
+func TestRealSystemdInstallKeepsAJoinThatBeganWhileItRan(t *testing.T) {
+	m := machine(t).served(t, false)
+	store := &state.Store{Dir: m.dir}
+	if err := store.ClearNode(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(m.dir, state.TSNetDir)); err != nil {
+		t.Fatal(err)
+	}
+	m.opts.ReplaceIdentity = true
+	kept := filepath.Join(m.dir, state.TSNetDir, "tailscaled.state")
+	runner := &between{before: func(line string) error {
+		if line == m.c.stop {
+			if err := store.SaveEnrollment(mintedEnrollment()); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(kept), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(kept, []byte("node-key"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return nil
+	}}
+	err := m.install(t, runner)
+	if !errors.Is(err, ErrJoinBegun) {
+		t.Fatalf("Install = %v, want ErrJoinBegun", err)
+	}
+	plainFailure(t, err)
+	says(t, err, "Nothing in "+m.dir+" was changed.", "was started again on what the directory held")
+	if last := runner.lines[len(runner.lines)-1]; last != m.c.resume {
+		t.Errorf("the last command was %q, want %q", last, m.c.resume)
+	}
+	m.record(t, 3)
+	if state := is(t, "active"); state != "active" {
+		t.Errorf("the service is %s: %s", state, systemdSays(t))
+	}
+	if got, err := os.ReadFile(kept); err != nil || string(got) != "node-key" {
+		t.Errorf("what the join kept reads %q, %v", got, err)
+	}
+	if e, err := store.LoadEnrollment(); err != nil || e.EnrollmentID != mintedEnrollment().EnrollmentID {
+		t.Errorf("what is staged is %q, %v", e.EnrollmentID, err)
 	}
 }

@@ -167,3 +167,117 @@ func TestAnIdentityThatCannotBeReadOnceTheDirectoryIsHeldIsLeft(t *testing.T) {
 		}
 	}
 }
+
+// joinBegins is what a daemon leaves in its directory between presenting an
+// enrollment to the head and having an identity: tsnet's half alone.
+func joinBegins(t *testing.T, dir string) {
+	t.Helper()
+	exchanged(t, dir)
+	if err := (&state.Store{Dir: dir}).ClearNode(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A daemon that has begun to join, and has no identity yet, has used the
+// enrollment's key. An install told to replace the identity does not discard
+// what the join has kept for the same enrollment: it is refused, by reading
+// when the join began before it, and with the directory held when it began
+// after.
+func TestAJoinThatHasBegunIsNotDiscardedForTheSameEnrollment(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		for _, from := range []string{"the environment", "a file in the person's directory"} {
+			for _, late := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s, %s, late %t", goos, from, late), func(t *testing.T) {
+					grace(t, 0)
+					opts, runner := served(t, goos)
+					_, _, _ = offers[from](t, &opts)
+					opts.ReplaceIdentity = true
+					staged := mintedEnrollment()
+					if from != "the environment" {
+						staged = enrollment()
+					}
+					save(t, opts.StateDir, staged)
+					unit := unitText(t, opts)
+					c := commandsOf(t, opts)
+					if late {
+						runner.before = func(line string) error {
+							if line == c.stop {
+								joinBegins(t, opts.StateDir)
+							}
+							return nil
+						}
+					} else {
+						joinBegins(t, opts.StateDir)
+					}
+
+					err := Install(context.Background(), opts, runner)
+					if !errors.Is(err, ErrJoinBegun) {
+						t.Fatalf("Install = %v, want ErrJoinBegun", err)
+					}
+					says(t, err, "("+staged.EnrollmentID+") is staged in "+opts.StateDir, "without telling it to replace the identity, or mint a new enrollment")
+					for _, secret := range []string{staged.PreauthKey, staged.Nonce} {
+						if strings.Contains(err.Error(), secret) {
+							t.Errorf("the refusal says %q, which is of the enrollment's secrets", secret)
+						}
+					}
+					if late {
+						says(t, err, "Nothing in "+opts.StateDir+" was changed.", "was started again on what the directory held")
+						if ranLast(runner) != c.resume {
+							t.Errorf("the last command was %q, want %q", ranLast(runner), c.resume)
+						}
+					} else {
+						says(t, err, "Nothing was written, and nothing was stopped")
+						if len(runner.calls) != 0 || unitText(t, opts) != unit {
+							t.Errorf("the refused install ran %v, or wrote the unit", runner.argv())
+						}
+					}
+					if _, err := os.Stat(filepath.Join(opts.StateDir, state.TSNetDir, "tailscaled.state")); err != nil {
+						t.Errorf("what the join kept is gone: %v", err)
+					}
+					if got := loadEnrollment(t, opts.StateDir); got != staged {
+						t.Errorf("staged %+v, want %+v", got, staged)
+					}
+				})
+			}
+		}
+	}
+}
+
+// What goes on over a join that has begun: the same enrollment without the
+// option, which keeps what the join has; another enrollment with it, which
+// does not; and the same one with it where no join has begun.
+func TestAJoinThatHasBegunRefusesNoOtherInstall(t *testing.T) {
+	for name, row := range map[string]struct {
+		staged  string
+		replace bool
+		begun   bool
+		kept    bool
+	}{
+		"the same enrollment, not told to replace":        {"enr_env", false, true, true},
+		"another enrollment, told to replace":             {"enr_before", true, true, false},
+		"the same enrollment, told to replace, not begun": {"enr_env", true, false, false},
+		"nothing staged, told to replace":                 {"", true, true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts, runner := served(t, "linux")
+			opts.LookupEnv, opts.ReplaceIdentity = environment(minted(t)), row.replace
+			if row.staged != "" {
+				staged := mintedEnrollment()
+				staged.EnrollmentID = row.staged
+				save(t, opts.StateDir, staged)
+			}
+			if row.begun {
+				joinBegins(t, opts.StateDir)
+			}
+			if err := Install(context.Background(), opts, runner); err != nil {
+				t.Fatalf("Install: %v", err)
+			}
+			if got := loadEnrollment(t, opts.StateDir); got != mintedEnrollment() {
+				t.Errorf("staged %+v, want %+v", got, mintedEnrollment())
+			}
+			if _, err := os.Stat(filepath.Join(opts.StateDir, state.TSNetDir)); (err == nil) != row.kept {
+				t.Errorf("what the join kept: %v, want it kept %t", err, row.kept)
+			}
+		})
+	}
+}

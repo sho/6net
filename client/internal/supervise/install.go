@@ -851,6 +851,9 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	sameDir := false
 	if staged != nil {
 		defer staged.offer.close()
+		if err := staged.joinBegun(opts); err != nil {
+			return fmt.Errorf("%w. Nothing was written, and nothing was stopped. %s", err, awaitTheJoin)
+		}
 		if err := staged.inTime(opts); err != nil {
 			return fmt.Errorf("%w. Nothing was written, and nothing was stopped. %s", err, anotherEnrollment(opts))
 		}

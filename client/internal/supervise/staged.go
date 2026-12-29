@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -48,6 +49,42 @@ func (s staging) inTime(opts Options) error {
 	return fmt.Errorf("supervise: the enrollment from %s runs out at %s%s, which is less than %s from now, and a daemon started on it would not have joined by then",
 		s.offer.origin, s.offer.enrollment.ExpiresAt, s.offer.firstDated(opts), offerMargin)
 }
+
+// ErrJoinBegun is an install told to replace the identity, over a directory
+// that holds none yet: the enrollment on offer is staged there already, and a
+// daemon has begun to join with it.
+var ErrJoinBegun = errors.New("a daemon has begun to join with this enrollment already")
+
+// joinBegun is the refusal of a staging that would discard a join under way
+// with the very enrollment it stages (ErrJoinBegun), and nil for any other.
+//
+// The pre-auth key in an enrollment is used once, and what the join earned
+// with it is kept in tsnet's directory from then on: a daemon that is stopped
+// before it has its identity goes on from there when it is started again, for
+// as long as that directory and the enrollment are both there. An install
+// that discarded it and staged the same enrollment would leave a daemon with
+// a key the head has taken already. What tsnet's directory holds may also be
+// left from an identity that went, which cannot be told apart here: it is
+// refused as well, and the refusal says what goes on in either case.
+func (s staging) joinBegun(opts Options) error {
+	if !s.discard || s.node != nil {
+		return nil
+	}
+	staged, err := (&state.Store{Dir: opts.StateDir}).LoadStagedEnrollment()
+	if err != nil || staged.EnrollmentID != s.offer.enrollment.EnrollmentID {
+		return nil
+	}
+	if _, err := os.Lstat(filepath.Join(opts.StateDir, state.TSNetDir)); err != nil {
+		return nil
+	}
+	return fmt.Errorf("supervise: %w: the one %s offers (%s) is staged in %s, which holds no identity yet, and what a join keeps is beside it. "+
+		"An enrollment is used once, so discarding that and staging the same one again could leave a daemon that cannot join",
+		ErrJoinBegun, s.offer.origin, terminal.Text(s.offer.enrollment.EnrollmentID), opts.StateDir)
+}
+
+// awaitTheJoin is what to do about ErrJoinBegun.
+const awaitTheJoin = "There is no identity here to replace. A service that is running goes on with the join, and this machine then has its identity. " +
+	"If it does not come to that, run the install again without telling it to replace the identity, or mint a new enrollment for this machine"
 
 // firstDated says, of an offer whose date is the one its staged copy carries
 // (firstDate), where that date is from: whoever ran the install gave it none,
@@ -203,7 +240,8 @@ const finishTime = 2 * time.Minute
 //     (state.Occupy): a stop that returned says less;
 //  4. the caller's context, the identity and its record, and the enrollment
 //     are looked at again, for the time the stop took: the daemon may have
-//     joined with this enrollment since they were read (UsedEnrollmentError);
+//     joined with this enrollment since they were read (UsedEnrollmentError),
+//     or have begun to (ErrJoinBegun);
 //  5. the identity is discarded, when Options.ReplaceIdentity said so;
 //  6. the enrollment is staged, given to the account the daemon runs as, and
 //     cleared from where it came;
@@ -289,7 +327,7 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 			"Run install again.")
 	}
 	daemon := &state.Store{Dir: opts.StateDir}
-	// The identity is read again now that nothing else can change it. The
+	// The identity is read again now that no daemon is changing it. The
 	// daemon that was stopped ran until then, and one that was joining on a
 	// staged copy of this enrollment may have earned an identity with it
 	// after settleEnrollment read the directory.
@@ -317,6 +355,10 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 		r.s.node = nil
 		free()
 		return nil, r.unchanged(err, advice)
+	}
+	if err := s.joinBegun(opts); err != nil {
+		free()
+		return nil, r.unchanged(err, awaitTheJoin+".")
 	}
 	if err := s.inTime(opts); err != nil {
 		free()
