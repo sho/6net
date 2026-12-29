@@ -4,7 +4,7 @@
 # devices.
 #
 # The control plane has three tenants here. Scenarios a to f, k to n, t and v
-# to x drive it as the first, a script with a credential, over /api/v1.
+# to z drive it as the first, a script with a credential, over /api/v1.
 # Scenarios g to j go through the second, the accounts service: a person signs
 # in there with the link in a mail, and each of their devices joins with `6net
 # login`. Scenarios p to s are about one device that both of those hold.
@@ -43,6 +43,7 @@ title_w="a runner's door on a machine two tenants hold: its own organisation's g
 title_x="a connection that is open when access to it is withdrawn is closed at both ends, and the same device's other connections go on"
 title_o="the gateway is moved to another node by the operator's commands, under devices that run and devices that join"
 title_y="forty devices registered in one organisation: a device that joins costs the head few reads of the control plane, none is refused, and a path revoked while three join closes at once"
+title_z="a device exported to another organisation, as its person joins that one and leaves it: one address, its person's there while they are a member and the link's otherwise, and what was opened for it the one way is closed the other"
 
 # The scenarios that sign a person in. stack/run builds and starts the
 # accounts service only when one of them is to run.
@@ -145,7 +146,7 @@ place_gateway() { # NETWORK
 # then one a minute, and a device waits for it, so the later ones are named by
 # the time their scenario comes. Scenario f is about the first few, and runs
 # before this. Only those of the scenarios that are to run are made.
-NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme k-acme l-acme m-acme n-acme p-acme q-acme r-acme s-acme t-acme u-acme v-acme v-north v-south v-wait w-north x-north x-south y-acme o-acme o-north"
+NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme k-acme l-acme m-acme n-acme p-acme q-acme r-acme s-acme t-acme u-acme v-acme v-north v-south v-wait w-north x-north x-south y-acme z-north z-south o-acme o-north"
 
 prepare_networks() { # "a,c" or nothing for all
   local slug id
@@ -3692,6 +3693,86 @@ scenario_y() {
 
 # ---------------------------------------------------------------------------
 
+# Scenario z: a device that one organisation exports to another, as its person
+# joins the other and leaves it (docs/policy.md, "Links between
+# organisations").
+
+# called NETWORK DEVICE NAME: the organisation comes to give the device's
+# address that name, in half a minute at most: as its person joins, the place
+# changes hands in a job. It does not say how soon. That the place is the link's
+# when a removal has answered is held by the control plane's own tests.
+called() {
+  local got deadline=$((SECONDS + 30))
+  until
+    api_ok GET "/networks/$1/nodes/$(node "$2")" > "$RUN/node.json"
+    got=$(jq -r '"\(.status) \(.dns_label)"' "$RUN/node.json")
+    [ "$got" = "active $3" ]
+  do
+    [ "$SECONDS" -lt "$deadline" ] || fail "$2 is $got there, and not active $3"
+    sleep 0.5
+  done
+}
+
+scenario_z() {
+  local north south nora sam own there from name
+  north=$(net z-north)
+  south=$(net z-south)
+  nora=$(person z-nora "$north")
+  sam=$(person z-sam "$south")
+  device z1 "$north" "$nora"
+  device z2 "$south" "$sam"
+  own=$(address z1 "$north")
+  from=$(address z2 "$south")
+  name=$(api_ok GET "/networks/$north/nodes/$(node z1)" | jq -er .dns_label)
+
+  api_ok PUT "/networks/$north/policy" "$(jq -n \
+    '{policy: "{ \"exports\": [ { \"to\": \"z-south\", \"dst\": [\"z-nora@stack.test\"], \"ip\": [\"tcp:8080\"] } ] }"}')" > /dev/null
+  # The offer's answer holds the token the other organisation accepts with,
+  # so it is kept with the secrets and sent from a file.
+  api_ok POST "/networks/$north/links" '{"consumer_slug": "z-south"}' > "$RUN/secrets/z-link.json"
+  jq '{token}' "$RUN/secrets/z-link.json" > "$RUN/secrets/z-link.accept"
+  api_ok POST "/networks/$south/links/accept" "@$RUN/secrets/z-link.accept" > /dev/null
+  api_ok PUT "/networks/$south/policy" "$(jq -n \
+    '{policy: "{ \"grants\": [ { \"src\": [\"z-sam@stack.test\"], \"dst\": [\"link:z-north/*\"], \"ip\": [\"tcp:8080\"] } ] }"}')" > /dev/null
+
+  called "$south" z1 "$name.z-north"
+  there=$(address z1 "$south")
+  holds z1 "$own" "$there"
+  listen z1 "$there" 8080
+  listen z1 "$there" 8081
+  reaches "by the link, a device of the second organisation reaches the exported device on the exported port" z2 "$from" z1 "$there" 8080
+
+  # Its person joins the second organisation. The device is there as theirs.
+  api_ok PUT "/networks/$south/members/$nora" > /dev/null
+  called "$south" z1 "$name"
+  denied "$south" z2 z1 8080
+  parts "the exported device's person joined the second organisation" z2 "$from" "$there" 8080
+  ok "its person joins the second organisation: the device is there under its own name, and ${took}s later the rule for the link lets nothing through to it"
+  share z1 "$south" 8081 z2 > /dev/null
+  reaches "it shares another port there, as a member's device does, and is reached on it" z2 "$from" z1 "$there" 8081
+  holds z1 "$own" "$there"
+
+  # And leaves it: the device comes to be there by the link again.
+  api_ok DELETE "/networks/$south/members/$nora" > /dev/null
+  called "$south" z1 "$name.z-north"
+  denied "$south" z2 z1 8081
+  allowed "$south" z2 z1 8080
+  parts "the exported device's person left the second organisation" z2 "$from" "$there" 8081
+  ok "its person leaves: the device is there by the link again under the link's name, and ${took}s later the port it shared is closed"
+  reaches "and it is reached by the link on the exported port, at the address it had" z2 "$from" z1 "$there" 8080
+  holds z1 "$own" "$there"
+
+  # And joins again: what it shared the last time is not shared.
+  api_ok PUT "/networks/$south/members/$nora" > /dev/null
+  called "$south" z1 "$name"
+  parts "the exported device's person joined again" z2 "$from" "$there" 8080
+  denied "$south" z2 z1 8081
+  blocked "its person joins again: neither the link's port nor the one it shared before is open" z2 "$from" "$there" 8081
+  holds z1 "$own" "$there"
+  holds z2 "$from"
+  ok "it held the one address there throughout, and its daemon never stopped"
+}
+
 stop_devices() {
   local f
   for f in "$RUN"/pids/dev-*; do
@@ -4012,7 +4093,7 @@ scenario_o() {
 # and stops the one the others restart and read the log of. Scenario v runs
 # last: it leaves an organisation without its gateway, and a device that joins
 # after that cannot enrol.
-ORDER="f a b c d e k l m n w g h i j p q r s u x y t o v"
+ORDER="f a b c d e k l m n w g h i j p q r s u x y z t o v"
 
 run_scenarios() { # "a,c" or nothing for all
   local wanted=${1:-} id title known step said code failed=0 lines= prepared=

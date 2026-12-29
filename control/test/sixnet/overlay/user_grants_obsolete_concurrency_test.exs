@@ -18,9 +18,9 @@ defmodule Sixnet.Overlay.UserGrantsObsoleteConcurrencyTest do
       by a writer that takes no organization lock. None does today, and the
       test stands in for one by writing the node's row under the node's lock.
       The reconcile goes on: the person's other node gets its place.
-    * the same for the two other answers that come out as `:obsolete` in that
-      gap: a place that is a link's by then, which is one organization's
-      answer and not the node's, and a node that is somebody else's by then.
+    * the same for a node that is somebody else's by then, which is also
+      `:obsolete`, and for a place that is a link's by then, which is not: the
+      person is a member there, so the reconcile makes it the device's own.
       Each stand-in writes under the node's lock alone.
 
   It runs unsandboxed and deletes what it committed.
@@ -45,6 +45,7 @@ defmodule Sixnet.Overlay.UserGrantsObsoleteConcurrencyTest do
   alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.OrgLink
   alias Sixnet.Overlay.UserGrants
@@ -153,7 +154,7 @@ defmodule Sixnet.Overlay.UserGrantsObsoleteConcurrencyTest do
   end
 
   @tag joined: 3
-  test "a place that is not the reconcile's to make costs the node no place before it or after it",
+  test "a link's place that is there by then is made the device's own, between the two others",
        ctx do
     [before, linked, later] = Enum.map(ctx.others, & &1.id)
 
@@ -163,17 +164,20 @@ defmodule Sixnet.Overlay.UserGrantsObsoleteConcurrencyTest do
 
     # The reconcile has read that the node has no place in the three, and is at
     # the first of them. In the second it has one now, which a link made there
-    # and which has ended: that one is the link's to bring back.
+    # and which has ended.
     send(holder.task.pid, {:write, fn -> ended_link_place!(ctx, linked) end})
     assert {:ok, :written} = Task.await(holder.task, 10_000)
 
     assert {:ok, %{ensured: ensured, ended: []}} = Task.await(reconcile.task, 20_000)
 
-    # Both places are made and both are in the answer.
+    # All three are made and all are in the answer.
     assert for(place <- ensured, place.node_id == ctx.first.id, do: place.organization_id) ==
-             [before, later]
+             [before, linked, later]
 
-    assert places_of(ctx.first) == %{before => :active, linked => :inactive, later => :active}
+    assert %NodeGrant{link_id: nil, host_index: 4_000} =
+             Enum.find(ensured, &(&1.node_id == ctx.first.id and &1.organization_id == linked))
+
+    assert places_of(ctx.first) == Map.new([before, linked, later], &{&1, :active})
     assert places_of(ctx.second) == Map.new([before, linked, later], &{&1, :active})
   end
 
@@ -201,7 +205,8 @@ defmodule Sixnet.Overlay.UserGrantsObsoleteConcurrencyTest do
     assert places(ctx) == %{ctx.second.id => :active}
   end
 
-  # The row a link's place in `network_id` leaves when it has ended.
+  # What a link's place in `network_id` leaves when it has ended: its row, and
+  # the two events the row is folded from.
   defp ended_link_place!(ctx, network_id) do
     link =
       Repo.insert!(%OrgLink{
@@ -212,15 +217,37 @@ defmodule Sixnet.Overlay.UserGrantsObsoleteConcurrencyTest do
         revoked_at: DateTime.utc_now()
       })
 
-    Repo.insert!(%NodeGrant{
-      id: UUIDv7.generate(),
-      node_id: ctx.first.id,
-      organization_id: network_id,
-      link_id: link.id,
-      host_index: 4_000,
-      dns_label: "link-#{unique()}",
-      status: :inactive
-    })
+    place =
+      Repo.insert!(%NodeGrant{
+        id: UUIDv7.generate(),
+        node_id: ctx.first.id,
+        organization_id: network_id,
+        link_id: link.id,
+        host_index: 4_000,
+        dns_label: "link-#{unique()}",
+        status: :inactive
+      })
+
+    granted =
+      place
+      |> Map.take([:node_id, :organization_id, :link_id, :host_index, :dns_label])
+      |> Map.new(fn {field, value} -> {to_string(field), value} end)
+
+    events = [{"granted", granted}, {"deactivated", %{"reason" => "link revoked"}}]
+    in_network = from(e in NodeGrantEvent, where: e.organization_id == ^network_id)
+    last = Repo.aggregate(in_network, :max, :org_seq)
+
+    for {{kind, payload}, seq} <- Enum.with_index(events, 1) do
+      Repo.insert!(%NodeGrantEvent{
+        node_grant_id: place.id,
+        organization_id: network_id,
+        kind: kind,
+        seq: seq,
+        org_seq: last + seq,
+        occurred_at: DateTime.utc_now(),
+        payload: payload
+      })
+    end
   end
 
   defp places_of(%Node{id: node_id}) do

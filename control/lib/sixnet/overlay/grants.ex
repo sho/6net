@@ -51,6 +51,32 @@ defmodule Sixnet.Overlay.Grants do
   rename propagate would be a new `relabelled` kind here — a future amendment,
   not something a reader should assume is already true.
 
+  A place that changes hands is the one exception, because its name says whose
+  it is: a link's is `<name>.<provider-slug>`, and the device's own `<name>`.
+  A name a device has had as its own in an organization is not given to another
+  device there, and the device has it again when its place is its own again. The
+  place's events are what say it had it.
+
+  ## A place is its device's own or a link's, and may change hands
+
+  A device has one row in an organization, whichever way it came to be there:
+  in its own right, or by a link (`NodeGrant.link_id`). A person's device is
+  there in its own right while the person is a live member. While they are not,
+  it is there by a link that is active and whose export names it. Otherwise it
+  has no place there.
+
+  So a place moves from the one to the other as a membership begins or ends,
+  and `hand_over/5` is the one thing that moves it: the place ends with every
+  service and path that rested on it, and is brought back as the other's, on
+  the same host index, in one transaction. Nothing opened under one standing
+  is alive under the other. `ensure/4` hands a link's place to its device's
+  owner, and `ensure_link_guest/5` hands an ended one of the device's own to a
+  link; both read the membership under the person's lock
+  (`Sixnet.Overlay.UserGrants.lock/1`).
+
+  A machine's or a runtime's device has no membership, and its place does not
+  change hands.
+
   ## The platform's own edges
 
   `derive_platform_defaults/3` materialises design §8's three platform paths as
@@ -95,6 +121,8 @@ defmodule Sixnet.Overlay.Grants do
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Overlay.ResourceChanges
   alias Sixnet.Overlay.Services
+  alias Sixnet.Overlay.UserGrants
+  alias Sixnet.Subjects
   alias Sixnet.AfterCommit
   alias Sixnet.Repo
 
@@ -193,19 +221,21 @@ defmodule Sixnet.Overlay.Grants do
   the claim's they were set under: they return with it under that claim, and
   tags set before the tenant's present claim are cleared as it returns.
 
-  ## The locks, and why all four before any decision
+  ## The locks, and why all of them before any decision
 
   `Prefix.ensure/1` runs OUTSIDE the transaction, so the installation-wide
   `overlay:prefix` lock is never taken underneath a per-org lock (the moduledoc
-  rule `grant/3` obeys too). Inside, four locks in the canonical order
+  rule `grant/3` obeys too). Inside, the locks in the canonical order
   (`Sixnet.Overlay`'s moduledoc): `node_grant_events` (org, and this call's
   candidate grant subject) → `node_service_events` (org — pre-acquired because
   `Sixnet.Overlay.OwnerReach.for_grant/3` reads the person's services under
   it) → `reach_grant_events` (org — pre-acquired because both derivations
   append there, and taking either *after* the node's own lock would invert the
-  order) → `node_events` (the node's subject lock, last).
+  order) → `org_egress_events` and `network_policy_events` (org — for the
+  withdrawal of a place that changes hands, as `deactivate/3` has it) →
+  `node_events` (the node's subject lock, last).
 
-  All four are held **before** the node's status is read, so the liveness
+  All of them are held **before** the node's status is read, so the liveness
   check and the grant append are atomic against a concurrent revoke:
   `node_events` is the one lock a revoker also takes, so a node revoked first is
   `:obsolete` **before** any grant is read or written — no provisional append,
@@ -225,11 +255,19 @@ defmodule Sixnet.Overlay.Grants do
 
   A place a link made (`NodeGrant.link_id`) is the link's to make and to end:
   `ensure_link_guest/5` and `deactivate_link_guest/4`, for
-  `Sixnet.Overlay.OrgLinks`, which follows the provider's exports. One that is
-  active is answered as it stands, like any other. One that has ended is
-  `:obsolete` and is not brought back here, whoever asks and whatever ended
-  it: a `reactivated` written here would name no link, and the link's sweep
-  brings the place back while the link stands.
+  `Sixnet.Overlay.OrgLinks`, which follows the provider's exports.
+
+  A person's device whose owner is a live member here is here in its own
+  right, and that outranks a link: its place, active or ended, becomes its own
+  ("A place is its device's own or a link's" in the moduledoc) and is answered
+  as one. The membership is read here, under the person's lock, and not taken
+  from the caller: a person who is no member is `:obsolete`, and so is one
+  whose lock another transaction has, since that one is changing what this
+  would decide by. A caller that means to hand a place over takes
+  `Sixnet.Overlay.UserGrants.lock/1` before it takes any organization's lock.
+
+  A machine's or a runtime's device is left as the link has it: a place that
+  is active is answered as it stands, and one that has ended is `:obsolete`.
   """
   @spec ensure(term(), Node.t(), Network.ref(), keyword()) ::
           {:ok, NodeGrant.t()} | {:error, term()}
@@ -282,24 +320,24 @@ defmodule Sixnet.Overlay.Grants do
     ensure_locking(actor, node.id, org_id, opts)
   end
 
-  # The four canonical locks, in order, before any decision: the grant
-  # ledger's (org + this call's candidate subject), the service and reach
-  # ledgers' org locks (pre-acquired for the derivations below), then the
-  # node's own subject lock last. In the caller's transaction, and with no
-  # frame of its own: `ensure_in_transaction/4` says why.
+  # The canonical locks, in order, before any decision: the grant ledger's
+  # (org + this call's candidate subject), the other ledgers' org locks
+  # (pre-acquired for the derivations below, and for the withdrawal a place
+  # that changes hands makes), then the node's own subject lock last. In the
+  # caller's transaction, and with no frame of its own:
+  # `ensure_in_transaction/4` says why.
   defp ensure_locking(actor, node_id, org_id, opts) do
     grant_id = UUIDv7.generate()
 
     with :ok <-
            Ledger.lock_now(NodeGrantEvent.ledger_spec(), grant_id, Repo, organization_id: org_id),
-         :ok <- lock_org(NodeServiceEvent, org_id),
-         :ok <- lock_org(ReachGrantEvent, org_id),
+         :ok <- lock_ledgers_in_order(org_id),
          :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node_id, Repo) do
       ensure_under_locks(actor, grant_id, node_id, org_id, opts)
     end
   end
 
-  # The whole decision, under all three locks. The node is RELOADED here, not
+  # The whole decision, under those locks. The node is RELOADED here, not
   # taken from the caller's struct: the worker loaded it before this transaction,
   # so a concurrent revoke or `Nodes.rename/3` may have committed under the
   # `node_events` lock we now hold. Liveness FIRST — a revoked (or deleted) node
@@ -308,18 +346,109 @@ defmodule Sixnet.Overlay.Grants do
   # `place_grant/5` mints the `dns_label` from, so the label reflects the name as
   # it stands at grant time (the moduledoc rule) and not a pre-lock snapshot.
   defp ensure_under_locks(actor, grant_id, node_id, org_id, opts) do
+    causation = Keyword.take(opts, [:causation_id])
+
     case owned_node(node_id, org_id, opts[:owner_id]) do
       %Node{status: :active} = node ->
         case existing_grant(node_id, org_id) do
-          %NodeGrant{status: :active} = grant -> {:ok, grant}
-          %NodeGrant{link_id: link_id} when not is_nil(link_id) -> {:error, :obsolete}
-          %NodeGrant{} = grant -> reactivate(actor, grant, Keyword.take(opts, [:causation_id]))
-          nil -> place_grant(actor, grant_id, node, org_id, Keyword.take(opts, [:causation_id]))
+          %NodeGrant{link_id: link_id} = place when not is_nil(link_id) ->
+            take_from_link(actor, place, node, causation)
+
+          %NodeGrant{status: :active} = grant ->
+            {:ok, grant}
+
+          %NodeGrant{} = grant ->
+            reactivate(actor, grant, causation)
+
+          nil ->
+            place_grant(actor, grant_id, node, org_id, causation)
         end
 
       _revoked_or_gone ->
         {:error, :obsolete}
     end
+  end
+
+  # A place that is a link's, asked for in the device's own right.
+  defp take_from_link(_actor, %NodeGrant{status: status} = place, %Node{user_id: nil}, _opts),
+    do: if(status == :active, do: {:ok, place}, else: {:error, :obsolete})
+
+  defp take_from_link(actor, %NodeGrant{organization_id: org_id} = place, %Node{} = node, opts) do
+    if UserGrants.member_under_lock?(org_id, node.user_id) do
+      own = %{link_id: nil, name: own_label(place) || node.name}
+
+      with {:ok, grant, event_id} <- hand_over(actor, place, own, "its owner is a member", opts),
+           {:ok, _derived} <- derive_for_grant(actor, grant, event_id) do
+        {:ok, grant}
+      end
+    else
+      {:error, :obsolete}
+    end
+  end
+
+  # Moves a place between its device's own and a link's. The caller holds every
+  # one of the organization's ledger locks and has decided, under the person's
+  # lock, whose the place is to be.
+  #
+  # The place ends first, as `deactivate/3` ends any: with it go the services
+  # on it, the paths to them and the paths it holds, those left on a place that
+  # had ended already among them. Then it is brought back as the other's. The
+  # host index, and so the address, is the row's and stays; the label is minted
+  # for the new standing, since the old one names the other.
+  #
+  # Its tags are the owner's and are kept through a time as a link's, when
+  # nothing reads them (`NodeGrant.tags/1`). As the device's own place again it
+  # has them on the terms of any that comes back (`reactivate/3`).
+  #
+  # The renders are those of the events: each service and path withdrawn queues
+  # its far ends, and the return the device's node, with the organization's
+  # others where a policy may name it (`enqueue_after_grant_change/1`).
+  #
+  # One transaction, so a hand-over that stops part way has not happened.
+  defp hand_over(
+         actor,
+         %NodeGrant{id: grant_id, organization_id: org_id} = place,
+         to,
+         reason,
+         opts
+       ) do
+    with {:ok, %NodeGrant{status: :inactive}} <- end_place(actor, place, reason) do
+      moved = %{
+        kind: "reactivated",
+        payload: %{
+          "link_id" => to.link_id,
+          "dns_label" => mint_dns_label(%Node{name: to.name}, org_id, grant_id)
+        }
+      }
+
+      events = if(is_nil(to.link_id), do: clear_tags(place), else: []) ++ [moved]
+
+      with {:ok, appended, grant} <- append_projected(actor, grant_id, org_id, events, opts),
+           do: {:ok, grant, List.last(appended).id}
+    end
+  end
+
+  # The name the place had when it was last the device's own, or nil.
+  defp own_label(%NodeGrant{id: grant_id}) do
+    from([event, place] in own_labels(),
+      where: place.id == ^grant_id,
+      order_by: [desc: event.seq],
+      limit: 1,
+      select: fragment("?->>'dns_label'", event.payload)
+    )
+    |> Repo.one()
+  end
+
+  # The events that gave a place that is a link's, active or ended, a label as
+  # its device's own: those that carry one and name no link.
+  defp own_labels do
+    from(event in NodeGrantEvent,
+      join: place in NodeGrant,
+      on: place.id == event.node_grant_id and place.organization_id == event.organization_id,
+      where: not is_nil(place.link_id),
+      where: fragment("?->>'dns_label' IS NOT NULL", event.payload),
+      where: fragment("?->>'link_id' IS NULL", event.payload)
+    )
   end
 
   # The node as this organization's tenant has it: its name is the one the label
@@ -413,6 +542,7 @@ defmodule Sixnet.Overlay.Grants do
     end
   end
 
+  # Of a place that is, or is about to be, the device's own.
   # `set_before_the_claim/0` is the question, and the report asks it too
   # (`tagged_under_an_earlier_claim/0`): what one clears the other would list.
   defp clear_tags(%NodeGrant{id: grant_id, tags: tags}) when tags not in [nil, []] do
@@ -427,8 +557,9 @@ defmodule Sixnet.Overlay.Grants do
   defp clear_tags(%NodeGrant{}), do: []
 
   # The places that carry tags, the last of which were set before the network's
-  # tenant made the claim it has on the device now. A place that is a link's
-  # has none of its own.
+  # tenant made the claim it has on the device now. A link's place may hold
+  # some too, from when it was the device's own: they are asked about as it
+  # becomes that again.
   #
   # The two times compared are the `occurred_at` of the place's last `tags_set`
   # and the claim's `claimed_at`, which is the `occurred_at` of its `claimed`:
@@ -454,7 +585,7 @@ defmodule Sixnet.Overlay.Grants do
           fragment("? IS NOT DISTINCT FROM ?", claim.tenant_id, network.tenant_id),
       inner_lateral_join: set in subquery(last_set),
       on: true,
-      where: is_nil(place.link_id) and place.tags != ^[],
+      where: place.tags != ^[],
       where: set.occurred_at < claim.claimed_at
     )
   end
@@ -840,7 +971,9 @@ defmodule Sixnet.Overlay.Grants do
   a selection made before that rule was enforced still stands as the
   organization made it. `Sixnet.Overlay.ReachGrants` refuses a path to it, and
   a case that starts must not fail for that: it has no exit, as in an
-  organization that selected none.
+  organization that selected none. A relay stands on a machine's node and
+  on no person's (`Sixnet.Overlay.Kinds`), so its place does not change hands
+  between this read and the path.
   """
   @spec derive_for_runtime_start(term(), Subject.t(), keyword()) ::
           {:ok, [ReachGrant.t()]} | {:error, term()}
@@ -1021,11 +1154,23 @@ defmodule Sixnet.Overlay.Grants do
   """
   @spec deactivate(term(), NodeGrant.t(), String.t()) ::
           {:ok, NodeGrant.t()} | {:error, term()}
-  def deactivate(
-        actor,
-        %NodeGrant{id: grant_id, node_id: node_id, organization_id: org_id},
-        reason
-      ) do
+  def deactivate(actor, %NodeGrant{node_id: node_id, organization_id: org_id} = place, reason) do
+    case end_place(actor, place, reason) do
+      {:ok, %NodeGrant{link_id: nil} = grant} ->
+        OrgLinks.deactivate_node_exports(actor, node_id, org_id)
+        {:ok, grant}
+
+      other ->
+        other
+    end
+  end
+
+  # The end of a place with everything that rested on it, in one transaction.
+  defp end_place(
+         actor,
+         %NodeGrant{id: grant_id, node_id: node_id, organization_id: org_id},
+         reason
+       ) do
     withdrawal = "the node's grant was deactivated: #{reason}"
 
     AfterCommit.transact(fn ->
@@ -1037,14 +1182,6 @@ defmodule Sixnet.Overlay.Grants do
         {:ok, grant}
       end
     end)
-    |> case do
-      {:ok, %NodeGrant{link_id: nil} = grant} ->
-        OrgLinks.deactivate_node_exports(actor, node_id, org_id)
-        {:ok, grant}
-
-      other ->
-        other
-    end
   end
 
   defp end_once(actor, grant_id, org_id, reason) do
@@ -1117,7 +1254,7 @@ defmodule Sixnet.Overlay.Grants do
   @spec tagged_under_an_earlier_claim() :: [tagged_earlier()]
   def tagged_under_an_earlier_claim do
     from([place: place, network: network, claim: claim] in set_before_the_claim(),
-      where: place.status == :active,
+      where: place.status == :active and is_nil(place.link_id),
       select: %{
         network: network,
         node_id: place.node_id,
@@ -1152,8 +1289,20 @@ defmodule Sixnet.Overlay.Grants do
 
   Guest grants never derive `platform_default` gateway reach, never participate
   in `OwnerReach`, and never match `*` or `autogroup:member` in the consumer's
-  ACL policy. If the node already holds a regular (non-guest) grant in
-  `consumer_org`, returns `{:ok, :already_member}` and leaves it untouched.
+  ACL policy.
+
+  A person's device whose owner is a live member of `consumer_org` is there in
+  its own right, or is to be: `{:ok, :already_member}`, and nothing is written.
+  So is any device with an active place of its own there, and a machine's with
+  one that has ended. A person's own place that has ended is the link's to take
+  once the person is no member: it is the same row, on the same host index,
+  under the link's name for it. One an administrator ended is not
+  (`Sixnet.Overlay.UserGrants.ended_by_an_administrator?/1`), and is
+  `{:ok, :already_member}` as well.
+
+  The membership is read under the person's lock, which this takes before the
+  consumer's. A device that has another owner by then is `{:ok, :left}`, for
+  the next pass to decide.
 
   The link is read again under the consumer's grant lock, and a link that is
   not active there, or is not into this organization, is
@@ -1164,7 +1313,7 @@ defmodule Sixnet.Overlay.Grants do
   and ended by it, or refused here after it.
   """
   @spec ensure_link_guest(term(), Ecto.UUID.t(), Network.t(), Ecto.UUID.t(), String.t()) ::
-          {:ok, NodeGrant.t() | :already_member} | {:error, :link_not_active | term()}
+          {:ok, NodeGrant.t() | :already_member | :left} | {:error, :link_not_active | term()}
   def ensure_link_guest(
         actor,
         node_id,
@@ -1174,48 +1323,121 @@ defmodule Sixnet.Overlay.Grants do
       ) do
     with :ok <- node_active(node_id),
          {:ok, _prefix} <- Prefix.ensure(consumer_org) do
+      owner_id = person_of(node_id, org_id)
+
       AfterCommit.transact(fn ->
-        with :ok <- lock_org(NodeGrantEvent, org_id),
-             :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node_id, Repo),
-             :ok <- node_active(node_id),
-             :ok <- link_active(link_id, org_id) do
-          case Repo.get_by(NodeGrant, node_id: node_id, organization_id: org_id) do
-            %NodeGrant{link_id: nil, status: :active} ->
-              {:ok, :already_member}
-
-            %NodeGrant{link_id: ^link_id, status: :active} = grant ->
-              {:ok, grant}
-
-            %NodeGrant{id: grant_id, link_id: existing_link_id}
-            when not is_nil(existing_link_id) ->
-              append(actor, grant_id, org_id, [
-                %{kind: "reactivated", payload: %{"link_id" => link_id}}
-              ])
-
-            %NodeGrant{link_id: nil, status: :inactive} ->
-              # Node previously had a regular grant in this org; keep slot separate from guest links.
-              {:ok, :already_member}
-
-            nil ->
-              grant_id = UUIDv7.generate()
-
-              with {:ok, host_index} <- spend_slot(org_id, node_id) do
-                dns_label = mint_dns_label(%Node{name: desired_label}, org_id)
-
-                payload = %{
-                  "node_id" => node_id,
-                  "organization_id" => org_id,
-                  "host_index" => host_index,
-                  "dns_label" => dns_label,
-                  "link_id" => link_id
-                }
-
-                append(actor, grant_id, org_id, [%{kind: "granted", payload: payload}])
-              end
-          end
+        with :ok <- if(owner_id, do: UserGrants.lock(owner_id), else: :ok) do
+          link_guest_locking(actor, node_id, org_id, {link_id, desired_label}, owner_id)
         end
       end)
     end
+  end
+
+  @doc """
+  `ensure_link_guest/5` for the reconcile that has just ended the device's own
+  place in `consumer_org`, in its transaction: the place becomes the link's
+  before anybody sees the device gone.
+
+  The caller holds the lock of the person whose device it is and every
+  ledger's lock of the organization, and `owner_id` is that person. It opens no
+  transaction frame, as `ensure_in_transaction/4` does not and for the same
+  reason: `:link_not_active` and `:node_not_active` are decided before anything
+  is written, and the caller goes on after either. Any other `{:error, _}` must
+  end the caller's transaction.
+  """
+  @spec ensure_link_guest_in_transaction(
+          term(),
+          Ecto.UUID.t(),
+          Network.t(),
+          {Ecto.UUID.t(), String.t()},
+          Ecto.UUID.t()
+        ) ::
+          {:ok, NodeGrant.t() | :already_member | :left}
+          | {:error, :link_not_active | :node_not_active | term()}
+  def ensure_link_guest_in_transaction(
+        actor,
+        node_id,
+        %Network{id: org_id, overlay_prefix: %Postgrex.INET{}},
+        {_link_id, _desired_label} = link,
+        owner_id
+      )
+      when is_binary(owner_id) do
+    if not Repo.in_transaction?() do
+      raise ArgumentError,
+            "Sixnet.Overlay.Grants.ensure_link_guest_in_transaction/5 must run inside a " <>
+              "transaction; outside one, call ensure_link_guest/5"
+    end
+
+    link_guest_locking(actor, node_id, org_id, link, owner_id)
+  end
+
+  # `owner_id` is the person whose lock the caller holds, nil for a device that
+  # is no person's.
+  defp link_guest_locking(actor, node_id, org_id, {link_id, desired_label}, owner_id) do
+    with :ok <- lock_ledgers_in_order(org_id),
+         :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node_id, Repo),
+         :ok <- node_active(node_id),
+         :ok <- link_active(link_id, org_id) do
+      cond do
+        person_of(node_id, org_id) != owner_id ->
+          {:ok, :left}
+
+        owner_id && Subjects.live_membership(org_id, owner_id) ->
+          {:ok, :already_member}
+
+        true ->
+          place_link_guest(actor, node_id, org_id, {link_id, desired_label}, owner_id)
+      end
+    end
+  end
+
+  defp place_link_guest(actor, node_id, org_id, {link_id, desired_label}, owner_id) do
+    case existing_grant(node_id, org_id) do
+      %NodeGrant{link_id: nil, status: :inactive} = own when not is_nil(owner_id) ->
+        to = %{link_id: link_id, name: desired_label}
+
+        if UserGrants.ended_by_an_administrator?(own) do
+          {:ok, :already_member}
+        else
+          with {:ok, grant, _event_id} <-
+                 hand_over(actor, own, to, "its owner is not a member", []),
+               do: {:ok, grant}
+        end
+
+      %NodeGrant{link_id: nil} ->
+        {:ok, :already_member}
+
+      %NodeGrant{link_id: ^link_id, status: :active} = grant ->
+        {:ok, grant}
+
+      %NodeGrant{id: grant_id} ->
+        append(actor, grant_id, org_id, [
+          %{kind: "reactivated", payload: %{"link_id" => link_id}}
+        ])
+
+      nil ->
+        with {:ok, host_index} <- spend_slot(org_id, node_id) do
+          payload = %{
+            "node_id" => node_id,
+            "organization_id" => org_id,
+            "host_index" => host_index,
+            "dns_label" => mint_dns_label(%Node{name: desired_label}, org_id),
+            "link_id" => link_id
+          }
+
+          append(actor, UUIDv7.generate(), org_id, [%{kind: "granted", payload: payload}])
+        end
+    end
+  end
+
+  # The person the organization's tenant has a device for, or nil.
+  defp person_of(node_id, org_id) do
+    Repo.one(
+      from(claim in NodeClaims.live_in(org_id),
+        where: claim.node_id == ^node_id,
+        select: claim.user_id
+      )
+    )
   end
 
   # Read with no row lock. A foreign key's check and a revoke's own lock on
@@ -1245,10 +1467,11 @@ defmodule Sixnet.Overlay.Grants do
 
   The guest is one row for a node in the consumer, whichever link holds it. A
   new link's sync takes over a guest an older link left (`reactivated`, under
-  the consumer's grant lock), and after that the row is the new link's. A
-  caller that read the guest earlier and ends it by its id would end the new
-  link's guest. So the guest is read again under the lock, and left alone as
-  `{:ok, :left}`, with nothing written and nothing queued, unless it is still:
+  the consumer's grant lock), and after that the row is the new link's; and it
+  is the device's own once its owner is a member. A caller that read the guest
+  earlier and ends it by its id would end a place that is no longer the link's.
+  So the guest is read again under the lock, and left alone as `{:ok, :left}`,
+  with nothing written and nothing queued, unless it is still:
 
     * `only: :under_link` — active under the link the caller read it under;
     * `only: :stray` — that, and the link is still not active.
@@ -1532,15 +1755,33 @@ defmodule Sixnet.Overlay.Grants do
   # is what says which segment is the machine and which the person — and made
   # unique on the FIRST segment: two Macs called harbor are `harbor.ada` and
   # `harbor-2.ada`, and the person's own name is never the thing misspelt.
-  defp mint_dns_label(%Node{name: name}, org_id) do
-    taken =
+  #
+  # A name a device has had as its own here is used, though its place is a
+  # link's now and shows the link's name: the place's events have it. A place
+  # that is its device's own shows its own name, so its events are not read.
+  #
+  # `but` is the place being named, whose own label is not taken from it.
+  defp mint_dns_label(%Node{name: name}, org_id, but \\ nil) do
+    shown =
       Repo.all(
         from(grant in NodeGrant,
           where: grant.organization_id == ^org_id,
-          select: grant.dns_label
+          select: {grant.id, grant.dns_label}
         )
       )
-      |> MapSet.new()
+
+    kept =
+      Repo.all(
+        from([event, place] in own_labels(),
+          where: place.organization_id == ^org_id,
+          select: {place.id, fragment("?->>'dns_label'", event.payload)}
+        )
+      )
+
+    taken =
+      (shown ++ kept)
+      |> Enum.reject(fn {id, _label} -> id == but end)
+      |> MapSet.new(fn {_id, label} -> label end)
 
     [head | rest] = name |> String.split(".") |> Enum.map(&Slug.slugify/1)
     rest = Enum.join(rest, ".")

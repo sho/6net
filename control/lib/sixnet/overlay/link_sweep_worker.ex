@@ -31,6 +31,10 @@ defmodule Sixnet.Overlay.LinkSweepWorker do
   first. A pass that reached every link writes nothing, and the next starts at
   the beginning.
 
+  The people whose device's place in an organization is to become their own take
+  turns in the same way, 500 a pass, and the last of them is written beside the
+  last link.
+
   The stopping place is read from jobs scheduled in the last ten minutes.
   After a longer silence a pass starts at the beginning, which is as good a
   place as any.
@@ -79,20 +83,23 @@ defmodule Sixnet.Overlay.LinkSweepWorker do
   # How far back a pass looks for where the last one stopped.
   @remembered_seconds 600
 
-  @meta_key "link_sweep_next"
+  # Where a pass stopped, by the name `OrgLinks.sweep/2` answers it under.
+  @meta_keys %{next: "link_sweep_next", owners_next: "link_sweep_owners_next"}
 
   @impl Oban.Worker
   def perform(%Oban.Job{id: id, args: args}) do
     started = System.monotonic_time(:millisecond)
+    stopped = stopped_after()
 
     counts =
       OrgLinks.sweep(Actor.system(:link_sweep),
-        after: stopped_after(),
+        after: stopped[@meta_keys.next],
+        owners_after: stopped[@meta_keys.owners_next],
         budget_ms: @budget_ms,
         links: args["links"]
       )
 
-    remember(id, counts.next)
+    remember(id, counts)
 
     :telemetry.execute(
       @telemetry,
@@ -112,7 +119,7 @@ defmodule Sixnet.Overlay.LinkSweepWorker do
     :ok
   end
 
-  # The link the newest completed pass stopped at, or `nil`.
+  # The `meta` of the newest completed pass, which says where it stopped.
   defp stopped_after do
     queue = to_string(Keyword.fetch!(__opts__(), :queue))
     since = DateTime.add(DateTime.utc_now(), -@remembered_seconds, :second)
@@ -123,21 +130,24 @@ defmodule Sixnet.Overlay.LinkSweepWorker do
         where: job.worker == ^inspect(__MODULE__) and job.scheduled_at > ^since,
         order_by: [desc: job.id],
         limit: 1,
-        select: fragment("?->>?", job.meta, @meta_key)
+        select: job.meta
       )
-    )
+    ) || %{}
   end
 
-  defp remember(_id, nil), do: :ok
+  defp remember(id, counts) do
+    stopped =
+      for {name, key} <- @meta_keys, last = Map.fetch!(counts, name), into: %{}, do: {key, last}
 
-  defp remember(id, next) do
-    Repo.update_all(
-      from(job in Oban.Job,
-        where: job.id == ^id,
-        update: [set: [meta: fragment("? || ?", job.meta, ^%{@meta_key => next})]]
-      ),
-      []
-    )
+    if stopped != %{} do
+      Repo.update_all(
+        from(job in Oban.Job,
+          where: job.id == ^id,
+          update: [set: [meta: fragment("? || ?", job.meta, ^stopped)]]
+        ),
+        []
+      )
+    end
 
     :ok
   end

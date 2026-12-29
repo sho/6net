@@ -1181,6 +1181,103 @@ defmodule Sixnet.Release do
   end
 
   @doc """
+  Lists the places that change hands at the deploy that first has the rule: a
+  person's device is in a network in its own right while the person is a member
+  there, and by a link otherwise (docs/policy.md, "Links between
+  organisations"). Run it with the release that carries the rule, before that
+  release serves:
+
+      bin/sixnet eval 'Sixnet.Release.link_place_report()'
+
+  It writes nothing, queues nothing and starts no listener, so it is safe
+  beside the release that is serving. Where nothing changes hands it prints
+  that one line. Otherwise, under a heading for each of the three ways:
+
+      Places by a link that become the device's own, as its owner is a member:
+      network <id> (<slug>), tenant <id>
+        phone.partner (node <id>), by a link from partner: 1 path by `link:` rules stops
+          fd06:6e7:0:1::2/128 -> fd06:6e7:0:1::5/128 tcp 5432
+      Places of a device's own that have ended and become a link's, as its owner is no member:
+      network <id> (<slug>), tenant <id>
+        tablet (node <id>), by a link from partner
+      Places by a link that have ended and come back as the device's own, as its owner is a member:
+      network <id> (<slug>), tenant <id>
+        laptop.partner (node <id>)
+      3 places change hands, in 1 networks
+
+  The running service does all three by itself, from
+  `Sixnet.Overlay.LinkSweepWorker`, which takes a minute for each 500 owners:
+  there is nothing to run. Tell the tenant of the first list before the deploy.
+  A `link:` rule opens nothing to a member's device, and the network's other
+  rules are for it as for any other.
+
+  `UNREAD` is a link whose provider's exports could not be read, or a network
+  whose policy could not be: the report says nothing of what they would add.
+  """
+  def link_place_report do
+    IO.puts(Enum.join(link_place_lines(with_services(&OrgLinks.hand_overs/0)), "\n"))
+  end
+
+  @doc false
+  # The report as lines, for `link_place_report/0` and its test.
+  @spec link_place_lines(OrgLinks.hand_overs()) :: [String.t()]
+  def link_place_lines(%{to_owners: [], to_links: [], back_to_owners: [], unread: []}),
+    do: ["nothing changes hands"]
+
+  def link_place_lines(%{unread: unread} = found) do
+    to_owners = Enum.map(found.to_owners, &Map.merge(&1.place, Map.take(&1, [:from, :edges])))
+    all = to_owners ++ found.to_links ++ found.back_to_owners
+
+    places_under(
+      "Places by a link that become the device's own, as its owner is a member:",
+      to_owners,
+      &to_owner_lines/1
+    ) ++
+      places_under(
+        "Places of a device's own that have ended and become a link's, as its owner is no member:",
+        found.to_links,
+        &["  #{&1.label} (node #{&1.node_id}), by a link from #{&1.to}"]
+      ) ++
+      places_under(
+        "Places by a link that have ended and come back as the device's own, as its owner is a member:",
+        found.back_to_owners,
+        &["  #{&1.label} (node #{&1.node_id})"]
+      ) ++
+      Enum.map(unread, &"UNREAD: link #{&1.link_id}: #{&1.error}") ++
+      [
+        "#{length(all)} places change hands, in " <>
+          "#{all |> Enum.uniq_by(& &1.network.id) |> length()} networks"
+      ]
+  end
+
+  defp places_under(_heading, [], _lines), do: []
+
+  defp places_under(heading, places, lines) do
+    [heading] ++
+      for {network, in_network} <- chunk_by(places, & &1.network),
+          line <- [network_line(network) | Enum.flat_map(in_network, lines)],
+          do: line
+  end
+
+  defp to_owner_lines(%{edges: :unread} = place) do
+    [
+      "  #{place.label} (node #{place.node_id}), by a link from #{place.from}: " <>
+        "UNREAD: the network's policy could not be read"
+    ]
+  end
+
+  defp to_owner_lines(%{edges: edges} = place) do
+    stops =
+      case length(edges) do
+        1 -> "1 path by `link:` rules stops"
+        count -> "#{count} paths by `link:` rules stop"
+      end
+
+    ["  #{place.label} (node #{place.node_id}), by a link from #{place.from}: #{stops}"] ++
+      shown(edges, &["    " <> edge(&1)], "    ")
+  end
+
+  @doc """
   Queues a render of every active node. Run it after the relay settings
   (`OVERLAY_DERP_*`) change and the service has restarted with them, so that
   every node's World takes the new map:

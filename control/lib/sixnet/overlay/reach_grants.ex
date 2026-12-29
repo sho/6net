@@ -114,19 +114,35 @@ defmodule Sixnet.Overlay.ReachGrants do
          :ok <- active_grantee(attrs.grantee_node_id),
          :ok <- grantee_in_organization(attrs.grantee_node_id, org_id),
          :ok <- neither_end_by_a_link(attrs.grantee_node_id, host_node_id, org_id) do
-      reach_grant_id = UUIDv7.generate()
-
-      payload = %{
-        "grantee_node_id" => attrs.grantee_node_id,
-        "service_id" => attrs.service_id,
-        "organization_id" => org_id,
-        "basis" => to_string(attrs.basis),
-        "basis_ref" => Map.get(attrs, :basis_ref),
-        "expires_at" => expires_at(Map.get(attrs, :expires_at))
-      }
-
-      append(actor, reach_grant_id, org_id, [%{kind: "granted", payload: payload}])
+      append_granted(actor, attrs, org_id, host_node_id)
     end
+  end
+
+  # The places are asked about again under the lock, which one that changes
+  # hands holds. The first asking is for a caller that goes on after the
+  # refusal: this one ends its transaction.
+  defp append_granted(actor, attrs, org_id, host_node_id) do
+    AfterCommit.transact(fn ->
+      with :ok <- Grants.lock_org(ReachGrantEvent, org_id),
+           :ok <- neither_end_by_a_link(attrs.grantee_node_id, host_node_id, org_id) do
+        append_new(actor, attrs, org_id)
+      end
+    end)
+  end
+
+  defp append_new(actor, attrs, org_id) do
+    reach_grant_id = UUIDv7.generate()
+
+    payload = %{
+      "grantee_node_id" => attrs.grantee_node_id,
+      "service_id" => attrs.service_id,
+      "organization_id" => org_id,
+      "basis" => to_string(attrs.basis),
+      "basis_ref" => Map.get(attrs, :basis_ref),
+      "expires_at" => expires_at(Map.get(attrs, :expires_at))
+    }
+
+    append(actor, reach_grant_id, org_id, [%{kind: "granted", payload: payload}])
   end
 
   @doc """
@@ -325,13 +341,13 @@ defmodule Sixnet.Overlay.ReachGrants do
     AfterCommit.transact(fn ->
       candidate_id = UUIDv7.generate()
 
-      with :ok <- neither_end_by_a_link(grantee_node_id, service.node_id, org_id),
-           :ok <- permitted_source(service, grantee_node_id, basis_fields),
-           :ok <- active_grantee(grantee_node_id),
-           :ok <-
+      with :ok <-
              Ledger.lock_now(ReachGrantEvent.ledger_spec(), candidate_id, Repo,
                organization_id: org_id
-             ) do
+             ),
+           :ok <- neither_end_by_a_link(grantee_node_id, service.node_id, org_id),
+           :ok <- permitted_source(service, grantee_node_id, basis_fields),
+           :ok <- active_grantee(grantee_node_id) do
         until = basis_fields["expires_at"]
 
         event = %{
@@ -696,11 +712,10 @@ defmodule Sixnet.Overlay.ReachGrants do
   # `Sixnet.Overlay.OwnerReach`): a refusal from here would halt a derivation
   # that has other paths to open.
   #
-  # Read with no lock. A place is its node's own or a link's from its first
-  # event, and no later event makes one the other
-  # (`Sixnet.Overlay.NodeGrantReducer`); a path cannot be written before both
-  # places exist (the composite foreign keys). So no writer can make this
-  # answer stale.
+  # Read under this ledger's organization lock before anything is written. A
+  # place changes hands under it (`Sixnet.Overlay.Grants`, "A place is its
+  # device's own or a link's"), with every path it held withdrawn, so a path is
+  # written before that and withdrawn by it, or is asked about after.
   defp neither_end_by_a_link(grantee_node_id, host_node_id, org_id) do
     by_a_link? =
       Repo.exists?(
