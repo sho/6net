@@ -18,9 +18,11 @@ defmodule SixnetWeb.Api.AdvertisedWhereTest do
 
   import Ecto.Query
   import ExUnit.CaptureLog
+  import Sixnet.OrgLinkFixtures, only: [settle: 0, guest!: 2]
   import Sixnet.OverlayFixtures
   import SixnetWeb.ApiHelpers
 
+  alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodePresence
   alias Sixnet.Overlay.NodeService
@@ -344,6 +346,93 @@ defmodule SixnetWeb.Api.AdvertisedWhereTest do
   test "the member is any kind's: a relay for one organization alone", ctx do
     assert {204, nil} = beats(ctx.host, [%{kind: "egress", port: 8443, org_id: ctx.one.network}])
     assert declared(ctx.host, "egress") == %{ctx.one.network => :declared}
+  end
+
+  ## Where it is in an organization by a link
+
+  # A device that is in an organization by a link takes no service there, so
+  # it is not among the places a heartbeat declares into
+  # (`SixnetWeb.Api.LinkGuestTakesNoServiceTest`). Naming that organization
+  # is naming one where the door would not have been declared.
+  describe "on a device that tenant one exports to another of its organizations" do
+    setup ctx do
+      tenant = ctx.one
+      consumer = network!(tenant.credential)
+      slug = Repo.get!(Network, consumer).slug
+
+      call!(tenant.credential, :put, "/networks/#{tenant.network}/policy", 200, %{
+        policy:
+          ~s({"tagOwners":{"tag:shared":["*"]},"exports":[{"to":"#{slug}","dst":["tag:shared"],"ip":["tcp:5432"]}]})
+      })
+
+      tags = "/networks/#{tenant.network}/nodes/#{ctx.host.id}/tags"
+      call!(tenant.credential, :put, tags, 200, %{tags: ["tag:shared"]}, acting(tenant.person))
+
+      %{"link" => %{"id" => link}, "token" => token} =
+        call!(tenant.credential, :post, "/networks/#{tenant.network}/links", 201, %{
+          consumer_slug: slug
+        })
+
+      call!(tenant.credential, :post, "/networks/#{consumer}/links/accept", 200, %{token: token})
+      settle()
+
+      # It is there, and by the link.
+      assert %NodeGrant{status: :active, link_id: ^link} = guest!(ctx.host.id, consumer)
+      {:ok, consumer: consumer}
+    end
+
+    test "a door that names no organization is declared where the device has its own place, " <>
+           "and not where it is by the link",
+         ctx do
+      assert {204, nil} = beats(ctx.host, [door()])
+
+      assert declared(ctx.host) ==
+               %{ctx.one.network => :declared, ctx.two.network => :declared}
+    end
+
+    test "a door that names the organization it is in by the link is declared nowhere, the " <>
+           "heartbeat is taken and a line is logged",
+         ctx do
+      log =
+        logged(fn -> assert {204, nil} = beats(ctx.host, [door(%{org_id: ctx.consumer})]) end)
+
+      assert declared(ctx.host) == %{}
+      assert events(ctx.host) == []
+      assert log =~ "advertised vmrunner for organization #{ctx.consumer}"
+      assert log =~ ctx.host.id
+
+      assert presence(ctx.host) == [
+               %{"kind" => "vmrunner", "port" => @door, "org_id" => ctx.consumer}
+             ]
+
+      # And one that names where it has its own place is declared there alone.
+      assert {204, nil} = beats(ctx.host, [door(%{org_id: ctx.one.network})])
+      assert declared(ctx.host) == %{ctx.one.network => :declared}
+    end
+
+    # A runner's door is kept out of such an organization twice over: the
+    # device is no machine of its own there. A relay is kept out by the place
+    # being the link's and by nothing else.
+    test "a relay that names the organization it is in by the link is declared nowhere either",
+         ctx do
+      relay = %{kind: "egress", port: 8443}
+      assert {204, nil} = beats(ctx.host, [relay])
+
+      assert declared(ctx.host, "egress") ==
+               %{ctx.one.network => :declared, ctx.two.network => :declared}
+
+      named = Map.put(relay, :org_id, ctx.consumer)
+      log = logged(fn -> assert {204, nil} = beats(ctx.host, [%{named | port: 8444}]) end)
+
+      assert log =~ "advertised egress for organization #{ctx.consumer}"
+
+      assert Repo.all(
+               from(s in NodeService,
+                 where: s.node_id == ^ctx.host.id and s.port == 8444,
+                 select: s.organization_id
+               )
+             ) == []
+    end
   end
 
   ## What a tenant is told
