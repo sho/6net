@@ -146,7 +146,8 @@ type Deps struct {
 
 // Run is `connector serve`: one node, held on the overlay until ctx ends.
 //
-// It returns nil on a clean stop — a supervisor's SIGTERM, cancelling ctx — and
+// It returns nil on a clean stop — a supervisor's SIGTERM, cancelling ctx,
+// whether the node attends, waits for a place, or is still joining — and
 // otherwise the error the caller turns into an exit code with exitcodes.Of. A
 // too-old capver comes back from Attend as a fatal error and is returned as
 // one: there is no fail-static mode, because the config channel is what carries
@@ -200,6 +201,10 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 			// a daemon that has one.
 			return nil
 		}
+		if toldToStop(ctx, err) {
+			// Stopped while it was still joining: the same.
+			return nil
+		}
 		return err
 	}
 	defer session.close()
@@ -215,6 +220,8 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 
 	// The head takes the overlay away before the config channel can say the
 	// node was revoked, so the head's own answer has to end the session too.
+	// told is the context this daemon was started on, which only a stop ends.
+	told := ctx
 	ctx, stop := session.Node.UntilRevoked(ctx)
 	defer stop()
 
@@ -222,6 +229,11 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 		if identity, err = deps.Exchange(ctx, env, store, session); err != nil {
 			if revoked := enroll.Revoked(ctx, err); revoked != nil {
 				return revoked
+			}
+			if toldToStop(told, err) {
+				// Stopped during the exchange: a clean stop. The enrollment
+				// is where it was, for the next start.
+				return nil
 			}
 			return err
 		}
@@ -252,6 +264,19 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 		return nil
 	}
 	return err
+}
+
+// toldToStop reports a start that ended because the daemon was told to stop
+// before it had joined: the context it was started on is done, and the error
+// is a cancelled context's. Run then returns nil, as it does for a daemon
+// that is stopped once it attends: the supervisor asked, and nothing failed.
+// An error that is anything else stays the failure it is, whenever the stop
+// came: a join that was refused, or that could not reach the head, is not
+// made a clean stop by a signal that arrives beside it. And a cancellation
+// that is not the daemon's own, with its context still running, is a
+// failure too.
+func toldToStop(ctx context.Context, err error) bool {
+	return ctx.Err() != nil && errors.Is(err, context.Canceled)
 }
 
 // NoPlaceLook is how long a daemon the head gives no address waits before it

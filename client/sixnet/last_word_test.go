@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -188,6 +189,60 @@ func TestADaemonToldToStopSaysSoBeforeItLetsTheDirectoryGo(t *testing.T) {
 			info, err := os.Stat(filepath.Join(c.Dir, "status.json"))
 			if err != nil || at.After(info.ModTime()) {
 				t.Fatalf("the word is dated %s and the file was written at %s (%v)", at, info.ModTime(), err)
+			}
+		})
+	}
+}
+
+// A daemon told to stop while it is still joining was asked to stop, as one
+// that serves is: run returns nil, which `6net serve` exits 0 on, and the
+// word is `asked` with code 0. A join that failed for a reason of its own
+// as the stop came is still `failed`.
+func TestADaemonToldToStopWhileItJoinsWasAskedToStop(t *testing.T) {
+	down := errors.New("tsnode: joining https://head.example: the head went away")
+	for name, tc := range map[string]struct {
+		join func(context.Context) error
+		want state.Stopped
+	}{
+		"the join ends with the context's error": {
+			func(ctx context.Context) error {
+				return fmt.Errorf("tsnode: joining https://head.example: %w", ctx.Err())
+			},
+			state.Stopped{Reason: state.StoppedAsked},
+		},
+		"the join failed by itself as the stop came": {
+			func(context.Context) error { return down },
+			state.Stopped{Reason: state.StoppedFailed, ExitCode: exitcodes.Failure},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := aDevice(t)
+			joining := make(chan struct{})
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			deps := attending(t, func(context.Context, *state.Store) error {
+				t.Error("a daemon that was stopped while it joined went on to serve")
+				return nil
+			})
+			deps.Join = func(ctx context.Context, _ enroll.Env, _ func(context.Context) bool) (serve.Session, error) {
+				close(joining)
+				<-ctx.Done()
+				return serve.Session{}, tc.join(ctx)
+			}
+			ended := make(chan error, 1)
+			go func() { ended <- c.run(ctx, deps) }()
+			<-joining
+			stop()
+
+			err := <-ended
+			if asked := tc.want.Reason == state.StoppedAsked; asked && err != nil {
+				t.Fatalf("run = %v, want nil: the daemon was asked to stop", err)
+			} else if !asked && !errors.Is(err, down) {
+				t.Fatalf("run = %v, want the join's own error", err)
+			}
+			got, err := c.Status()
+			if err != nil || got.State != StateStopped || got.Stopped == nil || said(t, got.Stopped) != tc.want {
+				t.Fatalf("status = %+v, %v; want stopped, %+v", got, err, tc.want)
 			}
 		})
 	}

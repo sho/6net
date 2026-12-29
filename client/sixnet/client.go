@@ -290,9 +290,16 @@ func (c Client) attach(ctx context.Context, nodeID string, e Enrollment, deps at
 }
 
 // Run joins or reconnects and blocks until cancellation or fatal refusal.
-// Cancel the context to stop without revoking the identity. A revoked device
-// ends with ErrNodeRevoked and exit code EnrollRefused, its status becomes
-// StateRevoked, and its state directory is kept.
+// Cancel the context to stop without revoking the identity: Run then
+// returns nil, whether the node was serving, waiting for a place, or still
+// joining. A revoked device ends with ErrNodeRevoked and exit code
+// EnrollRefused, its status becomes StateRevoked, and its state directory
+// is kept.
+//
+// As it ends, Run writes the daemon's last word into the status
+// (state.Stopped), which `6net status` then reads. The exit code in it is
+// the one `6net serve` ends with for the error Run returns
+// (exitcodes.Of), and not what the calling program goes on to exit with.
 func (c Client) Run(ctx context.Context) error {
 	return c.run(ctx, serve.Default(c.Log))
 }

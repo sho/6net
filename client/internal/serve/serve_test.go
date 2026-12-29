@@ -466,9 +466,10 @@ func TestRunKeepsAnErrorThatEndsTheWaitForAPlace(t *testing.T) {
 	}
 }
 
-// The clean stop is the wait's alone. A daemon stopped while it joins, with no
-// wait said, ends with the join's error as it did before there was a wait.
-func TestRunStoppedWhileItJoinsWithNoWaitKeepsTheError(t *testing.T) {
+// A daemon stopped while it is still joining, with no wait said, stops
+// cleanly too, as one that attends or waits for a place does: it was asked
+// to, and nothing failed. Nothing is written of a wait that never was.
+func TestRunStoppedWhileItJoinsIsACleanStop(t *testing.T) {
 	store := enrolledStore(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	deps := (&spy{}).deps()
@@ -477,13 +478,94 @@ func TestRunStoppedWhileItJoinsWithNoWaitKeepsTheError(t *testing.T) {
 		return Session{}, fmt.Errorf("tsnode: joining https://head.example: %w", ctx.Err())
 	}
 
-	err := Run(ctx, Options{StateDir: store.Dir}, deps)
-
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("Run = %v, want the join's error kept", err)
+	if err := Run(ctx, Options{StateDir: store.Dir}, deps); err != nil {
+		t.Fatalf("Run = %v, want a clean stop", err)
 	}
 	if _, err := store.LoadStatus(); !errors.Is(err, state.ErrNoStatus) {
 		t.Fatalf("status.json = %v, want nothing written of a wait that never was", err)
+	}
+}
+
+// The clean stop is for a join the stop ended. One that failed for a reason
+// of its own is that failure, though the daemon was stopped beside it; and a
+// cancellation that is not the daemon's, with its context still running, is
+// a failure as well.
+func TestRunKeepsAJoinsOwnErrorThoughItWasStopped(t *testing.T) {
+	refused := exitcodes.Wrap(exitcodes.EnrollRefused, fmt.Errorf("tsnode: rejoining: %w", tsnode.ErrRejoinRefused))
+	down := errors.New("tsnode: joining https://head.example: the head went away")
+	for name, tc := range map[string]struct {
+		stop bool
+		join error
+	}{
+		"refused, and stopped":                           {true, refused},
+		"the head went away, and stopped":                {true, down},
+		"a deadline of the join's own, and stopped":      {true, fmt.Errorf("tsnode: joining: %w", context.DeadlineExceeded)},
+		"cancelled by something else, and never stopped": {false, fmt.Errorf("tsnode: joining: %w", context.Canceled)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := enrolledStore(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			deps := (&spy{}).deps()
+			deps.Join = func(context.Context, enroll.Env, func(context.Context) bool) (Session, error) {
+				if tc.stop {
+					cancel()
+				}
+				return Session{}, tc.join
+			}
+
+			if err := Run(ctx, Options{StateDir: store.Dir}, deps); !errors.Is(err, tc.join) {
+				t.Fatalf("Run = %v, want the join's error kept", err)
+			}
+		})
+	}
+}
+
+// A first start that is stopped while it trades its enrollment for an
+// identity stops cleanly, and the enrollment is where it was for the next
+// start. An exchange that failed for a reason of its own is that failure.
+func TestRunStoppedDuringTheExchangeIsACleanStop(t *testing.T) {
+	down := errors.New("enroll: the gateway went away")
+	for name, tc := range map[string]struct {
+		stop     bool
+		exchange func(ctx context.Context) error
+		want     error
+	}{
+		"stopped": {true, func(ctx context.Context) error { return fmt.Errorf("enroll: exchanging: %w", ctx.Err()) }, nil},
+		"stopped, and the exchange failed by itself": {true, func(context.Context) error { return down }, down},
+		"cancelled by something else, never stopped": {false, func(context.Context) error { return context.Canceled }, context.Canceled},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &state.Store{Dir: t.TempDir()}
+			if err := store.SaveEnrollment(enrollment()); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			s := &spy{}
+			deps := s.deps()
+			deps.Exchange = func(ctx context.Context, _ enroll.Env, _ *state.Store, _ Session) (state.Node, error) {
+				if tc.stop {
+					cancel()
+				}
+				return state.Node{}, tc.exchange(ctx)
+			}
+
+			err := Run(ctx, Options{StateDir: store.Dir}, deps)
+
+			if tc.want == nil && err != nil {
+				t.Fatalf("Run = %v, want a clean stop", err)
+			}
+			if tc.want != nil && !errors.Is(err, tc.want) {
+				t.Fatalf("Run = %v, want the exchange's error kept", err)
+			}
+			if s.attended.Store != nil {
+				t.Error("the daemon went on to serve with no identity")
+			}
+			if _, err := store.LoadEnrollment(); err != nil {
+				t.Errorf("the enrollment after a start that was stopped: %v, want it kept for the next start", err)
+			}
+		})
 	}
 }
 
