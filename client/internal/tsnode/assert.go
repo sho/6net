@@ -26,15 +26,22 @@ var _ func(*netstack.Impl, context.Context, netip.Addr, netip.AddrPort) (*gonet.
 // what makes DialBound possible. That is not promised by tsnet's API, so a
 // node says so out loud at startup rather than discovering it on the first
 // cross-org dial.
+//
+// It asks the same of the gVisor stack under the netstack, which is how a
+// connection the node dialled is reset (reset.go).
 func AssertNetstack(srv *tsnet.Server) error {
-	_, err := netstackImpl(srv)
+	impl, err := netstackImpl(srv)
+	if err != nil {
+		return err
+	}
+	_, err = gvisorStack(impl)
 	return err
 }
 
 // netstackImpl reaches the concrete netstack behind tsnet's four-method
 // interface, or says why it cannot. Every path out of here names
-// DialContextTCPWithBind, because that method is the only reason the reach
-// exists and the only thing lost when it fails.
+// DialContextTCPWithBind, because that method is the first reason the reach
+// exists and nothing is dialled without it.
 //
 // It never asks for a value that has not been set: tsnet.Server.Sys() is nil
 // until the server is brought up, and tsd.SubSystem.Get panics rather than

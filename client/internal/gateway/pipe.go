@@ -56,6 +56,11 @@ import (
 // the lease is closed under it, and what it had not read is gone: it reads an
 // error and not the end of the stream, so the answer is not taken for whole.
 //
+// **Both ends of a lease that is given up read an error**, and the end of the
+// stream only where the other end had ended its side before: what was cut
+// short must not read as the whole of it. Nothing that was queued for either
+// end is kept (abandon, in open.go).
+//
 // **A lease whose caller has not ended its direction is not touched** for
 // saying nothing, nor is the service: a connection held open and idle, as one
 // in a pool is, stays open.
@@ -95,6 +100,9 @@ type piped struct {
 
 	// ended says the caller's direction has ended.
 	ended atomic.Bool
+	// over says the lease has been given up. From then neither end is told
+	// that nothing more is coming: the other did not say so.
+	over atomic.Bool
 }
 
 // pipe copies both ways until both directions are done.
@@ -260,8 +268,15 @@ func (p *piped) write(dst net.Conn, out *watch, b []byte, why stall) error {
 // written. io.Copy answers an error for the same.
 var errWrote = errors.New("gateway: a write answered a count that is not one it was given")
 
-// done ends one direction: dst is told that nothing more is coming.
+// done ends one direction: dst is told that nothing more is coming, unless
+// the lease has been given up. A direction that ends then ended because the
+// gateway closed the lease, and an end told so before its own connection is
+// reset would take what was cut short for the whole of it. giveUp closes both
+// ends.
 func (p *piped) done(dst net.Conn, err error) {
+	if p.over.Load() {
+		return
+	}
 	if half, ok := dst.(interface{ CloseWrite() error }); ok {
 		_ = half.CloseWrite()
 		if withdrawn(err) {
@@ -275,6 +290,7 @@ func (p *piped) done(dst net.Conn, err error) {
 
 func (p *piped) stalled(why stall) {
 	p.gaveUp.Do(func() {
+		p.over.Store(true)
 		if p.giveUp != nil {
 			p.giveUp(why)
 		}
@@ -362,11 +378,16 @@ func timedOut(err error) bool {
 }
 
 // reset closes a connection so that its other end reads an error and not the
-// end of the stream, where the connection can: a TCP connection closed with
-// no linger is closed with a reset.
+// end of the stream, and nothing that was queued for it is kept, where the
+// connection can. One the gateway's node dialled says how itself; a kernel's
+// TCP connection closed with no linger is closed with a reset.
 func reset(conn net.Conn) {
-	if lingering, ok := conn.(interface{ SetLinger(int) error }); ok {
-		_ = lingering.SetLinger(0)
+	switch c := conn.(type) {
+	case interface{ Reset() error }:
+		_ = c.Reset()
+		return
+	case interface{ SetLinger(int) error }:
+		_ = c.SetLinger(0)
 	}
 	_ = conn.Close()
 }

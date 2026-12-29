@@ -104,13 +104,17 @@ func New(srv *tsnet.Server) (*Node, error) {
 			if err != nil {
 				return nil, err
 			}
+			under, err := gvisorStack(impl)
+			if err != nil {
+				return nil, err
+			}
 			// Returned only on success: a nil *gonet.TCPConn in a net.Conn is
 			// not a nil net.Conn.
 			conn, err := impl.DialContextTCPWithBind(ctx, src, dst)
 			if err != nil {
 				return nil, err
 			}
-			return conn, nil
+			return resettable{TCPConn: conn, stack: under}, nil
 		},
 		whois: func(ctx context.Context, remoteAddr string) (*apitype.WhoIsResponse, error) {
 			client, err := srv.LocalClient()

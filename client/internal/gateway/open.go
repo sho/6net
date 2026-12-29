@@ -294,20 +294,22 @@ func (l *Lease) sever(c *carried) (closed, connected bool) {
 	return true, true
 }
 
-// abandon closes a lease that is going nowhere (pipe.go), at both ends, the
-// caller's first, and says which lease and why.
+// abandon closes a lease that is going nowhere (pipe.go), at both ends, and
+// says which lease and why.
 //
-// The caller's end is closed with a reset where its connection can send
-// one, and not as the end of the stream: a caller that is still there is
-// waiting for an answer, and an answer cut short must not read as a whole
-// one. A lease closed because its service was withdrawn reads the end of the
+// Each end is closed with a reset where its connection can send one, and not
+// as the end of the stream: what was on its way to it has been cut short, and
+// an answer or a request cut short must not read as a whole one. The copy
+// says nothing to either end from when the lease is given up (piped.over), so
+// the reset is what each is told. An end reads the end of the stream only
+// where the other had ended its side before.
+//
+// A reset also drops what was queued for an end that is not reading. Closed
+// the ordinary way, its connection would hold that for as long as the end
+// went on not reading, with the lease over and its slot given to another.
+//
+// A lease closed because its service was withdrawn reads the end of the
 // stream (sever); the two are told apart by the gateway's log.
-//
-// The caller's end first, because closing the service's end ends the copy
-// that was reading the service, and that copy then tells the caller that
-// nothing more is coming. Told before the reset, a caller that was waiting
-// for an answer to a request the service never took would read the end of
-// the stream, which is an answer of nothing.
 func (l *Lease) abandon(c *carried, why stall) {
 	l.mu.Lock()
 	if _, held := l.leases[c]; !held || c.closed {
@@ -321,7 +323,7 @@ func (l *Lease) abandon(c *carried, why stall) {
 
 	reset(client)
 	if upstream != nil {
-		_ = upstream.Close()
+		reset(upstream)
 	}
 
 	var said string
