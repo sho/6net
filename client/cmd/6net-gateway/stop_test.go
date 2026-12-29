@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -302,6 +303,37 @@ func TestTheOutboundDoorIsToldWhetherToLeaveWithdrawnLeasesOpen(t *testing.T) {
 		door := leaseDoor(cfg, &gateway.Services{}, nil, func(string, ...any) {})
 		if door.LeaveWithdrawnOpen != leave {
 			t.Errorf("told to leave withdrawn connections open: %t, and the outbound door was told %t", leave, door.LeaveWithdrawnOpen)
+		}
+	}
+}
+
+// The outbound door holds to the two settings the gateway was given, and
+// says each one that was set. Given neither it holds to its own, and says
+// nothing.
+func TestTheOutboundDoorIsGivenTheSettingsTheGatewayWasGiven(t *testing.T) {
+	var said []string
+	say := func(format string, args ...any) { said = append(said, fmt.Sprintf(format, args...)) }
+
+	own := leaseDoor(gateway.Config{Secret: []byte("a secret")}, &gateway.Services{}, nil, say)
+	if own.OrgSlots != 32 || own.Silence != 10*time.Minute {
+		t.Errorf("a gateway given no setting holds one organization to %d slots and a lease to %s of going nowhere, want 32 and 10m",
+			own.OrgSlots, own.Silence)
+	}
+	if len(said) != 0 {
+		t.Errorf("a gateway given no setting said: %q", said)
+	}
+
+	cfg := gateway.Config{Secret: []byte("a secret"), LeaseOrgSlots: 48, LeaseSilence: 90 * time.Second}
+	door := leaseDoor(cfg, &gateway.Services{}, nil, say)
+	if door.OrgSlots != 48 || door.Silence != 90*time.Second {
+		t.Errorf("a gateway given 48 slots and 90s holds its door to %d and %s", door.OrgSlots, door.Silence)
+	}
+	for _, want := range []string{
+		"OVERLAY_LEASE_ORG_SLOTS is set: the leases to one organization's services may hold 48 of this gateway's lease slots",
+		"OVERLAY_LEASE_SILENCE is set: a lease that goes nowhere for 1m30s is closed",
+	} {
+		if !slices.Contains(said, want) {
+			t.Errorf("the gateway did not say %q. It said: %q", want, said)
 		}
 	}
 }

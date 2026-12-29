@@ -30,6 +30,13 @@ const (
 	VarIngressSecret = "OVERLAY_INGRESS_SECRET"
 	VarLeaseAddr     = "OVERLAY_LEASE_ADDR"
 
+	// VarLeaseOrgSlots is how many of the gateway's lease slots the leases
+	// to one organization's services may hold at once, and VarLeaseSilence
+	// how long a lease may go nowhere before the gateway closes it. Each has
+	// a default, and is read only where it is set.
+	VarLeaseOrgSlots = "OVERLAY_LEASE_ORG_SLOTS"
+	VarLeaseSilence  = "OVERLAY_LEASE_SILENCE"
+
 	// VarLeaveWithdrawnOpen is every node's (enroll.VarLeaveWithdrawnOpen),
 	// and the gateway reads it with the rest of its join. Set to 1, the
 	// gateway leaves a connection that is open when access to it is
@@ -68,6 +75,11 @@ type Config struct {
 	// weakening — what a lease answers with is the address the app's own
 	// request arrived at, never the wildcard, and the bearer is the boundary.
 	LeaseAddr netip.AddrPort
+
+	// LeaseOrgSlots and LeaseSilence are the lease door's two settings
+	// (Lease.OrgSlots, Lease.Silence). Zero is the default of each.
+	LeaseOrgSlots int
+	LeaseSilence  time.Duration
 }
 
 // Read reads the gateway environment from the process.
@@ -139,7 +151,64 @@ func ReadEnv(lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, err
 	}
 
-	return Config{Join: join, Upstream: upstream, Secret: []byte(secret), LeaseAddr: leaseAddr}, nil
+	orgSlots, err := leaseOrgSlotsOf(lookup)
+	if err != nil {
+		return Config{}, err
+	}
+	silence, err := leaseSilenceOf(lookup)
+	if err != nil {
+		return Config{}, err
+	}
+
+	return Config{
+		Join: join, Upstream: upstream, Secret: []byte(secret), LeaseAddr: leaseAddr,
+		LeaseOrgSlots: orgSlots, LeaseSilence: silence,
+	}, nil
+}
+
+// leaseOrgSlotsOf reads how many lease slots one organization may hold. Not
+// set is zero, which is the default. A number that is not from 1 to the
+// number of slots there are is refused: none would refuse every lease, and
+// more than there are is no limit, which is not what the variable is for.
+func leaseOrgSlotsOf(lookup func(string) (string, bool)) (int, error) {
+	raw, _ := lookup(VarLeaseOrgSlots)
+	if raw == "" {
+		return 0, nil
+	}
+
+	slots, err := strconv.Atoi(raw)
+	if err != nil || slots < 1 || slots > leaseSlots {
+		return 0, usage(fmt.Errorf(
+			"%s is %q, which is not how many of this gateway's %d lease slots one organization "+
+				"may hold: it wants a number from 1 to %d, and is %d where it is not set",
+			VarLeaseOrgSlots, raw, leaseSlots, leaseSlots, leaseOrgSlots,
+		))
+	}
+	return slots, nil
+}
+
+// leaseSilenceMin is the shortest time VarLeaseSilence may name. A service
+// answers a caller that has ended its side in its own time, and a limit
+// shorter than a second would close answers that were on their way.
+const leaseSilenceMin = time.Second
+
+// leaseSilenceOf reads how long a lease may go nowhere. Not set is zero,
+// which is the default.
+func leaseSilenceOf(lookup func(string) (string, bool)) (time.Duration, error) {
+	raw, _ := lookup(VarLeaseSilence)
+	if raw == "" {
+		return 0, nil
+	}
+
+	silence, err := time.ParseDuration(raw)
+	if err != nil || silence < leaseSilenceMin {
+		return 0, usage(fmt.Errorf(
+			"%s is %q, which is not how long a lease may go nowhere before it is closed: it wants "+
+				"a time of %s or more in the form 10m or 90s, and is %s where it is not set",
+			VarLeaseSilence, raw, leaseSilenceMin, leaseSilence,
+		))
+	}
+	return silence, nil
 }
 
 // leaseBind reads where the lease API listens, and refuses to put it on the

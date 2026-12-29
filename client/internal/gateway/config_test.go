@@ -280,3 +280,73 @@ func TestSelfClientSignsItsOwnRequests(t *testing.T) {
 		t.Errorf("the timestamp is %s away from now", drift)
 	}
 }
+
+// The lease door's two settings have defaults, and are read only where they
+// are set: a gateway given neither is told nothing, and the door holds to
+// its own numbers.
+func TestReadEnvReadsTheLeaseDoorsSettingsWhereTheyAreSet(t *testing.T) {
+	cfg, err := ReadEnv(lookupIn(environment()))
+	if err != nil {
+		t.Fatalf("ReadEnv: %v", err)
+	}
+	if cfg.LeaseOrgSlots != 0 || cfg.LeaseSilence != 0 {
+		t.Errorf("with neither set, the door's settings are %d and %s, want none", cfg.LeaseOrgSlots, cfg.LeaseSilence)
+	}
+
+	for _, c := range []struct {
+		slots, silence string
+		wantSlots      int
+		wantSilence    time.Duration
+	}{
+		{slots: "48", silence: "5m", wantSlots: 48, wantSilence: 5 * time.Minute},
+		{slots: "1", silence: "1s", wantSlots: 1, wantSilence: time.Second},
+		{slots: "64", silence: "90s", wantSlots: 64, wantSilence: 90 * time.Second},
+		{slots: "16", wantSlots: 16},
+		{silence: "1h", wantSilence: time.Hour},
+	} {
+		env := environment()
+		if c.slots != "" {
+			env[VarLeaseOrgSlots] = c.slots
+		}
+		if c.silence != "" {
+			env[VarLeaseSilence] = c.silence
+		}
+
+		cfg, err := ReadEnv(lookupIn(env))
+		if err != nil {
+			t.Fatalf("ReadEnv refused %s = %q and %s = %q: %v", VarLeaseOrgSlots, c.slots, VarLeaseSilence, c.silence, err)
+		}
+		if cfg.LeaseOrgSlots != c.wantSlots || cfg.LeaseSilence != c.wantSilence {
+			t.Errorf("%s = %q and %s = %q were read as %d and %s, want %d and %s",
+				VarLeaseOrgSlots, c.slots, VarLeaseSilence, c.silence, cfg.LeaseOrgSlots, cfg.LeaseSilence, c.wantSlots, c.wantSilence)
+		}
+	}
+}
+
+// A number of slots that is none, or more than there are, or no number, and
+// a time that is too short to be one or is not a time, are the operator's
+// mistakes: each is refused at boot, by its variable's name, and none is
+// read as the default.
+func TestReadEnvRefusesALeaseDoorSettingThatIsNotOne(t *testing.T) {
+	for name, values := range map[string][]string{
+		VarLeaseOrgSlots: {"0", "-1", "65", "many", "32.5", " 32", "0x20"},
+		VarLeaseSilence:  {"0", "0s", "999ms", "-10m", "10", "ten minutes", "10 m"},
+	} {
+		for _, raw := range values {
+			env := environment()
+			env[name] = raw
+
+			_, err := ReadEnv(lookupIn(env))
+			if err == nil {
+				t.Errorf("ReadEnv accepted %s = %q", name, raw)
+				continue
+			}
+			if !strings.Contains(err.Error(), name) {
+				t.Errorf("the refusal of %s = %q does not name the variable: %v", name, raw, err)
+			}
+			if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.Usage {
+				t.Errorf("%s = %q exits %d (fatal %v), want %d", name, raw, code, fatal, exitcodes.Usage)
+			}
+		}
+	}
+}

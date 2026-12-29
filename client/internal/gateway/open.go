@@ -273,6 +273,43 @@ func (l *Lease) sever(c *carried) (closed, connected bool) {
 	return true, true
 }
 
+// abandon closes a lease that is going nowhere (pipe.go), at both ends, the
+// service's first, and says which lease and why.
+//
+// The caller's end is closed with a reset where its connection can send
+// one, and not as the end of the stream: a caller that is still there is
+// waiting for an answer, and an answer cut short must not read as a whole
+// one. A lease closed because its service was withdrawn reads the end of the
+// stream (sever); the two are told apart by the gateway's log.
+func (l *Lease) abandon(c *carried, why stall) {
+	l.mu.Lock()
+	if _, held := l.leases[c]; !held || c.closed {
+		// Being closed already, for another reason, by what said so.
+		l.mu.Unlock()
+		return
+	}
+	c.closed = true
+	client, upstream := c.client, c.upstream
+	l.mu.Unlock()
+
+	if upstream != nil {
+		_ = upstream.Close()
+	}
+	reset(client)
+
+	var said string
+	switch why {
+	case serviceSilent:
+		said = "its caller had ended its side, and the service said nothing"
+	case serviceTookNothing:
+		said = "the service took nothing of what its caller sent"
+	case callerTookNothing:
+		said = "its caller took nothing of what the service sent"
+	}
+	l.logf("gateway: closed the lease to %s from %s in %s (node service %s): %s for %s",
+		c.target.Dest, c.target.Source, c.target.Org, c.id, said, l.Silence)
+}
+
 // Stop closes every lease that is open, and every listener of a lease nobody
 // has connected to yet, and has every lease asked for from now on refused.
 // It answers how many leases were open.
