@@ -1940,6 +1940,28 @@ the device's documents (`GET …/nodes/:node_id/world`) is shown only its own
 networks in `lapsed`, and no `lapsed` at all where none of them is in it:
 that another tenant's claim lapsed, and when, is that tenant's to know.
 
+### What a policy may hold
+
+A policy past one of these is 422 `invalid_policy`. They are the same for
+every tenant and are not settings.
+
+- The document: 256 KiB.
+- `acls`, `grants` and `hosts`: 1,000 of each.
+- `groups`, `tagOwners`, `exports` and `tests`: 256 of each.
+- **The time its tests take: 8 seconds**, all together, at a check and at a
+  save (`Sixnet.Overlay.Policy.Tester.budget_ms/0`). A save holds the network's
+  policy lock while they run. Waiting for that lock is not counted. The one
+  diagnostic, at `$.tests`, says how many tests finished. How long they take
+  depends on how busy the server is, so the same policy may pass when it is
+  sent again; one with fewer tests, or fewer targets in a test, finishes
+  sooner.
+
+A client has to wait longer than that to hear the answer. 6net's sign-in
+service gives a policy call 10 seconds (`@read_ms` in
+`accounts/lib/sixnet_accounts/orgs/policies.ex`). The time for the tests stays
+at least 2 seconds under it, for the rest of the call, and a test in `control/`
+fails if either is changed so that it does not.
+
 ### Sending a call again
 
 Every call that changes something takes an `Idempotency-Key` of up to 255

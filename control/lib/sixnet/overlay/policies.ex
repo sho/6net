@@ -343,8 +343,12 @@ defmodule Sixnet.Overlay.Policies do
   @doc """
   Validates a raw HuJSON policy string against the network's `/80` prefix and
   runs its inline `tests` without persisting anything.
+
+  The tests have the time a save's have (`Sixnet.Overlay.Policy.Tester`). The
+  count of every edge comes after them and is not in it. `opts`:
+    * `:clock` — what the tests' time is told by, as the tester takes it.
   """
-  @spec validate(Network.t(), String.t()) ::
+  @spec validate(Network.t(), String.t(), keyword()) ::
           {:ok,
            %{
              parsed: map(),
@@ -353,10 +357,12 @@ defmodule Sixnet.Overlay.Policies do
              warnings: [Warnings.warning()]
            }}
           | {:error, :no_prefix | {:invalid_policy, [diagnostic()]}}
-  def validate(%Network{overlay_prefix: nil}, _raw_policy), do: {:error, :no_prefix}
+  def validate(network, raw_policy, opts \\ [])
 
-  def validate(%Network{} = network, raw_policy) do
-    with {:ok, checked, eval_opts} <- check(network, raw_policy) do
+  def validate(%Network{overlay_prefix: nil}, _raw_policy, _opts), do: {:error, :no_prefix}
+
+  def validate(%Network{} = network, raw_policy, opts) do
+    with {:ok, checked, eval_opts} <- check(network, raw_policy, opts) do
       # The one place every edge of a policy is built to be counted.
       edges = Compiler.compile(checked.parsed, eval_opts)
       {:ok, Map.put(checked, :compiled_rules, length(edges))}
@@ -367,11 +373,14 @@ defmodule Sixnet.Overlay.Policies do
   # is valid, its tests pass, and these are its warnings. A save needs this
   # and no count of its edges, which is every pair of devices its rules name:
   # `validate/2` counts them, for whoever asks without saving.
-  defp check(%Network{} = network, raw_policy) do
+  defp check(%Network{} = network, raw_policy, opts) do
     with {:ok, decoded} <- wrap_diagnostics(HuJSON.parse(raw_policy)),
          {:ok, parsed} <- wrap_diagnostics(Validator.validate(decoded, network.overlay_prefix)),
          eval_opts = load_eval_opts(network),
-         test_opts = Map.put(eval_opts, :link_places, link_places(network, parsed)),
+         test_opts =
+           eval_opts
+           |> Map.put(:link_places, link_places(network, parsed))
+           |> Map.merge(Map.new(Keyword.take(opts, [:clock]))),
          {:ok, tests_passed} <- wrap_diagnostics(Tester.run(parsed, network, test_opts)) do
       warnings = Warnings.check(parsed, eval_opts)
       {:ok, %{parsed: parsed, tests_passed: tests_passed, warnings: warnings}, eval_opts}
@@ -385,6 +394,13 @@ defmodule Sixnet.Overlay.Policies do
     * `:expected_etag` — optional ETag string (from `If-Match`). If provided and
       it does not match the current policy's `etag` under the org lock, returns
       `{:error, :etag_mismatch}`.
+    * `:clock` — what the tests' time is told by, as
+      `Sixnet.Overlay.Policy.Tester` takes it.
+
+  The policy's tests run with the organization's policy lock held, for no more
+  than the tester gives them. Their time starts once the lock is, so a save is
+  never told its tests took too long for having waited its turn. One that
+  waited so long that its transaction ended first is no refusal of the policy.
   """
   @spec set(term(), Network.t(), String.t(), keyword()) ::
           {:ok, NetworkPolicy.t(), %{tests_passed: non_neg_integer()}}
@@ -410,7 +426,7 @@ defmodule Sixnet.Overlay.Policies do
            current = get(org_id),
            :ok <- check_etag(current, expected_etag),
            {:ok, %{parsed: parsed, tests_passed: tests_passed, warnings: warnings}, _eval_opts} <-
-             check(network, raw_policy),
+             check(network, raw_policy, opts),
            etag = compute_etag(raw_policy),
            next_rev = current.revision + 1,
            event = %{
