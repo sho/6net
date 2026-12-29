@@ -239,9 +239,10 @@ build_client() {
 }
 
 # ---------------------------------------------------------------------------
-# Ports. Thirteen in a row, below both macOS's and Linux's ephemeral ranges,
-# on a base nothing answers on. The last two are a scenario's: a device's
-# proxy, and a program behind a port a device shares.
+# Ports. Fourteen in a row, below both macOS's and Linux's ephemeral ranges,
+# on a base nothing answers on. The last three are a scenario's: a device's
+# proxy, a program behind a port a device shares, and the lease listener of a
+# second gateway.
 
 port_free() { ! (exec 3<> "/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
@@ -262,7 +263,7 @@ pick_ports() {
     fi
     try=$((try + 1))
   done
-  die "found no thirteen free ports in a row"
+  die "found no fourteen free ports in a row"
 }
 
 # ---------------------------------------------------------------------------

@@ -3669,6 +3669,24 @@ moves() {
   ok "$what"
 }
 
+# joins_for_move FILE NAME: a gateway of that name is started with the key in
+# the file, and has joined when the dry run names a node to place. The file is
+# then deleted, and what the dry run said is in $RUN/move.out.
+joins_for_move() {
+  local deadline
+  mkdir -m 700 "$RUN/$2"
+  launch_gateway "$1" "$2" "$MOVE_LEASE_PORT"
+  deadline=$((SECONDS + 90))
+  until move 'gateway_move_begin(dry_run: true)' && grep -q '^would place node ' "$RUN/move.out"; do
+    kill -0 "$(cat "$RUN/pids/$2")" 2> /dev/null ||
+      fail "$2 stopped before it had joined: $(tail -n 1 "$RUN/log/$2.log" | redact | cut -c1-260)"
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "$2 did not join: $(tail -n 2 "$RUN/move.out" | redact | cut -c1-300)"
+    sleep 1
+  done
+  rm -f "$1"
+}
+
 # gateway_of NETWORK: the node whose gateway listener stands in the
 # organisation, or nothing when it has none. No tenant is told which node its
 # gateway is, so this reads the stack's own control database.
@@ -3706,8 +3724,8 @@ lease_tried() {
 }
 
 scenario_o() {
-  local net north ada bob nora a b c file=$RUN/secrets/gateway-two.env key old new was now
-  local service service_n deadline pid moved at
+  local net north ada bob nora a b c file=$RUN/secrets/gateway-two.env key old wrong new was now
+  local service service_n deadline pid moved at name
   net=$(net o-acme)
   north=$(net o-north)
   ada=$(person o-ada "$net")
@@ -3743,7 +3761,7 @@ scenario_o() {
     'gateway_move_begin()' 'no node has joined after it. Nothing was removed.'
   moves "nor is any organisation's listener" 'gateway_move_out_of(:all)' '0 listeners removed'
 
-  # The key, and the second gateway started with it.
+  # The key a gateway joins with.
   moves "the key the new gateway joins with is minted" "gateway_move_key(\"$file\")" "wrote $file"
   key=$(sed -n 's/^OVERLAY_PREAUTH_KEY=//p' "$file")
   [ -n "$key" ] || fail "the file the key was to be in holds none"
@@ -3755,31 +3773,38 @@ scenario_o() {
   esac
   ok "it is in a file only its owner can read, and was neither printed nor logged"
 
-  mkdir -m 700 "$RUN/gateway-two"
-  launch_gateway "$file" gateway-two "$MOVE_LEASE_PORT"
-  deadline=$((SECONDS + 90))
-  until move 'gateway_move_begin(dry_run: true)' && grep -q '^would place node ' "$RUN/move.out"; do
-    kill -0 "$(cat "$RUN/pids/gateway-two")" 2> /dev/null ||
-      fail "the new gateway stopped before it had joined: $(tail -n 1 "$RUN/log/gateway-two.log" | redact | cut -c1-260)"
-    [ "$SECONDS" -lt "$deadline" ] ||
-      fail "the new gateway did not join: $(tail -n 2 "$RUN/move.out" | redact | cut -c1-300)"
-    sleep 1
-  done
-  rm -f "$file"
+  # A gateway that was not the one meant joins with it. Nothing but the
+  # discard ends it here, and then a key is minted again.
+  joins_for_move "$file" gateway-wrong
   old=$(sed -n 's/^would remove the gateway listener of node \([0-9a-f-]*\) .*/\1/p' "$RUN/move.out")
-  new=$(sed -n 's/^would place node \([0-9a-f-]*\) .*/\1/p' "$RUN/move.out")
-  [ -n "$old" ] && [ -n "$new" ] && [ "$old" != "$new" ] ||
+  wrong=$(sed -n 's/^would place node \([0-9a-f-]*\) .*/\1/p' "$RUN/move.out")
+  [ -n "$old" ] && [ -n "$wrong" ] && [ "$old" != "$wrong" ] ||
     fail "the dry run did not name the two nodes: $(cut -c1-300 "$RUN/move.out")"
   grep -q 'Nothing was changed' "$RUN/move.out" || fail "the dry run did not say that nothing was changed"
   [ "$(gateway_of "$net")" = "$old" ] || fail "the dry run changed the organisation's gateway"
-  ok "the new gateway joined with it; the dry run names the node it would remove and the node it would place, and changes nothing"
-
+  ok "a gateway joined with it; the dry run names the node it would remove and the node it would place, and changes nothing"
   if move "gateway_move_key(\"$file\")"; then
     fail "a second key was minted after a node had joined for the move"
   fi
-  grep -q 'has joined to take the gateway already' "$RUN/move.out" && [ ! -e "$file" ] ||
+  grep -qF "gateway_move_discard(\"$wrong\")" "$RUN/move.out" && [ ! -e "$file" ] ||
     fail "the second key was not refused for the node that joined: $(tail -n 2 "$RUN/move.out" | redact | cut -c1-300)"
-  ok "a second key is refused once a node has joined"
+  ok "a second key is refused once a node has joined, with the command that ends one that was not meant"
+  if move "gateway_move_discard(\"$old\")"; then
+    fail "the gateway was discarded"
+  fi
+  grep -qF "it is the installation's gateway" "$RUN/move.out" && [ "$(gateway_of "$net")" = "$old" ] ||
+    fail "the discard of the gateway was not refused for what it is: $(tail -n 2 "$RUN/move.out" | redact | cut -c1-300)"
+  moves "the gateway is not discarded; the node that joined is" \
+    "gateway_move_discard(\"$wrong\")" "revoked node $wrong"
+  kill -TERM "$(cat "$RUN/pids/gateway-wrong")" 2> /dev/null || true
+  moves "no move goes to it after that" 'gateway_move_begin()' 'no node has joined after it. Nothing was removed.'
+
+  moves "another key is minted" "gateway_move_key(\"$file\")" "wrote $file"
+  joins_for_move "$file" gateway-two
+  new=$(sed -n 's/^would place node \([0-9a-f-]*\) .*/\1/p' "$RUN/move.out")
+  [ -n "$new" ] && [ "$new" != "$old" ] && [ "$new" != "$wrong" ] ||
+    fail "the dry run did not name the node that joined with the second key: $(cut -c1-300 "$RUN/move.out")"
+  ok "the new gateway joined with it, and is the node the dry run names"
 
   # The new node is named. Every organisation still has the old one.
   moves "the new node is named the gateway" 'gateway_move_begin()' \
@@ -3822,6 +3847,7 @@ scenario_o() {
     "network $north (o-north): would remove the gateway listener of node $old, and place the gateway here" \
     '0 listeners removed'
   [ "$(gateway_of "$net")" = "$old" ] || fail "listing the moves changed the organisation's gateway"
+  withdrawn=$(clock)
   moves "every organisation is moved to the new node" 'gateway_move_out_of(:all)' \
     "network $net (o-acme): removed the gateway listener of node $old, and placed the gateway here" \
     "network $north (o-north): removed the gateway listener of node $old, and placed the gateway here"
@@ -3834,11 +3860,9 @@ scenario_o() {
   ok "in each a new lease opens through the new gateway, $((SECONDS - moved)) s after the move"
   flows "the stream between the two devices goes on" held
   reaches "and a device reaches its peer" o1 "$a" o2 "$b" 8080
-  if flowing lease-old; then
-    note "a lease opened through the old gateway before the move still flows: $(ends lease-old)"
-  else
-    note "a lease opened through the old gateway before the move ended: $(ends lease-old)"
-  fi
+  for name in lease-old lease-begun; do
+    BOUND=60 severed "after its organisation was moved, with the old gateway still running" "$name"
+  done
   device o5 "$net" "$bob"
   now=$(jq -er .enrollment.gateway_addr "$RUN/dev/o5.enrollment")
   [ "$now" != "$was" ] || fail "an enrolment after the move names the address the old gateway had"
@@ -3872,16 +3896,13 @@ scenario_o() {
   # The device that was away comes back holding a configuration that names
   # the old gateway, which is stopped.
   resume o8
-  deadline=$((SECONDS + 90))
+  at=$SECONDS
   until [ "$(jq -r .gateway_addr "$RUN/dev/o8/node.json")" = "$now" ]; do
-    [ "$SECONDS" -lt "$deadline" ] || break
+    [ "$SECONDS" -lt $((at + 120)) ] ||
+      fail "a device that was away for the move still names the old gateway 120 s after it came back: $(tail -n 1 "$RUN/log/dev-o8.log" | cut -c1-200)"
     sleep 1
   done
-  if [ "$(jq -r .gateway_addr "$RUN/dev/o8/node.json")" = "$now" ]; then
-    note "a device that was away for the move, back after the old gateway stopped, holds a configuration that names the new gateway"
-  else
-    note "a device that was away for the move, back after the old gateway stopped, still names the old gateway after 90 s: $(tail -n 1 "$RUN/log/dev-o8.log" | cut -c1-200)"
-  fi
+  ok "a device that was away for the move, back after the old gateway stopped, holds a configuration that names the new gateway ($((SECONDS - at))s)"
   flows "the stream between the two devices, open since before the move, and the lease through the new gateway go on" held lease-new
   reaches "and a device reaches its peer" o1 "$a" o2 "$b" 8080
 }
