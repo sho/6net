@@ -65,7 +65,16 @@ const (
 
 func DefaultProduct() ProductConfig { return product.Default() }
 
-// ParseForward parses a `<kind>=<absolute-unix-socket>` forward specification.
+// ParseForward parses a `<kind>=<absolute-unix-socket>` forward specification,
+// or `<kind>@<organization>=<absolute-unix-socket>` for one organization's
+// service, named by its id or its slug. The kind is any word the control
+// plane takes for a kind of service; site_runtime has SiteRuntimeForwardFor.
+//
+// A forward that names no organization is the home organization's: the one
+// whose gateway the node's config names. On a machine that is in more than
+// one organization the home can change, when the older claim on the machine
+// ends, and such a forward then follows it. A program that means one
+// organization names it.
 func ParseForward(value string) (ForwardSpec, error) { return forward.Parse(value) }
 
 // SiteRuntimeForward returns the default forward specification used by Sites guests.
@@ -77,7 +86,10 @@ func SiteRuntimeForwardFor(socket string) (ForwardSpec, error) {
 	return forward.SiteRuntimeFor(socket)
 }
 
-// ForwardKinds returns a copy of the service kinds accepted by ParseForward.
+// ForwardKinds returns the kinds ParseForward took when it took a list:
+// `vmrunner`. ParseForward now takes any word the control plane takes for a
+// kind, so this is no longer what it accepts. It is kept for a program that
+// reads it.
 func ForwardKinds() []string { return append([]string(nil), forward.Kinds...) }
 
 // DecodeEnrollment accepts the inner object or a control API response. The
@@ -155,8 +167,10 @@ type Client struct {
 	// EgressPort explicitly opts a userspace server into offering a relay.
 	EgressPort int
 	// Forward carries a single server-declared forwardable service to a local
-	// Unix socket. Mutually exclusive with Interface; a forwarding node stays
-	// in userspace and advertises no egress relay.
+	// Unix socket, for the gateway of the service's organization and nobody
+	// else. Mutually exclusive with Interface; a forwarding node stays
+	// in userspace and advertises no egress relay. See ParseForward for which
+	// organization's service it is.
 	Forward ForwardSpec
 	// Socks5 is where programs on this machine reach the overlay through a
 	// userspace node: a loopback address and port, or `unix:` and an absolute

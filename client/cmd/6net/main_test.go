@@ -149,6 +149,18 @@ func TestServeRefusesUserspaceTrafficItCannotCarry(t *testing.T) {
 		{"serve", "--userspace", "--socks5-password-file", password},
 		{"serve", "--userspace", "--socks5", "127.0.0.1:1080", "--socks5-password-file", filepath.Join(t.TempDir(), "missing")},
 		{"join", "--userspace", "--socks5", "127.0.0.1:1080", "--origin", "https://control.example", "-"},
+		// --forward is for a node in userspace that does nothing else for
+		// others, and names a kind as the control plane spells one.
+		{"serve", "--forward", "printer=/run/printer.sock"},
+		{"serve", "--interface", "--forward", "printer=/run/printer.sock"},
+		{"serve", "--userspace", "--forward", "printer=/run/printer.sock", "--forward-shares"},
+		{"serve", "--userspace", "--forward", "Printer=/run/printer.sock"},
+		{"serve", "--userspace", "--forward", "printer=run/printer.sock"},
+		{"serve", "--userspace", "--forward", "printer@Acme=/run/printer.sock"},
+		{"serve", "--userspace", "--forward", "printer@=/run/printer.sock"},
+		{"serve", "--userspace", "--forward", "printer"},
+		{"serve", "--userspace", "--forward", "site_runtime=/run/6net-sites/http.sock"},
+		{"join", "--userspace", "--forward", "printer=/run/printer.sock", "--origin", "https://control.example", "-"},
 	} {
 		var out bytes.Buffer
 		err := command(t.Context(), args, strings.NewReader(""), &out, &out, check, accountDeps{})
@@ -169,6 +181,11 @@ func TestServeRefusesUserspaceTrafficItCannotCarry(t *testing.T) {
 		{"serve", "--userspace", "--socks5", "[::1]:1080", "--socks5-password-file", password},
 		{"serve", "--userspace", "--socks5", "unix:/run/6net/socks"},
 		{"serve", "--userspace", "--forward-shares"},
+		{"serve", "--userspace", "--forward", "vmrunner=/run/vmrunner/door.sock"},
+		{"serve", "--userspace", "--forward", "printer=/run/printer.sock"},
+		{"serve", "--userspace", "--forward", "printer@acme=/run/printer.sock"},
+		{"serve", "--userspace", "--forward", "printer@0195c0de-aaaa-7000-8000-00000000000a=/run/printer.sock"},
+		{"serve", "--userspace", "--forward", "printer=/run/printer.sock", "--socks5", "127.0.0.1:0"},
 	} {
 		var out bytes.Buffer
 		if err := command(t.Context(), args, nil, &out, &out, check, accountDeps{}); err == nil || !strings.Contains(err.Error(), "not enrolled") {
