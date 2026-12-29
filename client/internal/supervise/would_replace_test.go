@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -70,5 +71,30 @@ func TestAnEnrollmentBesideAnIdentityInTheDaemonsOwnDirectoryIsTheSameRefusal(t 
 	}
 	if got, err := (&state.Store{Dir: opts.StateDir}).LoadNode(); err != nil || got != node {
 		t.Fatalf("the reinstall did not keep the identity: %+v (%v)", got, err)
+	}
+}
+
+// A refusal lets go of the person's directory, which the install opened to
+// read the offer out of and would have cleared the offer through. Finalizers
+// are held off, so that a directory nobody closed stays open to be counted.
+func TestARefusalToReplaceKeepsNoDirectoryOpen(t *testing.T) {
+	opts, runner := served(t, "linux")
+	exchanged(t, opts.StateDir)
+	seedEnrollment(t, opts.SourceStateDir)
+	open := func() int {
+		entries, err := os.ReadDir("/dev/fd")
+		if err != nil {
+			t.Skipf("this machine does not list a process's open files: %v", err)
+		}
+		return len(entries)
+	}
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	wouldReplace(t, Install(context.Background(), opts, runner))
+	before := open()
+	for range 25 {
+		wouldReplace(t, Install(context.Background(), opts, runner))
+	}
+	if after := open(); after > before {
+		t.Errorf("%d files are open after 25 refusals, and %d were before them: each refusal left one open", after, before)
 	}
 }

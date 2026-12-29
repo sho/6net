@@ -2735,6 +2735,9 @@ func settleReplace(opts Options, node state.Node, fromEnv *offer) (*staging, err
 	}
 
 	if !opts.ReplaceIdentity {
+		// The refusal carries what it names, and the directory the offer was
+		// read from is not going to be cleared: it is let go of here.
+		offered.close()
 		return nil, &WouldReplaceError{
 			StateDir:  opts.StateDir,
 			NodeID:    node.NodeID,
