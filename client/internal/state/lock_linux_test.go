@@ -90,8 +90,10 @@ func TestAStateDirectoryOnAReadOnlyFileSystem(t *testing.T) {
 		t.Helper()
 		base, err := filepath.EvalSymlinks(t.TempDir())
 		must(t, err)
-		if err := unix.Mount("tmpfs", base, "tmpfs", 0, "mode=0700"); err != nil {
-			t.Skipf("no file system can be mounted here: %v", err)
+		// The test's own directory, mounted on itself, so that the mount can
+		// be made read-only and nothing else is.
+		if err := unix.Mount(base, base, "", unix.MS_BIND, ""); err != nil {
+			t.Skipf("nothing can be mounted here: %v", err)
 		}
 		t.Cleanup(func() { _ = unix.Unmount(base, unix.MNT_DETACH) })
 		dir := filepath.Join(base, "state")
@@ -101,9 +103,19 @@ func TestAStateDirectoryOnAReadOnlyFileSystem(t *testing.T) {
 		}
 		// The mount is made read-only, and not the file system under it:
 		// that is all a program in the directory can tell, and a container
-		// may do it where it may not do the other.
-		if err := unix.Mount("", base, "", unix.MS_REMOUNT|unix.MS_BIND|unix.MS_RDONLY, ""); err != nil {
-			t.Skipf("the file system cannot be made read-only here: %v", err)
+		// may do it where it may not do the other. The flags the mount has
+		// are kept, since a container may not take them off.
+		var fs unix.Statfs_t
+		must(t, unix.Statfs(base, &fs))
+		flags := uintptr(unix.MS_REMOUNT | unix.MS_BIND | unix.MS_RDONLY)
+		for has, keep := range map[int64]uintptr{unix.ST_NOSUID: unix.MS_NOSUID, unix.ST_NODEV: unix.MS_NODEV, unix.ST_NOEXEC: unix.MS_NOEXEC,
+			unix.ST_NOATIME: unix.MS_NOATIME, unix.ST_NODIRATIME: unix.MS_NODIRATIME, unix.ST_RELATIME: unix.MS_RELATIME} {
+			if int64(fs.Flags)&has != 0 {
+				flags |= keep
+			}
+		}
+		if err := unix.Mount("", base, "", flags, ""); err != nil {
+			t.Skipf("the mount cannot be made read-only here: %v", err)
 		}
 		if err := os.WriteFile(filepath.Join(dir, "probe"), nil, 0o600); !errors.Is(err, unix.EROFS) {
 			t.Fatalf("a write on the file system that was mounted read-only = %v, want it refused as read-only", err)
