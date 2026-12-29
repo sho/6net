@@ -12,6 +12,9 @@ defmodule SixnetWeb.Api.RunnerDoorTest do
   import Sixnet.OverlayFixtures
   import SixnetWeb.ApiHelpers
 
+  alias Sixnet.Actor
+  alias Sixnet.Overlay
+  alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeConfigRevision
   alias Sixnet.Overlay.NodeGrant
@@ -20,6 +23,7 @@ defmodule SixnetWeb.Api.RunnerDoorTest do
   alias Sixnet.Overlay.ReachGrant
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Overlay.RunnerDoorWorker
+  alias Sixnet.Overlay.Services
   alias Sixnet.Repo
 
   @port 7470
@@ -209,6 +213,72 @@ defmodule SixnetWeb.Api.RunnerDoorTest do
              call!(stranger, :get, "/networks/#{own}/services?kind=vmrunner", 200)
 
     assert [%{"state" => "declared"}] = doors(ctx)
+  end
+
+  test "is the node's one approved runner's door, whatever else the node holds", ctx do
+    # Another kind's service on the same node, approved before the door is.
+    other = "#{ctx.base}/nodes/#{ctx.node}/services/8080"
+
+    assert %{"state" => "approved"} =
+             call!(ctx.credential, :put, other, 200, %{kind: "api", approve: true})
+
+    assert Overlay.runner_door(ctx.node) == {:error, :no_runner_door}
+
+    assert advertise(ctx).status == 204
+    [%{"id" => id}] = doors(ctx)
+    assert Overlay.runner_door(ctx.node) == {:error, :no_runner_door}
+
+    call!(ctx.credential, :put, "#{ctx.base}/services/#{id}/approval", 200)
+
+    assert {:ok, %NodeService{id: ^id, kind: :vmrunner, status: :approved}} =
+             Overlay.runner_door(ctx.node)
+
+    # No other node's, and none once it is removed.
+    assert Overlay.runner_door(machine_node!(ctx.credential, ctx.network)) ==
+             {:error, :no_runner_door}
+
+    call!(ctx.credential, :delete, "#{ctx.base}/services/#{id}", 200)
+    assert Overlay.runner_door(ctx.node) == {:error, :no_runner_door}
+  end
+
+  test "waits for a person among the organisation's waiting runner doors, and no other kind does",
+       ctx do
+    organization = Repo.get!(Network, ctx.network)
+    actor = Actor.system(:test, network_id: ctx.network)
+    waiting = fn -> Services.waiting_runner_doors(ctx.network) end
+
+    # A service of another kind that waits is not a runner's door.
+    other = "#{ctx.base}/nodes/#{ctx.node}/services/8080"
+    assert %{"state" => "declared"} = call!(ctx.credential, :put, other, 200, %{kind: "api"})
+    assert waiting.() == %{}
+
+    assert advertise(ctx).status == 204
+    [%{"id" => id}] = doors(ctx)
+    assert waiting.() == %{id => %{registered: true, removed: nil}}
+    assert Overlay.waiting_runner_doors(actor, organization) == {:ok, waiting.()}
+
+    # Another tenant's organisation has none of it.
+    assert Services.waiting_runner_doors(network!(credential!())) == %{}
+
+    # Approved, it waits no longer. Removed by a person and advertised again,
+    # it waits after that removal.
+    call!(ctx.credential, :put, "#{ctx.base}/services/#{id}/approval", 200)
+    assert waiting.() == %{}
+
+    person = member!(ctx.credential, ctx.network)
+    call!(ctx.credential, :delete, "#{ctx.base}/services/#{id}", 200, nil, acting(person))
+    assert waiting.() == %{}
+    assert advertise(ctx).status == 204
+
+    assert %{
+             ^id => %{
+               registered: true,
+               removed: %{at: %DateTime{}, by: %{id: ^person}, agent: false}
+             }
+           } =
+             waiting.()
+
+    assert map_size(waiting.()) == 1
   end
 
   test "is the tenant's runner, which the platform's configuration says nothing of", ctx do

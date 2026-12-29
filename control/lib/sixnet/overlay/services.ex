@@ -207,7 +207,8 @@ defmodule Sixnet.Overlay.Services do
   def waiting_runner_doors(org_id) do
     NodeService
     |> where([service], service.organization_id == ^org_id)
-    |> where([service], service.kind == :vmrunner and service.status == :declared)
+    |> where(^FirstClient.where_runner())
+    |> where([service], service.status == :declared)
     |> preload(:node)
     |> Repo.all()
     |> NodeClaims.with_nodes_seen(org_id)
@@ -633,7 +634,8 @@ defmodule Sixnet.Overlay.Services do
     NodeService
     |> where([service], service.node_id == ^door.node_id)
     |> where([service], service.organization_id == ^door.organization_id)
-    |> where([service], service.kind == :desk and service.status != :removed)
+    |> where(^FirstClient.where_door())
+    |> where([service], service.status != :removed)
     |> where([service], service.desk_machine_id == ^desk_machine_id and service.id != ^door.id)
     |> Repo.all()
     |> Enum.reduce_while({:ok, []}, fn earlier, {:ok, withdrawn} ->
@@ -657,7 +659,8 @@ defmodule Sixnet.Overlay.Services do
   @spec stale_doors(pos_integer()) :: [NodeService.t()]
   def stale_doors(door_port) do
     NodeService
-    |> where([service], service.kind == :desk and service.status != :removed)
+    |> where(^FirstClient.where_door())
+    |> where([service], service.status != :removed)
     |> where([service], service.port != ^door_port)
     |> order_by([service], asc: service.inserted_at, asc: service.id)
     |> preload(:node)
