@@ -400,6 +400,14 @@ defmodule Sixnet.Overlay.Grants do
   second by `Sixnet.Overlay.Nodes.revoke/3`, and re-deriving is not how
   either comes back — a grant comes back through `ensure/4`'s `reactivated`,
   which derives afresh once the grant is active again.
+
+  Nor does a place that is a link's (`NodeGrant.link_id`). A device that is in
+  an organization by a link is given no path there and takes no service there
+  (docs/policy.md, "Links between organisations"), so it gets no path to the
+  gateway and the gateway none to it, whichever of the callers asks: a place
+  brought back by `ensure/4`, or the gateway's approval, which derives every
+  active grant in the organization. `Sixnet.Overlay.ReachGrants` would refuse
+  such a path; a derivation has other paths to open and must not stop at one.
   """
   @spec derive_platform_defaults(term(), NodeGrant.t(), keyword()) ::
           {:ok, [ReachGrant.t()]} | {:error, term()}
@@ -407,6 +415,11 @@ defmodule Sixnet.Overlay.Grants do
 
   def derive_platform_defaults(_actor, %NodeGrant{status: status}, _opts) when status != :active,
     do: {:ok, []}
+
+  # A place that is a link's: see the doc above.
+  def derive_platform_defaults(_actor, %NodeGrant{link_id: link_id}, _opts)
+      when not is_nil(link_id),
+      do: {:ok, []}
 
   def derive_platform_defaults(actor, %NodeGrant{} = grant, opts) do
     AfterCommit.transact(fn ->
@@ -416,6 +429,67 @@ defmodule Sixnet.Overlay.Grants do
       else
         _no_gateway_or_no_node -> {:ok, []}
       end
+    end)
+  end
+
+  @doc """
+  The default paths to a service that are held by a node that is not the
+  organization's gateway: the paths `derive_platform_defaults/3` wrote for a
+  gateway that has since moved to another node, or has no approved listener.
+
+  Nothing ends such a path when the gateway moves, and
+  `Sixnet.Overlay.Render` draws none of them ("A default path to a service is
+  the gateway's"). These are the ones it would otherwise draw: active, to an
+  approved service that is not a gateway's listener and that others may reach,
+  with both ends holding a place in an open organization. For
+  `Sixnet.Release.policy_platform_machine_report/0`, so that an operator sees
+  them before the release that stops drawing them serves. Reads only.
+  """
+  @spec default_paths_beside_the_gateway() :: [
+          %{
+            network: Network.t(),
+            node_id: Ecto.UUID.t(),
+            service: NodeService.t(),
+            from: String.t(),
+            to: String.t()
+          }
+        ]
+  def default_paths_beside_the_gateway do
+    gateways =
+      from(listener in NodeService,
+        where: listener.kind == :gateway and listener.status == :approved,
+        select: {listener.organization_id, listener.node_id}
+      )
+      |> Repo.all()
+      |> Map.new()
+
+    from(path in ReachGrant,
+      join: service in NodeService,
+      on: service.id == path.service_id,
+      join: network in Network,
+      on: network.id == service.organization_id,
+      join: holder in NodeGrant,
+      on: holder.node_id == path.grantee_node_id and holder.organization_id == network.id,
+      join: host in NodeGrant,
+      on: host.node_id == service.node_id and host.organization_id == network.id,
+      where: path.basis == :platform_default and path.status == :active,
+      where: service.status == :approved and service.kind != :gateway,
+      where: holder.status == :active and host.status == :active,
+      where: is_nil(network.closed_at),
+      order_by: [asc: network.id, asc: service.port, asc: path.id],
+      select: {network, path.grantee_node_id, service, holder.host_index, host.host_index}
+    )
+    |> Repo.all()
+    |> Enum.reject(fn {network, holder, service, _from, _to} ->
+      Map.get(gateways, network.id) == holder or Kinds.reach(service) in [:gateway, :closed]
+    end)
+    |> Enum.map(fn {network, holder, service, from, to} ->
+      cidr = fn host_index ->
+        %Postgrex.INET{address: address} = Prefix.address(network.overlay_prefix, host_index)
+        "#{:inet.ntoa(address)}/128"
+      end
+
+      %{network: network, node_id: holder, service: service, from: cidr.(from), to: cidr.(to)}
     end)
   end
 
@@ -624,6 +698,15 @@ defmodule Sixnet.Overlay.Grants do
   anyway (`Sixnet.Overlay.Egress.admit/2` → `not_selected`). The runtime's
   node is resolved through `node → case_runtime_id → agent_runs`, the only
   direction that linkage runs.
+
+  `{:ok, []}` too when the selected relay is on a device that is in the
+  organization by a link. Such a device takes no service there (docs/policy.md,
+  "Links between organisations") and
+  `Sixnet.Overlay.EgressSelection.select_service/3` refuses to select one, but
+  a selection made before that rule was enforced still stands as the
+  organization made it. `Sixnet.Overlay.ReachGrants` refuses a path to it, and
+  a case that starts must not fail for that: it has no exit, as in an
+  organization that selected none.
   """
   @spec derive_for_runtime_start(term(), Subject.t(), keyword()) ::
           {:ok, [ReachGrant.t()]} | {:error, term()}
@@ -634,25 +717,43 @@ defmodule Sixnet.Overlay.Grants do
           {:ok, []}
 
         {%NodeService{} = service, causation_id} ->
-          expires_at = Keyword.fetch!(opts, :expires_at)
-
-          runtime.id
-          |> case_node_ids()
-          |> Enum.reduce_while({:ok, :opened}, fn node_id, {:ok, :opened} ->
-            case ReachGrants.grant_egress_selection(actor, node_id, service,
-                   expires_at: expires_at,
-                   causation_id: causation_id
-                 ) do
-              {:ok, _reach} -> {:cont, {:ok, :opened}}
-              {:error, error} -> {:halt, {:error, error}}
-            end
-          end)
-          |> case do
-            {:ok, :opened} -> {:ok, active_egress_grants(runtime.id)}
-            {:error, error} -> {:error, error}
+          if there_by_a_link?(service.node_id, service.organization_id) do
+            {:ok, []}
+          else
+            open_for_runtime(actor, runtime, service, causation_id, opts)
           end
       end
     end)
+  end
+
+  defp open_for_runtime(actor, runtime, service, causation_id, opts) do
+    expires_at = Keyword.fetch!(opts, :expires_at)
+
+    runtime.id
+    |> case_node_ids()
+    |> Enum.reduce_while({:ok, :opened}, fn node_id, {:ok, :opened} ->
+      case ReachGrants.grant_egress_selection(actor, node_id, service,
+             expires_at: expires_at,
+             causation_id: causation_id
+           ) do
+        {:ok, _reach} -> {:cont, {:ok, :opened}}
+        {:error, error} -> {:halt, {:error, error}}
+      end
+    end)
+    |> case do
+      {:ok, :opened} -> {:ok, active_egress_grants(runtime.id)}
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  # A node has one place in an organization, its own or a link's, never both.
+  defp there_by_a_link?(node_id, org_id) do
+    Repo.exists?(
+      from(place in NodeGrant,
+        where: place.node_id == ^node_id and place.organization_id == ^org_id,
+        where: not is_nil(place.link_id)
+      )
+    )
   end
 
   @doc """

@@ -358,20 +358,24 @@ defmodule Sixnet.Overlay.Policies do
   def validate(%Network{overlay_prefix: nil}, _raw_policy), do: {:error, :no_prefix}
 
   def validate(%Network{} = network, raw_policy) do
+    with {:ok, checked, eval_opts} <- check(network, raw_policy) do
+      # The one place every edge of a policy is built to be counted.
+      edges = Compiler.compile(checked.parsed, eval_opts)
+      {:ok, Map.put(checked, :compiled_rules, length(edges))}
+    end
+  end
+
+  # Whether a policy can be saved, and what a save answers with: it parses, it
+  # is valid, its tests pass, and these are its warnings. A save needs this
+  # and no count of its edges, which is every pair of devices its rules name:
+  # `validate/2` counts them, for whoever asks without saving.
+  defp check(%Network{} = network, raw_policy) do
     with {:ok, decoded} <- wrap_diagnostics(HuJSON.parse(raw_policy)),
          {:ok, parsed} <- wrap_diagnostics(Validator.validate(decoded, network.overlay_prefix)),
          eval_opts = load_eval_opts(network),
          {:ok, tests_passed} <- wrap_diagnostics(Tester.run(parsed, network, eval_opts)) do
-      edges = Compiler.compile(parsed, eval_opts)
       warnings = Warnings.check(parsed, eval_opts)
-
-      {:ok,
-       %{
-         parsed: parsed,
-         tests_passed: tests_passed,
-         compiled_rules: length(edges),
-         warnings: warnings
-       }}
+      {:ok, %{parsed: parsed, tests_passed: tests_passed, warnings: warnings}, eval_opts}
     end
   end
 
@@ -406,8 +410,8 @@ defmodule Sixnet.Overlay.Policies do
       with :ok <- lock_org(org_id),
            current = get(org_id),
            :ok <- check_etag(current, expected_etag),
-           {:ok, %{parsed: parsed, tests_passed: tests_passed, warnings: warnings}} <-
-             validate(network, raw_policy),
+           {:ok, %{parsed: parsed, tests_passed: tests_passed, warnings: warnings}, _eval_opts} <-
+             check(network, raw_policy),
            etag = compute_etag(raw_policy),
            next_rev = current.revision + 1,
            event = %{

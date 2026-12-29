@@ -639,6 +639,7 @@ start_control
 start_relay
 start_gateway
 make_tenant stack
+make_tenant other
 if [ -n "$ACCOUNTS_UP" ]; then
   start_mail
   start_accounts

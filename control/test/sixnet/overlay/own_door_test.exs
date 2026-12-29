@@ -185,6 +185,29 @@ defmodule Sixnet.Overlay.OwnDoorTest do
     end
   end
 
+  test "a door's earlier doors are the install's other Desk doors, and no other service the install holds",
+       %{ada: ada, box: box} do
+    as_a_core = [approve: :desk_door, desk_machine_id: @install_b, rekind: :listener]
+
+    own = fn kind, port ->
+      Overlay.declare_own_service(ada, box.id, %{kind: kind, port: port}, as_a_core)
+    end
+
+    assert {:ok, _door} = own.(:desk, 7002)
+    assert {:ok, _api} = own.(:api, 7003)
+    assert {:ok, %{service: door}} = own.(:desk, 7004)
+    assert row(box, 7003) == {:api, :declared, :b}
+
+    assert {:ok, [%NodeService{kind: :desk, port: 7002, status: :removed}]} =
+             Overlay.withdraw_earlier_doors(ada, door, @install_b)
+
+    assert {:desk, :removed, :b} = row(box, 7002)
+    assert {:desk, live, :b} = row(box, 7004)
+    assert live != :removed
+    assert row(box, 7003) == {:api, :declared, :b}
+    assert events(box, 7003) == ["declared"]
+  end
+
   defp said({:ok, %{service: %NodeService{} = service} = more}),
     do: {:ok, service.kind, service.status, Map.take(more, [:approved?, :opened])}
 

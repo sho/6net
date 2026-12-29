@@ -30,6 +30,7 @@ defmodule Sixnet.Overlay.RenderTouchingTest do
   alias Sixnet.Overlay.Render
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Repo
+  alias Sixnet.TracedCalls
 
   @moduletag timeout: 300_000
 
@@ -201,39 +202,9 @@ defmodule Sixnet.Overlay.RenderTouchingTest do
   # What each call of `Compiler.compile/2` was given as `:touching`, and the
   # edges it returned.
   defp compiles(render) do
-    test = self()
-    # A process is not sent the trace of its own calls, so another keeps them.
-    tracer = spawn_link(fn -> keep_calls(test, []) end)
-    target = {Compiler, :compile, 2}
-    Code.ensure_loaded!(Compiler)
-    assert :erlang.trace_pattern(target, [{:_, [], [{:return_trace}]}], []) == 1
-    :erlang.trace(self(), true, [:call, {:tracer, tracer}])
-
-    try do
-      render.()
-    after
-      :erlang.trace(self(), false, [:call])
-      :erlang.trace_pattern(target, false, [])
-    end
-
-    delivery = :erlang.trace_delivered(self())
-    assert_receive {:trace_delivered, _pid, ^delivery}
-    send(tracer, :calls)
-    assert_receive {:calls, calls}
-    calls
-  end
-
-  defp keep_calls(test, calls) do
-    receive do
-      {:trace, _pid, :call, {Compiler, :compile, [_policy, opts]}} ->
-        keep_calls(test, [{Map.get(opts, :touching), nil} | calls])
-
-      {:trace, _pid, :return_from, {Compiler, :compile, 2}, edges} ->
-        [{asked, nil} | earlier] = calls
-        keep_calls(test, [{asked, edges} | earlier])
-
-      :calls ->
-        send(test, {:calls, Enum.reverse(calls)})
+    for %{arguments: [_policy, opts], returned: edges} <-
+          TracedCalls.during([{Compiler, :compile, 2}], render) do
+      {Map.get(opts, :touching), edges}
     end
   end
 

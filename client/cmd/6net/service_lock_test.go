@@ -3,11 +3,8 @@ package main
 import (
 	"context"
 	"io"
-	"os"
 	"strings"
 	"testing"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/sho/6net/client/sixnet"
 )
@@ -45,9 +42,7 @@ func TestLeaveAndLogoutAskTheServiceForTheLockOnTheDirectoryTheyOpened(t *testin
 					t.Errorf("%s: the service was given no lock to ask about (%v)", when, err)
 					return
 				}
-				daemon, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY, 0)
-				mustDo(t, err)
-				mustDo(t, unix.Flock(int(daemon.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+				daemon := running(t, dir)
 				held, _, err := svc.Unheld()
 				mustDo(t, daemon.Close())
 				asked[when] = []bool{free, held}

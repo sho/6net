@@ -285,10 +285,20 @@ defmodule Sixnet.Overlay.Kinds do
   def server_placed, do: for({kind, %{placed_by: :server}} <- @table, do: kind)
 
   @doc """
-  Whether a withdrawn service of this kind may be entered again as another:
-  only a kind in the table that a client declares.
+  Whether a withdrawn service may be entered again as another kind. Takes a
+  service, or a kind, as `reach/1` does.
+
+  A kind in the table: only one a client declares. A service of any other
+  word: only one that carries a `reach` this release knows, which is a kind
+  its tenant defined and put there (`Sixnet.Overlay.ServiceKinds`). The
+  service says so itself, so the answer is the same whether or not the
+  definition has been retired since, and whether or not tenants may define
+  kinds in this deployment. A word with no row that carries no such answer is
+  no client's to take.
   """
-  @spec rekindable?(kind()) :: boolean()
+  @spec rekindable?(kind() | %{kind: kind()}) :: boolean()
+  def rekindable?(%{kind: kind}) when kind in @names, do: rekindable?(kind)
+  def rekindable?(%{kind: _word} = service), do: reach(service) != :closed
   def rekindable?(kind), do: answer(kind, :placed_by, :server) == :client
 
   @doc "The kinds in the table the gateway is given a path to."

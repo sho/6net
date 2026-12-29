@@ -38,6 +38,8 @@ func TestParseTakesAKindAndAnAbsoluteSocket(t *testing.T) {
 	}
 }
 
+// There is no list of kinds: a word the server never marks is taken, and its
+// forward binds nothing (TestAForwardIsForItsOwnKindWhateverTheWord).
 func TestParseRefusesWhatItCannotCarry(t *testing.T) {
 	for value, says := range map[string]string{
 		"vmrunner":                   "wants <kind>=<socket>",
@@ -45,8 +47,6 @@ func TestParseRefusesWhatItCannotCarry(t *testing.T) {
 		"vmrunner=run/door.sock":     "wants <kind>=<socket>",
 		"vmrunner=/run/../door.sock": "wants <kind>=<socket>",
 		"vmrunner=":                  "wants <kind>=<socket>",
-		"egress=/run/door.sock":      "forwards only vmrunner",
-		"ssh=/run/door.sock":         "forwards only vmrunner",
 	} {
 		_, err := Parse(value)
 		if err == nil || !strings.Contains(err.Error(), says) {
@@ -320,6 +320,71 @@ func TestADeclaredServiceBindsNothingUntilApproved(t *testing.T) {
 	want := netip.AddrPortFrom(netip.MustParseAddr(nodeAddress), 7443)
 	if binds := h.binds(); len(binds) != 1 || binds[0] != want {
 		t.Fatalf("bound %v, want exactly [%s]: the node's own address in the service's organization", binds, want)
+	}
+}
+
+// A node with a place in two organizations holds an address in each. The
+// door is bound once, on its address in the service's own, whichever the
+// document names first: the other organization's policy may open every port
+// at the node's address there, and nothing of the door listens on it.
+func TestTheDoorIsBoundOnlyAtTheAddressInTheServicesOrganization(t *testing.T) {
+	const elsewhere = "fd06:6e7:0:b::5"
+	for name, grants := range map[string][]tsnode.ConfigGrant{
+		"the other organization first": {{Org: "elsewhere", Address: elsewhere}, {Org: "platform", Address: nodeAddress}},
+		"the service's own first":      {{Org: "platform", Address: nodeAddress}, {Org: "elsewhere", Address: elsewhere}},
+		"the other one twice":          {{Org: "elsewhere", Address: elsewhere}, {Org: "platform", Address: nodeAddress}, {Org: "elsewhere", Address: "fd06:6e7:0:c::5"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			d := document(vmrunner("approved", true))
+			d.Grants = grants
+			h.apply(d)
+			h.apply(d)
+
+			want := netip.AddrPortFrom(netip.MustParseAddr(nodeAddress), 7443)
+			if binds := h.binds(); len(binds) != 1 || binds[0] != want {
+				t.Fatalf("bound %v, want exactly [%s] and no address in another organization", binds, want)
+			}
+		})
+	}
+}
+
+// The wildcard is every address the node holds, the other organizations' too,
+// and a door is bound on none of them but its own. An address that is not one
+// of 6net's is not bound either. The node waits, says why once, and binds when
+// a document names its address.
+func TestTheDoorIsNeverBoundOnTheWildcardOrOutside6net(t *testing.T) {
+	for _, address := range []string{
+		"::", "0.0.0.0", "::ffff:0.0.0.0", "0:0:0:0:0:0:0:0", "::%eth0",
+		"::1", "127.0.0.1", "192.0.2.7", "2001:db8::5", "fe80::1%eth0", nodeAddress + "%eth0",
+	} {
+		t.Run(address, func(t *testing.T) {
+			h := newHarness(t)
+			h.echo()
+			d := document(vmrunner("approved", true))
+			d.Grants = []tsnode.ConfigGrant{
+				{Org: "elsewhere", Address: "fd06:6e7:0:b::5"},
+				{Org: "platform", Address: address},
+			}
+			h.apply(d)
+			h.apply(d)
+
+			if binds := h.binds(); len(binds) != 0 {
+				t.Fatalf("the door was bound on %v, for a document that gives the node %q", binds, address)
+			}
+			if said := h.said(); len(said) != 1 || !strings.Contains(said[0], "is not one of 6net's") {
+				t.Fatalf("log = %q, want why nothing is bound, once", said)
+			}
+
+			h.apply(document(vmrunner("approved", true)))
+			want := netip.AddrPortFrom(netip.MustParseAddr(nodeAddress), 7443)
+			if binds := h.binds(); len(binds) != 1 || binds[0] != want {
+				t.Fatalf("bound %v once the document named the node's address, want exactly [%s]", binds, want)
+			}
+			if got, err := roundTrip(h.connect(), "door"); err != nil || got != "DOOR\n" {
+				t.Fatalf("the gateway's connection: %q, %v", got, err)
+			}
+		})
 	}
 }
 

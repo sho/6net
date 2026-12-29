@@ -130,6 +130,22 @@ defmodule Sixnet.Overlay.Render do
   node's grants and services go with it in one transaction — and it is here
   because this list is the one that authorises a connection.
 
+  ## A default path to a service is the gateway's
+
+  `Sixnet.Overlay.Grants.derive_platform_defaults/3` writes a
+  `platform_default` path for two things only: a node's own way to the
+  gateway's listener, and the gateway's way to an approved service, with the
+  node that was the organization's gateway then as its grantee. Nothing ends
+  the second kind when the gateway moves to another node, so the row outlives
+  what it was written for. It is drawn, in the filters and in `leasable`,
+  only while its grantee is the node with the organization's approved gateway
+  listener (`gateways/1`). The node a gateway moved away from keeps its place
+  and the row, and draws nothing by it: a machine of the platform's that is
+  not the gateway reaches no service of a tenant's. While an organization has
+  no approved gateway no such path is drawn, and a node that waits for one
+  loses the old gateway's rule to its listeners with everything else that has
+  ended (`Sixnet.Overlay.RenderWorker`, `:awaiting_gateway`).
+
   ## A path to a Sites computer or a runner's door is its own gateway's
 
   A `site_runtime` or `vmrunner` service is drawn, in the filters and in
@@ -147,6 +163,39 @@ defmodule Sixnet.Overlay.Render do
   decoder already knows (`config.Service.Address`), so one struct decodes both
   lists — and an empty address there is `ErrNotReachable`, which is what a
   half-rendered document should be.
+
+  ## A device that is there by a link takes no service
+
+  A node's place in an organization is its own or a link's
+  (`NodeGrant.link_id`), one row, never both. Where it is a link's, the node
+  is the provider's, and what reaches it there is the consumer's policy cut
+  down to the provider's export (docs/policy.md, "Links between
+  organisations"; `Sixnet.Overlay.Policy.Compiler`). A service of that
+  organization on that node would be a second way in that the export does not
+  bound, so it is not one:
+
+    * a path to it draws no edge (`edge/4`), in either end's World, so
+      `check` refuses it and no lease is answered for it;
+    * it is in no gateway's `leasable` (`leasable?/4`);
+    * it is not among the node's own `services`, so the device is not told to
+      listen for it (`own_services/3`);
+    * selected as the organization's relay, it is no node's `egress`.
+
+  And the link goes one way: the provider's devices are given nothing in the
+  consumer. So a path that such a node holds there draws no edge either
+  (`edge/4`), to the organization's gateway or to anything else, and no
+  service is leasable to it (`leasable?/4`).
+
+  `Sixnet.Overlay.Services`, `Sixnet.Overlay.Refusals` and
+  `Sixnet.Overlay.ReachGrants` refuse to write such a service or such a
+  path. This is the same rule asked of the rows in hand, for one written
+  before those doors refused it or by a writer that goes round them: the row
+  stays as it is and renders nothing, so a link that is revoked and made
+  again, or an export that changes, brings nothing of it back.
+  `Sixnet.Release.link_guest_services_report/0` lists the rows.
+
+  What the policy and the export allow is untouched: that is a compiled edge,
+  not a path, and it names no service.
 
   ## Sixnet owns the node's name, and the head is told what it is
 
@@ -386,8 +435,10 @@ defmodule Sixnet.Overlay.Render do
   gateway's replacement. Nothing else to that address is kept for being to
   it: a rule to another port there is cut like any other, to what `now` has
   between the same two ends. A rule *from* a gateway is not spared at all:
-  its paths to a node's listeners are the node's own listeners' to lose, and
-  `now` has them for as long as they stand.
+  its paths to a node's listeners are default paths, which `now` draws only
+  for the organization's approved gateway ("A default path to a service is
+  the gateway's"). A node that waits loses them, and is given the paths of
+  the gateway that is placed.
 
   ## Two shapes of rule
 
@@ -682,8 +733,8 @@ defmodule Sixnet.Overlay.Render do
   `"egress" => nil` is a **refusal and not a default** — an organization that
   has selected no relay has no egress, and does not fall back to the
   mothership. It is `nil` for a missing `org_egress`, a row selecting nothing,
-  a relay that is not approved, a relay whose own grant is no longer active, a
-  node holding no path to it, and the node that **hosts** the selected relay: a
+  a relay that is not approved, a relay whose own grant is no longer active
+  or is a link's and not its own, a node holding no path to it, and the node that **hosts** the selected relay: a
   relay does not exit through itself.
 
   ## Where its owner signs in
@@ -707,6 +758,26 @@ defmodule Sixnet.Overlay.Render do
   to say, so the document of a node no claim on has an expiry is the one it
   always was.
 
+  ## The gateway of each organization
+
+  `gateway` is one gateway, the home organization's (`home_for/6`). A node
+  with a place in more than one organization has a gateway in each, and a
+  port that is the gateway's alone is its own organization's gateway's. So
+  each of the node's `grants` that is a place of its own carries
+  `gateway_address`, the address of that organization's gateway there, from
+  `opts.gateway_addresses`: the map the World's `dns` records are written from
+  (`world_for/6`). The home's is the address `gateway` names.
+
+  It is left out, not written as `nil`, where the map has no address for the
+  organization, and on a place held through a link, whose organization's
+  gateway is not this node's. `Sixnet.Overlay.RenderWorker` writes no config
+  while an organization the node has a place of its own in has no gateway, so
+  in a document it stores every such place carries one.
+
+  The key came after nodes were in the field. A node that does not know it
+  reads past it, and a node that does reads a document without it as one that
+  names no gateway but the home's.
+
   Every other key is present even where its value is `nil`. The node decodes against
   `renderer_version`, and a missing key is indistinguishable from a renderer
   that broke.
@@ -723,13 +794,14 @@ defmodule Sixnet.Overlay.Render do
     grants_by_place = by_place(grants)
     origins = opts[:origins] || %{}
     expiries = opts[:claim_expiries] || %{}
+    gateways = opts[:gateway_addresses] || %{}
 
     %{
       "renderer_version" => @renderer_version,
       "revision" => opts.revision,
       "capver_floor" => opts.capver_floor,
       "node_id" => node.id,
-      "grants" => Enum.map(own_grants(grants, node.id), &place(&1, origins, expiries)),
+      "grants" => Enum.map(own_grants(grants, node.id), &place(&1, origins, expiries, gateways)),
       "services" => own_services(services, grants_by_place, node.id),
       "leasable" => leasable(node, services, grants_by_place, reach_grants, opts),
       "update" => %{
@@ -780,7 +852,7 @@ defmodule Sixnet.Overlay.Render do
     }
   end
 
-  defp place(%NodeGrant{} = grant, origins, expiries) do
+  defp place(%NodeGrant{} = grant, origins, expiries, gateways) do
     place = %{
       "org" => grant.organization.slug,
       "org_id" => grant.organization_id,
@@ -794,11 +866,25 @@ defmodule Sixnet.Overlay.Render do
         origin -> Map.put(place, "origin", origin)
       end
 
-    case Map.get(expiries, grant.organization.tenant_id) do
+    place =
+      case Map.get(expiries, grant.organization.tenant_id) do
+        nil -> place
+        expires_at -> Map.put(place, "expires_at", DateTime.to_iso8601(expires_at))
+      end
+
+    case gateway_of(grant, gateways) do
       nil -> place
-      expires_at -> Map.put(place, "expires_at", DateTime.to_iso8601(expires_at))
+      address -> Map.put(place, "gateway_address", address)
     end
   end
+
+  # The address of the organization's gateway there, for a place the node
+  # holds itself. A place held through a link is a guest's: the organization's
+  # gateway is not this node's, and the place names none.
+  defp gateway_of(%NodeGrant{link_id: nil, organization_id: org_id}, gateways),
+    do: Map.get(gateways, org_id)
+
+  defp gateway_of(%NodeGrant{}, _gateways), do: nil
 
   # The places a lapse took out, in the order `grants` lists the rest.
   defp lapsed(places, expiries) do
@@ -1020,7 +1106,10 @@ defmodule Sixnet.Overlay.Render do
     src = fetch_grant!(grants_by_place, reach.grantee_node_id, service.organization_id)
     dst = fetch_grant!(grants_by_place, service.node_id, service.organization_id)
 
+    # Neither end by a link: see the moduledoc, "A device that is there by a
+    # link takes no service".
     if service.status == :approved and src.status == :active and dst.status == :active and
+         not by_link?(dst) and not by_link?(src) and
          permitted_source?(service, reach, gateways) do
       [{"#{address(src)}/128", "#{address(dst)}/128", service.port}]
     else
@@ -1048,13 +1137,16 @@ defmodule Sixnet.Overlay.Render do
   # Declared and approved, never removed: the node has to know what it
   # advertised, and it may not serve what was withdrawn. And only where its
   # grant in that organization is still live, for the reason `edge/4` drops an
-  # inactive endpoint: a deactivated grant leaves no address to serve on.
+  # inactive endpoint: a deactivated grant leaves no address to serve on. And
+  # only where that grant is its own: where it is there by a link it takes no
+  # service (the moduledoc), so it is told of none.
   defp own_services(services, grants_by_place, node_id) do
     services
     |> Enum.filter(&(&1.node_id == node_id and &1.status != :removed))
-    |> Enum.filter(
-      &(fetch_grant!(grants_by_place, node_id, &1.organization_id).status == :active)
-    )
+    |> Enum.filter(fn service ->
+      place = fetch_grant!(grants_by_place, node_id, service.organization_id)
+      place.status == :active and not by_link?(place)
+    end)
     |> Enum.sort_by(&{org_index(&1.organization), &1.port, &1.id})
     |> Enum.map(&own_service(&1, grants_by_place))
   end
@@ -1104,16 +1196,20 @@ defmodule Sixnet.Overlay.Render do
   # A path to a service of a kind this release has no row for renders
   # nowhere, whoever holds it (`Sixnet.Overlay.Kinds`).
   defp permitted_source?(%NodeService{} = service, reach, gateways) do
+    gateways? = Map.get(gateways, service.organization_id) == reach.grantee_node_id
+
     case Kinds.reach(service) do
       :gateway ->
-        reach.basis == :platform_default and
-          Map.get(gateways, service.organization_id) == reach.grantee_node_id
+        reach.basis == :platform_default and gateways?
 
       :closed ->
         false
 
+      # A default path is a node's own to the gateway's listener, or the
+      # gateway's to a service: see the moduledoc, "A default path to a
+      # service is the gateway's".
       _open_or_owner ->
-        true
+        reach.basis != :platform_default or service.kind == :gateway or gateways?
     end
   end
 
@@ -1134,12 +1230,18 @@ defmodule Sixnet.Overlay.Render do
   # and its services removed in the same transaction
   # (`Sixnet.Overlay.Nodes.revoke/3`), so the fourth condition can only
   # disagree with the other three where something has gone wrong; a lease is
-  # what this list authorises, and it is the list to be paranoid on.
+  # what this list authorises, and it is the list to be paranoid on. For the
+  # same reason each end's place must be its own and not a link's, which is
+  # `edge/4`'s too (the moduledoc, "A device that is there by a link takes no
+  # service").
   defp leasable?(%NodeService{} = service, node_id, grants_by_place, nodes_by_id) do
+    host = fetch_grant!(grants_by_place, service.node_id, service.organization_id)
+    holder = fetch_grant!(grants_by_place, node_id, service.organization_id)
+
     service.status == :approved and
       fetch_node!(nodes_by_id, service.node_id).status == :active and
-      fetch_grant!(grants_by_place, service.node_id, service.organization_id).status == :active and
-      fetch_grant!(grants_by_place, node_id, service.organization_id).status == :active
+      host.status == :active and not by_link?(host) and
+      holder.status == :active and not by_link?(holder)
   end
 
   # One service, as both lists spell it. `address` is the HOST's address in the
@@ -1185,6 +1287,8 @@ defmodule Sixnet.Overlay.Render do
       service.node_id == node.id -> nil
       service.status != :approved -> nil
       grant.status != :active -> nil
+      # A relay on a device that is there by a link is no service: the moduledoc.
+      by_link?(grant) -> nil
       not selects?(reach_grants, node.id, org_egress.selected_service_id, now) -> nil
       true -> relay(service, grant, org_egress)
     end
@@ -1265,6 +1369,10 @@ defmodule Sixnet.Overlay.Render do
     {:ok, index} = Prefix.index_of(overlay_prefix)
     index
   end
+
+  # Whether a place is one a link gave, and not the node's own in that
+  # organization. A node has one place in an organization, so never both.
+  defp by_link?(%NodeGrant{link_id: link_id}), do: not is_nil(link_id)
 
   defp by_id(rows), do: Map.new(rows, &{&1.id, &1})
 

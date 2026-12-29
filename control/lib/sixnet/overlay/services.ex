@@ -74,6 +74,7 @@ defmodule Sixnet.Overlay.Services do
   alias Sixnet.Overlay.ReachGrantEvent
   alias Sixnet.Overlay.ReachGrants
   alias Sixnet.Overlay.RenderWorker
+  alias Sixnet.Overlay.ServiceKind
   alias Sixnet.Overlay.ResourceChanges
   alias Sixnet.AfterCommit
   alias Sixnet.Repo
@@ -206,7 +207,8 @@ defmodule Sixnet.Overlay.Services do
   def waiting_runner_doors(org_id) do
     NodeService
     |> where([service], service.organization_id == ^org_id)
-    |> where([service], service.kind == :vmrunner and service.status == :declared)
+    |> where(^FirstClient.where_runner())
+    |> where([service], service.status == :declared)
     |> preload(:node)
     |> Repo.all()
     |> NodeClaims.with_nodes_seen(org_id)
@@ -342,7 +344,9 @@ defmodule Sixnet.Overlay.Services do
   machine is the platform's, in a tenant's network only on a server that
   network owns and that is no computer's guest, and otherwise
   `{:error, :runner_not_registered}`.
-  A revoked node declares nothing at all: `{:error, :node_not_active}`.
+  A revoked node declares nothing at all: `{:error, :node_not_active}`. Nor
+  does a node that is in the organization by a link, with the same answer: it
+  takes no service there (`active_node/2`).
   A node the organization has not granted an address to is refused by the
   database, as `{:error, changeset}` on `:node_id`.
   """
@@ -377,13 +381,41 @@ defmodule Sixnet.Overlay.Services do
   end
 
   defp declaring(%Node{id: node_id}, %{kind: kind, organization_id: org_id} = attrs) do
-    with {:ok, node} <- active_node(node_id, org_id),
-         :ok <- allowed_kind(node, kind),
+    with :ok <- takes_services(attrs),
+         {:ok, node} <- active_node(node_id, org_id),
+         :ok <- allowed_kind(node, placed_as(attrs)),
          :ok <- platform_owned_gateway(node, kind),
-         :ok <- registered_runner(node, attrs) do
+         :ok <- registered_runner(node, attrs),
+         :ok <- tenants_own_server(node, attrs) do
       {:ok, node}
     end
   end
+
+  # A tenant's own kind (`Sixnet.Overlay.ServiceKind`) comes with its
+  # definition, and is declared where the kind among the nine with its reach
+  # may be: an `open` one where `api` is, an `owner` one where `ssh` is. A
+  # `gateway` one goes where a tenant's own runner's door does and nowhere
+  # else: on a server the network owns that is no computer's, never a
+  # person's device or a case runtime's node. A word with no row that comes
+  # with no definition is in no owner's list, and is declared nowhere.
+  defp placed_as(%{definition: %ServiceKind{} = definition}), do: ServiceKind.twin(definition)
+  defp placed_as(%{kind: kind}), do: kind
+
+  defp tenants_own_server(%Node{} = node, %{
+         definition: %ServiceKind{reach: :gateway},
+         organization_id: org_id
+       }) do
+    if tenant_runner?(node, org_id), do: :ok, else: {:error, :kind_not_allowed_for_owner}
+  end
+
+  defp tenants_own_server(%Node{}, _attrs), do: :ok
+
+  # A retired kind takes no new service, and a withdrawn one of it is not
+  # entered again. One that stands never comes this way.
+  defp takes_services(%{definition: %ServiceKind{retired_at: at}}) when not is_nil(at),
+    do: {:error, :kind_retired}
+
+  defp takes_services(_attrs), do: :ok
 
   @doc """
   Declares a listener on a port, idempotently: the listener a port already
@@ -419,7 +451,11 @@ defmodule Sixnet.Overlay.Services do
       own kind, and the `declared` records `rekinded_from`, so the history
       says the row changed kind and why. A live row of another kind is never
       re-kinded, nor is one of `server_kinds/0`, live or withdrawn, nor one
-      of a kind this release has no row for. A row's kind is part of what it is:
+      of a word this release has no row for that carries no answers of its
+      own. A withdrawn row of a kind its tenant defined is re-kinded as one of
+      a client's kinds is, whether or not the kind has been retired since
+      (`Sixnet.Overlay.Kinds.rekindable?/1`): retired, it is entered again as
+      nothing else. A row's kind is part of what it is:
       a withdrawn listener's owner may come back to its port — a Desk core
       that stopped, its door withdrawn, starts again — and finds it as it
       left it, not re-entered as whatever somebody allowed meanwhile (T-241).
@@ -456,8 +492,8 @@ defmodule Sixnet.Overlay.Services do
           {false, %NodeService{status: :removed, kind: ^kind, id: service_id}} ->
             reenter(actor, node, service_id, attrs)
 
-          {false, %NodeService{status: :removed, kind: held, id: service_id}} ->
-            if Keyword.get(opts, :rekind) == :listener and Kinds.rekindable?(held),
+          {false, %NodeService{status: :removed, kind: held, id: service_id} = withdrawn} ->
+            if Keyword.get(opts, :rekind) == :listener and Kinds.rekindable?(withdrawn),
               do: reenter(actor, node, service_id, Map.put(attrs, :rekinded_from, held)),
               else: {:error, {:port_taken, %{kind: held, withdrawn: true}}}
 
@@ -600,7 +636,8 @@ defmodule Sixnet.Overlay.Services do
     NodeService
     |> where([service], service.node_id == ^door.node_id)
     |> where([service], service.organization_id == ^door.organization_id)
-    |> where([service], service.kind == :desk and service.status != :removed)
+    |> where(^FirstClient.where_door())
+    |> where([service], service.status != :removed)
     |> where([service], service.desk_machine_id == ^desk_machine_id and service.id != ^door.id)
     |> Repo.all()
     |> Enum.reduce_while({:ok, []}, fn earlier, {:ok, withdrawn} ->
@@ -624,7 +661,8 @@ defmodule Sixnet.Overlay.Services do
   @spec stale_doors(pos_integer()) :: [NodeService.t()]
   def stale_doors(door_port) do
     NodeService
-    |> where([service], service.kind == :desk and service.status != :removed)
+    |> where(^FirstClient.where_door())
+    |> where([service], service.status != :removed)
     |> where([service], service.port != ^door_port)
     |> order_by([service], asc: service.inserted_at, asc: service.id)
     |> preload(:node)
@@ -694,7 +732,15 @@ defmodule Sixnet.Overlay.Services do
       "desk_machine_id" => Map.get(attrs, :desk_machine_id)
     }
     |> rekinded(attrs)
+    |> answered(attrs)
   end
+
+  # A service of a tenant's own kind carries that kind's answers from here on
+  # (`Sixnet.Overlay.Kinds.copied/2`). One of the nine carries none.
+  defp answered(payload, %{definition: %ServiceKind{} = definition}),
+    do: Map.merge(payload, ServiceKind.answers(definition))
+
+  defp answered(payload, _attrs), do: payload
 
   # Only a listener's re-entry of a withdrawn row of another kind says so.
   defp rekinded(payload, %{rekinded_from: held}),
@@ -742,22 +788,26 @@ defmodule Sixnet.Overlay.Services do
   retract. The presence row itself keeps the node's verbatim current set; this
   is only the ledger of what it has ever declared.
 
-  Declares into every organization the node holds a live grant in: the composite
-  foreign key means a service exists only where its node has an address, and a
-  node reachable in two tenants offers its listeners to both. A node holding no
-  live grant at all is `{:error, :node_not_granted}` — it is off the network and
-  has nowhere to declare.
+  Declares into every organization the node holds a live grant of its own in:
+  the composite foreign key means a service exists only where its node has an
+  address, and a node reachable in two tenants offers its listeners to both.
+  Not into one it is in by a link: it takes no service there (`active_node/2`),
+  and a node whose only live places are by a link declares nothing,
+  `{:ok, []}`. A node holding no live grant at all is
+  `{:error, :node_not_granted}` — it is off the network and has nowhere to
+  declare.
   """
   @spec declare_advertised(Node.t(), [map()]) :: {:ok, [NodeService.t()]} | {:error, term()}
   def declare_advertised(%Node{}, []), do: {:ok, []}
 
   def declare_advertised(%Node{} = node, advertised) when is_list(advertised) do
     with %Node{status: :active} = node <- Repo.get!(Node, node.id),
-         {:ok, places} <- declaring_places(node),
+         {:ok, [_ | _] = places} <- declaring_places(node),
          {:ok, declarations} <- parse_advertised(places, advertised) do
       declare_into_each(node, declarations)
     else
       %Node{} -> {:error, :node_not_active}
+      {:ok, []} -> {:ok, []}
       {:error, reason} -> {:error, reason}
     end
   end
@@ -879,16 +929,21 @@ defmodule Sixnet.Overlay.Services do
   defp self_declarable(%Node{user_id: id}) when not is_nil(id), do: Kinds.heartbeat(:user)
   defp self_declarable(%Node{}), do: []
 
-  # Each organization the node has a live grant in, with the node as it is there.
+  # Each organization the node has a live grant of its own in, with the node
+  # as it is there. Not where it is by a link: it takes no service there
+  # (`active_node/2`), so none where every live place it has is by a link.
   defp declaring_places(%Node{} = node) do
     NodeGrant
     |> where([grant], grant.node_id == ^node.id)
     |> where([grant], grant.status == :active)
-    |> select([grant], grant.organization_id)
+    |> select([grant], {grant.organization_id, grant.link_id})
     |> Repo.all()
     |> case do
-      [] -> {:error, :node_not_granted}
-      organization_ids -> {:ok, Enum.map(organization_ids, &{&1, NodeClaims.seen_in(node, &1)})}
+      [] ->
+        {:error, :node_not_granted}
+
+      places ->
+        {:ok, for({org_id, nil} <- places, do: {org_id, NodeClaims.seen_in(node, org_id)})}
     end
   end
 
@@ -1058,11 +1113,30 @@ defmodule Sixnet.Overlay.Services do
   # Likewise read fresh, and as the organization has it: the owner whose kinds
   # count is the one its tenant has, and a node the tenant let go of is as gone
   # from here as a revoked one.
+  #
+  # A node that is in the organization by a link is not one a service is
+  # declared or approved on there. It is the provider's, and what reaches it is
+  # the consumer's policy cut down to the provider's export (docs/policy.md,
+  # "Links between organisations"), which a service and the paths to it would
+  # go round.
   defp active_node(node_id, org_id) do
-    case Node |> Repo.get!(node_id) |> NodeClaims.seen_in(org_id) do
-      %Node{status: :active} = node -> {:ok, node}
-      %Node{} -> {:error, :node_not_active}
+    with false <- there_by_a_link?(node_id, org_id),
+         %Node{status: :active} = node <-
+           Node |> Repo.get!(node_id) |> NodeClaims.seen_in(org_id) do
+      {:ok, node}
+    else
+      _guest_or_gone -> {:error, :node_not_active}
     end
+  end
+
+  # A node has one place in an organization, its own or a link's, never both.
+  defp there_by_a_link?(node_id, org_id) do
+    Repo.exists?(
+      from(grant in NodeGrant,
+        where: grant.node_id == ^node_id and grant.organization_id == ^org_id,
+        where: not is_nil(grant.link_id)
+      )
+    )
   end
 
   # What makes a listener *the gateway* is that the machine behind it belongs

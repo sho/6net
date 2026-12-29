@@ -18,6 +18,8 @@ defmodule Sixnet.Api.Policy do
   alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.ReachGrant
+  alias Sixnet.Overlay.ServiceKind
+  alias Sixnet.Overlay.ServiceKinds
   alias Sixnet.Tenants.Tenant
 
   @type error :: {:error, atom() | {atom(), map()} | Ecto.Changeset.t()}
@@ -61,6 +63,28 @@ defmodule Sixnet.Api.Policy do
 
   A `gateway`, `vmrunner` or `site_runtime` is not a client's to declare:
   `{:error, :server_only}`. See `Sixnet.Overlay.put_service/5`.
+
+  ## A kind of the tenant's own
+
+  Where a deployment lets tenants define kinds
+  (`Sixnet.Overlay.ServiceKinds`), `kind` may be a word this tenant has
+  defined. The service is then answered as any other, with that word as its
+  `kind`, and carries the definition's `reach` and `carry` from its `declared`
+  event on. `approve: true` approves it in the same call, whatever its reach.
+
+  Such a kind has no destination, no install and no word of its own for
+  approval: a `destination`, a `desk_machine_id` and `approve: "desk_door"`
+  are each `{:error, :invalid}`. `rekind: true` lets the port's withdrawn
+  service become this kind, as it does for one of the nine. Where the
+  definition names a port, any other port is `{:error, :kind_port}`. A retired
+  kind takes no new service, `{:error, :kind_retired}`, with `rekind` or
+  without; a service of it that stands on the port is answered as it is. It is
+  declared only where the kind among the nine with its reach may be
+  (`Sixnet.Overlay.ServiceKind.twin/1`, `Sixnet.Overlay.Services.declare/3`).
+
+  A word that is neither one of the nine nor a kind this tenant has defined is
+  `{:error, :invalid}`, as every such word is where the setting is off. It is
+  held to the form of a name before any table is asked.
   """
   @spec put_service(Tenant.t(), Actor.t(), term(), term(), term(), map()) ::
           {:ok, map()} | error()
@@ -68,7 +92,8 @@ defmodule Sixnet.Api.Policy do
     with {:ok, network} <- Lookup.network(tenant, network_id),
          {:ok, node} <- Lookup.past_node(tenant, network, node_id),
          {:ok, port} <- port(port),
-         {:ok, kind} <- kind(attrs["kind"]),
+         {:ok, kind, definition} <- kind(tenant, attrs["kind"]),
+         :ok <- on_its_port(definition, port),
          {:ok, destination} <- destination(kind, attrs["destination"]),
          {:ok, install} <- install(kind, attrs["desk_machine_id"]),
          {:ok, rekind} <- rekind(attrs["rekind"]),
@@ -78,12 +103,39 @@ defmodule Sixnet.Api.Policy do
              in_network(actor, network),
              network,
              node,
-             %{kind: kind, port: port, destination: destination, desk_machine_id: install},
+             defined(
+               %{kind: kind, port: port, destination: destination, desk_machine_id: install},
+               definition
+             ),
              rekind ++ approve
            ) do
       service_view(network, service.id)
     end
   end
+
+  # One of the nine, or the tenant's own definition of the word.
+  defp kind(tenant, word) do
+    case Kinds.fetch(word) do
+      {:ok, kind} ->
+        {:ok, kind, nil}
+
+      :error ->
+        case ServiceKinds.for_service(tenant, word) do
+          {:ok, %ServiceKind{name: name} = definition} -> {:ok, name, definition}
+          :error -> {:error, :invalid}
+        end
+    end
+  end
+
+  # The kind's one port, where its definition names one.
+  defp on_its_port(%ServiceKind{port: fixed}, port) when not is_nil(fixed) and fixed != port,
+    do: {:error, :kind_port}
+
+  defp on_its_port(_definition, _port), do: :ok
+
+  # The definition goes with the declaration, which copies its answers.
+  defp defined(attrs, nil), do: attrs
+  defp defined(attrs, %ServiceKind{} = definition), do: Map.put(attrs, :definition, definition)
 
   # Only a Desk core's door names an install (`Sixnet.Overlay.FirstClient`).
   defp install(_kind, nil), do: {:ok, nil}
@@ -91,6 +143,7 @@ defmodule Sixnet.Api.Policy do
   defp install(kind, id),
     do: if(FirstClient.names_install?(kind), do: Params.uuid(id), else: {:error, :invalid})
 
+  # Whichever kind this is, one of the nine or the tenant's own.
   defp rekind(asked) do
     with {:ok, rekind?} <- Params.flag(asked),
          do: {:ok, if(rekind?, do: [rekind: :listener], else: [])}
@@ -376,7 +429,8 @@ defmodule Sixnet.Api.Policy do
 
   @doc """
   Allows what a refusal names: `reach` is `this_machine`, with an
-  `expires_at`, or `all_my_machines`; `kind` is what listens on the port. See
+  `expires_at`, or `all_my_machines`; `kind` is what listens on the port, and
+  is one of the nine, never a kind of the tenant's own. See
   `Sixnet.Overlay.allow_refusal/3`.
   """
   @spec allow_refusal(Tenant.t(), Actor.t(), term(), term(), map()) :: {:ok, map()} | error()
@@ -427,14 +481,20 @@ defmodule Sixnet.Api.Policy do
          {:ok, service_id} <- exit_id(service_id),
          actor = in_network(actor, network),
          {:ok, exit} <- exit_view(actor, network),
-         {:ok, _exit} <-
-           if(exit.selected_service_id == service_id,
-             do: {:ok, exit},
-             else: Overlay.select_egress_service(actor, network, service_id)
-           ) do
+         {:ok, _exit} <- selected(actor, network, exit, service_id) do
       exit_view(actor, network)
     end
   end
+
+  # The exit already named is not written again. A relay on a node that is in
+  # the network by a link is refused as it is when it is first named, the
+  # stored selection included.
+  defp selected(actor, network, %{selected_service_id: service_id} = exit, service_id) do
+    with :ok <- Overlay.egress_service_reselectable(actor, network, service_id), do: {:ok, exit}
+  end
+
+  defp selected(actor, network, _exit, service_id),
+    do: Overlay.select_egress_service(actor, network, service_id)
 
   defp exit_id(nil), do: {:ok, nil}
   defp exit_id(id), do: Lookup.uuid(id)
@@ -615,6 +675,7 @@ defmodule Sixnet.Api.Policy do
 
   defp reason(attrs, done), do: Params.reason(attrs, "#{done} through the control API")
 
+  # One of the nine and no other word: an Allow names none of a tenant's own.
   defp kind(kind) do
     with :error <- Kinds.fetch(kind), do: {:error, :invalid}
   end

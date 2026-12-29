@@ -969,6 +969,100 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       assert length(whole["addresses"]) == 4
     end
 
+    test "in the gateway each of its places names, which is its own network's", ctx do
+      %{laptop: laptop} = ctx
+
+      gateway_in = fn network ->
+        %{node_id: gateway} = Sixnet.Overlay.Grants.gateway_service(network)
+
+        NodeGrant
+        |> Repo.get_by!(node_id: gateway, organization_id: network)
+        |> Repo.preload(:organization)
+        |> Sixnet.Overlay.Render.address()
+      end
+
+      # The device's own document names a gateway on each of its four places,
+      # each network's own, and no two the same.
+      assert {200, whole} = as_device(laptop, :get, "/overlay/self/config", %{})
+      named = Map.new(whole["grants"], &{&1["org_id"], &1["gateway_address"]})
+
+      assert named == Map.new(ctx.one.networks ++ ctx.two.networks, &{&1, gateway_in.(&1)})
+      assert named |> Map.values() |> Enum.uniq() |> length() == 4
+      assert whole["gateway"]["address"] in Map.values(named)
+
+      for {tenant, other} <- both_ways(ctx) do
+        %{"config" => %{"rendered" => config}} = read(tenant, "/nodes/#{laptop.id}/world")
+
+        # Its own networks' gateways, on its own places.
+        assert Map.new(config["grants"], &{&1["org_id"], &1["gateway_address"]}) ==
+                 Map.take(named, tenant.networks)
+
+        # And nowhere in what it is shown, the address of a gateway of the
+        # other's: not on a place, and not as the one gateway of the document.
+        for network <- other.networks do
+          refute_leaks(config, [named[network]])
+        end
+      end
+    end
+
+    # A node is written no config while a network it has a place of its own
+    # in has no gateway, so no document a node holds has a place of its own
+    # without `gateway_address`. A network whose gateway has gone is named
+    # as it was last written, as `gateway` is, until there is one again.
+    test "in the gateway a place names while the other tenant's network waits for one", ctx do
+      %{laptop: laptop, one: one, two: two} = ctx
+
+      document = fn ->
+        assert {200, whole} = as_device(laptop, :get, "/overlay/self/config", %{})
+        whole
+      end
+
+      named = fn config -> Map.new(config["grants"], &{&1["org_id"], &1["gateway_address"]}) end
+      outcome = fn -> Repo.get!(Sixnet.Overlay.RenderMark, laptop.id).outcome end
+
+      gateway! = fn tenant, status ->
+        Repo.update_all(
+          from(service in NodeService,
+            where: service.organization_id in ^tenant.networks and service.kind == :gateway
+          ),
+          set: [status: status]
+        )
+
+        for network <- tenant.networks,
+            do: {:ok, _jobs} = Sixnet.Overlay.RenderWorker.enqueue_organization(network)
+
+        run_jobs()
+      end
+
+      whole = document.()
+      assert outcome.() == :rendered
+
+      assert whole |> named.() |> Map.keys() |> Enum.sort() ==
+               Enum.sort(one.networks ++ two.networks)
+
+      assert Enum.all?(whole["grants"], &is_binary(&1["gateway_address"]))
+
+      # The second tenant's gateways go. The device waits and is written no
+      # config: every place names a gateway still, where it was.
+      gateway!.(two, :declared)
+      assert outcome.() == :awaiting_gateway
+      assert document.() == whole
+
+      # The first tenant is shown its own two, and no address of the other's
+      # gateways, gone or not.
+      %{"config" => %{"rendered" => config}} = read(one, "/nodes/#{laptop.id}/world")
+      assert named.(config) == Map.take(named.(whole), one.networks)
+      refute_leaks(config, for(network <- two.networks, do: named.(whole)[network]))
+
+      # They come back where they were. The render gives the device's World
+      # the way those gateways have to its services again, which went with
+      # them, and finds nothing to write in the config: the document is the
+      # one the device held throughout.
+      gateway!.(two, :approved)
+      assert outcome.() == :rendered
+      assert document.() == whole
+    end
+
     test "in any revision of it, before the attach and since", ctx do
       %{laptop: laptop, one: one, two: two} = ctx
       [marks_one, marks_two] = [marks(one), marks(two)]
@@ -1768,5 +1862,306 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
              config(laptop)["gateway"]["address"],
              prefix(ctx.one, hd(ctx.one.networks))
            )
+  end
+
+  describe "a kind of service one tenant defined, on a device both have:" do
+    # Each tenant has a word of its own, and both have `printer`, with
+    # different answers. On the laptop each has an approved service of its own
+    # word on the same port as the other's, one of its `printer`, one withdrawn
+    # and one waiting; a path to the first; and a refusal at the withdrawn
+    # one's port.
+    @words %{one: "mimeograph", two: "telautograph"}
+    @printer %{one: %{reach: "open"}, two: %{reach: "owner", port: 9101}}
+
+    setup ctx do
+      attach!(ctx)
+
+      services =
+        for {name, tenant} <- [one: ctx.one, two: ctx.two], into: %{} do
+          [network, _other] = tenant.networks
+          word = @words[name]
+          call!(tenant.credential, :put, "/service-kinds/#{word}", 200, %{reach: "open"})
+          call!(tenant.credential, :put, "/service-kinds/printer", 200, @printer[name])
+          put = &kind_service!(tenant, ctx.laptop, &1, &2)
+
+          own = put.(9100, word)
+          printer = put.(9101, "printer")
+          withdrawn = put.(9102, word)
+          call!(tenant.credential, :delete, "/networks/#{network}/services/#{withdrawn}", 200)
+
+          path = "/networks/#{network}/nodes/#{ctx.laptop.id}/services/9103"
+          %{"id" => waiting} = call!(tenant.credential, :put, path, 200, %{kind: word})
+
+          call!(tenant.credential, :post, "/networks/#{network}/reach", 201, %{
+            node_id: tenant.server,
+            service_id: own,
+            expires_at: in_an_hour()
+          })
+
+          place = fn node ->
+            NodeGrant
+            |> Repo.get_by!(node_id: node, organization_id: network)
+            |> Repo.preload(:organization)
+          end
+
+          refusal =
+            reach_refusal_fixture(
+              Repo.get!(Node, ctx.laptop.id),
+              place.(tenant.server),
+              place.(ctx.laptop.id),
+              port: 9102
+            )
+
+          {name,
+           %{
+             own: own,
+             printer: printer,
+             withdrawn: withdrawn,
+             waiting: waiting,
+             refusal: refusal.id
+           }}
+        end
+
+      run_jobs()
+      %{services: services}
+    end
+
+    defp kind_service!(tenant, laptop, port, kind) do
+      path = "/networks/#{hd(tenant.networks)}/nodes/#{laptop.id}/services/#{port}"
+      %{"id" => id} = call!(tenant.credential, :put, path, 200, %{kind: kind, approve: true})
+      id
+    end
+
+    defp sides(ctx), do: [{:one, ctx.one, :two, ctx.two}, {:two, ctx.two, :one, ctx.one}]
+
+    test "neither reads the other's word, in any read of any of its networks", ctx do
+      for {name, tenant, others, _other} <- sides(ctx) do
+        mine = ctx.services[name]
+        [first, _second] = tenant.networks
+
+        reads =
+          for network <- tenant.networks,
+              path <- [
+                "",
+                "/nodes",
+                "/nodes/#{ctx.laptop.id}",
+                "/nodes/#{ctx.laptop.id}/world",
+                "/services",
+                "/services?node_id=#{ctx.laptop.id}",
+                "/services?kind=#{@words[others]}",
+                "/services?kind=printer",
+                "/reach",
+                "/refusals",
+                "/exits",
+                "/map",
+                "/health",
+                "/timeline",
+                "/timeline?limit=200",
+                "/traffic?machine=#{ctx.laptop.id}&window=1h&top=5",
+                "/check?from=#{tenant.server}&to=#{ctx.laptop.id}&port=9100",
+                "/check?from=#{tenant.server}&to=#{ctx.laptop.id}&port=9102"
+              ],
+              do: "/networks/#{network}#{path}"
+
+        by_id =
+          for path <- [
+                "/services/#{mine.own}",
+                "/services/#{mine.printer}",
+                "/services/#{mine.withdrawn}",
+                "/services/#{mine.waiting}",
+                "/services/#{mine.own}/lease-request",
+                "/refusals/#{mine.refusal}"
+              ],
+              do: "/networks/#{first}#{path}"
+
+        own = ["/service-kinds", "/service-kinds/printer", "/events?after=0&limit=500"]
+
+        answers =
+          for path <- reads ++ by_id ++ own do
+            conn = call(tenant.credential, :get, path, %{}, acting(tenant.person))
+            assert conn.status == 200, path <> " " <> conn.resp_body
+            # The word is asked for in two of them, and is in no answer.
+            refute conn.resp_body =~ @words[others], "#{path} names it: #{conn.resp_body}"
+            {path, conn.resp_body}
+          end
+
+        # Its own word is in what it reads, so the search above is of answers
+        # that carry kinds: its services, the refusal's page and its own
+        # definitions. (The timeline names a service by its id and carries no
+        # kind, of anybody's.)
+        for path <- [
+              "/networks/#{first}/services",
+              "/networks/#{first}/refusals/#{mine.refusal}",
+              "/service-kinds"
+            ] do
+          {^path, body} = List.keyfind(answers, path, 0)
+          assert body =~ @words[name], "#{path} does not carry its own word: #{body}"
+        end
+
+        # And the other's definition is not found, by its name or in the list.
+        assert call!(tenant.credential, :get, "/service-kinds/#{@words[others]}", 404) ==
+                 %{"error" => "not_found"}
+
+        assert Enum.sort(
+                 for(
+                   kind <- call!(tenant.credential, :get, "/service-kinds", 200)["kinds"],
+                   do: kind["name"]
+                 )
+               ) == Enum.sort([@words[name], "printer"])
+      end
+    end
+
+    test "nor in what its own calls are refused with", ctx do
+      for {name, tenant, others, _other} <- sides(ctx) do
+        [network, _second] = tenant.networks
+        services = "/networks/#{network}/nodes/#{ctx.laptop.id}/services"
+
+        refusals =
+          [
+            # The other's word, on a free port and on the port the other's holds.
+            {:put, "#{services}/9200", %{kind: @words[others]}},
+            {:put, "#{services}/9100", %{kind: @words[others]}},
+            {:put, "#{services}/9200", %{kind: @words[others], approve: true}},
+            # Another kind on a port of its own that is taken, live and withdrawn.
+            {:put, "#{services}/9100", %{kind: "api"}},
+            {:put, "#{services}/9102", %{kind: "api"}},
+            {:post, "/networks/#{network}/refusals/#{ctx.services[name].refusal}/allow",
+             %{kind: "api", reach: "all_my_machines"}},
+            {:put, "/service-kinds/#{@words[others]}", %{reach: "team"}},
+            {:delete, "/service-kinds/#{@words[others]}", %{}}
+          ]
+
+        answers =
+          for {verb, path, body} <- refusals do
+            conn = call(tenant.credential, verb, path, body, acting(tenant.person))
+            assert conn.status in 400..499, "#{verb} #{path} #{conn.resp_body}"
+            # Only the word the caller itself sent back to it, never another's.
+            refute conn.resp_body =~ @words[others], "#{path} names it: #{conn.resp_body}"
+            {conn.status, Jason.decode!(conn.resp_body)}
+          end
+
+        assert Enum.take(answers, 3) == List.duplicate({422, %{"error" => "invalid"}}, 3)
+
+        # What holds its own port is said in its own word.
+        assert Enum.at(answers, 3) ==
+                 {409, %{"error" => "port_taken", "kind" => @words[name], "destination" => nil}}
+
+        assert Enum.at(answers, 4) ==
+                 {409, %{"error" => "port_taken", "kind" => @words[name], "withdrawn" => true}}
+      end
+    end
+
+    test "a port the other's kind holds on the device is free in its own network: no port_taken",
+         ctx do
+      # Both hold 9100 already, each in its own network, each of its own kind:
+      # a service is one node's, in one network, on one port. So what a tenant
+      # is told holds a port is always a service of its own.
+      for {name, tenant, _others, _other} <- sides(ctx) do
+        assert %{"kind" => kind, "port" => 9100, "state" => "approved"} =
+                 call!(
+                   tenant.credential,
+                   :get,
+                   "/networks/#{hd(tenant.networks)}/services/#{ctx.services[name].own}",
+                   200
+                 )
+
+        assert kind == @words[name]
+      end
+
+      # And a port only the other holds takes whatever this one puts there.
+      [network, _second] = ctx.one.networks
+      two_only = kind_service!(ctx.two, ctx.laptop, 9300, "telautograph")
+      path = "/networks/#{network}/nodes/#{ctx.laptop.id}/services/9300"
+
+      assert %{"kind" => "mimeograph", "state" => "declared", "id" => id} =
+               call!(ctx.one.credential, :put, path, 200, %{kind: "mimeograph"})
+
+      assert id != two_only
+    end
+
+    test "each has its own `printer`, with its own answers, and neither moves the other's", ctx do
+      for {name, tenant, _others, _other} <- sides(ctx) do
+        reach = @printer[name].reach
+        port = @printer[name][:port]
+
+        assert %{"reach" => ^reach, "port" => ^port} =
+                 call!(tenant.credential, :get, "/service-kinds/printer", 200)
+
+        assert [%{"id" => id}] =
+                 for(
+                   network <- tenant.networks,
+                   service <-
+                     call!(
+                       tenant.credential,
+                       :get,
+                       "/networks/#{network}/services?kind=printer",
+                       200
+                     )[
+                       "services"
+                     ],
+                   do: service
+                 )
+
+        assert id == ctx.services[name].printer
+        assert %NodeService{kind: "printer", reach: ^reach} = Repo.get!(NodeService, id)
+      end
+
+      # One retires its own; the other's takes a new service still.
+      call!(ctx.one.credential, :delete, "/service-kinds/printer", 200)
+
+      assert %{"state" => "defined"} =
+               call!(ctx.two.credential, :get, "/service-kinds/printer", 200)
+
+      server = "/networks/#{hd(ctx.two.networks)}/nodes/#{ctx.two.server}/services/9101"
+
+      assert %{"kind" => "printer"} =
+               call!(ctx.two.credential, :put, server, 200, %{kind: "printer"})
+    end
+
+    test "the device's own document carries both tenants' words: they are its own services",
+         ctx do
+      assert {200, config} = as_device(ctx.laptop, :get, "/overlay/self/config", %{})
+      slug = fn tenant -> read(tenant, "")["slug"] end
+      [one, two] = [slug.(ctx.one), slug.(ctx.two)]
+
+      told =
+        for service <- config["services"],
+            do: {service["org"], service["kind"], service["port"], service["state"]}
+
+      assert Enum.sort(told) ==
+               Enum.sort([
+                 {one, "mimeograph", 9100, "approved"},
+                 {one, "printer", 9101, "approved"},
+                 {one, "mimeograph", 9103, "declared"},
+                 {two, "telautograph", 9100, "approved"},
+                 {two, "printer", 9101, "approved"},
+                 {two, "telautograph", 9103, "declared"}
+               ])
+
+      # The two `printer`s are two entries, apart in everything that says whose
+      # each is: the organization, the device's address in it, and the id.
+      assert [mine, theirs] = Enum.filter(config["services"], &(&1["kind"] == "printer"))
+
+      for key <- ~w(org address id) do
+        assert mine[key] != theirs[key], key
+      end
+
+      assert Enum.sort([mine["id"], theirs["id"]]) ==
+               Enum.sort([ctx.services.one.printer, ctx.services.two.printer])
+
+      # No tenant reads that document. What each reads of the device's
+      # configuration is cut to its own networks, and has its own word alone.
+      for {name, tenant, others, _other} <- sides(ctx) do
+        %{"config" => %{"rendered" => rendered}, "world" => world} =
+          read(tenant, "/nodes/#{ctx.laptop.id}/world")
+
+        kinds = for service <- rendered["services"], do: service["kind"]
+        assert Enum.sort(Enum.uniq(kinds)) == Enum.sort([@words[name], "printer"])
+        assert length(kinds) == 3
+        refute Jason.encode!(rendered) =~ @words[others]
+        # The World carries no kind at all, of anybody's.
+        refute Jason.encode!(world) =~ @words[name]
+      end
+    end
   end
 end

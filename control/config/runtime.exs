@@ -179,6 +179,16 @@ if runners = text.("COMPUTER_RUNNERS", nil) do
     retired: text.("COMPUTER_RUNNERS_RETIRED", "")
 end
 
+# Whether a tenant may define kinds of service of its own
+# (`Sixnet.Overlay.ServiceKinds`). Off unless it is turned on. A value that is
+# neither stops the start, so a misspelling is not read as off.
+case "SERVICE_KINDS" |> text.("") |> String.trim() do
+  "" -> :unset
+  on when on in ~w(true 1) -> config :sixnet, :service_kinds, true
+  off when off in ~w(false 0) -> config :sixnet, :service_kinds, false
+  other -> raise "SERVICE_KINDS must be true or false, not #{inspect(other)}"
+end
+
 # Where a node is sent to sign in, written into its config.
 if login_origin = text.("LOGIN_ORIGIN", nil) do
   config :sixnet, :login_origin, login_origin

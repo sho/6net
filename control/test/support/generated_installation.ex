@@ -57,6 +57,11 @@ defmodule Sixnet.GeneratedInstallation do
   The device of `acme` that has a second place in `side`: one node, two
   addresses, a policy at each.
 
+  ## `credentials`
+
+  Each organization's id with its tenant's credential, for whoever asks a
+  question at the API's own door: saving a policy, or having one checked.
+
   ## `later`
 
   What an installation looks like some time on. Call it once, after the first
@@ -140,6 +145,11 @@ defmodule Sixnet.GeneratedInstallation do
       gateway: acme.gateway_kinds,
       gateway_node: acme.gateway,
       shared: acme.shared,
+      credentials:
+        Map.new(organizations, fn
+          {:far, id} -> {id, two.credential}
+          {_name, id} -> {id, one.credential}
+        end),
       later: fn -> later(one, acme, waiting, closing) end
     }
   end
@@ -666,6 +676,10 @@ defmodule Sixnet.GeneratedInstallation do
         # is not the gateway here: neither of these two rules gives anything.
         acl(["*"], ["#{bracketed(visiting)}:9300"], "tcp"),
         acl([visiting], ["tag:side:9301"], "tcp"),
+        # Nor do a rule of every protocol at it, and a rule from it to every
+        # port.
+        acl(["tag:side"], ["#{bracketed(visiting)}:9305"], nil),
+        acl([visiting], ["*:*"], "tcp"),
         acl(
           ["*"],
           ["#{own}:9302", "#{bracketed(prefix(address!(id, side.gateway), 124))}:9303"],

@@ -49,6 +49,7 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
   alias Sixnet.Overlay.Policy.Compiler
   alias Sixnet.Overlay.Policy.Tester
   alias Sixnet.Overlay.Policy.Warnings
+  alias Sixnet.Overlay.ReachGrants
   alias Sixnet.Overlay.Render
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.RenderWorker
@@ -802,14 +803,32 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
          fn -> call!(one.credential, :get, "/networks/#{one.network}/map", 200) end, once},
         {"a check", [{Render, :compile_policy_edges, :compile}],
          fn -> asked(one, one.laptop, one.server) end, once},
-        # The policy's own test compiles it once, and the write once more.
+        # A write runs the policy's own test, which compiles it at the test's
+        # source, and counts no edges.
         {"a policy written, with a test of its own",
+         [
+           {Tester, :run_one, :compile},
+           {Warnings, :check_platform_machines, :naming_platform_machines},
+           {Warnings, :check_gateway, :naming_the_gateway}
+         ], fn -> policy!(one, old, written) end,
+         &(Enum.sort(&1) ==
+             [compile: :known, naming_platform_machines: :known, naming_the_gateway: :known])},
+        # Asked whether it would be taken, it is compiled whole as well, for
+        # the count of its edges.
+        {"a policy validated, with a test of its own",
          [
            {Policies, :validate, :compile},
            {Tester, :run_one, :compile},
            {Warnings, :check_platform_machines, :naming_platform_machines},
            {Warnings, :check_gateway, :naming_the_gateway}
-         ], fn -> policy!(one, old, written) end,
+         ],
+         fn ->
+           body = %{
+             policy: Jason.encode!(Map.put(written, :hosts, %{was: address!(one.network, old)}))
+           }
+
+           call!(one.credential, :post, "/networks/#{one.network}/policy/validate", 200, body)
+         end,
          &(Enum.sort(&1) ==
              [
                compile: :known,
@@ -888,6 +907,247 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
 
     test "there is no other in the source" do
       assert Enum.sort(calls_in_source()) == Enum.sort(@calls)
+    end
+  end
+
+  describe "a move of the gateway" do
+    # Every other test here renders a node itself to read its World. This one
+    # runs no render by hand: each act of the move queues the renders, and
+    # the queue is what takes the old node's rule out of both ends' Worlds.
+    test "queues a render of each node in the network at each act, and the queue takes " <>
+           "the old node's rule out of both Worlds",
+         %{one: one, old: old} do
+      policy!(one, old, %{acls: [rule("was", "*:#{@door}")]})
+      run_jobs()
+
+      queued = fn ->
+        for job <- all_enqueued(worker: RenderWorker), uniq: true, do: job.args["node_id"]
+      end
+
+      # The door from the old node to the server, in each one's stored World.
+      stored = fn ->
+        [src, dst] = for node <- [old, one.server], do: cidr(one, node)
+
+        for reader <- [old, one.server] do
+          for %{"src" => ^src, "dst" => ^dst, "port_ranges" => ranges} <-
+                Store.latest_world(reader).rendered["filters"],
+              range <- ranges,
+              do: range
+        end
+      end
+
+      assert stored.() == [[[@door, @door]], [[@door, @door]]]
+
+      platform = platform_scope(overlay_scope_fixture())
+      machine = machine_fixture(%{organization: system_org_fixture()})
+      node = %{name: "gateway-two", machine_id: machine.id, head_node_id: "hn-gateway-two"}
+      {:ok, new} = Overlay.enroll_node(platform, node)
+      :ok = remove!(Network.platform_id())
+
+      {:ok, _placed} =
+        Overlay.place_gateway(platform, new, Repo.get!(Network, Network.platform_id()))
+
+      run_jobs()
+      assert queued.() == []
+      in_network = [old, one.laptop, one.server]
+
+      # The old node's listener leaves the network. From then it is a machine
+      # that is not the gateway. The network waits for a gateway, and a node
+      # that waits holds the World it had less what has ended since: the
+      # rule from the old node has, and goes from both ends before the new
+      # node is placed.
+      {:ok, _removed} =
+        Services.remove(actor(one.network), listener(one.network), "moving the gateway")
+
+      assert in_network -- queued.() == []
+      run_jobs()
+      assert Grants.gateway_service(one.network) == nil
+      assert stored.() == [[], []]
+
+      {:ok, _placed} = Overlay.place_gateway(platform, new, Repo.get!(Network, one.network))
+      assert [new.id | in_network] -- queued.() == []
+      run_jobs()
+      assert stored.() == [[], []]
+    end
+  end
+
+  describe "the gateway's default path to an approved service" do
+    # The gateway is given a way to each approved service others may reach,
+    # as a path of its own, and nothing ends that path when the gateway moves.
+    # It is drawn only for the gateway the network has now: the node the
+    # gateway moved away from keeps the row and reaches nothing by it.
+    test "is the gateway's alone: the node it moved away from has it at neither end, by " <>
+           "the check or on the map, with a policy and with none",
+         %{one: one, two: two, old: old} do
+      port = 8443
+
+      for tenant <- [one, two] do
+        service = "/networks/#{tenant.network}/nodes/#{tenant.server}/services/#{port}"
+
+        assert %{"id" => _id} =
+                 call!(tenant.credential, :put, service, 200, %{kind: "api", approve: true})
+      end
+
+      run_jobs()
+
+      # What each end's World has from `from` to the server's service, what
+      # the tenant is told when it asks, and whether the map draws it.
+      seen = fn tenant, from ->
+        [src, dst] = for node <- [from, tenant.server], do: cidr(tenant, node)
+
+        worlds =
+          for reader <- [from, tenant.server] do
+            assert :ok = perform_job(RenderWorker, %{"node_id" => reader})
+            world = Store.latest_world(reader).rendered
+
+            Enum.any?(world["filters"], fn
+              %{"src" => ^src, "dst" => ^dst, "ports" => ports} -> port in ports
+              %{"src" => ^src, "dst" => ^dst, "port_ranges" => ranges} -> [port, port] in ranges
+              _other -> false
+            end)
+          end
+
+        check =
+          "/networks/#{tenant.network}/check?from=#{from}&to=#{tenant.server}&port=#{port}&proto=tcp"
+
+        told =
+          case call!(tenant.credential, :get, check, 200) do
+            %{"allowed" => true, "basis" => basis} -> "allowed, #{basis}"
+            %{"allowed" => false, "reason" => reason} -> "refused, #{reason}"
+          end
+
+        map = call!(tenant.credential, :get, "/networks/#{tenant.network}/map", 200)
+
+        drawn =
+          Enum.any?(map["connections"], fn connection ->
+            connection["source"] == from and connection["target"] == tenant.server and
+              (port in (connection["ports"] || []) or
+                 [port, port] in (connection["port_ranges"] || []))
+          end)
+
+        {worlds, told, drawn}
+      end
+
+      held = {[true, true], "allowed, platform_default", true}
+      gone = {[false, false], "refused, grant_expired", false}
+
+      assert seen.(one, old) == held
+      assert seen.(two, old) == held
+      assert Grants.default_paths_beside_the_gateway() == []
+
+      new = move!(one)
+
+      # The row is as it was, and is the old node's still.
+      assert [%{node_id: ^old, service: %NodeService{port: ^port}, from: from, to: to}] =
+               Grants.default_paths_beside_the_gateway()
+
+      assert {from, to} == {cidr(one, old), cidr(one, one.server)}
+
+      assert seen.(one, old) == gone
+      assert seen.(one, new) == held
+      # In the network it is still the gateway of, the old node has its path.
+      assert seen.(two, old) == held
+
+      # The same of a network with no policy, whose World is of the first
+      # shape.
+      call!(one.credential, :delete, "/networks/#{one.network}/policy", 200)
+      run_jobs()
+      assert seen.(one, old) == gone
+      assert seen.(one, new) == held
+
+      # The report says which paths these are, and counts them.
+      network = Repo.get!(Network, one.network)
+      printed = capture_io(fn -> Release.policy_platform_machine_report() end)
+
+      assert printed =~
+               "network #{network.id} (#{network.slug}), tenant #{network.tenant_id}: the " <>
+                 "default path #{from} -> #{to} api #{port} is held by node #{old}, which is " <>
+                 "not the gateway here, and is not drawn"
+
+      assert printed =~
+               "; 1 default paths to a service are held by a node that is not the gateway there"
+    end
+  end
+
+  describe "a default path held by a node that was never a gateway" do
+    # No door writes one: `Sixnet.Overlay.Grants.derive_platform_defaults/3`
+    # names the gateway. A row that says otherwise, however it came to be
+    # there, is drawn for nobody, and the report lists it.
+    test "is drawn at neither end, and the report lists it", %{one: one} do
+      port = 8443
+      service = "/networks/#{one.network}/nodes/#{one.server}/services/#{port}"
+      %{"id" => id} = call!(one.credential, :put, service, 200, %{kind: "api", approve: true})
+      run_jobs()
+
+      {:ok, _path} =
+        ReachGrants.grant_default(actor(one.network), one.laptop, Repo.get!(NodeService, id))
+
+      run_jobs()
+      [src, dst] = for node <- [one.laptop, one.server], do: cidr(one, node)
+
+      for reader <- [one.laptop, one.server] do
+        assert :ok = perform_job(RenderWorker, %{"node_id" => reader})
+
+        # The policy's own rule, `*` to every port, is what joins the two.
+        refute Enum.any?(Store.latest_world(reader).rendered["filters"], fn filter ->
+                 filter["src"] == src and filter["dst"] == dst and
+                   filter["port_ranges"] not in [nil, @all]
+               end)
+      end
+
+      call!(one.credential, :delete, "/networks/#{one.network}/policy", 200)
+      run_jobs()
+
+      check =
+        "/networks/#{one.network}/check?from=#{one.laptop}&to=#{one.server}&port=#{port}&proto=tcp"
+
+      assert %{"allowed" => false, "reason" => "grant_expired"} =
+               call!(one.credential, :get, check, 200)
+
+      laptop = one.laptop
+
+      assert [%{node_id: ^laptop, service: %NodeService{id: ^id}, from: ^src, to: ^dst}] =
+               Grants.default_paths_beside_the_gateway()
+
+      printed = capture_io(fn -> Release.policy_platform_machine_report() end)
+
+      assert printed =~
+               "the default path #{src} -> #{dst} api #{port} is held by node #{laptop}, which"
+
+      assert printed =~
+               "; 1 default paths to a service are held by a node that is not the gateway there"
+    end
+  end
+
+  describe "a tenant's own kind of service that only the gateway reaches" do
+    # Its port is the gateway's alone: a rule from the gateway is given it,
+    # and the gateway holds a path of its own to it. The node the gateway
+    # moved away from has neither.
+    test "is not reached by the node the gateway moved away from, by a rule or by the " <>
+           "gateway's path",
+         %{one: one, old: old} do
+      call!(one.credential, :put, "/service-kinds/printer", 200, %{reach: "gateway"})
+      service = "/networks/#{one.network}/nodes/#{one.server}/services/#{@door}"
+
+      assert %{"kind" => "printer"} =
+               call!(one.credential, :put, service, 200, %{kind: "printer", approve: true})
+
+      policy!(one, old, %{acls: [rule("was", "*:#{@door}")]})
+      run_jobs()
+
+      {here, there} = at_both_ends(one, old, one.server)
+      assert [@door, @door] in here and [@door, @door] in there
+      assert asked(one, old, one.server) =~ "allowed, "
+
+      new = move!(one)
+
+      assert at_both_ends(one, old, one.server) == @nothing
+      assert asked(one, old, one.server) == "refused, grant_expired"
+      # The gateway the network has now holds the path, and is not named by
+      # the rule: `was` is the old node's address.
+      assert asked(one, new, one.server) == "allowed, platform_default"
+      {here, there} = at_both_ends(one, new, one.server)
+      assert [@door, @door] in here and [@door, @door] in there
     end
   end
 
@@ -1314,7 +1574,7 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
 
       path = "#{cidr(one, one.laptop)} -> #{cidr(one, one.server)} tcp"
 
-      assert Release.policy_platform_machine_lines(report, true) == [
+      assert Release.policy_platform_machine_lines(report, [], true) == [
                "network #{network.id} (#{slug}), tenant #{tenant}, policy revision 4",
                "  FAULT: the move would close #{path} 2, which is neither at the gateway's " <>
                  "node nor from it",

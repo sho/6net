@@ -52,10 +52,16 @@ and a test keeps the [worked example](#a-worked-example) and the
   gateway moved from, and opens nothing until it names the gateway the
   organisation has now.
 - **A policy cannot reach what is the gateway's alone.** A port that only the
-  gateway may reach (a service of kind `site_runtime` or `vmrunner`) is taken
-  out of every rule whose source is not the gateway, from the moment the
-  service is declared, approved or not, until it is removed. A rule may name
-  the gateway as its source; `*` as a source does not include it.
+  gateway may reach (a service of kind `site_runtime` or `vmrunner`, or of a
+  kind the tenant defined with `reach` `gateway`) is taken out of every rule
+  whose source is not the gateway, from the moment the service is declared,
+  approved or not, until it is removed. A rule may name the gateway as its
+  source; `*` as a source does not include it. Such a port is closed to the
+  other devices of its own organisation by the control plane and, for the two
+  kinds named, bound by the client on the device's address in that
+  organisation; another tenant's organisation the device has a place in
+  governs the device's address there by its own policy, and `GET /check`
+  there answers by that policy.
 - **A policy cannot reach a service of a kind this release does not know.** A
   later release may have written a service whose kind this one has no answers
   for. Its port is taken out of every rule, whatever the rule's source, the
@@ -262,6 +268,14 @@ rule, cut down to the protocols and ports of the provider's export. The link
 goes one way. The provider's devices are given nothing in the consumer, and
 no selector but `link:` matches a device that is there by a link, so `*` in
 the consumer's policy does not open it.
+
+A device that is there by a link takes no service in the consumer: none can
+be declared or approved on it there, and allowing a refused connection to it
+opens nothing. A service would be reached by paths of the consumer's own
+making, which the provider's export does not bound. Nor is it given a path to
+anything in the consumer, the consumer's gateway included: none is opened for
+it, and allowing a connection it was refused opens nothing. A relay on it is
+not an exit the consumer can select.
 
 Either organisation may revoke the link, with `6net link revoke`, and the
 provider may change or remove its export. Either ends the access. A device

@@ -33,6 +33,7 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
   alias Sixnet.Overlay.NodeKey
   alias Sixnet.Overlay.NodePresence
   alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.Platform
   alias Sixnet.Overlay.ReachGrant
   alias Sixnet.Overlay.ReachGrants
   alias Sixnet.Overlay.Render.Store
@@ -421,7 +422,7 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
                   revision services update)
 
       for place <- config["grants"] do
-        assert place |> Map.keys() |> Enum.sort() == ~w(address label org org_id)
+        assert place |> Map.keys() |> Enum.sort() == ~w(address gateway_address label org org_id)
       end
 
       assert %{"claim_expires_at" => nil, "claim_lapsed" => false} = node(one, laptop)
@@ -1920,14 +1921,20 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
          ctx do
       %{one: one, two: two, laptop: laptop} = ctx
       [theirs, kept] = [addresses(one, laptop), addresses(two, laptop)]
-      held = head_world(one.server)
-      assert Enum.any?(held["filters"], &names?(&1, theirs))
+      whole = head_world(one.server)
       waits = fn -> Repo.get!(RenderMark, one.server).outcome end
 
-      # Nothing is lost yet, so nothing is written while it waits.
+      # The gateway goes. The way it had to the peer's services is the
+      # gateway's, and goes with it; nothing else is lost yet, so nothing
+      # else is written while the peer waits.
       gateway!(one, :declared)
       assert waits.() == :awaiting_gateway
-      assert head_world(one.server) == held
+      held = head_world(one.server)
+      gateway = address!(hd(one.networks), Platform.gateway_node().id) <> "/128"
+      assert [_the_gateways] = Enum.filter(whole["filters"], &(&1["src"] == gateway))
+      assert held["filters"] == Enum.reject(whole["filters"], &(&1["src"] == gateway))
+      assert Map.drop(held, ~w(revision filters)) == Map.drop(whole, ~w(revision filters))
+      assert Enum.any?(held["filters"], &names?(&1, theirs))
 
       # The changes the head is sent that name the peer, since here.
       cursor = Store.tail()
@@ -1976,16 +1983,18 @@ defmodule SixnetWeb.Api.ClaimExpiryTest do
       # Rendered whole once its gateway is back, it has the rule again.
       gateway!(one, :approved)
       assert waits.() == :rendered
-      assert standing(head_world(one.server)) == standing(held)
+      assert standing(head_world(one.server)) == standing(whole)
     end
 
     # The same for a peer of the other tenant's, which is not narrowed by a
     # lapse it has no rule from.
     test "leaves the World of a waiting peer that has no rule for it as it was", ctx do
       %{one: one, two: two, laptop: laptop} = ctx
-      held = head_world(two.server)
 
+      # What it holds once its gateway has gone, which is the World it had
+      # less the gateway's own way to its services.
       gateway!(two, :declared)
+      held = head_world(two.server)
       cursor = Store.tail()
       lapse!(one, laptop)
       {:ok, _jobs} = RenderWorker.enqueue([two.server])
