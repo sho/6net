@@ -58,6 +58,12 @@ type (
 	// set. Its text names no command-line flag: a program that gives its
 	// user one says so itself, from what the error carries (errors.As).
 	WouldReplaceError = internal.WouldReplaceError
+	// UsedEnrollmentError is an Install refused because the enrollment it
+	// is offered was used already for the identity the machine holds, by
+	// the daemon's own record of it, or may have been. It is refused with
+	// or without Options.ReplaceIdentity, before anything is written, and
+	// carries which copy to delete (errors.As).
+	UsedEnrollmentError = internal.UsedEnrollmentError
 )
 
 // Install installs and activates the connector's system service unit.

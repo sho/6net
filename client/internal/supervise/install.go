@@ -2626,6 +2626,71 @@ func (e *WouldReplaceError) Error() string {
 		e.StateDir, e.NodeID, e.Offered)
 }
 
+// UsedEnrollmentError is an install refused because the enrollment it is
+// offered is on record as one the identity this machine holds was claimed
+// with: the join that made the identity, or one that gave the device to
+// somebody after. It is made by reading, before anything is written or
+// stopped, whether or not the install was told to replace the identity
+// (Options.ReplaceIdentity).
+//
+// An enrollment is exchanged once. The copy a person joined with is cleared
+// from their directory by the install that staged it, as its last step, and
+// an install that failed at that step left it there with the daemon already
+// joined on the staged copy. The same command run again found an identity
+// and a fresh-looking enrollment: without ReplaceIdentity it was refused as
+// a choice between two identities (WouldReplaceError), whose remedy is to
+// replace or to wait; with it, the identity just earned was discarded and
+// the used copy staged in its place, which the control plane refuses, and
+// the machine was left as no device at all. The same holds for a recipe that
+// exports the OVERLAY_* variables and runs the install a second time.
+//
+// What says so is the record the daemon keeps of how its identity came to be
+// held (claims.json in its state directory), which names each enrolment by
+// its id. The id is not a secret, and it is all of the enrollment this error
+// carries or says, with the terminal's controls taken out of it: it is read
+// from a file or a variable, and printed. A record that is not there, cannot be read, or is about
+// another node is no record, and the install goes on as it did
+// (state.Store.ClaimedWith): identities made before the record was kept have
+// none.
+type UsedEnrollmentError struct {
+	// StateDir is the daemon's state directory, which holds the identity
+	// and the record.
+	StateDir string
+	// NodeID is the node this machine is.
+	NodeID string
+	// EnrollmentID is the enrollment on offer, by its id.
+	EnrollmentID string
+	// Offered is where the enrollment is, as a sentence names it: a state
+	// directory, or the environment.
+	Offered string
+	// Copy is the file to delete, and empty for an enrollment in the
+	// environment.
+	Copy string
+	// Uncertain is a record that says the enrollment was presented for this
+	// identity, and not whether the control plane took it: the answer may
+	// have been lost on the way back.
+	Uncertain bool
+}
+
+func (e *UsedEnrollmentError) Error() string {
+	used := "has already been used for the identity that is there"
+	record := "names this enrollment as one the identity was claimed with"
+	if e.Uncertain {
+		used = "may already have been used for the identity that is there"
+		record = "says this enrollment was presented for it, and not whether the control plane took it"
+	}
+	remedy := "Unset the OVERLAY_* variables this install was run with"
+	if e.Copy != "" {
+		remedy = "Delete " + e.Copy
+	}
+	return fmt.Sprintf(
+		"supervise: the enrollment %s offers (%s) %s: %s holds node %s, and its record of how that identity came to be held %s. "+
+			"An enrollment is exchanged once, so an install that put this one in the identity's place would leave this machine with no identity and an enrollment the control plane refuses. "+
+			"Nothing was written, and nothing was stopped. %s, and run the install again: with no enrollment on offer it installs the service and keeps the identity. "+
+			"To make this machine a new device, mint a new enrollment for it",
+		e.Offered, terminal.Text(e.EnrollmentID), used, e.StateDir, terminal.Text(e.NodeID), record, remedy)
+}
+
 // settleReplace is what an install means for a machine that has already
 // exchanged.
 //
@@ -2641,10 +2706,32 @@ func (e *WouldReplaceError) Error() string {
 // With it the answer is a staging that discards the node first. The
 // discard is not made here, nor anywhere the daemon still runs: see
 // installStaged.
+//
+// Neither answer is given for an enrollment the identity's own record says
+// was used for it: that is refused first, with or without the option
+// (UsedEnrollmentError).
 func settleReplace(opts Options, node state.Node, fromEnv *offer) (*staging, error) {
 	offered, err := offeredEnrollment(opts, fromEnv)
 	if err != nil || offered == nil {
 		return nil, err
+	}
+
+	// Before either answer: an enrollment that was used already for the
+	// identity that is here is no offer to replace it with, and no reason
+	// to tell anybody to replace it either (UsedEnrollmentError).
+	if claim, used := (&state.Store{Dir: opts.StateDir}).ClaimedWith(node.NodeID, offered.enrollment.EnrollmentID); used {
+		offered.close()
+		refusal := &UsedEnrollmentError{
+			StateDir:     opts.StateDir,
+			NodeID:       node.NodeID,
+			EnrollmentID: offered.enrollment.EnrollmentID,
+			Offered:      offered.origin,
+			Uncertain:    claim.Uncertain,
+		}
+		if offered != fromEnv {
+			refusal.Copy = filepath.Join(offered.origin, "enrollment.json")
+		}
+		return nil, refusal
 	}
 
 	if !opts.ReplaceIdentity {
