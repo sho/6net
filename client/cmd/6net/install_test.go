@@ -70,6 +70,66 @@ func TestInstallSaysWhatA6netUserCanDoAboutAnIdentityInTheWay(t *testing.T) {
 	}
 }
 
+// Where the daemon's record says the enrollment beside the identity is the
+// one the identity was claimed with, there is nothing to wait for: the copy
+// is deleted, and the install keeps the device. `6net install` says that
+// with what its user has, and says no more than the record does of a claim
+// whose answer was lost.
+func TestInstallSaysWhatA6netUserCanDoAboutAUsedEnrollment(t *testing.T) {
+	refusal := &supervise.UsedEnrollmentError{
+		StateDir: "/var/lib/6net", NodeID: "node_01", EnrollmentID: "enr_01",
+		Offered: "/var/lib/6net", Copy: "/var/lib/6net/enrollment.json",
+	}
+	err := installSays(fmt.Errorf("install: %w", refusal))
+	if err == nil {
+		t.Fatal("installSays swallowed the refusal")
+	}
+	said := err.Error()
+	for _, want := range []string{
+		"/var/lib/6net holds the identity of this device, node node_01", "(enr_01)", "which is used up", "nothing was changed",
+		"delete /var/lib/6net/enrollment.json and run `sudo 6net install` again",
+		"`sudo 6net leave`", "`6net logout`",
+	} {
+		if !strings.Contains(said, want) {
+			t.Errorf("the refusal does not say %q:\n%s", want, said)
+		}
+	}
+	for _, not := range []string{"--replace", "supervise:", "told to replace", "has run out", "may be", "mint"} {
+		if strings.Contains(said, not) {
+			t.Errorf("the refusal says %q, which is not this command's to say:\n%s", not, said)
+		}
+	}
+	var used *supervise.UsedEnrollmentError
+	if !errors.As(err, &used) || used != refusal {
+		t.Errorf("the refusal is no longer a *supervise.UsedEnrollmentError: %T", err)
+	}
+	if code, coded := exitcodes.Of(err); coded {
+		t.Errorf("the refusal carries exit code %d, want none", code)
+	}
+
+	unsure := *refusal
+	unsure.Uncertain = true
+	said = installSays(&unsure).Error()
+	if !strings.Contains(said, "which may be used up: whether the control plane took it was not recorded") || strings.Contains(said, "which is used up") {
+		t.Errorf("of a claim whose answer was lost, the refusal says:\n%s", said)
+	}
+
+	// What the refusal prints of the node and the enrollment was read from
+	// the daemon's directory.
+	hostile := *refusal
+	hostile.NodeID, hostile.EnrollmentID = "node\x1b[2J", "enr\x1b]0;x\a"
+	if said := installSays(&hostile).Error(); strings.ContainsAny(said, "\x1b\a") {
+		t.Errorf("the refusal carries the terminal's controls: %q", said)
+	}
+
+	// One from the environment is not this command's: it reads none there.
+	env := *refusal
+	env.Copy = ""
+	if err := installSays(&env); err != error(&env) {
+		t.Errorf("installSays reworded a refusal with no copy to delete: %v", err)
+	}
+}
+
 // The same through the command as a person runs it: `6net install` on a
 // machine whose install is refused that way prints this command's words and
 // ends 1, and `6net install --replace` is a flag this command does not have,

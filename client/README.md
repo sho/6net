@@ -2516,7 +2516,8 @@ daemon's state directory, and it does so with the daemon stopped and the
 directory held:
 
 1. It refuses what it can refuse by reading or by asking: a second identity
-   without `ReplaceIdentity`, an enrollment that has run out or has less
+   without `ReplaceIdentity`, an enrollment that was used already for the
+   identity that is there, an enrollment that has run out or has less
    than a minute left, a binary or a directory root would not run a daemon
    from, a unit that is masked, a service that is installed to run the
    daemon on another state directory, or whose unit does not say on which, a
@@ -2550,11 +2551,49 @@ was not told to do and names no command-line flag: a program that gives its
 user one for `ReplaceIdentity` says how to pass it, in its own words, from
 the error. The `6net` binary has no such flag, and nothing it prints names
 one. `6net install` meets this refusal only when the daemon's directory
-holds an identity and an enrollment that has not run out, whether or not a
-daemon has used it (one that joined and was killed before it cleared the
-enrollment leaves both), and it says what its user can do: `sudo 6net leave` (or `6net logout`) first and then enroll
+holds an identity and an enrollment that has not run out, and the daemon's
+record does not say the one was claimed with the other. It says what its
+user can do: `sudo 6net leave` (or `6net logout`) first and then enroll
 and install again, to become a new device; or install again once that
 enrollment has run out, to stay the device the machine is.
+
+An enrollment that was used already for the identity that is there is
+refused before that, with or without `ReplaceIdentity`: a
+`*supervise.UsedEnrollmentError` (`errors.As`). An enrollment is exchanged
+once. An install whose last step failed, clearing the person's copy, had
+already started a daemon that joined on the staged one, and the same command
+again found an identity and what looked like a fresh enrollment: told to
+replace, it discarded the identity the daemon had just earned and staged the
+used copy, which the control plane refuses, and the machine was no device at
+all. The same went for a recipe that exports the `OVERLAY_*` variables and
+runs the install twice, and for a daemon that joined and was killed before
+it removed its enrollment, which leaves both in its directory.
+
+What says an enrollment was used is the record the daemon keeps of how its
+identity came to be held (`claims.json` in the state directory), which names
+each enrollment the identity was claimed with by its id. The install reads
+it for this refusal and for nothing else, as a file in that directory,
+following no link. A record that is not there, is not a regular file, cannot
+be read whole, or is about another node is no record, and never stops an
+install: it goes on as it did before, to the refusal of a second identity or
+to the replacing. An identity made by a daemon from before the record was
+kept has none. A claim the record holds as not yet confirmed (the enrollment
+was presented, and the answer did not come back) is refused too, and the
+refusal says what is known: the enrollment may already have been used.
+
+The refusal carries the state directory, the node, the enrollment's id,
+where the enrollment is, and the copy to delete (none for the environment,
+where the variables are unset). It says nothing else of the enrollment, and
+no secret. Nothing is written and nothing is stopped; with the copy deleted,
+the same install has nothing on offer and keeps the identity. `6net install`
+says it in its own words, with `sudo 6net leave` for a machine that is to
+become a new device.
+
+The state directory belongs to the account the daemon runs as. That account
+can write a record there that names an enrollment's id, and have an install
+of that enrollment over its identity refused, or remove the record, and have
+the install go as it did before there was one. Either is less than it can do
+to the identity already, which is its own.
 
 An install of a masked unit is refused the same way, whether or not it has
 anything to stage, `6net install` included: `supervise.ErrUnitMasked`, "the
@@ -2795,6 +2834,7 @@ daemon can come up on, and the error says what is left and what to run.
 | Fails at | The state directory | The service | The error |
 | --- | --- | --- | --- |
 | 1, a refusal | As it was. Nothing was written anywhere. | As it was. | Plain. |
+| 1, the enrollment was used already for the identity that is there, or may have been, by the daemon's record | As it was. Nothing was written anywhere. | As it was. | `*supervise.UsedEnrollmentError`, plain: 1. Delete the copy it names, or unset the variables, and the same install keeps the identity. |
 | 1, the state directory is on a file system that takes no locks | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `state.ErrNoLocks`, 2. |
 | 1, the state directory is held and the service has no process: it is stopped, or between two starts. Or it is held and the supervisor cannot be asked whether the service has one. Or, on Linux, it is held and every process the lock table names for it is known to be no process of the service | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `state.ErrBusy`, 75. |
 | 1, on Linux, nothing holds the state directory and the lock table names a process of the service as holding another | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `supervise.ErrDaemonElsewhere`, plain. |
