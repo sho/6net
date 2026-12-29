@@ -392,7 +392,7 @@ defmodule Sixnet.Overlay.UserGrants do
     # its node revoked, so a reopen finds both as the close left them. While
     # closed, the render leaves the organization out
     # (`Sixnet.Overlay.RenderWorker`) and the node's control channel is
-    # refused if every place it holds is closed (`Nodes.control_closed?/1`).
+    # refused if every place of its own is closed (`Nodes.control_closed?/1`).
     live = for organization <- Subjects.networks_of(user), do: organization.id
 
     member_of =

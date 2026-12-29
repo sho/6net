@@ -278,10 +278,12 @@ it, and allowing a connection it was refused opens nothing. A relay on it is
 not an exit the consumer can select.
 
 A device that is there by a link stays for as long as the link stands and the
-export names it. It is not there by its owner's membership: a person whose
-device is exported is ordinarily no member of the consumer, and a membership
-of theirs that begins or ends in some other organisation leaves the device
-where the link put it. It goes when its place in the provider does.
+export names it. It is not there by its owner's membership, and a person whose
+device is exported is ordinarily no member of the consumer. Their joining or
+leaving the consumer, or a third organisation, leaves the device where the
+link put it. The provider is another matter: the device goes from the consumer
+when its place in the provider ends, as it does when its owner leaves the
+provider.
 
 Either organisation may revoke the link, with `6net link revoke`, and the
 provider may change or remove its export. Either ends the access. A device

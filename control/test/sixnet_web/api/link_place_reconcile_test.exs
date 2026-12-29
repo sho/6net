@@ -9,6 +9,10 @@ defmodule SixnetWeb.Api.LinkPlaceReconcileTest do
   places follow the person, neither ends that place where the person is no
   member nor brings it back where they are one. A person who is exported is
   ordinarily no member of the organisation they are exported to.
+
+  Nor is such a place one the device is served from: whether the control
+  channel is refused because an organisation is closed is asked of the
+  device's own places.
   """
 
   use SixnetWeb.ConnCase, async: true
@@ -20,6 +24,7 @@ defmodule SixnetWeb.Api.LinkPlaceReconcileTest do
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Actor
+  alias Sixnet.Overlay
   alias Sixnet.Overlay.GrantWorker
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Network
@@ -164,6 +169,178 @@ defmodule SixnetWeb.Api.LinkPlaceReconcileTest do
       assert %NodeGrant{status: :active} = grant(tablet, ctx.partner)
       assert grant(tablet, ctx.acme) == nil
       stands!(ctx, ctx.phone)
+    end
+  end
+
+  describe "a place a link made that is active is answered as it stands" do
+    # What a registration's grant comes to, for a machine's device and for a
+    # person's whose owner is a member there: the place that is there already,
+    # and not a job with nothing left to grant.
+    test "to the grant a registration owes, and nothing is written", ctx do
+      member(ctx, ctx.acme, ctx.ops)
+
+      for host <- [ctx.server, ctx.phone] do
+        assert outcome(host, ctx.acme) == :granted
+        stands!(ctx, host)
+      end
+    end
+
+    test "to whoever asks for it", ctx do
+      actor = Actor.system(:overlay_head, network_id: ctx.acme)
+      consumer = Repo.get!(Network, ctx.acme)
+
+      for host <- [ctx.server, ctx.phone] do
+        %NodeGrant{id: id, host_index: index, link_id: link} = grant(host, ctx.acme)
+
+        assert {:ok, %NodeGrant{id: ^id, host_index: ^index, link_id: ^link, status: :active}} =
+                 Grants.ensure(actor, Repo.get!(Node, host), consumer)
+
+        stands!(ctx, host)
+      end
+    end
+
+    # Runs the job and answers the outcome it reports.
+    defp outcome(node, organization) do
+      test = self()
+      handler = {__MODULE__, make_ref()}
+
+      :telemetry.attach(
+        handler,
+        [:sixnet, :overlay, :grant],
+        fn _event, _measurements, meta, _config ->
+          if meta.node_id == node, do: send(test, {handler, meta.outcome})
+        end,
+        nil
+      )
+
+      job = %{node_id: node, organization_id: organization, registered_event_id: nil}
+      assert :ok = perform_job(GrantWorker, job)
+      :telemetry.detach(handler)
+      assert_received {^handler, outcome}
+      outcome
+    end
+  end
+
+  describe "a close ends no link's place, and refuses a device by its own places" do
+    setup ctx do
+      %{
+        credentials: for(id <- [ctx.phone, ctx.server], into: %{}, do: {id, node_credential!(id)})
+      }
+    end
+
+    test "the provider closed: both devices are refused until it reopens", ctx do
+      for host <- [ctx.phone, ctx.server], do: admitted!(ctx, host)
+
+      close!(ctx, ctx.partner)
+
+      for host <- [ctx.phone, ctx.server] do
+        refused!(ctx, host)
+        left!(ctx, host)
+        assert %{"allowed" => false} = check(ctx, host)
+      end
+
+      # Nor does anything that runs meanwhile end it, or let the device in.
+      assert {:ok, %{ensured: [], ended: []}} = UserGrants.reconcile(ctx.ops)
+      assert %{made: 0, ended: 0} = sweep()
+      for host <- [ctx.phone, ctx.server], do: refused!(ctx, host)
+
+      reopen!(ctx, ctx.partner)
+
+      for host <- [ctx.phone, ctx.server] do
+        admitted!(ctx, host)
+        stands!(ctx, host)
+      end
+    end
+
+    test "the provider closed, the owner in a third organisation: the phone is served from there, until that closes too",
+         ctx do
+      member(ctx, ctx.other, ctx.ops)
+      assert :ok = perform_job(UserGrantWorker, %{user_id: ctx.ops})
+
+      close!(ctx, ctx.partner)
+      admitted!(ctx, ctx.phone)
+      # A machine is one organisation's, and that one is closed.
+      refused!(ctx, ctx.server)
+
+      close!(ctx, ctx.other)
+      refused!(ctx, ctx.phone)
+      for host <- [ctx.phone, ctx.server], do: left!(ctx, host)
+
+      reopen!(ctx, ctx.other)
+      admitted!(ctx, ctx.phone)
+      refused!(ctx, ctx.server)
+
+      reopen!(ctx, ctx.partner)
+
+      for host <- [ctx.phone, ctx.server] do
+        admitted!(ctx, host)
+        stands!(ctx, host)
+      end
+    end
+
+    for third? <- [false, true] do
+      test "the consumer closed, the owner in a third organisation: #{third?}: neither device is refused",
+           ctx do
+        if unquote(third?) do
+          member(ctx, ctx.other, ctx.ops)
+          assert :ok = perform_job(UserGrantWorker, %{user_id: ctx.ops})
+        end
+
+        close!(ctx, ctx.acme)
+
+        for host <- [ctx.phone, ctx.server] do
+          admitted!(ctx, host)
+          left!(ctx, host)
+          assert %{"allowed" => false} = check(ctx, host)
+        end
+
+        reopen!(ctx, ctx.acme)
+
+        for host <- [ctx.phone, ctx.server] do
+          admitted!(ctx, host)
+          stands!(ctx, host)
+        end
+      end
+    end
+
+    defp close!(ctx, network) do
+      call!(ctx.cred, :put, "/networks/#{network}/closure", 200)
+      settle()
+    end
+
+    defp reopen!(ctx, network) do
+      call!(ctx.cred, :delete, "/networks/#{network}/closure", 200)
+      settle()
+    end
+
+    # The link's place is active still, and was never ended.
+    defp left!(ctx, host) do
+      assert %NodeGrant{status: :active} = guest!(host, ctx.acme)
+      assert story(host, ctx.acme) == [{"granted", nil}]
+    end
+
+    defp admitted!(ctx, host) do
+      assert {:ok, %Node{id: ^host}} = Overlay.node_for_control(host, ctx.credentials[host])
+      assert control_closed(ctx, host) == [false, false]
+    end
+
+    defp refused!(ctx, host) do
+      assert {:error, :organization_closed} =
+               Overlay.node_for_control(host, ctx.credentials[host])
+
+      assert control_closed(ctx, host) == [true, true]
+    end
+
+    # As the tenant reads it of the device, and as it is answered when the
+    # device presents its credential.
+    defp control_closed(ctx, host) do
+      verify = %{credential: ctx.credentials[host]}
+
+      for answer <- [
+            call!(ctx.cred, :get, "/nodes/#{host}", 200),
+            call!(ctx.cred, :post, "/nodes/#{host}/verify-credential", 200, verify)
+          ],
+          do: answer["control_closed"]
     end
   end
 
