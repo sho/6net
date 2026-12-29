@@ -148,6 +148,39 @@ defmodule Sixnet.Overlay.Render do
   lists — and an empty address there is `ErrNotReachable`, which is what a
   half-rendered document should be.
 
+  ## A device that is there by a link takes no service
+
+  A node's place in an organization is its own or a link's
+  (`NodeGrant.link_id`), one row, never both. Where it is a link's, the node
+  is the provider's, and what reaches it there is the consumer's policy cut
+  down to the provider's export (docs/policy.md, "Links between
+  organisations"; `Sixnet.Overlay.Policy.Compiler`). A service of that
+  organization on that node would be a second way in that the export does not
+  bound, so it is not one:
+
+    * a path to it draws no edge (`edge/4`), in either end's World, so
+      `check` refuses it and no lease is answered for it;
+    * it is in no gateway's `leasable` (`leasable?/4`);
+    * it is not among the node's own `services`, so the device is not told to
+      listen for it (`own_services/3`);
+    * selected as the organization's relay, it is no node's `egress`.
+
+  And the link goes one way: the provider's devices are given nothing in the
+  consumer. So a path that such a node holds there draws no edge either
+  (`edge/4`), to the organization's gateway or to anything else, and no
+  service is leasable to it (`leasable?/4`).
+
+  `Sixnet.Overlay.Services`, `Sixnet.Overlay.Refusals` and
+  `Sixnet.Overlay.ReachGrants` refuse to write such a service or such a
+  path. This is the same rule asked of the rows in hand, for one written
+  before those doors refused it or by a writer that goes round them: the row
+  stays as it is and renders nothing, so a link that is revoked and made
+  again, or an export that changes, brings nothing of it back.
+  `Sixnet.Release.link_guest_services_report/0` lists the rows.
+
+  What the policy and the export allow is untouched: that is a compiled edge,
+  not a path, and it names no service.
+
   ## Sixnet owns the node's name, and the head is told what it is
 
   A node's fully-qualified overlay name is composed **here**, out of the
@@ -680,8 +713,8 @@ defmodule Sixnet.Overlay.Render do
   `"egress" => nil` is a **refusal and not a default** — an organization that
   has selected no relay has no egress, and does not fall back to the
   mothership. It is `nil` for a missing `org_egress`, a row selecting nothing,
-  a relay that is not approved, a relay whose own grant is no longer active, a
-  node holding no path to it, and the node that **hosts** the selected relay: a
+  a relay that is not approved, a relay whose own grant is no longer active
+  or is a link's and not its own, a node holding no path to it, and the node that **hosts** the selected relay: a
   relay does not exit through itself.
 
   ## Where its owner signs in
@@ -1038,7 +1071,10 @@ defmodule Sixnet.Overlay.Render do
     src = fetch_grant!(grants_by_place, reach.grantee_node_id, service.organization_id)
     dst = fetch_grant!(grants_by_place, service.node_id, service.organization_id)
 
+    # Neither end by a link: see the moduledoc, "A device that is there by a
+    # link takes no service".
     if service.status == :approved and src.status == :active and dst.status == :active and
+         not by_link?(dst) and not by_link?(src) and
          permitted_source?(service, reach, gateways) do
       [{"#{address(src)}/128", "#{address(dst)}/128", service.port}]
     else
@@ -1066,13 +1102,16 @@ defmodule Sixnet.Overlay.Render do
   # Declared and approved, never removed: the node has to know what it
   # advertised, and it may not serve what was withdrawn. And only where its
   # grant in that organization is still live, for the reason `edge/4` drops an
-  # inactive endpoint: a deactivated grant leaves no address to serve on.
+  # inactive endpoint: a deactivated grant leaves no address to serve on. And
+  # only where that grant is its own: where it is there by a link it takes no
+  # service (the moduledoc), so it is told of none.
   defp own_services(services, grants_by_place, node_id) do
     services
     |> Enum.filter(&(&1.node_id == node_id and &1.status != :removed))
-    |> Enum.filter(
-      &(fetch_grant!(grants_by_place, node_id, &1.organization_id).status == :active)
-    )
+    |> Enum.filter(fn service ->
+      place = fetch_grant!(grants_by_place, node_id, service.organization_id)
+      place.status == :active and not by_link?(place)
+    end)
     |> Enum.sort_by(&{org_index(&1.organization), &1.port, &1.id})
     |> Enum.map(&own_service(&1, grants_by_place))
   end
@@ -1152,12 +1191,18 @@ defmodule Sixnet.Overlay.Render do
   # and its services removed in the same transaction
   # (`Sixnet.Overlay.Nodes.revoke/3`), so the fourth condition can only
   # disagree with the other three where something has gone wrong; a lease is
-  # what this list authorises, and it is the list to be paranoid on.
+  # what this list authorises, and it is the list to be paranoid on. For the
+  # same reason each end's place must be its own and not a link's, which is
+  # `edge/4`'s too (the moduledoc, "A device that is there by a link takes no
+  # service").
   defp leasable?(%NodeService{} = service, node_id, grants_by_place, nodes_by_id) do
+    host = fetch_grant!(grants_by_place, service.node_id, service.organization_id)
+    holder = fetch_grant!(grants_by_place, node_id, service.organization_id)
+
     service.status == :approved and
       fetch_node!(nodes_by_id, service.node_id).status == :active and
-      fetch_grant!(grants_by_place, service.node_id, service.organization_id).status == :active and
-      fetch_grant!(grants_by_place, node_id, service.organization_id).status == :active
+      host.status == :active and not by_link?(host) and
+      holder.status == :active and not by_link?(holder)
   end
 
   # One service, as both lists spell it. `address` is the HOST's address in the
@@ -1203,6 +1248,8 @@ defmodule Sixnet.Overlay.Render do
       service.node_id == node.id -> nil
       service.status != :approved -> nil
       grant.status != :active -> nil
+      # A relay on a device that is there by a link is no service: the moduledoc.
+      by_link?(grant) -> nil
       not selects?(reach_grants, node.id, org_egress.selected_service_id, now) -> nil
       true -> relay(service, grant, org_egress)
     end
@@ -1283,6 +1330,10 @@ defmodule Sixnet.Overlay.Render do
     {:ok, index} = Prefix.index_of(overlay_prefix)
     index
   end
+
+  # Whether a place is one a link gave, and not the node's own in that
+  # organization. A node has one place in an organization, so never both.
+  defp by_link?(%NodeGrant{link_id: link_id}), do: not is_nil(link_id)
 
   defp by_id(rows), do: Map.new(rows, &{&1.id, &1})
 

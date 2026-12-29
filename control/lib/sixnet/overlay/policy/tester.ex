@@ -14,6 +14,13 @@ defmodule Sixnet.Overlay.Policy.Tester do
   the devices a test synthesises among them, by the same call. A test's
   compile is its own because its synthesised devices are its own, and what it
   costs grows with the devices there are, not with the pairs of them.
+
+  A target a test denies is read to the last edge when the test holds. So a
+  test that denies two or more reads its edges once, for those from its
+  source to an address one of its targets names, and looks for each target's
+  answer among those: a test may have many targets, and one more does not
+  cost another pass over every edge. The question asked of an edge is the
+  same either way.
   """
 
   alias Sixnet.Overlay.Network
@@ -57,16 +64,38 @@ defmodule Sixnet.Overlay.Policy.Tester do
        ) do
     {aug_opts, src_cidrs, target_map} = augment_for_test(src_sel, accepts ++ denies, places, opts)
 
-    # `allowed?/5` reads the edges whose source is one of `src_cidrs`, by the
-    # same string, and no other edge: those are the ones built.
-    edges = Compiler.compile(policy, Map.put(aug_opts, :touching, MapSet.new(src_cidrs)))
+    # A test reads the edges whose source is one of `src_cidrs`, by the same
+    # string, and no other edge: those are the ones built.
+    sources = MapSet.new(src_cidrs)
+    edges = Compiler.compile(policy, Map.put(aug_opts, :touching, sources))
+
+    # A target is asked of the edges one at a time, to the first that answers
+    # it: a denied one, where the test holds, to the last. There are as many
+    # edges as the source's rules reach devices, so a test that denies two or
+    # more keeps, in one pass, the edges from its source to an address one of
+    # its targets names, and asks each target of those. No edge a target could
+    # be answered by is left out, so `allowed?/5` says of the kept ones what
+    # it says of them all. The pass costs about what one denied target does,
+    # so a test that denies fewer is asked of the edges as they are.
+    asked =
+      case denies do
+        [_, _ | _] ->
+          named = target_map |> Map.values() |> Enum.concat() |> MapSet.new()
+
+          Enum.filter(edges, fn {src, dst, _proto, _range} ->
+            MapSet.member?(sources, src) and MapSet.member?(named, dst)
+          end)
+
+        _fewer ->
+          edges
+      end
 
     accept_failures =
       Enum.flat_map(accepts, fn %{"raw" => raw, "target" => target, "port" => port} ->
         dst_cidrs = Map.fetch!(target_map, target)
 
         if src_cidrs != [] and dst_cidrs != [] and
-             allowed?(edges, src_cidrs, dst_cidrs, proto, port) do
+             allowed?(asked, src_cidrs, dst_cidrs, proto, port) do
           []
         else
           [
@@ -84,7 +113,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
         dst_cidrs = Map.fetch!(target_map, target)
 
         if src_cidrs != [] and dst_cidrs != [] and
-             allowed?(edges, src_cidrs, dst_cidrs, proto, port) do
+             allowed?(asked, src_cidrs, dst_cidrs, proto, port) do
           [
             %{
               path: "$.tests[#{idx}].deny",

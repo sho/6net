@@ -401,6 +401,14 @@ defmodule Sixnet.Overlay.Grants do
   second by `Sixnet.Overlay.Nodes.revoke/3`, and re-deriving is not how
   either comes back — a grant comes back through `ensure/4`'s `reactivated`,
   which derives afresh once the grant is active again.
+
+  Nor does a place that is a link's (`NodeGrant.link_id`). A device that is in
+  an organization by a link is given no path there and takes no service there
+  (docs/policy.md, "Links between organisations"), so it gets no path to the
+  gateway and the gateway none to it, whichever of the callers asks: a place
+  brought back by `ensure/4`, or the gateway's approval, which derives every
+  active grant in the organization. `Sixnet.Overlay.ReachGrants` would refuse
+  such a path; a derivation has other paths to open and must not stop at one.
   """
   @spec derive_platform_defaults(term(), NodeGrant.t(), keyword()) ::
           {:ok, [ReachGrant.t()]} | {:error, term()}
@@ -408,6 +416,11 @@ defmodule Sixnet.Overlay.Grants do
 
   def derive_platform_defaults(_actor, %NodeGrant{status: status}, _opts) when status != :active,
     do: {:ok, []}
+
+  # A place that is a link's: see the doc above.
+  def derive_platform_defaults(_actor, %NodeGrant{link_id: link_id}, _opts)
+      when not is_nil(link_id),
+      do: {:ok, []}
 
   def derive_platform_defaults(actor, %NodeGrant{} = grant, opts) do
     AfterCommit.transact(fn ->
@@ -625,6 +638,15 @@ defmodule Sixnet.Overlay.Grants do
   anyway (`Sixnet.Overlay.Egress.admit/2` → `not_selected`). The runtime's
   node is resolved through `node → case_runtime_id → agent_runs`, the only
   direction that linkage runs.
+
+  `{:ok, []}` too when the selected relay is on a device that is in the
+  organization by a link. Such a device takes no service there (docs/policy.md,
+  "Links between organisations") and
+  `Sixnet.Overlay.EgressSelection.select_service/3` refuses to select one, but
+  a selection made before that rule was enforced still stands as the
+  organization made it. `Sixnet.Overlay.ReachGrants` refuses a path to it, and
+  a case that starts must not fail for that: it has no exit, as in an
+  organization that selected none.
   """
   @spec derive_for_runtime_start(term(), Subject.t(), keyword()) ::
           {:ok, [ReachGrant.t()]} | {:error, term()}
@@ -635,25 +657,43 @@ defmodule Sixnet.Overlay.Grants do
           {:ok, []}
 
         {%NodeService{} = service, causation_id} ->
-          expires_at = Keyword.fetch!(opts, :expires_at)
-
-          runtime.id
-          |> case_node_ids()
-          |> Enum.reduce_while({:ok, :opened}, fn node_id, {:ok, :opened} ->
-            case ReachGrants.grant_egress_selection(actor, node_id, service,
-                   expires_at: expires_at,
-                   causation_id: causation_id
-                 ) do
-              {:ok, _reach} -> {:cont, {:ok, :opened}}
-              {:error, error} -> {:halt, {:error, error}}
-            end
-          end)
-          |> case do
-            {:ok, :opened} -> {:ok, active_egress_grants(runtime.id)}
-            {:error, error} -> {:error, error}
+          if there_by_a_link?(service.node_id, service.organization_id) do
+            {:ok, []}
+          else
+            open_for_runtime(actor, runtime, service, causation_id, opts)
           end
       end
     end)
+  end
+
+  defp open_for_runtime(actor, runtime, service, causation_id, opts) do
+    expires_at = Keyword.fetch!(opts, :expires_at)
+
+    runtime.id
+    |> case_node_ids()
+    |> Enum.reduce_while({:ok, :opened}, fn node_id, {:ok, :opened} ->
+      case ReachGrants.grant_egress_selection(actor, node_id, service,
+             expires_at: expires_at,
+             causation_id: causation_id
+           ) do
+        {:ok, _reach} -> {:cont, {:ok, :opened}}
+        {:error, error} -> {:halt, {:error, error}}
+      end
+    end)
+    |> case do
+      {:ok, :opened} -> {:ok, active_egress_grants(runtime.id)}
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  # A node has one place in an organization, its own or a link's, never both.
+  defp there_by_a_link?(node_id, org_id) do
+    Repo.exists?(
+      from(place in NodeGrant,
+        where: place.node_id == ^node_id and place.organization_id == ^org_id,
+        where: not is_nil(place.link_id)
+      )
+    )
   end
 
   @doc """

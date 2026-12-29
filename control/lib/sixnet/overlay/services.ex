@@ -344,7 +344,9 @@ defmodule Sixnet.Overlay.Services do
   machine is the platform's, in a tenant's network only on a server that
   network owns and that is no computer's guest, and otherwise
   `{:error, :runner_not_registered}`.
-  A revoked node declares nothing at all: `{:error, :node_not_active}`.
+  A revoked node declares nothing at all: `{:error, :node_not_active}`. Nor
+  does a node that is in the organization by a link, with the same answer: it
+  takes no service there (`active_node/2`).
   A node the organization has not granted an address to is refused by the
   database, as `{:error, changeset}` on `:node_id`.
   """
@@ -786,22 +788,41 @@ defmodule Sixnet.Overlay.Services do
   retract. The presence row itself keeps the node's verbatim current set; this
   is only the ledger of what it has ever declared.
 
-  Declares into every organization the node holds a live grant in: the composite
-  foreign key means a service exists only where its node has an address, and a
-  node reachable in two tenants offers its listeners to both. A node holding no
-  live grant at all is `{:error, :node_not_granted}` — it is off the network and
-  has nowhere to declare.
+  Declares into every organization the node holds a live grant of its own in:
+  the composite foreign key means a service exists only where its node has an
+  address, and a node reachable in two tenants offers its listeners to both.
+  Not into one it is in by a link: it takes no service there (`active_node/2`),
+  and a node whose only live places are by a link declares nothing,
+  `{:ok, []}`. A node holding no live grant at all is
+  `{:error, :node_not_granted}` — it is off the network and has nowhere to
+  declare.
+
+  **An entry that names an organization is declared there and nowhere else.**
+  `:org_id` on an entry is the one organization the node serves that listener
+  for: the door of a forward, which lets in one organization's gateway. It can
+  only narrow. Where the entry may be declared, and whether the batch is
+  refused, are decided as they are without it, by each place's owner; then
+  every organization but the one named is left out. So a node cannot use it to
+  declare where it could not before, and a batch that was accepted is
+  accepted. An organization named in which the entry would not have been
+  declared anyway (the node has no place of its own there, or its owner there
+  may not declare the kind) declares nothing and is logged, not refused: a place ends
+  between two of the node's documents, and a refusal is of the whole heartbeat.
+
+  Nothing is withdrawn by it either. A listener an earlier beat declared in
+  another organization stays as it is until a person removes it.
   """
   @spec declare_advertised(Node.t(), [map()]) :: {:ok, [NodeService.t()]} | {:error, term()}
   def declare_advertised(%Node{}, []), do: {:ok, []}
 
   def declare_advertised(%Node{} = node, advertised) when is_list(advertised) do
     with %Node{status: :active} = node <- Repo.get!(Node, node.id),
-         {:ok, places} <- declaring_places(node),
+         {:ok, [_ | _] = places} <- declaring_places(node),
          {:ok, declarations} <- parse_advertised(places, advertised) do
       declare_into_each(node, declarations)
     else
       %Node{} -> {:error, :node_not_active}
+      {:ok, []} -> {:ok, []}
       {:error, reason} -> {:error, reason}
     end
   end
@@ -849,6 +870,9 @@ defmodule Sixnet.Overlay.Services do
   # device that is one tenant's server and another's laptop advertises one set,
   # so a kind goes where its owner may declare it, and is refused only where no
   # owner of the device may.
+  #
+  # An entry that names an organization is narrowed to it last (`only_in/3`),
+  # once what is admitted and what is refused have been decided without it.
   defp parse_advertised(places, advertised) do
     Enum.reduce_while(advertised, {:ok, []}, fn entry, {:ok, acc} ->
       raw_kind = Map.fetch!(entry, :kind)
@@ -865,12 +889,32 @@ defmodule Sixnet.Overlay.Services do
         end
 
       cond do
-        admitted != [] -> {:cont, {:ok, acc ++ admitted}}
+        admitted != [] -> {:cont, {:ok, acc ++ only_in(admitted, entry, places)}}
         configured_runner?(places, raw_kind) -> {:cont, {:ok, acc}}
         true -> {:halt, {:error, {:kind_refused, %{kind: raw_kind}}}}
       end
     end)
   end
+
+  # What is admitted, less every organization but the one the entry names.
+  # An entry that names none is admitted where it was.
+  defp only_in(admitted, %{org_id: named} = entry, [{_organization_id, node} | _places])
+       when is_binary(named) do
+    case Enum.filter(admitted, fn {organization_id, _declaration} -> organization_id == named end) do
+      [] ->
+        Logger.info(
+          "presence: node #{node.id} advertised #{entry.kind} for organization #{named}, " <>
+            "where it may not be declared; declared nothing for it"
+        )
+
+        []
+
+      there ->
+        there
+    end
+  end
+
+  defp only_in(admitted, _entry, _places), do: admitted
 
   # A runner host's connector says it has a runner wherever it runs. On one of
   # the platform's own configured runners that is true and declares nothing:
@@ -923,16 +967,21 @@ defmodule Sixnet.Overlay.Services do
   defp self_declarable(%Node{user_id: id}) when not is_nil(id), do: Kinds.heartbeat(:user)
   defp self_declarable(%Node{}), do: []
 
-  # Each organization the node has a live grant in, with the node as it is there.
+  # Each organization the node has a live grant of its own in, with the node
+  # as it is there. Not where it is by a link: it takes no service there
+  # (`active_node/2`), so none where every live place it has is by a link.
   defp declaring_places(%Node{} = node) do
     NodeGrant
     |> where([grant], grant.node_id == ^node.id)
     |> where([grant], grant.status == :active)
-    |> select([grant], grant.organization_id)
+    |> select([grant], {grant.organization_id, grant.link_id})
     |> Repo.all()
     |> case do
-      [] -> {:error, :node_not_granted}
-      organization_ids -> {:ok, Enum.map(organization_ids, &{&1, NodeClaims.seen_in(node, &1)})}
+      [] ->
+        {:error, :node_not_granted}
+
+      places ->
+        {:ok, for({org_id, nil} <- places, do: {org_id, NodeClaims.seen_in(node, org_id)})}
     end
   end
 
@@ -1102,11 +1151,30 @@ defmodule Sixnet.Overlay.Services do
   # Likewise read fresh, and as the organization has it: the owner whose kinds
   # count is the one its tenant has, and a node the tenant let go of is as gone
   # from here as a revoked one.
+  #
+  # A node that is in the organization by a link is not one a service is
+  # declared or approved on there. It is the provider's, and what reaches it is
+  # the consumer's policy cut down to the provider's export (docs/policy.md,
+  # "Links between organisations"), which a service and the paths to it would
+  # go round.
   defp active_node(node_id, org_id) do
-    case Node |> Repo.get!(node_id) |> NodeClaims.seen_in(org_id) do
-      %Node{status: :active} = node -> {:ok, node}
-      %Node{} -> {:error, :node_not_active}
+    with false <- there_by_a_link?(node_id, org_id),
+         %Node{status: :active} = node <-
+           Node |> Repo.get!(node_id) |> NodeClaims.seen_in(org_id) do
+      {:ok, node}
+    else
+      _guest_or_gone -> {:error, :node_not_active}
     end
+  end
+
+  # A node has one place in an organization, its own or a link's, never both.
+  defp there_by_a_link?(node_id, org_id) do
+    Repo.exists?(
+      from(grant in NodeGrant,
+        where: grant.node_id == ^node_id and grant.organization_id == ^org_id,
+        where: not is_nil(grant.link_id)
+      )
+    )
   end
 
   # What makes a listener *the gateway* is that the machine behind it belongs

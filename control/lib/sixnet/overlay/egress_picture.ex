@@ -30,11 +30,14 @@ defmodule Sixnet.Overlay.EgressPicture do
   in this context. Nothing here is a decision.
   """
 
+  import Ecto.Query, only: [from: 2]
+
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.EgressRefusals
   alias Sixnet.Overlay.EgressSelection
   alias Sixnet.Overlay.Inspection
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodePresence
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.Platform
@@ -75,6 +78,16 @@ defmodule Sixnet.Overlay.EgressPicture do
   a person is looking for. Only `:active` nodes appear, and only `:declared` and
   `:approved` egress services: a removed relay is gone from the picture, not
   greyed out in it.
+
+  A relay on a node that is in the organization by a link is not an exit and is
+  not listed as one: such a node takes no service there (docs/policy.md, "Links
+  between organisations"), `Sixnet.Overlay.EgressSelection.select_service/3`
+  refuses it and the render draws no way out through it. That holds for one
+  selected before the rule was enforced too. The selection is the
+  organization's decision and stays as it was made, so the picture then has a
+  `selected_service_id` that none of its exits answers to — which is what is
+  true: the organization has no exit until it selects another or clears this
+  one.
   """
   @spec build(Network.ref()) :: t()
   def build(%{id: org_id} = organization) do
@@ -86,7 +99,7 @@ defmodule Sixnet.Overlay.EgressPicture do
     %{
       nodes: nodes(machines, gateway),
       gateway: gateway(gateway, online),
-      exits: exits(Services.list(org_id), egress.selected_service_id, online),
+      exits: exits(own_services(org_id), egress.selected_service_id, online),
       allowlist: egress.allowed_hosts,
       refusals: EgressRefusals.recent(org_id)
     }
@@ -108,6 +121,20 @@ defmodule Sixnet.Overlay.EgressPicture do
     do: %{name: node.name, online: Map.get_lazy(online, node.id, fn -> present?(node) end)}
 
   defp present?(%Node{id: node_id}), do: Repo.exists?(NodePresence, node_id: node_id)
+
+  # The organization's services, less those on a node that is there by a link.
+  defp own_services(org_id) do
+    by_a_link =
+      Repo.all(
+        from(place in NodeGrant,
+          where: place.organization_id == ^org_id and not is_nil(place.link_id),
+          select: place.node_id
+        )
+      )
+      |> MapSet.new()
+
+    org_id |> Services.list() |> Enum.reject(&MapSet.member?(by_a_link, &1.node_id))
+  end
 
   defp exits(services, selected_service_id, online) do
     services
