@@ -947,6 +947,50 @@ defmodule Sixnet.Overlay.RenderWorkerTest do
       end
     end
 
+    # Which waiting jobs are free is read by a subquery that locks them, inside
+    # the statement that writes them. A plan may run a subquery again for every
+    # row beside it, and with thousands of renders waiting that is past the
+    # 15 s a statement has.
+    test "is read once by a join from outside a transaction, whatever its plan" do
+      Repo.delete_all(Oban.Job)
+      [first | _] = node_ids = for _ <- 1..50, do: Ecto.UUID.generate()
+      {:ok, [_queued]} = RenderWorker.enqueue([first])
+
+      # The statement the worker sends, and not a copy of it.
+      assert [{query, [[^first]]}] = lookups(fn -> RenderWorker.enqueue([first]) end)
+
+      # The plan is made while the table holds one job, and every way to join
+      # that reads each side once is off: the plan a connection can be left
+      # holding when the table was last counted nearly empty.
+      Repo.query!("ANALYZE oban_jobs")
+      Repo.query!("SET LOCAL plan_cache_mode = force_generic_plan")
+
+      for off <- ~w(hashjoin mergejoin indexscan indexonlyscan bitmapscan material) do
+        Repo.query!("SET LOCAL enable_#{off} = off")
+      end
+
+      Repo.query!("PREPARE render_join AS " <> query)
+      Repo.query!("EXPLAIN EXECUTE render_join(#{literal([first])})")
+
+      {:ok, _jobs} = RenderWorker.enqueue(node_ids)
+
+      %{rows: [[[%{"Plan" => plan}]]]} =
+        Repo.query!("EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE render_join(#{literal(node_ids)})")
+
+      Repo.query!("DEALLOCATE render_join")
+
+      # The counts `ANALYZE` writes outlive the test's rollback, and "one job"
+      # is not a count to leave to the tests that follow.
+      Repo.query!("ANALYZE oban_jobs")
+
+      assert [locked] = plan |> steps() |> Enum.filter(&(&1["Node Type"] == "LockRows"))
+      assert locked["Actual Loops"] == 1
+      assert locked["Actual Rows"] == 50
+      assert plan["Actual Rows"] == 50
+    end
+
+    defp steps(plan), do: [plan | Enum.flat_map(plan["Plans"] || [], &steps/1)]
+
     # A value as SQL text. Only node ids and transaction ids pass through here.
     defp literal(values) when is_list(values),
       do: "ARRAY[#{Enum.map_join(values, ", ", &literal/1)}]::text[]"

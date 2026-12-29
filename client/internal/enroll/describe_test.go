@@ -141,6 +141,15 @@ func TestDescribeAnswers(t *testing.T) {
 				}
 			}
 		}},
+		"a closed organisation": {409, `{"error":"organization_closed"}`, func(t *testing.T, _ Description, err error) {
+			var refused *AttachError
+			if code, _ := exitcodes.Of(err); code != exitcodes.Usage || !errors.As(err, &refused) || refused.Reason != "organization_closed" {
+				t.Fatalf("= %v, want organization_closed", err)
+			}
+			if !strings.Contains(err.Error(), "the organisation this enrolment is for is closed") {
+				t.Fatalf("the refusal does not say it is closed: %v", err)
+			}
+		}},
 		"no answer": {502, "", func(t *testing.T, _ Description, err error) {
 			if err == nil || errors.Is(err, ErrNoDescription) {
 				t.Fatalf("= %v, want a failure that is not \"cannot be asked\"", err)

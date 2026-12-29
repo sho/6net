@@ -192,6 +192,10 @@ of them. A prefix in a test names no such device: it is answered by the
 organisation's own devices in it, or, where there are none, by a stand-in at an
 address no link's device has.
 
+A test that passed can stop passing when a device it names
+[changes hands](#links-between-organisations): the policy in force stays as it
+is, and the next one to be validated or saved with that test is refused.
+
 ## Selectors
 
 | Selector | Where | What it matches |
