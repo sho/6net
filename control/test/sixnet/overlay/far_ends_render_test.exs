@@ -1178,6 +1178,29 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
       assert Enum.count(renders, &(&1 == ctx.gateway)) == 1
     end
 
+    # Waiting is every state a queue has yet to start a job from. One that
+    # failed and is to be tried again would otherwise queue the whole network
+    # once more, for an event the renders here have read.
+    test "a fan-out that waits to be tried again, or for its time, is stood for", ctx do
+      assert declared_by_heartbeat(ctx) == :declared
+      call!(ctx.credential, :delete, "#{ctx.base}/services/#{door_id(ctx)}", 200)
+      assert declared_by_heartbeat(ctx) == :declared
+      [first, failed, timed] = fan_out_jobs(ctx.network)
+
+      for {job, state} <- [{failed, "retryable"}, {timed, "scheduled"}] do
+        Repo.update_all(from(row in Oban.Job, where: row.id == ^job.id),
+          set: [state: state, scheduled_at: DateTime.add(DateTime.utc_now(), 60)]
+        )
+      end
+
+      assert :ok = FarEndsWorker.perform(first)
+
+      for job <- [failed, timed] do
+        assert %Oban.Job{state: "cancelled", meta: meta} = Repo.get!(Oban.Job, job.id)
+        assert meta["absorbed_by"] == first.id
+      end
+    end
+
     test "a run that stops before it has queued every node stands for none: the others " <>
            "that wait are left to run for themselves",
          ctx do

@@ -452,8 +452,8 @@ defmodule Sixnet.Overlay.RenderWorker do
   asks for, is taken first: a queue takes every waiting job of a smaller
   number before any of a larger one, whichever organization each is for. A
   render a fact owes the nodes it is about is 0. One that may wait asks for
-  `behind/0`: the other ends of a port a service shuts
-  (`Sixnet.Overlay.Services`), of which there is a whole network for each
+  `behind/0`: the other ends of a port a service shuts or opens
+  (`Sixnet.Overlay.FarEndsWorker`), of which there is a whole network for each
   event, so that a burst of them delays no other render; and the nodes the
   reconciler's pass names only within its slack
   (`Sixnet.Overlay.ReconcileWorker`), which after such an event are the same

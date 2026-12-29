@@ -5,11 +5,10 @@ defmodule Sixnet.Overlay.FarEndsWorker do
   nodes of every organization it exports to.
 
   `Sixnet.Overlay.Services` decides which event owes them a render
-  (`enqueue_far_ends/2` there). It used to queue them itself, one job for
-  each node in the transaction that wrote the event, so ten runners that
-  first declared a door in a network of three hundred inserted three thousand
-  rows, of which a render cancelled about nine in ten. It now inserts one of
-  these, and the nodes are queued when it runs.
+  (`enqueue_far_ends/2` there) and inserts one of these for it. The nodes are
+  queued when it runs, and not by the event: ten runners that first declare a
+  door in a network of three hundred insert ten of these, where a render for
+  each node of each event would be three thousand rows.
 
   ## In the event's transaction
 
@@ -23,13 +22,18 @@ defmodule Sixnet.Overlay.FarEndsWorker do
 
   `perform/1` opens no transaction. Everything it knows of has committed, so
   `RenderWorker.enqueue/3` joins a node's waiting render and inserts one only
-  for a node that has none, as it does for the reconciler's pass. A burst of
-  R events in a network of N nodes therefore leaves R of these and at most N
-  renders waiting, where it left R×N.
+  for a node that has none, as it does for the reconciler's pass. So one run
+  queues at most one waiting render for each node, and a run that starts once
+  another has queued its nodes joins those that wait still. Runs a queue starts
+  together do not see each other's renders and may each queue one for a node.
+  The first of a node's renders to run cancels the others that wait ("What a
+  render absorbs" in `Sixnet.Overlay.RenderWorker`).
 
-  Each is queued behind every other render (`RenderWorker.behind/0`), and a
+  A render queued here is behind every other (`RenderWorker.behind/0`), and a
   node whose render is waiting already is left where it is: at 0 if a fact
-  queued it for its own sake, as the host of the service is.
+  queued it for its own sake, as the host of the service is, or if a pass of
+  the reconciler ran after the event committed and before this job did. Such
+  a pass finds the far ends owed a render and none waiting.
 
   This job itself is not behind. It reads two lists of nodes and inserts
   rows, and until it has run nothing says the far ends are owed but the
@@ -41,7 +45,9 @@ defmodule Sixnet.Overlay.FarEndsWorker do
   waiting, and once the renders are queued it cancels those that are waiting
   still. Each of them was committed, and so was its event, before the first
   render was queued here, so those renders read it. A job a queue has started
-  meanwhile is passed over and runs; what it queues joins what is waiting.
+  meanwhile is passed over and runs. A `retryable` one that is due as it is
+  stood for can be put back by Oban's stager and run once more, harmlessly, as
+  `Sixnet.Overlay.RenderWorker` says of renders.
 
   The cancelling comes last so that nothing depends on it: a run that stops
   anywhere before it leaves every other job to run for itself.
@@ -68,10 +74,14 @@ defmodule Sixnet.Overlay.FarEndsWorker do
   @doc """
   Leaves the far ends of `organization_id` owed a render. Call it in the
   transaction that writes the event.
+
+  It raises if the job is not inserted, so the event is rolled back with it.
+  An error answered instead would be the caller's to pass on, and a heartbeat
+  would answer the node 422 for a fault that is not the node's.
   """
-  @spec enqueue(Ecto.UUID.t()) :: {:ok, Oban.Job.t()} | {:error, Ecto.Changeset.t()}
+  @spec enqueue(Ecto.UUID.t()) :: {:ok, Oban.Job.t()}
   def enqueue(organization_id) when is_binary(organization_id),
-    do: %{organization_id: organization_id} |> new() |> Oban.insert()
+    do: {:ok, %{organization_id: organization_id} |> new() |> Oban.insert!()}
 
   @impl Oban.Worker
   def perform(%Oban.Job{} = job), do: run(job, steps())

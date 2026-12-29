@@ -1451,22 +1451,30 @@ defmodule Sixnet.Overlay.Services do
   # every heartbeat of a runner but its first.
   #
   # They are not queued here. One job is, `Sixnet.Overlay.FarEndsWorker`, in
-  # this transaction, and it queues them when it runs: there is one of them
-  # for every node of the network for each such event, so ten runners
-  # declaring in a network of three hundred queued three thousand rows from
-  # ten heartbeats, and now queue ten and at most three hundred.
+  # this transaction, and it queues them when it runs. Ten runners declaring
+  # in a network of three hundred insert ten rows from ten heartbeats, and
+  # each run of a fan-out queues at most one waiting render for each node.
+  # Runs started together may each queue one, and a node's first render
+  # cancels its others that wait.
   #
-  # They wait behind every other render (`RenderWorker.behind/0`). The host's
-  # own, queued above, is what stops the port being reached: its filter is the
-  # one that enforces. A far end's World says only where it may go, and until
-  # its render runs it is told of a port its packets are dropped at.
+  # The fan-out queues them behind every other render
+  # (`RenderWorker.behind/0`). A pass of the reconciler that comes between
+  # this commit and the fan-out's run queues them at 0, as it does any node
+  # owed a render, and the fan-out leaves them there. They may wait because
+  # the host's own render, queued above, is what stops the port being reached:
+  # its filter is the one that enforces. A far end's World says only where it
+  # may go, and until its render runs it is told of a port its packets are
+  # dropped at.
+  #
+  # A fan-out that is not inserted raises, and takes the event with it: it is
+  # not one of the answers that say nothing moved.
   defp enqueue_far_ends(previous, %NodeService{organization_id: org_id} = service) do
     moved = Enum.uniq([Compiler.shut_port(previous), Compiler.shut_port(service)])
 
     with [_before, _after] <- moved,
          policy = Policies.parsed_by_org([org_id])[org_id],
-         true <- Enum.any?(moved, &names_shut_port?(policy, &1)),
-         {:ok, fan_out} <- FarEndsWorker.enqueue(org_id) do
+         true <- Enum.any?(moved, &names_shut_port?(policy, &1)) do
+      {:ok, fan_out} = FarEndsWorker.enqueue(org_id)
       {:ok, [fan_out]}
     else
       _nothing_moved -> {:ok, []}
