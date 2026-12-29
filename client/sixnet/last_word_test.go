@@ -623,10 +623,10 @@ func TestADaemonThatPanicsWritesNoLastWord(t *testing.T) {
 // the daemon ends.
 func TestADaemonThatCannotWriteItsLastWordSaysSoInTheLog(t *testing.T) {
 	c := aDevice(t)
-	var said atomic.Value
+	var said atomic.Int32
 	c.Log = func(format string, args ...any) {
 		if strings.Contains(format, "could not write down that the daemon stopped") {
-			said.Store(format)
+			said.Add(1)
 		}
 	}
 	failed := errors.New("ended")
@@ -641,8 +641,10 @@ func TestADaemonThatCannotWriteItsLastWordSaysSoInTheLog(t *testing.T) {
 	if !errors.Is(err, failed) {
 		t.Fatalf("run = %v, want the daemon's own error", err)
 	}
-	if said.Load() == nil {
-		t.Fatal("nothing in the log says the last word was not written")
+	// Once: a daemon that held the directory has had its turn, and does not
+	// take the directory a second time to try again.
+	if n := said.Load(); n != 1 {
+		t.Fatalf("the log says %d times that the last word was not written, want once", n)
 	}
 	if info, err := os.Stat(filepath.Join(c.Dir, "status.json")); err != nil || !info.IsDir() {
 		t.Fatalf("status.json: %v, %v", info, err)
