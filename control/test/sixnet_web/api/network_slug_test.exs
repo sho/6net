@@ -11,9 +11,11 @@ defmodule SixnetWeb.Api.NetworkSlugTest do
   use SixnetWeb.ConnCase, async: true
 
   import Ecto.Query
+  import ExUnit.CaptureIO, only: [capture_io: 1]
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Overlay.Network
+  alias Sixnet.Release
   alias Sixnet.Repo
   alias Sixnet.Tenants
 
@@ -30,9 +32,10 @@ defmodule SixnetWeb.Api.NetworkSlugTest do
 
   # A network whose stored slug has the form of an id. Written to the table,
   # since no call makes one.
-  defp stored_with_an_id_for_a_slug!(credential) do
+  defp stored_with_an_id_for_a_slug!(credential), do: store_slug!(credential, id_form())
+
+  defp store_slug!(credential, slug) do
     id = network!(credential)
-    slug = id_form()
     {1, _} = Repo.update_all(from(n in Network, where: n.id == ^id), set: [slug: slug])
     {id, slug}
   end
@@ -189,6 +192,67 @@ defmodule SixnetWeb.Api.NetworkSlugTest do
 
       assert put(credential, UUIDv7.generate(), 422, %{name: "Network", slug: slug}) ==
                %{"error" => "invalid", "fields" => %{"slug" => ["has the form of an id"]}}
+    end
+  end
+
+  describe "the report of slugs of the form of an id" do
+    defp report, do: capture_io(fn -> Release.slugs_of_id_form_report() end)
+
+    defp tenant_of(network), do: Repo.get!(Network, network).tenant_id
+
+    test "is one line where there is none" do
+      network!(tenant!())
+      assert report() == "0 networks of 0 tenants have a slug of the form of an id\n"
+    end
+
+    test "counts and names them for each tenant, closed ones too, and writes nothing" do
+      [one, two] = [tenant!(), tenant!()]
+      for credential <- [one, two], do: network!(credential)
+
+      held = for _ <- 1..2, do: stored_with_an_id_for_a_slug!(one)
+      [{first, first_slug}, {second, second_slug}] = Enum.sort_by(held, &elem(&1, 1))
+      {other, other_slug} = stored_with_an_id_for_a_slug!(two)
+      call!(one, :put, "/networks/#{second}/closure", 200)
+
+      written = fn ->
+        {Repo.all(from(n in Network, order_by: n.id)), Repo.aggregate(Oban.Job, :count)}
+      end
+
+      before = written.()
+
+      ones = """
+      tenant #{tenant_of(first)}: 2 networks
+        network #{first} (#{first_slug})
+        network #{second} (#{second_slug}), closed
+      """
+
+      twos = """
+      tenant #{tenant_of(other)}: 1 networks
+        network #{other} (#{other_slug})
+      """
+
+      in_order = if tenant_of(first) < tenant_of(other), do: ones <> twos, else: twos <> ones
+
+      assert report() ==
+               in_order <> "3 networks of 2 tenants have a slug of the form of an id\n"
+
+      assert written.() == before
+    end
+
+    test "lists a stored slug where a new one is refused, and no other" do
+      credential = tenant!()
+      <<head::binary-size(35), _last::binary-size(1)>> = one = id_form()
+      near = [head, one <> "0", "0" <> one, head <> "g", String.replace(one, "-", "")]
+
+      for slug <- [one, String.duplicate("0", 8) <> "-0000-0000-0000-000000000000" | near] do
+        body = %{name: "Network", slug: slug}
+        refused? = call(credential, :put, "/networks/#{UUIDv7.generate()}", body).status == 422
+
+        # One that is made is stored already.
+        if refused?, do: store_slug!(credential, slug)
+        assert String.contains?(report(), "(#{slug})") == refused?, slug
+        assert refused? == slug not in near, slug
+      end
     end
   end
 

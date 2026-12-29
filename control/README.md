@@ -385,6 +385,32 @@ network, so a device in two networks is two places:
 Run it once more when only this release runs, and do the same with what it
 lists. There is no migration.
 
+### A new slug has not the form of an id, at the deploy that first has that rule
+
+A new network's slug may not have the form of an id (32 hexadecimal digits in
+groups of 8, 4, 4, 4 and 12): creating one is 422 `invalid`, each time it is
+sent. So a tenant that makes networks must refuse the form in its own check of a
+slug, and that check is deployed before this release is.
+
+**Before this release serves, run the report:**
+
+    bin/sixnet eval 'Sixnet.Release.slugs_of_id_form_report()'
+
+It writes nothing and holds up nothing. It lists, for each tenant, the networks
+whose slug has the form, closed ones included, and counts them:
+
+    tenant <id>: 2 networks
+      network <id> (<slug>)
+      network <id> (<slug>), closed
+    2 networks of 1 tenants have a slug of the form of an id
+
+- **`0 networks`**: go on.
+- **A network is listed**: it keeps its slug and is read, renamed, linked, closed
+  and reopened as any other. Tell its tenant that a forward
+  (`--forward vmrunner@…`) names it by its id. It does not hold up the deploy.
+
+There is no migration.
+
 ### Rolling back to this release from a later one
 
 A service's kind is stored as a word. A later release may write a word this

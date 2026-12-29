@@ -36,6 +36,42 @@ defmodule Sixnet.Overlay.Network do
   @spec platform_id() :: Ecto.UUID.t()
   def platform_id, do: @platform_id
 
+  # Thirty-two lower-case hexadecimal digits in groups of 8, 4, 4, 4 and 12:
+  # every text a device reads as an id, whatever its version bits say
+  # (`idWord` in the client's forwarder).
+  @id_form ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/
+
+  @doc """
+  Whether a slug has the form of an id, which a new network's may not
+  (`Sixnet.Api.put_network/3`). The one place that says what the form is.
+  """
+  @spec slug_of_id_form?(String.t()) :: boolean()
+  def slug_of_id_form?(slug) when is_binary(slug), do: slug =~ @id_form
+
+  @typedoc "A network whose slug has the form of an id."
+  @type of_id_form :: %{
+          id: Ecto.UUID.t(),
+          slug: String.t(),
+          tenant_id: Ecto.UUID.t() | nil,
+          closed_at: DateTime.t() | nil
+        }
+
+  @doc """
+  Every network, closed ones included, whose slug has the form of an id, in
+  the order of the tenant and then the slug. For
+  `Sixnet.Release.slugs_of_id_form_report/0`. Reads only, in one statement,
+  and asks each slug `slug_of_id_form?/1` here and not in the statement.
+  """
+  @spec with_slugs_of_id_form() :: [of_id_form()]
+  def with_slugs_of_id_form do
+    from(n in __MODULE__,
+      order_by: [n.tenant_id, n.slug],
+      select: map(n, [:id, :slug, :tenant_id, :closed_at])
+    )
+    |> Sixnet.Repo.all()
+    |> Enum.filter(&slug_of_id_form?(&1.slug))
+  end
+
   @doc "Narrows a query rooted at networks to the open ones."
   @spec open(Ecto.Queryable.t()) :: Ecto.Query.t()
   def open(queryable \\ __MODULE__) do
