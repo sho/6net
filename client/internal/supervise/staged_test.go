@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
@@ -106,7 +108,15 @@ func replacing(t *testing.T, goos string) (Options, *stepped, state.Node) {
 	return opts, runner, exchanged(t, opts.StateDir)
 }
 
-// namesIn is what a directory holds, at its top.
+// lockFile is the state directory's lock file. Whoever takes the directory's
+// lock or asks it leaves one where there was none (state), an install that
+// refuses before it writes anything included, and a discard keeps it: it
+// holds nothing. So it is left out of what these tests say a directory
+// holds, and what an install leaves of it is said once, by
+// TestAnInstallLeavesTheLockFileAndNothingElse.
+const lockFile = ".lock"
+
+// namesIn is what a directory holds, at its top, but for the lock file.
 func namesIn(t *testing.T, dir string) []string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -115,20 +125,104 @@ func namesIn(t *testing.T, dir string) []string {
 	}
 	var names []string
 	for _, e := range entries {
+		if e.Name() == lockFile {
+			continue
+		}
 		names = append(names, e.Name())
 	}
 	sort.Strings(names)
 	return names
 }
 
-// everything is every name under a directory, for "nothing in it changed".
+// everything is every name under a directory, but for the lock file at its
+// top, for "nothing in it changed".
 func everything(t *testing.T, dir string) string {
 	t.Helper()
 	all, err := holds(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return all
+	var kept []string
+	for _, name := range strings.Split(all, "\n") {
+		if name != filepath.Join(dir, lockFile) {
+			kept = append(kept, name)
+		}
+	}
+	return strings.Join(kept, "\n")
+}
+
+// emptyLockFile fails unless dir holds the lock file as state makes it: an
+// empty file only its owner can open.
+func emptyLockFile(t *testing.T, dir, when string) {
+	t.Helper()
+	info, err := os.Lstat(filepath.Join(dir, lockFile))
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Size() != 0 {
+		t.Errorf("%s the lock file is %v, %v, want an empty file with mode 0600", when, info, err)
+	}
+}
+
+// What an install leaves of the lock file. One that is refused before
+// anything is written has still asked whether the directory is free, and
+// that leaves the file in a directory that had none, a daemon from before
+// the file's included: it is the one thing such a refusal leaves, and it
+// holds nothing. One that discards an identity keeps it.
+func TestAnInstallLeavesTheLockFileAndNothingElse(t *testing.T) {
+	all := func(t *testing.T, dir string) string {
+		t.Helper()
+		names, err := holds(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return names
+	}
+	t.Run("refused before anything is written, on a directory a daemon from before the file holds", func(t *testing.T) {
+		opts := options(t, "linux")
+		asked := 0
+		opts.Show = saysRunning("inactive", "0", &asked)
+		seedEnrollment(t, opts.SourceStateDir)
+		if err := os.MkdirAll(opts.StateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// As every program from before the file holds it: the directory
+		// alone, and no file.
+		d, err := os.Open(opts.StateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		if err := unix.Flock(int(d.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			t.Fatal(err)
+		}
+		before := all(t, opts.StateDir)
+
+		err = Install(context.Background(), opts, &stepped{fakeRunner: &fakeRunner{}})
+		if !errors.Is(err, state.ErrBusy) {
+			t.Fatalf("Install = %v, want busy", err)
+		}
+		says(t, err, "Nothing was written, and nothing was stopped")
+		if got, want := all(t, opts.StateDir), before+"\n"+filepath.Join(opts.StateDir, lockFile); got != want {
+			t.Errorf("after the refusal the directory holds:\n%s\nwant what it held and the lock file:\n%s", got, want)
+		}
+		emptyLockFile(t, opts.StateDir, "after the refusal")
+	})
+	t.Run("an identity discarded", func(t *testing.T) {
+		opts, runner, _ := replacing(t, "linux")
+		if err := Install(context.Background(), opts, runner); err != nil {
+			t.Fatalf("Install --replace: %v", err)
+		}
+		entries, err := os.ReadDir(opts.StateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		if got := strings.Join(names, " "); got != ".lock enrollment.json" {
+			t.Errorf("after the install the directory holds %q, want the lock file and the enrollment", got)
+		}
+		emptyLockFile(t, opts.StateDir, "after the install")
+	})
 }
 
 // free says whether a program that runs the device could take the directory
@@ -801,6 +895,11 @@ func TestADiscardThatStopsPartWayLeavesTheServiceStopped(t *testing.T) {
 		t.Skip("root removes what a mode forbids")
 	}
 	opts, runner, _ := replacing(t, "linux")
+	// The lock file is there, as a daemon that ran on the directory left
+	// it: in a directory nothing can be made in, nothing would make it.
+	if !free(t, opts.StateDir) {
+		t.Fatal("the directory is held before the install")
+	}
 	// tsnet's directory can be emptied and cannot be removed.
 	if err := os.Chmod(opts.StateDir, 0o500); err != nil {
 		t.Fatal(err)

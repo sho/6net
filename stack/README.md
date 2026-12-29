@@ -30,7 +30,7 @@ scenario is `XFAIL` only when it fails at that step. If it fails at another
 step, or stops with no step saying why, it is a failure of the run, because
 something else is wrong; and if it passes it is a failure too, so its mark is
 removed with the fix. `stack/selftest` tries those rules on made-up scenarios,
-with no stack, in a second or two.
+with no stack, in a few seconds.
 
 ## What is in the stack
 

@@ -1338,11 +1338,102 @@ the commands refuse a state directory named by a relative path or through a
 symbolic link, one that is another account's, and one its group may write
 in. `join.Run`, the two `egress` modes, `embedded` and `6net-gateway` refuse
 none of those: they start where they always started, make the directory if
-it is not there, and hold it. The lock is on the directory itself, whatever
-name led to it, so a `6net` command that names the same directory another
-way finds it in use.
+it is not there, and hold it. The lock is on the directory itself and on a
+file in it, whatever name led to it, so a `6net` command that names the same
+directory another way finds it in use.
 
-The lock is `flock` on the directory. A file system that does not take one,
+The lock is two `flock`s, and a program needs both: one on `.lock`, an empty
+file in the state directory, and one on the directory. The file is taken
+first and let go last, and nothing waits for either. It used to be the
+directory alone. A lock on a directory needs the directory only open, so
+anybody who could ever open a state directory, before it was closed to them
+or because it never was, could hold its lock for as long as they kept it
+open, and a daemon then ended busy on a directory nothing was running.
+`.lock` is made with mode 0600 through the open directory, so nobody but its
+owner and root can open it at any time in its life, and nobody else can hold
+it.
+
+Every version before this one locks the directory and knows no file, which
+is why this one still takes the directory:
+
+| Holds the directory | Arrives | What happens |
+| --- | --- | --- |
+| A daemon from before the file | A program of this version | It takes the file and is refused the directory: busy, 75. |
+| A program of this version | A command from before the file | Refused the directory, which this version holds too: busy. |
+| A program of this version | Another of this version | Refused at the file: busy, 75. It never comes to the directory, so neither is left holding one lock while the other holds the other. |
+| Another account, holding the directory open with a lock | A program of this version | Refused the directory: busy, 75, as before this version. |
+
+So the hole is not closed yet, and nothing is worse: a later release takes
+the file alone, once no daemon from before this one is still run, and it is
+closed then. What changes now is what is said. A directory that is held
+while its file is free is held by something that did not take the file that
+is there, since a current 6net takes the file first. The error is a
+`*state.HeldDirError` (`errors.As`), which is `state.ErrBusy` to `errors.Is`
+and exit 75 like any held directory, and reads:
+
+```
+the state directory /var/lib/6net is locked while its lock file (.lock) is free, and a current 6net holds that file first. What holds the directory is a 6net from before the lock was a file, a current 6net whose lock file was removed while it ran, or another program that has the directory open and has locked it. The system's lock table names process 4321 (6net) as the one that took the lock, which may not be what holds it now. Stop whatever holds the directory, and run this again
+```
+
+It does not say which of the three the holder is, because it is not known.
+On Linux it names the process `/proc/locks` gives for the directory, and
+does nothing to it. The sentence is said without a name where the table
+gives none: for a holder in another process namespace (a container's
+command, for a holder on the host), for a lock held from another machine on
+a shared file system, on an overlay, where the table cannot be read, and on
+macOS. The process named is the one that took the lock. It may have handed
+the open directory to another and ended, and its number may be another
+program's by now, so it is where to look and not a finding. Its name is the
+process's own word for itself, and is printed with the terminal's controls
+taken out.
+
+`.lock` is made by whichever program first takes or asks the lock, and is
+given to the directory's owner when root makes it in another account's
+directory, so that a command run as root leaves a file the service's daemon
+can open. `leave`, `logout` and an install that discards an identity keep
+it, as they keep `.watch.lock`: a directory with only lock files in it holds
+no device. Do not remove it while anything runs on the directory. A program
+that finds no file makes a new one, and what is said then is the sentence
+above, about a holder that is a current 6net: the third of its three.
+
+A `.lock` that is not what 6net makes is refused, with a
+`*state.LockFileError` and exit 2, `Usage`, by everything that takes the
+lock or asks it: a symbolic link, a file that its group or everybody may
+open, one that belongs to neither the directory's owner, root, nor the
+account the program runs as, one the program's account may not open (root's
+own file made by hand in the service account's directory, a file with its
+owner's read bit taken off), and anything that is not a regular file: a
+directory, a pipe, a socket, a device. Each of those is something another
+account put there or changed, and a lock on it is a lock that account can
+hold, or a lock on some other file. The sentence says which it is, with the
+file's owner and mode where they are the reason. Nothing is changed in what
+was found. How many names the file has is not asked: who may open it is
+decided by its owner and mode, which are checked.
+
+That includes one case that is meant: in a directory that is root's and that
+a group may write in, a `.lock` the service's account made is refused to
+root, since it is neither the directory owner's nor root's. Give such a
+directory to the service's account, as `6net install` does, or have root
+take the lock there first, which makes the file root's.
+
+For an exclusive lock `.lock` is opened for writing as well as reading,
+which a file system that keeps its locks on a server (NFS) needs for one.
+On a read-only file system, and for a file whose owner took its write bit
+off, it is opened for reading, which a local file system takes a lock on:
+such a directory is locked as it was.
+
+A state directory the program cannot write in, by its mode or because its
+file system is read-only: before, its lock could be taken, since that needed
+the directory only open. Now the file has to be made once. Where it has been made, by an earlier run, the lock is taken as
+ever. Where it has not, a program that would run the device or change it
+(`serve`, `daemon`, `join`, `login`, `leave`, `logout`, `6net-gateway`, and
+every library call in the table above) ends with the system's error for the
+file, exit 1, where it used to take the lock and fail at its first write. A
+command that only asks whether the directory is held (`leave` and `logout`,
+before they stop a service, and `install`, before it writes anything) asks
+the directory alone there. `status` takes no lock and reads such a directory as it always did.
+
+A file system that does not take a lock,
 or a sandbox that refuses the call, answers `state.ErrNoLocks`, which says
 so and says to keep the state directory on a local file system. It is not
 read as busy. It carries exit code 2, `Usage`: where the state directory is
@@ -1399,6 +1490,9 @@ What the lock does not see:
 - A directory that is deleted and made again under the same name while a
   program runs on it. The lock is on the directory that was opened, and the
   new one is another directory, which nothing holds.
+- Another account that holds the directory itself open and locked, until
+  the release that takes the file alone: it is seen, and it is busy. What
+  that account cannot do is hold `.lock`.
 
 A command that finds the directory held by a daemon leaves its enrollment
 for the daemon ([below](#one-device-more-than-one-organization)). The daemon

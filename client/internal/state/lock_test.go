@@ -383,14 +383,18 @@ func TestOnlyAHeldLockIsReadAsBusy(t *testing.T) {
 		was := flock
 		asked := 0
 		flock = func(fd, how int) error {
+			if how&unix.LOCK_UN != 0 {
+				return was(fd, how)
+			}
 			if asked++; asked == 1 {
 				return unix.EINTR
 			}
 			return was(fd, how)
 		}
 		defer func() { flock = was }()
-		if err := Exclusive(dir, func(*Store) error { return nil }); err != nil || asked != 2 {
-			t.Errorf("Exclusive = %v after %d askings, want the lock on the second", err, asked)
+		// The lock file twice, the second time taken, and then the directory.
+		if err := Exclusive(dir, func(*Store) error { return nil }); err != nil || asked != 3 {
+			t.Errorf("Exclusive = %v after %d askings, want the lock file on the second and the directory on the third", err, asked)
 		}
 	})
 }

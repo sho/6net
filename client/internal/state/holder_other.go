@@ -1,0 +1,9 @@
+//go:build !linux
+
+package state
+
+import "os"
+
+// holderOf is the process that holds a lock on the open directory d. This
+// system keeps no table of locks to read, so none is ever named.
+func holderOf(*os.File) (pid int, command string) { return 0, "" }
