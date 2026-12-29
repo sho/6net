@@ -193,6 +193,9 @@ type supervisor struct {
 	failFrom int
 	// whenWaiting runs once the updater starts waiting for the new daemon.
 	whenWaiting func()
+	// held is a daemon that is not started again when it dies, until it is
+	// restarted (holdStarts).
+	held bool
 	// stopped is a service a person stopped: nothing runs and nothing is
 	// started.
 	stopped bool
@@ -215,7 +218,26 @@ func (s *supervisor) Restart(context.Context) error {
 		return errors.New("the supervisor refused")
 	}
 	s.kill()
+	s.mu.Lock()
+	s.held = false
+	s.mu.Unlock()
 	return s.start()
+}
+
+// holdStarts leaves a daemon that dies down until the updater restarts the
+// service. A test whose daemon dies while the updater unpacks a release needs
+// it.
+//
+// systemd and launchd start the daemon from a process of their own. This
+// stand-in starts it from the updater's, and a process that is started while
+// the updater has the new binary open for writing has it open too, until it
+// runs its own program: the updater then finds the binary busy ("text file
+// busy") when it runs it to ask its version. No start is under way once this
+// returns.
+func (s *supervisor) holdStarts() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.held = true
 }
 
 // start runs the daemon and, when it dies without having been killed, runs
@@ -223,9 +245,9 @@ func (s *supervisor) Restart(context.Context) error {
 func (s *supervisor) start() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.halted || s.daemon != nil {
-		// Over, or already up: a restart got there before the supervisor's
-		// own.
+	if s.halted || s.held || s.daemon != nil {
+		// Over, held, or already up: a restart got there before the
+		// supervisor's own.
 		return nil
 	}
 	daemon := exec.Command(s.binary, "serve", s.store.Dir)
@@ -579,6 +601,7 @@ func TestAFailedRollbackSaysHowToRestoreByHand(t *testing.T) {
 	// daemon still is not up. That is not a recovery, and is not called one.
 	t.Run("the old daemon does not come back up", func(t *testing.T) {
 		m := installed(t, public, release, fake(t, "", "Version=0.3.4", "Dies=yes"))
+		m.holdStarts()
 		err := m.installer.Install(t.Context(), release.url())
 		if err == nil {
 			t.Fatal("no error")

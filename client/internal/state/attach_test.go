@@ -104,6 +104,8 @@ func TestHandoffThatIsNotAPrivateFileIsDeletedUnread(t *testing.T) {
 	for name, plant := range map[string]func(t *testing.T, path string){
 		"readable by others": func(t *testing.T, path string) {
 			must(t, os.WriteFile(path, []byte(`{"id":"x","via":"enrollment","enrollment":{"nonce":"`+testNonce+`"}}`), 0o644))
+			// The umask here may have made it private.
+			must(t, os.Chmod(path, 0o644))
 		},
 		"a symlink": func(t *testing.T, path string) {
 			target := filepath.Join(t.TempDir(), "elsewhere.json")

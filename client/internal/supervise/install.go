@@ -775,6 +775,40 @@ func stateDirNoLink(dir string) error {
 		"Nothing was written, and nothing was stopped", dir, state.ErrLinkedDir)
 }
 
+// stateDirNotByProc refuses a state directory whose path goes through a link
+// in /proc that leads each process that follows it to something of its own:
+// `/proc/self/cwd/state`, or a path with a link in it that leads there. This
+// command would make the directory where the link leads this command, and the
+// daemon, which the supervisor starts with a working directory and files of
+// its own, would look for it somewhere else.
+//
+// The path is walked as the daemon's directory is walked everywhere else
+// (followUnder), and the links that end that walk are the ones refused. The
+// root of a process (`/proc/1/root`) is a path there, and is followed. A
+// path that cannot be walked for another reason is for whatever uses it next
+// to say.
+//
+// macOS has no /proc, and is not asked.
+func stateDirNotByProc(opts Options) error {
+	if opts.GOOS != "linux" || !filepath.IsAbs(opts.StateDir) {
+		return nil
+	}
+	root, err := os.Open("/")
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	_, led, err := follow(root, opts.StateDir)
+	if led != nil {
+		led.Close()
+	}
+	if !errors.Is(err, errProcLink) {
+		return nil
+	}
+	return fmt.Errorf("supervise: refusing %s: its path goes through a link in /proc, which leads each process that follows it to something of its own (its working directory, its program, a file it has open), so the daemon would not find the directory this install means. "+
+		"Name the directory by a path that is the same for every process. Nothing was written, and nothing was stopped", opts.StateDir)
+}
+
 // isLink reports whether the last name of dir is a symbolic link. A directory
 // that is not there is made, and one that cannot be looked at is for whatever
 // reads it next to say.
@@ -804,6 +838,9 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		return fmt.Errorf("%w: got %q", ErrPlaceBinaryPath, opts.PlaceBinary)
 	}
 	if err := stateDirNoLink(opts.StateDir); err != nil {
+		return err
+	}
+	if err := stateDirNotByProc(opts); err != nil {
 		return err
 	}
 
@@ -914,7 +951,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	// The state directory is there before it is given to whoever the daemon
 	// runs as, a first install's included: the enrolment is staged in it
 	// later, with the daemon stopped. Staging sets the mode it is kept at
-	// (state.Store.SaveEnrollment).
+	// (state.Store.StageEnrollment).
 	if staged != nil {
 		if err := os.MkdirAll(opts.StateDir, 0o711); err != nil {
 			return fmt.Errorf("supervise: creating %s: %w", opts.StateDir, err)
@@ -1388,7 +1425,7 @@ func unitRunsOn(ctx context.Context, opts Options, runner Runner, p platform, te
 			"Nothing was written, and nothing was stopped. Run the install with the state directory the service runs on, or uninstall the service first if this machine is to run on %s instead",
 			ErrUnitElsewhere, p.unitPath, dir, opts.StateDir, dir, opts.StateDir, dir, opts.StateDir)
 	}
-	if err := opts.startedOn(p, dir); err != nil {
+	if err := opts.startedOn(ctx, p, dir); err != nil {
 		return false, err
 	}
 	return reads, nil
@@ -1441,7 +1478,7 @@ func (o Options) unreadUnit(ctx context.Context, runner Runner, p platform, dirs
 //
 // It is asked on Linux, of the systemd that runs this machine. launchd
 // cannot be asked what a job was started with, and is not.
-func (o Options) startedOn(p platform, dir string) error {
+func (o Options) startedOn(ctx context.Context, p platform, dir string) error {
 	if o.GOOS != "linux" || (o.Show == nil && o.onThisMachine() != nil) {
 		return nil
 	}
@@ -1454,7 +1491,7 @@ func (o Options) startedOn(p platform, dir string) error {
 	if pid == 0 {
 		return nil
 	}
-	argv, err := o.process(pid)
+	argv, err := o.process(ctx, pid)
 	if err != nil {
 		return fmt.Errorf("supervise: %s is running (process %d), and the command that process was started with cannot be read, so it cannot be held to %s: %w. %s", unit, pid, p.unitPath, err, nothing)
 	}

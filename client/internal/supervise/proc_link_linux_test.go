@@ -259,3 +259,75 @@ func TestALinkThatCannotBeFollowedIsNamedInTheRefusal(t *testing.T) {
 		})
 	}
 }
+
+// An install on a state directory whose path goes through a link in /proc that
+// leads each process to something of its own is refused with nothing made: not
+// where the link leads this process either. A process's root is no such link.
+func TestAnInstallIsRefusedAStateDirectoryByALinkInProc(t *testing.T) {
+	procOfOurs(t)
+	top := t.TempDir()
+	t.Chdir(top)
+	links := filepath.Join(t.TempDir(), "links")
+	if err := os.Mkdir(links, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{"cwd": "/proc/self/cwd", "twice": "cwd", "plain": top} {
+		if err := os.Symlink(target, filepath.Join(links, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open, err := os.Open(top)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer open.Close()
+	fd := strconv.Itoa(int(open.Fd()))
+	pid := strconv.Itoa(os.Getpid())
+
+	for _, dir := range []string{
+		"/proc/self/cwd/new",
+		"/proc/self/cwd/a/b/new",
+		"/proc/thread-self/cwd/new",
+		"/proc/" + pid + "/cwd/new",
+		"/proc/self/fd/" + fd + "/new",
+		"/proc/self/root/proc/self/cwd/new",
+		filepath.Join(links, "cwd", "new"),
+		filepath.Join(links, "twice", "new"),
+	} {
+		for _, stage := range []bool{true, false} {
+			t.Run(dir+", staging "+strconv.FormatBool(stage), func(t *testing.T) {
+				opts, runner := options(t, "linux"), &fakeRunner{}
+				opts.StateDir = dir
+				if stage {
+					opts.LookupEnv = environment(minted(t))
+				}
+				// What the machine's directories are under. None of them is
+				// there yet, and none is after.
+				machine := filepath.Dir(opts.Root)
+				before := everything(t, machine)
+				err := Install(t.Context(), opts, runner)
+				says(t, err, "refusing "+dir, "goes through a link in /proc", "Name the directory by a path that is the same for every process", "Nothing was written, and nothing was stopped")
+				if len(runner.calls) != 0 {
+					t.Errorf("commands were run:\n%v", runner.argv())
+				}
+				if entries, err := os.ReadDir(top); err != nil || len(entries) != 0 {
+					t.Errorf("this process's working directory holds %v, %v", entries, err)
+				}
+				if got := everything(t, machine); got != before {
+					t.Errorf("the machine changed:\n%s\nwas:\n%s", got, before)
+				}
+			})
+		}
+	}
+	for _, dir := range []string{
+		filepath.Join(top, "new"),
+		filepath.Join(links, "plain", "new"),
+		"/proc/self/root" + top + "/new",
+		"/proc/" + pid + "/root" + top + "/new",
+		"/nonexistent/sixnet-test/new",
+	} {
+		if err := stateDirNotByProc(Options{GOOS: "linux", StateDir: dir}); err != nil {
+			t.Errorf("%s: %v", dir, err)
+		}
+	}
+}
