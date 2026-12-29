@@ -1500,7 +1500,7 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
       %Node{id: node_id} ->
         # The ordinary meaning of `{:error, _}` holds: it rolls back. A
         # `:refused` has written nothing, and a key on record already is
-        # found as it is written, so that is undone.
+        # found once the event is appended, so that is undone.
         AfterCommit.transact(fn ->
           with :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node_id, Repo) do
             rotate_key(Repo.get!(Node, node_id), open_key(node_id), old_key, new_key)

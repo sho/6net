@@ -619,7 +619,11 @@ defmodule Sixnet.Overlay.EnrollmentFlowTest do
           {changeset.errors, changeset.action, queries}
         end
 
-      assert [{errors, :insert, [_ | _]}] = Enum.uniq(answers)
+      assert [{errors, :insert, [_ | _] = queries}] = Enum.uniq(answers)
+
+      # It is read before any key is written: none is deleted or put back.
+      assert Enum.any?(queries, &(&1 =~ ~r/^SELECT .* FROM "node_keys"/))
+      refute Enum.any?(queries, &(&1 =~ ~r/^(DELETE FROM|INSERT INTO) "node_keys"/))
 
       # And it is the error the index itself gives.
       [mine | _] = keys(ctx.node)
