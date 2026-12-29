@@ -21,6 +21,13 @@ defmodule Sixnet.Overlay.Policy.Tester do
   answer among those: a test may have many targets, and one more does not
   cost another pass over every edge. The question asked of an edge is the
   same either way.
+
+  A device synthesised for the source is found by every target that covers
+  it, as the source. One synthesised for a target is found by no other, so a
+  target is answered as it would be alone in the test, whatever is written
+  beside it. The exception is two targets that come to one address, at least
+  one of them by a synthesised device: an answer is asked by address, so an
+  edge to either answers both.
   """
 
   alias Sixnet.Overlay.Network
@@ -170,13 +177,17 @@ defmodule Sixnet.Overlay.Policy.Tester do
   defp augment_for_test(src_sel, targets, state, opts) do
     {src_cidrs, state} = ensure_endpoint(src_sel, :src, state)
 
+    # Every target is looked up among the places and what was made for the
+    # source: a device made for a target is that target's alone, or an answer
+    # would depend on which targets are written before it. The device is still
+    # one of the test's, and is compiled with the rest.
     {target_map, state} =
       targets
       |> Enum.map(& &1["target"])
       |> Enum.uniq()
       |> Enum.reduce({%{}, state}, fn target, {map, st} ->
         {cidrs, st} = ensure_endpoint(target, {:dst, src_sel, src_cidrs}, st)
-        {Map.put(map, target, cidrs), st}
+        {Map.put(map, target, cidrs), %{st | endpoints: state.endpoints}}
       end)
 
     aug_opts =

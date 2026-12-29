@@ -171,9 +171,13 @@ Tests run when a policy is validated and again when it is saved, and a failure
 refuses it. They are asked of the policy's own rules only: a reach grant does
 not make an `accept` pass or a `deny` fail. A person, tag, host or address
 that no device has yet is given a stand-in device for the test, so a policy
-can be tested before anything has joined. A `link:` target gets no stand-in:
-it passes an `accept` only while the link is live and the other side exports
-that device.
+can be tested before anything has joined. A target finds the stand-in given to
+the test's `src`, and none given to another target: a prefix, or a second name
+for the same person, is answered the same whatever targets are written before
+it. The exception is two targets that come to one address where at least one
+has a stand-in: a way to that address counts for both. A `link:` target gets no
+stand-in: it passes an `accept` only while the link is live and the other side
+exports that device.
 
 ## Selectors
 
