@@ -356,31 +356,34 @@ nothing of such a machine under either release.
 ### A tag goes with the claim, at the deploy that first has that rule
 
 A tag belongs to the claim it was set under and goes with it (see
-[`docs/policy.md`](../docs/policy.md)). A device that is let go and claimed
-again under this release starts with no tags. One claimed again before it keeps
-the tags it has: the deploy clears nothing.
+[`docs/policy.md`](../docs/policy.md)). A report lists the devices whose tags
+were set before their present claim, and the owner of the network clears them or
+sets them again.
 
 **Before this release serves, run the report:**
 
     bin/sixnet eval 'Sixnet.Release.earlier_claim_tags_report()'
 
-It writes nothing. It prints each device that carries tags set under an earlier
-claim, with when it was claimed again:
+It writes nothing. It prints a line for each such device in each network, with
+when it was claimed again, and counts them. A place is one device in one
+network, so a device in two networks is two places:
 
     network <id> (<slug>), tenant <id>
       <label> (node <id>), claimed again 2026-12-30T10:00:00Z: tag:db, tag:web
-    1 devices carry tags set under an earlier claim, in 1 networks
+    1 places of 1 devices carry tags set before their present claim, in 1 networks
 
-- **`0 devices`**: go on.
+- **`0 places`**: go on.
 - **A device is listed**: tell the network's owner which device and which tags,
-  and ask whether they are meant for it as it is held now. If they are, the
-  owner sets the same list again; if not, sets another or an empty one
-  (`PUT …/nodes/:node_id/tags`, `6net tag set`, `6net tag clear`). Either way
-  the tags are then the present claim's and the device is no longer listed. It
-  does not hold up the deploy.
+  and ask whether they are meant for it as it is held now. If not, the owner
+  clears them (`6net tag clear`, or `PUT …/nodes/:node_id/tags` with an empty
+  list), which always works. If they are, the owner sets the list again
+  (`6net tag set`, or the same `PUT`): where the network's policy has a
+  `tagOwners` section, it must still name each tag, and the owner as one who may
+  set it, or the call is 403 `tag_not_allowed`. Either way the device is no
+  longer listed in that network. It does not hold up the deploy.
 
-Run it once more when only this release runs, for a device claimed again in
-between. There is no migration.
+Run it once more when only this release runs, and do the same with what it
+lists. There is no migration.
 
 ### Rolling back to this release from a later one
 

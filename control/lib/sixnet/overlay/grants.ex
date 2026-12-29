@@ -190,8 +190,8 @@ defmodule Sixnet.Overlay.Grants do
   the same slot, the same label, with a `reactivated` event and its platform
   edges derived afresh (the amendment's 'Several organisations': a membership
   that ends and returns is the same name at the same address). Its tags are
-  the claim's they were set under: they return with it under that claim, and a
-  device claimed again since starts with none.
+  the claim's they were set under: they return with it under that claim, and
+  tags set before the tenant's present claim are cleared as it returns.
 
   ## The locks, and why all four before any decision
 
@@ -357,8 +357,9 @@ defmodule Sixnet.Overlay.Grants do
   # caused by the `reactivated` itself; a reopened path keeps its own stream.
   #
   # Its tags come back with it only under the claim they were set under: a tag
-  # is the claim's, and a device claimed since starts with none. They are
-  # cleared in the same append, so no reader sees the place active with them.
+  # is the claim's, and one set before the present claim is cleared, whenever
+  # the place ended. That is in the same append, so no reader sees the place
+  # active with it.
   defp reactivate(actor, %NodeGrant{id: grant_id, organization_id: org_id} = ended, opts) do
     events = clear_tags(ended) ++ [%{kind: "reactivated", payload: %{}}]
 
@@ -371,44 +372,50 @@ defmodule Sixnet.Overlay.Grants do
     end
   end
 
-  # Only an active place can be tagged (`set_tags/4`), so one that ended before
-  # the claim was made has no tag that was set under it.
-  defp clear_tags(%NodeGrant{tags: tags} = ended) when tags not in [nil, []] do
-    if ended_before_claim?(ended, last_end(ended.id)),
-      do: [%{kind: "tags_set", payload: %{"tags" => []}}],
-      else: []
+  # `set_before_the_claim/0` is the question, and the report asks it too
+  # (`tagged_under_an_earlier_claim/0`): what one clears the other would list.
+  defp clear_tags(%NodeGrant{id: grant_id, tags: tags}) when tags not in [nil, []] do
+    earlier? =
+      set_before_the_claim()
+      |> where([place: place], place.id == ^grant_id)
+      |> Repo.exists?()
+
+    if earlier?, do: [%{kind: "tags_set", payload: %{"tags" => []}}], else: []
   end
 
   defp clear_tags(%NodeGrant{}), do: []
 
-  @doc """
-  Why and when a place last ended, as `{reason, ended_at}`, or nil for one
-  whose stream records no end.
-  """
-  @spec last_end(Ecto.UUID.t()) :: {String.t() | nil, DateTime.t()} | nil
-  def last_end(grant_id) do
-    Repo.one(
-      from(e in NodeGrantEvent,
-        where: e.node_grant_id == ^grant_id and e.kind == "deactivated",
-        order_by: [desc: e.seq],
+  # The places that carry tags, the last of which were set before the network's
+  # tenant made the claim it has on the device now. A place that is a link's
+  # has none of its own.
+  #
+  # The two times compared are the `occurred_at` of the place's last `tags_set`
+  # and the claim's `claimed_at`, which is the `occurred_at` of its `claimed`:
+  # each is the clock of the host of this service that wrote the event, so
+  # between two hosts the answer is as good as their clocks agree.
+  defp set_before_the_claim do
+    last_set =
+      from(event in NodeGrantEvent,
+        where: event.node_grant_id == parent_as(:place).id and event.kind == "tags_set",
+        order_by: [desc: event.seq],
         limit: 1,
-        select: {e.payload["reason"], e.occurred_at}
+        select: %{occurred_at: event.occurred_at}
       )
+
+    from(place in NodeGrant,
+      as: :place,
+      join: network in assoc(place, :organization),
+      as: :network,
+      join: claim in NodeClaim,
+      as: :claim,
+      on:
+        claim.node_id == place.node_id and is_nil(claim.ended_at) and
+          fragment("? IS NOT DISTINCT FROM ?", claim.tenant_id, network.tenant_id),
+      inner_lateral_join: set in subquery(last_set),
+      on: true,
+      where: is_nil(place.link_id) and place.tags != ^[],
+      where: set.occurred_at < claim.claimed_at
     )
-  end
-
-  @doc """
-  Whether a place's last end, as `last_end/1` has it, came before the
-  organization's tenant last claimed the device: the place is then what an
-  earlier claim left. False where the tenant has no live claim, or the place no
-  recorded end.
-  """
-  @spec ended_before_claim?(NodeGrant.t(), {String.t() | nil, DateTime.t()} | nil) :: boolean()
-  def ended_before_claim?(%NodeGrant{}, nil), do: false
-
-  def ended_before_claim?(%NodeGrant{node_id: node_id, organization_id: org_id}, {_why, at}) do
-    claim = NodeClaims.live_for(node_id, NodeClaims.tenant_of(org_id))
-    not is_nil(claim) and DateTime.before?(at, claim.claimed_at)
   end
 
   # Every path a grant's arrival makes derivable, caused by the `granted` or
@@ -1047,7 +1054,7 @@ defmodule Sixnet.Overlay.Grants do
     end
   end
 
-  @typedoc "A device whose tags in a network were set under an earlier claim."
+  @typedoc "A device's place in a network, with tags set before the present claim."
   @type tagged_earlier :: %{
           network: Network.t(),
           node_id: Ecto.UUID.t(),
@@ -1057,37 +1064,19 @@ defmodule Sixnet.Overlay.Grants do
         }
 
   @doc """
-  The devices whose tags in a network were set before its tenant last claimed
-  them: `claimed_at` is that claim's. A tag goes with the claim it was set
-  under, and `ensure/4` clears it when the place comes back under a later one,
-  so no release with that rule makes such a device. For
+  The active places whose tags were set before the claim their network's tenant
+  has on the device now: `claimed_at` is that claim's. For
   `Sixnet.Release.earlier_claim_tags_report/0`. Reads only.
 
-  Active places of the device's own: only those can be tagged, and one that has
-  ended is cleared if it comes back. In the order of the network's slug, then
-  the device's label there.
+  A tag goes with the claim it was set under. `ensure/4` clears such tags when
+  it brings a place back, by this same comparison, so a place that has ended is
+  not listed: it has none when it returns, and until then nobody can set any.
+  In the order of the network's slug, then the device's label there.
   """
   @spec tagged_under_an_earlier_claim() :: [tagged_earlier()]
   def tagged_under_an_earlier_claim do
-    last_set =
-      from(event in NodeGrantEvent,
-        where: event.node_grant_id == parent_as(:place).id and event.kind == "tags_set",
-        order_by: [desc: event.seq],
-        limit: 1,
-        select: %{occurred_at: event.occurred_at}
-      )
-
-    from(place in NodeGrant,
-      as: :place,
-      join: network in assoc(place, :organization),
-      join: claim in NodeClaim,
-      on:
-        claim.node_id == place.node_id and is_nil(claim.ended_at) and
-          fragment("? IS NOT DISTINCT FROM ?", claim.tenant_id, network.tenant_id),
-      inner_lateral_join: set in subquery(last_set),
-      on: true,
-      where: place.status == :active and is_nil(place.link_id) and place.tags != ^[],
-      where: set.occurred_at < claim.claimed_at,
+    from([place: place, network: network, claim: claim] in set_before_the_claim(),
+      where: place.status == :active,
       select: %{
         network: network,
         node_id: place.node_id,

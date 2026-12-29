@@ -783,25 +783,25 @@ defmodule Sixnet.Release do
   defp until(%{expires_at: %DateTime{} = at}), do: "until #{DateTime.to_iso8601(at)}"
 
   @doc """
-  Lists the devices that were claimed again and carry tags set under an
-  earlier claim. A tag belongs to the claim it was set under and goes with it
-  (docs/policy.md, "Tags"), and a device claimed again under this release
-  starts with none. Run it with the release that carries the rule, before that
-  release serves:
+  Lists the devices whose tags were set before their present claim. A tag
+  belongs to the claim it was set under and goes with it (docs/policy.md,
+  "Tags"). Run it with the release that carries the rule, before that release
+  serves:
 
       bin/sixnet eval 'Sixnet.Release.earlier_claim_tags_report()'
 
   It writes nothing, queues nothing and starts no listener, so it is safe
-  beside the release that is serving. For each network with such a device, and
-  then in a line of totals:
+  beside the release that is serving. A line for each such device in each
+  network, and then a line of totals, where a place is one device in one
+  network:
 
       network <id> (<slug>), tenant <id>
         <label> (node <id>), claimed again 2026-12-30T10:00:00Z: tag:db, tag:web
-      1 devices carry tags set under an earlier claim, in 1 networks
+      1 places of 1 devices carry tags set before their present claim, in 1 networks
 
-  This release does not clear them. The network's owner decides for each device:
-  setting its tags, to the same list, to another or to none, makes them the
-  present claim's, and the device is no longer listed.
+  The network's owner clears the tags of each, or sets them again. Either makes
+  them the present claim's, and that line is gone. `control/README.md` has the
+  steps.
   """
   def earlier_claim_tags_report do
     tagged = with_services(&Grants.tagged_under_an_earlier_claim/0)
@@ -819,10 +819,12 @@ defmodule Sixnet.Release do
           line <- [network_line(network) | Enum.map(devices, &earlier_claim_tags_line/1)],
           do: line
 
+    devices = tagged |> Enum.uniq_by(& &1.node_id) |> length()
+
     lines ++
       [
-        "#{length(tagged)} devices carry tags set under an earlier claim, " <>
-          "in #{length(networks)} networks"
+        "#{length(tagged)} places of #{devices} devices carry tags set before " <>
+          "their present claim, in #{length(networks)} networks"
       ]
   end
 

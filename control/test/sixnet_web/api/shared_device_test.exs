@@ -35,7 +35,9 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
   alias Sixnet.Overlay.NodeKey
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.ReachGrant
+  alias Sixnet.Overlay.ReachGrantEvent
   alias Sixnet.Overlay.UserGrants
+  alias Sixnet.Overlay.WorldRevision
   alias Sixnet.Release
   alias Sixnet.Repo
   alias Sixnet.Subjects.Subject
@@ -1412,6 +1414,148 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       assert tags(ctx.two, ctx.laptop) == [["tag:db"], ["tag:db"]]
     end
 
+    test "so does one tagged since the device was claimed again", ctx do
+      revoke!(ctx.two, ctx.laptop)
+      attach!(ctx)
+      tag!(ctx.two, ctx.laptop, ["tag:web"])
+      leave_and_return!(ctx.two)
+      assert tags(ctx.two, ctx.laptop) == [["tag:web"], ["tag:web"]]
+    end
+
+    test "and one the other tenant has claimed since: the claim is the tenant's own", ctx do
+      revoke!(ctx.one, ctx.laptop)
+      run_jobs()
+      assert {200, _attached} = attach(ctx.laptop, mint!(ctx.one))
+      run_jobs()
+      claimed = &NodeClaims.live_for(ctx.laptop.id, &1.id).claimed_at
+      assert DateTime.after?(claimed.(ctx.one), claimed.(ctx.two))
+
+      leave_and_return!(ctx.two)
+      assert tags(ctx.two, ctx.laptop) == [["tag:db"], ["tag:db"]]
+      assert tags(ctx.one, ctx.laptop) == [[], []]
+    end
+
+    test "a claim that lapses and is renewed keeps them", ctx do
+      expire = &call!(ctx.two.credential, :put, "/nodes/#{ctx.laptop.id}/claim-expiry", 200, &1)
+      past = DateTime.utc_now() |> DateTime.add(-5) |> DateTime.to_iso8601()
+      expire.(%{expires_at: past, shorten: true})
+      run_jobs()
+      expire.(%{expires_at: nil})
+      run_jobs()
+      assert tags(ctx.two, ctx.laptop) == [["tag:db"], ["tag:db"]]
+
+      # And the place that ends and returns after it.
+      leave_and_return!(ctx.two)
+      assert tags(ctx.two, ctx.laptop) == [["tag:db"], ["tag:db"]]
+    end
+
+    test "a network that closes and reopens keeps them, under one claim", ctx do
+      [first, second] = ctx.two.networks
+      network = fn -> Repo.get!(Network, second) end
+
+      {:ok, _closed} = Overlay.close_network(network.())
+      run_jobs()
+      {:ok, _open} = Overlay.reopen_network(network.())
+      run_jobs()
+      assert tags(ctx.two, ctx.laptop) == [["tag:db"], ["tag:db"]]
+
+      # Let go and claimed again while it is closed, it has none when it opens.
+      {:ok, _closed} = Overlay.close_network(network.())
+      run_jobs()
+      revoke!(ctx.two, ctx.laptop, first)
+      attach!(ctx)
+      {:ok, _open} = Overlay.reopen_network(network.())
+      run_jobs()
+      assert tags(ctx.two, ctx.laptop) == [[], []]
+    end
+
+    # Its owner leaves the tenant's second network and comes back.
+    defp leave_and_return!(tenant) do
+      [_first, second] = tenant.networks
+
+      for method <- [:delete, :put] do
+        call!(tenant.credential, method, "/networks/#{second}/members/#{tenant.person}", 200)
+        run_jobs()
+      end
+    end
+
+    test "every tag goes, and the paths that open again are the return's", ctx do
+      tag!(ctx.two, ctx.laptop, ["tag:db", "tag:web"])
+      revoke!(ctx.two, ctx.laptop)
+      attach!(ctx)
+      assert tags(ctx.two, ctx.laptop) == [[], []]
+
+      place =
+        Repo.get_by!(NodeGrant, node_id: ctx.laptop.id, organization_id: hd(ctx.two.networks))
+
+      [cleared, returned] =
+        Repo.all(
+          from(e in NodeGrantEvent, where: e.node_grant_id == ^place.id, order_by: [desc: e.seq])
+        )
+        |> Enum.take(2)
+        |> Enum.reverse()
+
+      assert %{kind: "tags_set", payload: %{"tags" => []}} = cleared
+      assert %{kind: "reactivated"} = returned
+
+      caused =
+        &Repo.aggregate(from(e in ReachGrantEvent, where: e.causation_id == ^&1.id), :count)
+
+      assert caused.(returned) > 0
+      assert caused.(cleared) == 0
+    end
+
+    test "tags set before the present claim go whenever the place ended", ctx do
+      %{two: two, laptop: laptop} = ctx
+      [network, second] = two.networks
+
+      text = """
+      {
+        "tagOwners": {"tag:db": ["*"]},
+        "acls": [{"action": "accept", "src": ["*"], "dst": ["tag:db:5432"]}]
+      }
+      """
+
+      call!(two.credential, :put, "/networks/#{network}/policy", 200, %{policy: text})
+      run_jobs()
+
+      # The newest World each end of the rule has stored.
+      opens? = fn ->
+        for id <- [laptop.id, two.server] do
+          Repo.one!(
+            from(w in WorldRevision,
+              where: w.node_id == ^id,
+              order_by: [desc: w.revision],
+              limit: 1
+            )
+          ).rendered["filters"]
+          |> Jason.encode!()
+          |> String.contains?("5432")
+        end
+      end
+
+      assert opens?.() == [true, true]
+
+      # Tagged, let go and claimed again, and back with its tags. Its owner
+      # leaves the network under the claim there is now, so the place's end is
+      # the later of the two, and comes back.
+      tagged_earlier!(two, laptop, ["tag:db"])
+      member = "/networks/#{network}/members/#{two.person}"
+      call!(two.credential, :delete, member, 200)
+      run_jobs()
+      assert report() =~ "0 places of 0 devices carry"
+
+      call!(two.credential, :put, member, 200)
+      run_jobs()
+      assert tags(two, laptop) == [[], ["tag:db"]]
+      assert opens?.() == [false, false]
+      assert report() =~ "0 places of 0 devices carry"
+
+      # In the other network it was tagged under the claim there is now.
+      assert Repo.get_by!(NodeGrant, node_id: laptop.id, organization_id: second).tags ==
+               ["tag:db"]
+    end
+
     test "a policy's rule for the tag no longer matches the device", ctx do
       %{two: two, laptop: laptop} = ctx
       [network, _other] = two.networks
@@ -1488,7 +1632,7 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
     assert Enum.sort(in_consumer.()) == Enum.sort([laptop.id, two.server])
   end
 
-  describe "the report of tags set under an earlier claim" do
+  describe "the report of tags set before the present claim" do
     setup ctx do
       attach!(ctx)
       for tenant <- [ctx.one, ctx.two], do: tag!(tenant, ctx.laptop, ["tag:db", "tag:web"])
@@ -1499,18 +1643,20 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
 
     defp report, do: capture_io(fn -> Release.earlier_claim_tags_report() end)
 
-    # The laptop's place in the tenant's first network, carrying tags whose
-    # last `tags_set` is dated before the claim the tenant has on it now.
-    defp tagged_earlier!(tenant, laptop, tags) do
-      [network, _other] = tenant.networks
-      place = Repo.get_by!(NodeGrant, node_id: laptop.id, organization_id: network)
-      claim = NodeClaims.live_for(laptop.id, tenant.id)
+    # A device's place in one of the tenant's networks, the first unless said,
+    # as it is when it was tagged and ended before the claim the tenant has on
+    # the device now, and came back under it with its tags.
+    defp tagged_earlier!(tenant, %{id: node_id}, tags, network \\ nil) do
+      network = network || hd(tenant.networks)
+      place = Repo.get_by!(NodeGrant, node_id: node_id, organization_id: network)
+      claim = NodeClaims.live_for(node_id, tenant.id)
+      before = &DateTime.add(claim.claimed_at, -&1, :second)
 
-      event = %{
-        kind: "tags_set",
-        payload: %{"tags" => tags},
-        occurred_at: DateTime.add(claim.claimed_at, -1, :second)
-      }
+      events = [
+        %{kind: "tags_set", payload: %{"tags" => tags}, occurred_at: before.(2)},
+        %{kind: "deactivated", payload: %{"reason" => "let go"}, occurred_at: before.(1)},
+        %{kind: "reactivated", payload: %{}}
+      ]
 
       {:ok, _events, %NodeGrant{tags: ^tags} = place} =
         Ledger.append_now_projected(
@@ -1518,7 +1664,7 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
           NodeGrantEvent.ledger_spec(),
           place.id,
           Actor.system(:test),
-          [event],
+          events,
           organization_id: network
         )
 
@@ -1529,7 +1675,8 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       assert tags(ctx.one, ctx.laptop) == [["tag:db", "tag:web"], ["tag:db", "tag:web"]]
       tag!(ctx.two, ctx.laptop, ["tag:db"])
 
-      assert report() == "0 devices carry tags set under an earlier claim, in 0 networks\n"
+      assert report() ==
+               "0 places of 0 devices carry tags set before their present claim, in 0 networks\n"
     end
 
     test "names the network, the device, its tags and the claim, and writes nothing", ctx do
@@ -1547,7 +1694,7 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
              network #{network} (#{slug}), tenant #{ctx.two.id}
                #{place.dns_label} (node #{ctx.laptop.id}), claimed again \
              #{DateTime.to_iso8601(claim.claimed_at)}: tag:db, tag:web
-             1 devices carry tags set under an earlier claim, in 1 networks
+             1 places of 1 devices carry tags set before their present claim, in 1 networks
              """
 
       assert written.() == before
@@ -1557,16 +1704,37 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
     test "no longer lists a device whose tags are set again, to the same list or to none", ctx do
       for tags <- [["tag:db"], []] do
         tagged_earlier!(ctx.two, ctx.laptop, ["tag:db"])
-        assert report() =~ "1 devices carry"
+        assert report() =~ "1 places of 1 devices carry"
         tag!(ctx.two, ctx.laptop, tags)
-        assert report() =~ "0 devices carry"
+        assert report() =~ "0 places of 0 devices carry"
       end
+    end
+
+    test "counts places, devices and networks each as what they are", ctx do
+      [first, second] = ctx.two.networks
+
+      for network <- [first, second],
+          do: tagged_earlier!(ctx.two, ctx.laptop, ["tag:db"], network)
+
+      tagged_earlier!(ctx.two, %{id: ctx.two.server}, ["tag:db"], first)
+
+      assert report() =~
+               "\n3 places of 2 devices carry tags set before their present claim, in 2 networks\n"
+    end
+
+    test "nor one whose place has ended, which has none when it returns", ctx do
+      tagged_earlier!(ctx.two, ctx.laptop, ["tag:db"])
+      member = "/networks/#{hd(ctx.two.networks)}/members/#{ctx.two.person}"
+      call!(ctx.two.credential, :delete, member, 200)
+      run_jobs()
+      assert ctx.two.id in live_claims(ctx.laptop)
+      assert report() =~ "0 places of 0 devices carry"
     end
 
     test "nor one that has been let go", ctx do
       tagged_earlier!(ctx.two, ctx.laptop, ["tag:db"])
       revoke!(ctx.two, ctx.laptop)
-      assert report() =~ "0 devices carry"
+      assert report() =~ "0 places of 0 devices carry"
     end
   end
 
