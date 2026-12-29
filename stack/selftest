@@ -24,6 +24,8 @@ mkdir "$RUN/pids"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'stack: %s\n' "$*" >&2; exit 1; }
+# stack/run's takes the run's secrets out of a log. There are none here.
+redact() { cat; }
 
 # shellcheck source=scenarios.sh
 . "$HERE/scenarios.sh"
@@ -336,6 +338,59 @@ rm -f "$RUN/gateway.gone"
 try "nothing says when the gateway was gone: it fails, and says so" \
   1 "NO  nothing says when the gateway that was stopped was gone" -- x
 unset withdrawn
+
+say
+say "a device the head refused its key as already used"
+# A made-up head's log: two registrations, a map, a warning; and two devices
+# that stopped, one of them for this.
+cat > "$RUN/log/head.log" << 'LOG'
+2026-01-01T09:00:01+00:00 INF http request bytes=256 elapsed=701.5 method=POST path=/machine/register proto=HTTP/2.0 remote=127.0.0.1:50001 status=200
+2026-01-01T09:00:02+00:00 INF http request bytes=0 elapsed=480.1 method=POST path=/machine/map proto=HTTP/2.0 remote=127.0.0.1:50001 status=200
+2026-01-01T09:00:03+00:00 WRN a made-up warning
+2026-01-01T09:00:04+00:00 INF http request bytes=61 elapsed=3.2 method=POST path=/machine/register proto=HTTP/2.0 remote=127.0.0.1:50002 status=200
+LOG
+printf '%s\n' 'a made-up line before it' \
+  '6net: tsnode: joining http://127.0.0.1:1: tsnet.Up: backend: authkey already used' > "$RUN/log/dev-k1.log"
+echo '6net: tsnode: joining http://127.0.0.1:1: tsnet.Up: context canceled' > "$RUN/log/dev-k2.log"
+# The device is enrolled by a made-up control plane and its daemon has stopped
+# by the time it is first looked at.
+scenario_x() {
+  api_ok() { echo '{}'; }
+  launch() {
+    (exit 0) &
+    echo $! > "$RUN/pids/dev-$1"
+    wait
+  }
+  joined() { false; }
+  rm -rf "$RUN/dev/k1"
+  mkdir -p "$RUN/dev"
+  device k1 net-1 who-1
+}
+try "it is said, with the device's own last lines" \
+  1 "         a made-up line before it" -- x
+try "and with each registration the head logged" \
+  1 "elapsed=3.2 method=POST path=/machine/register" -- x
+try "and with what the head warned of" \
+  1 "WRN a made-up warning" -- x
+try "and the step fails as it did" \
+  1 "NO  k1 stopped before it had joined" -- x
+rm -f "$RUN/pids/dev-k1"
+said=$(spent_key k1 2>&1)
+if printf '%s\n' "$said" | grep -qF 'path=/machine/map'; then
+  failures=$((failures + 1))
+  printf '   NO  %s\n' "nothing else of the head's log is printed"
+  printf '%s\n' "$said" | sed 's/^/         /'
+else
+  printf '   ok  %s\n' "nothing else of the head's log is printed"
+fi
+said=$(spent_key k2 2>&1)
+if [ -n "$said" ]; then
+  failures=$((failures + 1))
+  printf '   NO  %s\n' "a device that stopped for another reason has nothing more said of it"
+  printf '%s\n' "$said" | sed 's/^/         /'
+else
+  printf '   ok  %s\n' "a device that stopped for another reason has nothing more said of it"
+fi
 
 say
 say "the address of a device that was just added"

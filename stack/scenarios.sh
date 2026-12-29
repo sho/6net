@@ -179,6 +179,25 @@ joined() { # DEVICE NETWORK
     [ "$(probe "$1" http://probe/addresses | jq length)" -ge 1 ]
 }
 
+# spent_key NAME: what there is to read of a device that stopped because the
+# head refused its key as already used. A key is for one registration, and the
+# device's last line does not say why the head held this one as used. So the
+# device's own last lines are printed, and with them the head's lines for
+# registrations and whatever it warned of. The head's lines name no device:
+# those from the device's last minute are among the last forty. Printed where
+# a failure is, because a step that joins several devices at once shows
+# nothing else of them.
+spent_key() {
+  grep -aq 'authkey already used' "$RUN/log/dev-$1.log" 2> /dev/null || return 0
+  {
+    printf '       %s was refused its key as already used. Its own last lines:\n' "$1"
+    tail -n 20 "$RUN/log/dev-$1.log" | cut -c1-400 | redact | sed 's/^/         /'
+    printf '       The head, of registrations and of what it warned of, last:\n'
+    grep -a 'path=/machine/register\| WRN \| ERR ' "$RUN/log/head.log" 2> /dev/null |
+      tail -n 40 | cut -c1-400 | redact | sed 's/^/         /'
+  } >&2
+}
+
 # given NAME: the path the device's daemon is started with. It is the
 # device's directory, unless a scenario wrote another way of naming it in
 # dev/NAME.given.
@@ -218,8 +237,10 @@ device() {
   launch "$name" "$@"
   until joined "$name" "$net" > /dev/null 2>&1; do
     [ "$SECONDS" -lt "$deadline" ] || fail "$name did not join"
-    kill -0 "$(cat "$RUN/pids/dev-$name")" 2> /dev/null ||
+    kill -0 "$(cat "$RUN/pids/dev-$name")" 2> /dev/null || {
+      spent_key "$name"
       fail "$name stopped before it had joined: $(tail -n 1 "$RUN/log/dev-$name.log" | cut -c1-260)"
+    }
     sleep 0.3
   done
   took=$((SECONDS - began))
@@ -634,8 +655,10 @@ up() {
   until [ "$(grep -c 'config rev [0-9]* applied' "$RUN/log/dev-$1.log")" -gt "$before" ] &&
     "$RUN/bin/6net" status --json --state-dir "$RUN/dev/$1" | jq -er .node_id > "$RUN/dev/$1.node"; do
     [ "$SECONDS" -lt "$deadline" ] || fail "$1 did not join"
-    kill -0 "$(cat "$RUN/pids/dev-$1")" 2> /dev/null ||
+    kill -0 "$(cat "$RUN/pids/dev-$1")" 2> /dev/null || {
+      spent_key "$1"
       fail "$1 stopped before it had joined: $(tail -n 1 "$RUN/log/dev-$1.log" | cut -c1-260)"
+    }
     sleep 0.3
   done
 }
@@ -3073,8 +3096,10 @@ runner() {
   echo $! > "$RUN/pids/dev-$name"
   until machine_joined "$name" "$net" > /dev/null 2>&1; do
     [ "$SECONDS" -lt "$deadline" ] || fail "$name did not join"
-    kill -0 "$(cat "$RUN/pids/dev-$name")" 2> /dev/null ||
+    kill -0 "$(cat "$RUN/pids/dev-$name")" 2> /dev/null || {
+      spent_key "$name"
       fail "$name stopped before it had joined: $(tail -n 1 "$RUN/log/dev-$name.log" | cut -c1-260)"
+    }
     sleep 0.3
   done
 }

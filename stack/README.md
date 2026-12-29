@@ -416,6 +416,17 @@ closed in 3 s. A whole `--no-accounts` run, scenario y in it, asked 553 times,
 fails the run if the head was refused at all. The harness still removes a
 scenario's devices as the next begins.
 
+**A device was once refused its key as already used (scenario y), and why is
+not known.** In one whole `--no-accounts` run on the head the lock names, one
+of scenario y's devices stopped ten seconds or less after it was started, with
+`authkey already used` from the head. A key is for one registration, and the
+device had made no other. The head was refused nothing in that run, and made
+473 calls of the control plane in all of it, fewer than the 480 it may make at
+once. It has not happened again in about 800 joins made the same way, eight
+more runs of the scenario among them, and that run's logs were not kept. A
+device that stops with this now has its own last lines and the head's lines
+for registrations printed where the step fails.
+
 **A device that is refused while its sign-in has lapsed can be late with
 the configuration that follows (scenario s).** The control plane answers a
 poll within a second of a change, and a device whose poll is alive has its
