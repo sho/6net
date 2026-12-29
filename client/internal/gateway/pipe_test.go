@@ -298,10 +298,14 @@ func TestAnEndThatTakesNothingIsGivenUp(t *testing.T) {
 	for name, c := range map[string]struct {
 		sends func(caller, service net.Conn) net.Conn
 		said  string
+		// callerReads says the caller only reads, so what its reading ends
+		// with is what the gateway closed it with.
+		callerReads bool
 	}{
 		"the caller takes nothing of what the service sends": {
-			sends: func(_, service net.Conn) net.Conn { return service },
-			said:  "its caller took nothing of what the service sent for " + testSilence.String(),
+			sends:       func(_, service net.Conn) net.Conn { return service },
+			said:        "its caller took nothing of what the service sent for " + testSilence.String(),
+			callerReads: true,
 		},
 		"the service takes nothing of what the caller sends": {
 			sends: func(caller, _ net.Conn) net.Conn { return caller },
@@ -323,12 +327,20 @@ func TestAnEndThatTakesNothingIsGivenUp(t *testing.T) {
 			if sent.Load() == 0 {
 				t.Error("nothing was sent, so nothing was waiting to be taken")
 			}
-			// Both ends are closed. The caller reads an error and not the
-			// end of the stream, once it has read what had reached it:
-			// what the service sent was cut short, and must not read as
-			// the whole of it.
-			if reset, err := readsAReset(caller, 10*time.Second); !reset {
-				t.Errorf("the caller of a lease that was given up read %v, want an error that is not the end of the stream", err)
+			// Both ends are closed. A caller that was taking nothing of an
+			// answer reads an error and not the end of the stream, once it
+			// has read what had reached it: the answer was cut short, and
+			// must not read as the whole of it. A caller that was sending
+			// is told by the write that fails, and what it reads after
+			// that is the system's to say, so only that its end is closed
+			// is asked of it.
+			if c.callerReads {
+				if reset, err := readsAReset(caller, 10*time.Second); !reset {
+					t.Errorf("a caller that took nothing of what the service sent read %v when the lease was given up, "+
+						"want an error that is not the end of the stream", err)
+				}
+			} else if _, ended := ends(caller, 10*time.Second); !ended {
+				t.Error("the caller's end of a lease that was given up was left open")
 			}
 			if _, ended := ends(service, 10*time.Second); !ended {
 				t.Error("the service's end of a lease that was given up was left open")
