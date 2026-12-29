@@ -277,6 +277,10 @@ func carryOut(
 ) error {
 	if forwarder != nil {
 		forwarder.Apply(ctx, document)
+		// The door is advertised for the organization the forward is for,
+		// as this document places it. Read off every document, since the
+		// home a forward that names none follows can change.
+		advertised.doorIn(forwarder.OrgID(document))
 		return nil
 	}
 	return act(reconcile(document, relay.serving()), document, relay, advertised, logf)
@@ -380,10 +384,22 @@ func act(
 
 // advertisement is what presence says this node offers. The heartbeat loop
 // reads it while the config loop writes it, so it is guarded.
+//
+// door is the id of the organization a forward's door is for, once a document
+// has said which. Until one has, and where the document carries no id for
+// that place, the door is advertised without it, and the mothership declares
+// it in every organization the node is in, as it always did.
 type advertisement struct {
 	mu       sync.Mutex
 	services []report.Service
 	cleared  bool
+	door     string
+}
+
+func (s *advertisement) doorIn(orgID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.door = orgID
 }
 
 func (s *advertisement) clear() {
@@ -404,7 +420,17 @@ func (s *advertisement) offered() []report.Service {
 	if s.cleared {
 		return nil
 	}
-	return s.services
+	if s.door == "" {
+		return s.services
+	}
+	// A copy: the entries are read by the heartbeat while this is written.
+	offered := slices.Clone(s.services)
+	for i := range offered {
+		if offered[i].Kind == forward.KindRunner {
+			offered[i].OrgID = s.door
+		}
+	}
+	return offered
 }
 
 // relays is every relay this node runs: one for each listener, each ended by

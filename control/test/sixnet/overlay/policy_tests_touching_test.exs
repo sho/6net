@@ -30,6 +30,7 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Policy.Compiler
+  alias Sixnet.Overlay.Policy.Tester
   alias Sixnet.Overlay.Policy.Validator
   alias Sixnet.Overlay.Prefix
   alias Sixnet.Overlay.Render
@@ -188,9 +189,205 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
     assert every == count * (count - 1)
   end
 
+  # A test's edges are kept once for all its targets, and those kept are the
+  # ones to an address a target names: a target left out of that would be
+  # denied whatever the policy says. So the cells are asked again, every
+  # source's in one test, and each target is answered as it is alone.
+  test "a test of several targets answers each as a test of it alone does" do
+    %{network: network, cells: cells, policy: policy} = asked(GeneratedInstallation.build(11))
+
+    together =
+      cells
+      |> Enum.group_by(& &1.source)
+      |> Enum.filter(fn {_source, cells} -> length(cells) > 1 end)
+      |> Enum.sort()
+
+    tests = fn way ->
+      for {source, cells} <- together do
+        {accepted, denied} = Enum.split_with(cells, & &1.accepted?)
+        {accept, deny} = if way == :right, do: {accepted, denied}, else: {denied, accepted}
+
+        %{"src" => source, "proto" => "tcp"}
+        |> Map.merge(%{
+          "accept" => Enum.map(accept, & &1.target),
+          "deny" => Enum.map(deny, & &1.target)
+        })
+        |> Map.reject(fn {_key, value} -> value == [] end)
+      end
+    end
+
+    text = fn way -> Jason.encode!(Map.put(policy, "tests", tests.(way))) end
+
+    assert {:ok, %{tests_passed: passed}} = Policies.validate(network, text.(:right))
+    assert passed == length(together)
+
+    # The other way round every target fails, in the order a test's are
+    # asked, and says its own answer.
+    assert {:error, {:invalid_policy, failures}} = Policies.validate(network, text.(:wrong))
+
+    expected =
+      for {{_source, cells}, at} <- Enum.with_index(together),
+          {denied, accepted} = Enum.split_with(cells, &(not &1.accepted?)),
+          {cell, side, answer} <-
+            Enum.map(denied, &{&1, "accept", :denied}) ++
+              Enum.map(accepted, &{&1, "deny", :accepted}) do
+        {"$.tests[#{at}].#{side}", answer, cell.target}
+      end
+
+    told =
+      for failure <- failures do
+        [_, target] = Regex.run(~r/ -> (.+) \(proto /, failure.message)
+        {failure.path, said(failure.message), target}
+      end
+
+    assert told == expected
+
+    # Not an empty question: tests of several targets at several devices,
+    # with both answers in one test.
+    at = fn cell -> String.replace(cell.target, ~r/:\d+$/, "") end
+
+    assert Enum.count(together, fn {_source, cells} -> length(Enum.uniq_by(cells, at)) > 1 end) >
+             1
+
+    assert Enum.any?(together, fn {_source, cells} ->
+             Enum.any?(cells, & &1.accepted?) and not Enum.all?(cells, & &1.accepted?)
+           end)
+
+    # A test that denies two or more keeps the edges its targets name. One
+    # does as written and one turned over, each with a target of the other
+    # answer beside them.
+    for denied? <- [&(not &1.accepted?), & &1.accepted?] do
+      assert Enum.any?(together, fn {_source, cells} ->
+               Enum.count(cells, denied?) > 1 and not Enum.all?(cells, denied?)
+             end)
+    end
+  end
+
+  # A count, not a time, and not of calls: of the work done, as the VM counts
+  # it. A test that denies two or more asks each target of the edges to the
+  # addresses it names, so one more target costs no pass over every edge of
+  # the test, however many the test has.
+  test "what one more target costs does not grow with the edges of its test" do
+    %{network: network, target: target} = asked(GeneratedInstallation.build(10))
+
+    # From every device, under a rule from everybody to everybody, to one
+    # device on ports nothing opens: an answer that is searched for reads
+    # every edge of the test for each.
+    cost = fn targets ->
+      text =
+        Jason.encode!(%{
+          "acls" => [%{"action" => "accept", "proto" => "tcp", "src" => ["*"], "dst" => ["*:22"]}],
+          "tests" => [
+            %{
+              "src" => whole(network),
+              "deny" => for(port <- 1..targets, do: "#{target.dns_label}:#{1000 + port}")
+            }
+          ]
+        })
+
+      calls =
+        TracedCalls.during([{Tester, :run, 3}, {Compiler, :compile, 2}], fn ->
+          assert {:ok, %{tests_passed: 1}} = Policies.validate(network, text)
+        end)
+
+      [%{arguments: [parsed, _network, opts]}] =
+        Enum.filter(calls, &(&1.function == {Tester, :run, 3}))
+
+      [edges] =
+        for %{arguments: [_policy, %{touching: _set}], returned: edges} <- calls, do: edges
+
+      {:reductions, before} = Process.info(self(), :reductions)
+      assert {:ok, 1} = Tester.run(parsed, network, opts)
+      {:reductions, later} = Process.info(self(), :reductions)
+      {later - before, length(edges)}
+    end
+
+    {few, edges} = cost.(200)
+    {many, ^edges} = cost.(400)
+    assert edges > 1_000
+
+    # Two hundred targets more, each for a fraction of a pass over the edges.
+    # Asked of every edge, each costs several passes.
+    assert (many - few) / 200 < edges
+  end
+
+  # The edges are kept for a test that denies two or more and for no other:
+  # the pass that keeps them costs about what one denied target does. So a
+  # test on each side of that, and one whose accepted targets are at the
+  # devices its denied ones are at: each answered as it is written, each
+  # target answered for itself when it alone is written the other way, which
+  # takes the test across the two, and each held to what it was asked of.
+  test "a test that denies two or more is asked of the edges its targets name, and no other is" do
+    %{network: network, policy: policy, one: one, target: target, own: own} =
+      asked(GeneratedInstallation.build(12))
+
+    # `one` reaches the first on 30001 and the second on 30008, and neither
+    # on the other's port.
+    open = ["#{target.dns_label}:30001", "#{own.dns_label}:30008"]
+    shut = ["#{target.dns_label}:30008", "#{own.dns_label}:30001"]
+    named = MapSet.new([cidr(target), cidr(own)])
+
+    text = fn accept, deny ->
+      test =
+        Map.reject(
+          %{"src" => Render.address(one), "proto" => "tcp", "accept" => accept, "deny" => deny},
+          fn {_side, targets} -> targets == [] end
+        )
+
+      Jason.encode!(Map.put(policy, "tests", [test]))
+    end
+
+    shapes = [
+      {"two accepted and none denied", open, [], false},
+      {"two accepted and one denied", open, Enum.take(shut, 1), false},
+      {"two denied", [], shut, true},
+      {"two denied, and two accepted at the same devices", open, shut, true}
+    ]
+
+    for {shape, accept, deny, kept?} <- shapes do
+      calls =
+        TracedCalls.during([{Compiler, :compile, 2}, {Enum, :filter, 2}], fn ->
+          assert {:ok, %{tests_passed: 1}} = Policies.validate(network, text.(accept, deny))
+        end)
+
+      [edges] =
+        for %{arguments: [_policy, %{touching: _set}], returned: edges} <- calls, do: edges
+
+      passes =
+        for %{function: {Enum, :filter, 2}, caller: {Tester, :run_one, 4}, returned: kept} <-
+              calls,
+            do: kept
+
+      if kept? do
+        from_one_to_named =
+          Enum.filter(edges, fn {src, dst, _proto, _range} ->
+            src == cidr(one) and dst in named
+          end)
+
+        assert passes == [from_one_to_named], shape
+        assert from_one_to_named != [] and length(from_one_to_named) < length(edges), shape
+      else
+        assert passes == [], shape
+      end
+
+      for raw <- accept ++ deny do
+        {accept, deny, side, answer} =
+          if raw in accept,
+            do: {accept -- [raw], deny ++ [raw], "deny", :accepted},
+            else: {accept ++ [raw], deny -- [raw], "accept", :denied}
+
+        assert {:error, {:invalid_policy, [failure]}} =
+                 Policies.validate(network, text.(accept, deny))
+
+        assert {failure.path, said(failure.message)} == {"$.tests[0].#{side}", answer}, shape
+        assert failure.message =~ " -> #{raw} (proto ", shape
+      end
+    end
+  end
+
   # ── The question ──────────────────────────────────────────────────────────
 
-  # `acme`'s policy with seven rules more, each on a port no other rule
+  # `acme`'s policy with nine rules more, each on a port no other rule
   # names, and a test for every kind of source: `cells`, each with whether it
   # is accepted. `right` is the policy with every test written as its answer
   # is, and `wrong` with every one written the other way.
@@ -243,8 +440,11 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
     [nowhere, nowhere_too] = for n <- [1000, 1001], do: free(network, top + n)
     nobody = "user:#{Ecto.UUID.generate()}"
 
-    # To the device every rule here is to, or to another.
+    # To the device every rule here is to, or to another, or to a person's
+    # devices, or to a range.
     to = fn
+      {"user:" <> _ = person, port} -> "#{person}:#{port}"
+      {range, port} when is_binary(range) -> "[#{range}]:#{port}"
       {place, port} -> "#{place.dns_label}:#{port}"
       port -> "#{target.dns_label}:#{port}"
     end
@@ -260,7 +460,10 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
       rule.(["nobody@example.com"], 30_004),
       rule.([nowhere, "nowhere"], 30_005),
       rule.(["tag:db"], 30_006),
-      rule.(["autogroup:member"], 30_007)
+      rule.(["autogroup:member"], 30_007),
+      # To one device of the person each, on a port of its own.
+      %{rule.([Render.address(one)], 30_008) | "dst" => [to.({own, 30_008})]},
+      %{rule.([Render.address(one)], 30_009) | "dst" => [to.({hd(others), 30_009})]}
     ]
 
     # {kind, source, the port of the rule asked about, the answer}
@@ -273,13 +476,38 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
       # between two devices of one person and no other.
       {"a person's device, to another of their own", Render.address(own), {hd(others), 21_000},
        :accepted},
-      {"a person's device, to nobody's, on that port", Render.address(own), 21_000, :denied}
+      {"a person's device, to nobody's, on that port", Render.address(own), 21_000, :denied},
+      # A device two rules are from, asked by the second.
+      {"a person's device, as a member", Render.address(own), 30_007, :accepted},
+      # The only edge on the port is to this device, and the range it asks
+      # about has it inside: an edge to the source is not one from it.
+      {"a device, to a range it is in itself", Render.address(target),
+       {around(target, 124), 30_001}, :denied},
+      # A target of several addresses, open at one of them on one port and at
+      # another on another: whichever comes first, one answer hangs on the
+      # other.
+      {"a device, to a person through one of their devices", Render.address(one),
+       {"user:#{person.user_id}", 30_008}, :accepted},
+      {"a device, to a person through another of their devices", Render.address(one),
+       {"user:#{person.user_id}", 30_009}, :accepted},
+      {"a device, to a person none of whose devices it is", Render.address(one),
+       {"user:#{person.user_id}", 30_001}, :denied},
+      # A second target this source is denied, so that its cells together
+      # are a test that denies two and accepts others.
+      {"a device, to one its rule on that port is not to", Render.address(one), {own, 30_001},
+       :denied}
     ]
 
     several = [
       {"a prefix, through one address in it", ring, 30_001, :accepted},
       {"a host that is a prefix, through one address in it", "ring", 30_001, :accepted},
       {"the whole prefix, through one address in it", whole(network), 30_001, :accepted},
+      # A second target each of these is accepted at through that address: so
+      # that their cells together, turned over, are a test that denies two,
+      # each through one address of many.
+      {"a prefix, through one address in it, to another device", ring, {own, 30_008}, :accepted},
+      {"the whole prefix, through one address in it, to another device", whole(network),
+       {own, 30_008}, :accepted},
       {"a prefix the address is not in", around(outside, 124), 30_001, :denied},
       {"a host that is a prefix the address is not in", "far", 30_001, :denied},
       {"a person, through one of their devices", "user:#{person.user_id}", 30_002, :accepted},
@@ -345,7 +573,9 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
       places: places,
       one: one,
       target: target,
+      own: own,
       cells: cells,
+      policy: policy,
       right: Jason.encode!(Map.put(policy, "tests", tests.(:right))),
       wrong: Jason.encode!(Map.put(policy, "tests", tests.(:wrong)))
     }

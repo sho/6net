@@ -678,9 +678,9 @@ defmodule Sixnet.Release do
 
   It writes nothing, queues nothing and starts no listener, so it is safe
   beside the release that is serving. It compiles each open organization's
-  stored policy twice, knowing of no machine but the gateway as releases
-  before the rule did and as this one does, and prints, for each organization
-  with anything to say:
+  stored policy twice, once without the rule that gives nothing to a machine
+  of the platform's that is not the gateway and once with it, and prints, for
+  each organization with anything to say:
 
       network <id> (<slug>), tenant <id>, policy revision <n>
         the platform's machine here that is not the gateway: gateway (fd06:6e7:0:1::1/128)
@@ -695,11 +695,10 @@ defmodule Sixnet.Release do
   name the machine, then the paths, at most five of each with how many more
   there are. A path with no entry above it is one `*` or an autogroup opened.
 
-  An organization that loses a path has a policy that reaches the node its
-  gateway moved away from, or lets that node reach its devices. From the first
-  render under this release the path is gone at both ends. Tell the tenant
-  before the deploy: a rule written for its gateway should name the gateway
-  the network has now.
+  An organization that loses a path has a policy that names the node its
+  gateway moved away from, by itself or with others. This release draws the
+  path at neither end. Tell the tenant before the deploy: a rule written for
+  its gateway should name the gateway the network has now.
 
   `UNREAD` is a stored policy the compiler could not take: the report says
   nothing of that organization, so read its policy by hand before the deploy,
@@ -715,10 +714,10 @@ defmodule Sixnet.Release do
         fd06:6e7:0:1::2/128 api 8443 is held by node <id>, which is not the gateway
         here, and is not drawn
 
-  That is the way the gateway was given to an approved service, left with the
-  node the gateway moved away from. Releases before this one drew it, so the
-  old node reached the service; from the first render under this release it
-  does not, and the gateway the network has now holds its own.
+  The way to an approved service is the gateway's alone, and is drawn only for
+  the node that is the gateway there. A network that has a gateway has given
+  it a path of its own to each such service. In one that has none, every such
+  path is listed, and none is drawn until a gateway is placed there.
   """
   def policy_platform_machine_report do
     {report, default_paths} =
@@ -785,16 +784,22 @@ defmodule Sixnet.Release do
         machine_totals(moved?, at, from) <>
         if(unread != [], do: ", #{length(unread)} UNREAD", else: "") <>
         if(faults > 0, do: ", #{faults} FAULTS", else: "") <>
-        if(default_paths != [],
-          do:
-            "; #{length(default_paths)} default paths to a service are held by a node " <>
-              "that is not the gateway there",
-          else: ""
-        )
+        default_paths_counted(length(default_paths))
 
     Enum.flat_map(organizations, &machine_lines(&1, moved?)) ++
       Enum.map(unread, &unread_line/1) ++
       Enum.map(default_paths, &default_path_line/1) ++ [totals]
+  end
+
+  defp default_paths_counted(0), do: ""
+
+  defp default_paths_counted(count) do
+    paths =
+      if count == 1,
+        do: "1 default path to a service is",
+        else: "#{count} default paths to a service are"
+
+    "; #{paths} held by a node that is not the gateway there"
   end
 
   defp default_path_line(%{network: network, node_id: node, service: service, from: from, to: to}) do

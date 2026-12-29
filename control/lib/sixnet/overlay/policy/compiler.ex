@@ -70,7 +70,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       there, and a gateway whose listener is only declared is a node like any
       other. For `Sixnet.Overlay.Policies.gateway_report/1` alone, which says
       what the rule takes away; nothing that renders passes it. It reads no
-      `:platform_machines`: releases before the rule knew of none.
+      `:platform_machines`, and compiles as if the gateway were the only one.
 
   ## `:touching`
 
@@ -587,7 +587,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       end
 
     # The platform's machines with a place here: the gateway, and any other.
-    # As releases before the rule compiled, there is none but the gateway.
+    # `:gateway_as_named` knows of none but the gateway.
     platform_machines =
       if as_named?, do: MapSet.new(), else: Map.fetch!(opts, :platform_machines)
 

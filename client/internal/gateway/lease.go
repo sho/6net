@@ -51,7 +51,8 @@ import (
 //	401  the bearer is not one this gateway accepts, for any reason at all
 //	403  a service the config document carries that this gateway may not reach
 //	404  a service id the config document does not carry
-//	429  all 64 lease slots are in use (capacity)
+//	429  all 64 lease slots are in use, or the organization of the service
+//	     holds as many of them as one organization may (capacity)
 //	500  the ephemeral lease listener could not be bound (fd/port exhaustion)
 //	503  no config document yet
 //
@@ -95,6 +96,31 @@ const (
 	// authenticated caller — is a caller that can exhaust this process's file
 	// descriptors.
 	leaseSlots = 64
+
+	// leaseOrgSlots is how many of leaseSlots the leases to one
+	// organization's services may hold at once, unless the gateway is told
+	// another number (VarLeaseOrgSlots).
+	//
+	// A lease is charged to the organization of the service it is made to,
+	// which is the organization the gateway dials into, and not to whoever
+	// asked for it: the lease API is not told on whose behalf a lease is
+	// asked. Which organization that is is read from the service's address
+	// (chargedTo), as everything else about where a lease goes is, and not
+	// from the document's label. Half, so that no organization can hold
+	// every slot, and so that one whose services are slow to end their
+	// leases is refused before another is. Half is also the largest number
+	// that stops one organization and the smallest that lets two hold every
+	// slot between them. The answer is the same 429.
+	leaseOrgSlots = 32
+
+	// leaseSilence is how long a lease's service may say nothing once its
+	// caller's direction has ended, and how long a write of either end may
+	// make no progress, before the gateway closes the lease (pipe.go), unless
+	// the gateway is told another time (VarLeaseSilence).
+	//
+	// Ten minutes is longer than a caller of a lease is known to wait for
+	// the first byte of an answer or for the next one.
+	leaseSilence = 10 * time.Minute
 
 	// leaseDialTimeout bounds the onward dial onto the overlay, every attempt
 	// of it together. The netstack answers or it does not; an org whose packet
@@ -384,6 +410,12 @@ type Lease struct {
 	// not spend three seconds on each case.
 	Grace time.Duration
 
+	// OrgSlots is how many leases to one organization's services may be
+	// outstanding at once, and Silence how long a lease may go nowhere before
+	// it is closed. They are set before the door serves.
+	OrgSlots int
+	Silence  time.Duration
+
 	// LeaveWithdrawnOpen leaves a lease open whose service has left the
 	// directory, as the node of a gateway told the same leaves open a
 	// connection its rules stop admitting. It is set before the door serves.
@@ -392,18 +424,29 @@ type Lease struct {
 	// mu guards what the gateway holds of leases under way (open.go): every
 	// lease from when it is asked for until it is over, whether the gateway
 	// is stopping, and the timer that looks again at a lease whose service
-	// is out of the directory.
+	// is out of the directory. And the slots: how many are taken of how
+	// many there are, and how many of them each organization's leases hold.
+	//
+	// The slots are numbers under this lock and not a channel, so that a
+	// slot given back twice blocks nothing and no count goes below nothing.
 	mu      sync.Mutex
 	leases  map[*carried]struct{}
 	stopped bool
 	again   *time.Timer
+	taken   int
+	slots   int
+	charged map[netip.Prefix]int
 
 	secrets   [][]byte
 	directory Directory
 	dial      Dialer
 	logf      func(string, ...any)
-	slots     chan struct{}
 	mux       *http.ServeMux
+
+	// listen binds a lease's listener. It is net.Listen, and a field so that
+	// a test can have a bind fail: a slot taken for a lease whose listener
+	// cannot be bound has to come back.
+	listen func(network, address string) (net.Listener, error)
 }
 
 // NewLease builds the door.
@@ -427,12 +470,15 @@ func NewLease(secrets [][]byte, directory Directory, dial Dialer, logf func(stri
 		DialTimeout: leaseDialTimeout,
 		DialAttempt: leaseDialAttempt,
 		Grace:       DirectoryGrace,
+		OrgSlots:    leaseOrgSlots,
+		Silence:     leaseSilence,
 
 		secrets:   secrets,
 		directory: directory,
 		dial:      dial,
 		logf:      logf,
-		slots:     make(chan struct{}, leaseSlots),
+		slots:     leaseSlots,
+		listen:    net.Listen,
 	}
 
 	// A mux rather than a hand-rolled check, so a wrong method is a 405 and a
@@ -524,16 +570,38 @@ func (l *Lease) handle(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	select {
-	case l.slots <- struct{}{}:
-	default:
-		l.refuse(writer, http.StatusTooManyRequests, "too many leases are outstanding")
+	org := chargedTo(target)
+	if why, ok := l.take(org); !ok {
+		if why == leasesFullForOrg {
+			// Which organization, said beside the refusal and not in it:
+			// the name is the gateway's own document's, and an operator
+			// has to be able to see whose leases are refused.
+			l.logf("gateway: leases to the services of %s hold as many slots as one organization may", target.Org)
+		}
+		l.refuse(writer, http.StatusTooManyRequests, why)
 		return
 	}
 
-	listener, err := net.Listen("tcp", netip.AddrPortFrom(local, 0).String())
+	// The slot is this request's until a lease of its own holds it, and
+	// whatever ends the request first gives it back, with the listener if
+	// one was bound: a refusal below, or a panic, which net/http recovers
+	// from with the gateway still running.
+	var (
+		handed   bool
+		listener net.Listener
+	)
+	defer func() {
+		if handed {
+			return
+		}
+		if listener != nil {
+			_ = listener.Close()
+		}
+		l.give(org)
+	}()
+
+	listener, err = l.listen("tcp", netip.AddrPortFrom(local, 0).String())
 	if err != nil {
-		<-l.slots
 		l.logf("gateway: binding a lease listener on %s: %v", local, err)
 		l.refuse(writer, http.StatusInternalServerError, "the lease listener could not be bound")
 		return
@@ -542,7 +610,6 @@ func (l *Lease) handle(writer http.ResponseWriter, request *http.Request) {
 	bound, err := netip.ParseAddrPort(listener.Addr().String())
 	if err != nil {
 		_ = listener.Close()
-		<-l.slots
 		l.refuse(writer, http.StatusServiceUnavailable, "the lease listener bound no address")
 		return
 	}
@@ -556,16 +623,19 @@ func (l *Lease) handle(writer http.ResponseWriter, request *http.Request) {
 	// read in one place — and it is given back only when the lease is really
 	// over, the piped connection included: what leaseSlots bounds is what this
 	// gateway is carrying, and a connection still open is still being carried.
+	// However a lease ends, it ends by hold returning, so that is the one
+	// place a lease that was granted gives its slot back; one that was not
+	// granted gives it back as this request ends (handed).
 	held, ok := l.awaits(asked, target, listener)
 	if !ok {
 		_ = listener.Close()
-		<-l.slots
 		l.refuse(writer, http.StatusServiceUnavailable, "this gateway is stopping")
 		return
 	}
 
+	handed = true
 	go func() {
-		defer func() { <-l.slots }()
+		defer l.give(org)
 		defer l.drop(held)
 		l.hold(context.WithoutCancel(request.Context()), held, requester.Addr(), time.Now().Add(l.TTL))
 	}()
@@ -632,9 +702,49 @@ func (l *Lease) hold(ctx context.Context, held *carried, requester netip.Addr, e
 		if refusedCount > 0 {
 			l.logf("gateway: a lease bound to %s refused %d connection(s) from other sources", requester, refusedCount)
 		}
+		keptAlive(conn)
 		l.forward(ctx, held, conn)
 
 		return
+	}
+}
+
+// leaseKeepAlive is how the gateway asks a lease's caller whether it is
+// still there, when nothing has passed between them: after fifteen seconds
+// of nothing, every fifteen seconds, and a caller that has not answered nine
+// times is gone.
+//
+// It is what ends a lease whose caller went without a word: its host
+// stopped, or its close or its reset never reached the gateway. Such a
+// caller is found two and a half minutes after the last thing heard from
+// it, and from then it is a caller whose direction has ended (pipe.go). One
+// whose reset was lost answers the first question with a reset, fifteen
+// seconds after. Without it nothing would end such a lease while
+// nothing is being sent to its caller: a caller that says nothing is, to
+// every other rule here, a connection held open and idle, which is left
+// alone.
+//
+// It asks only where nothing is waiting to be acknowledged. Something sent
+// to a caller that has gone is sent again by the system, which gives up by
+// its own count and not by this one.
+//
+// These are the figures a listener gives a connection it accepts where it
+// is told nothing else. They are set here so that the bound does not rest
+// on what a listener happens to do, and a listener that was told to leave
+// keep-alive off does not take it away.
+var leaseKeepAlive = net.KeepAliveConfig{
+	Enable:   true,
+	Idle:     15 * time.Second,
+	Interval: 15 * time.Second,
+	Count:    9,
+}
+
+// keptAlive sets leaseKeepAlive on a caller's connection, where it is one
+// that has it: the caller's connection is a TCP connection the gateway
+// accepted.
+func keptAlive(conn net.Conn) {
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		_ = tcp.SetKeepAliveConfig(leaseKeepAlive)
 	}
 }
 
@@ -681,7 +791,82 @@ func (l *Lease) forward(ctx context.Context, held *carried, client net.Conn) {
 		l.logf("gateway: a lease to %s in %s was dialled on attempt %d", target.Dest, target.Org, attempts)
 	}
 
-	pipe(client, upstream)
+	pipe(client, upstream, l.Silence, func(why stall) { l.abandon(held, why) })
+}
+
+// What a lease refused for want of a slot is refused with.
+const (
+	leasesFull       = "too many leases are outstanding"
+	leasesFullForOrg = "too many leases are outstanding to one organization"
+)
+
+// chargedTo is the organization a lease to the target is charged to: the
+// /80 its destination is in.
+//
+// The address and not the document's `org` label, for the reason resolve
+// gives: the label is for a person to read. An organization given another
+// name is the same organization, and a document that carried no label would
+// make one organization of every service it names.
+//
+// A destination that is in no organization's range is charged to itself.
+// The gateway's own directory answers none: it resolves a service through
+// the grant that covers its address.
+func chargedTo(target Target) netip.Prefix {
+	address := target.Dest.Addr()
+	if org, err := tsnode.OrgPrefix(address); err == nil {
+		return org
+	}
+	return netip.PrefixFrom(address, address.BitLen())
+}
+
+// take takes a slot for a lease to a service of org. It answers false, and
+// why, when every slot is taken or org holds as many as one organization
+// may. why is one of the two strings above, and names no organization.
+func (l *Lease) take(org netip.Prefix) (string, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	limit := l.OrgSlots
+	if limit <= 0 {
+		limit = leaseOrgSlots
+	}
+	if l.charged[org] >= limit {
+		return leasesFullForOrg, false
+	}
+	if l.taken >= l.slots {
+		return leasesFull, false
+	}
+
+	l.taken++
+	if l.charged == nil {
+		l.charged = map[netip.Prefix]int{}
+	}
+	l.charged[org]++
+	return "", true
+}
+
+// give gives back the slot of a lease to a service of org: one slot, and
+// one from the organization's count. A count that reaches nothing is not
+// kept, and neither number goes below nothing.
+func (l *Lease) give(org netip.Prefix) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.taken > 0 {
+		l.taken--
+	}
+	if held := l.charged[org]; held > 1 {
+		l.charged[org] = held - 1
+	} else {
+		delete(l.charged, org)
+	}
+}
+
+// slotsTaken is how many slots are taken.
+func (l *Lease) slotsTaken() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.taken
 }
 
 // dialOnward dials the target, and dials again when an attempt gets no answer.
@@ -714,41 +899,6 @@ func (l *Lease) dialOnward(ctx context.Context, target Target) (net.Conn, int, e
 			return nil, attempt, err
 		}
 	}
-}
-
-// pipe copies both ways until both ends are done.
-//
-// Each direction closes only its own write half when its source reaches EOF,
-// so a protocol that half-closes — which is most of them — is not cut short in
-// the direction that is still talking. Nothing here reads what it copies.
-//
-// A copy that ends because the gateway's node closed the onward connection
-// for a withdrawal is not a half-close: nothing more goes either way. The
-// caller is told the stream has ended and then both connections are closed,
-// so the other copy ends too and the lease does not go on holding its slot
-// for a caller that never hangs up.
-func pipe(a, b net.Conn) {
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	copyOneWay := func(dst, src net.Conn) {
-		defer wg.Done()
-		_, err := io.Copy(dst, src)
-		if half, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = half.CloseWrite()
-			if withdrawn(err) {
-				_ = a.Close()
-				_ = b.Close()
-			}
-			return
-		}
-		_ = dst.Close()
-	}
-
-	go copyOneWay(a, b)
-	go copyOneWay(b, a)
-
-	wg.Wait()
 }
 
 // refuse answers with a status and nothing else.

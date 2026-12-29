@@ -208,11 +208,10 @@ defmodule Sixnet.Overlay.Policies do
   @typedoc """
   What a stored policy has to do with a machine of the platform's that has a
   place in its organization and is not its gateway: the machines, the entries
-  that name one as a destination and as a source, every edge the policy
-  compiled to at such a machine and from one before no policy opened anything
-  there, and two lists there should be nothing in: an edge it no longer
-  compiles to that is neither (`elsewhere`), and an edge it compiles to now
-  and did not (`opened`).
+  that name one as a destination and as a source, every edge the rule takes
+  from the policy at such a machine and from one, and two lists there should
+  be nothing in: an edge the rule takes away that is neither (`elsewhere`),
+  and an edge there is only with the rule (`opened`).
   """
   @type machine_report :: %{
           network: Network.t(),
@@ -235,9 +234,8 @@ defmodule Sixnet.Overlay.Policies do
   Such a machine is the gateway's old node part way through a move, so in an
   installation with no move part done there is no entry.
 
-  The difference is of two compilations of the stored policy: one that knows
-  of no machine but the gateway, as releases before this rule compiled it, and
-  one as this release does. An edge is lost `at_machine` where it ends at
+  The difference is of two compilations of the stored policy: one that is
+  told of no such machine, and one that is told of each. An edge is lost `at_machine` where it ends at
   such a machine, and `from_machine` where it starts at one and ends
   elsewhere. The rule takes those away and nothing else, so anything in
   `elsewhere` or in `opened` is a fault in it and a reason not to deploy.

@@ -168,7 +168,11 @@ defmodule Sixnet.Overlay.Inspection do
           role: network_role(machine),
           local_network:
             local_network(Map.get(observations.presences, machine.node_id), observations.now),
-          selected_egress: Enum.any?(machine.services, &(&1.id == selected_service_id))
+          # A relay on a node that is here by a link is no exit of the
+          # organization's (`Sixnet.Overlay.EgressPicture`).
+          selected_egress:
+            is_nil(grant.link_id) and
+              Enum.any?(machine.services, &(&1.id == selected_service_id))
         })
       end)
 
@@ -349,7 +353,8 @@ defmodule Sixnet.Overlay.Inspection do
   Every `node_services` row in the organization, and the org's egress policy.
 
   Each service carries its `state`, whether it is the org's selected egress
-  relay, and its `approved_at` — the latest `approved` event's time, read from
+  relay (never one on a node that is there by a link, which is no exit of the
+  organization's), and its `approved_at` — the latest `approved` event's time, read from
   the ledger rather than guessed. `destination` is present only for `db` and
   `preview` kinds (design §3). The org's `org_egress` projection travels
   alongside the list so a caller sees the selection and allowlist in one read.
@@ -365,11 +370,12 @@ defmodule Sixnet.Overlay.Inspection do
 
     org_egress = EgressSelection.get(org.id)
     approved_at = approved_at_by_service(org.id)
+    exit_id = own_exit(org.id, org_egress.selected_service_id)
 
     %{
       services:
         services
-        |> Enum.map(&service_row(&1, org_egress, approved_at))
+        |> Enum.map(&service_row(&1, exit_id, approved_at))
         |> Enum.sort_by(&{&1.node_name, &1.port, &1.id}),
       refusals: EgressRefusals.recent(org.id),
       org_egress: %{
@@ -379,7 +385,30 @@ defmodule Sixnet.Overlay.Inspection do
     }
   end
 
-  defp service_row(%NodeService{} = service, org_egress, approved_at) do
+  # The selected relay's id where it stands on a node that is in the
+  # organization in its own right. A relay on a node that is there by a link
+  # is no exit of the organization's, whatever the selection names, and
+  # `Sixnet.Overlay.EgressPicture` offers none: no service is said to be the
+  # selected one then.
+  defp own_exit(_org_id, nil), do: nil
+
+  defp own_exit(org_id, service_id) do
+    by_a_link? =
+      Repo.exists?(
+        from(service in NodeService,
+          join: place in NodeGrant,
+          on:
+            place.node_id == service.node_id and
+              place.organization_id == service.organization_id and
+              not is_nil(place.link_id),
+          where: service.id == ^service_id and service.organization_id == ^org_id
+        )
+      )
+
+    if by_a_link?, do: nil, else: service_id
+  end
+
+  defp service_row(%NodeService{} = service, exit_id, approved_at) do
     %{
       id: service.id,
       node_id: service.node_id,
@@ -390,7 +419,7 @@ defmodule Sixnet.Overlay.Inspection do
       desk_machine_id: service.desk_machine_id,
       state: service.status,
       approved_at: Map.get(approved_at, service.id),
-      selected_for_egress: org_egress.selected_service_id == service.id
+      selected_for_egress: not is_nil(exit_id) and exit_id == service.id
     }
   end
 

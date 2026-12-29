@@ -289,9 +289,8 @@ platform's that has a place in the organization and is not its gateway:
 nothing at it and nothing from it, however a rule names it (see
 [`docs/policy.md`](../docs/policy.md)). That machine is the node a move of the
 gateway took the listener from, which keeps its place while the move goes on.
-Releases before this one compiled it as a node like any other: `*` took it in
-at both ends, and a rule that named the gateway by address or by name went on
-naming it. Where no move is part done there is no such machine and nothing
+`*` leaves it out at both ends, and a rule that names it by address or by name
+opens nothing. Where no move is part done there is no such machine and nothing
 changes. The same three steps as [the rule before it](#no-policy-opens-the-gateway-at-the-deploy-that-first-has-that-rule).
 
 **1. The report, before this release takes writes:**
@@ -299,9 +298,8 @@ changes. The same three steps as [the rule before it](#no-policy-opens-the-gatew
     bin/sixnet eval 'Sixnet.Release.policy_platform_machine_report()'
 
 It reads the stored policies and writes nothing, as the other report does. It
-compiles each open organization's stored policy twice, knowing of no machine
-but the gateway and as this release does, and prints for each organization
-with anything to say:
+compiles each open organization's stored policy twice, once without this rule
+and once with it, and prints for each organization with anything to say:
 
     network <id> (<slug>), tenant <id>, policy revision <n>
       the platform's machine here that is not the gateway: gateway (fd06:6e7:0:1::1/128)
@@ -317,27 +315,28 @@ Under each heading are the entries that name the machine, then the paths, at
 most five of each with how many more there are. A path with no entry above it
 is one that `*` or an autogroup opened.
 
-From this release too, the way the platform gives a network's gateway to each
-approved service is drawn only for the node that is the gateway there now.
-Before its last line the report prints each such path that another node
-holds, and counts them at the end of that line when there are any:
+The way the platform gives a network's gateway to each approved service is
+drawn only for the node that is the gateway there now. Before its last line
+the report prints each such path that another node holds, and counts them at
+the end of that line when there are any:
 
     network <id> (<slug>), tenant <id>: the default path fd06:6e7:0:1::1/128 -> fd06:6e7:0:1::2/128 api 8443 is held by node <id>, which is not the gateway here, and is not drawn
     <n> policies read: … ; <n> default paths to a service are held by a node that is not the gateway there
 
 - **The last line alone, with `0 lose`**: no move is part done, or no policy
   reaches the old node. Go on.
-- **An organization loses paths**: its devices reach the node its gateway
-  moved from, or that node reaches its devices, by its policy, and will not
-  from the first render under this release. Tell the tenant before the
-  deploy. An entry listed is a rule written for the gateway by address or by
-  name: it should name the gateway the network has now. Its next save answers
-  the warning `platform_machine_destination` or `platform_machine_source`
-  where the entry names the old node alone.
-- **A default path line**: the node it names was given a way to that service
-  as the network's gateway and kept it when the gateway moved. It reaches the
-  service until the first render under this release and not after. The
-  gateway the network has now holds a path of its own, so nothing is asked of
+- **An organization loses paths**: its policy takes in the node its gateway
+  moved from, by a rule to it or from it, and this release opens nothing by
+  that at either end. Tell the tenant before the deploy. An entry listed is a
+  rule written for the gateway by address or by name: it should name the
+  gateway the network has now. Its next save answers the warning
+  `platform_machine_destination` or `platform_machine_source` where the entry
+  names the old node alone.
+- **A default path line**: the node it names holds a path that is the
+  gateway's, is not the gateway there, and reaches nothing by it. Where the
+  network has a gateway, the gateway holds a path of its own to the service.
+  Where it has none, no gateway reaches the network's services until one is
+  placed there, and every such path is listed. Either way nothing is asked of
   the tenant. A holder that was never that network's gateway is not expected:
   report the line.
 - **`UNREAD`** is as in the other report.
@@ -348,8 +347,8 @@ holds, and counts them at the end of that line when there are any:
 **2. Deploy.** There is no migration.
 
 **3. Render every node, once only this release runs**, with
-`Sixnet.Release.rerender()`, for the reason given above: a World the release
-before stored keeps the paths until its node is next rendered.
+`Sixnet.Release.rerender()`, for the reason given above: a change of release
+is no event, and a stored World follows the rule from its node's next render.
 
 The other report, `policy_gateway_report/0`, is of the gateway alone and says
 nothing of such a machine under either release.
@@ -707,9 +706,10 @@ has lost its place. Two things stay as the node holds them until the gateway
 is back, for as long as the node that has or had the gateway's listener keeps
 its place in the network: the platform's name there, and the way to that
 listener's port. Nothing else that led to the gateway's address is kept for
-being to it. Nothing is put in. A path that is granted while the node
-waits, one that ended and is granted again among them, is in its World when
-the gateway is there and the node is rendered whole, and not before.
+being to it, and the gateway's own way to the network's services is not kept
+either. Nothing is put in. A path that is granted while the node waits, one
+that ended and is granted again among them, is in its World when the gateway
+is there and the node is rendered whole, and not before.
 
 A node that is left with no place in any network, and is not removed, stays
 registered with the head. The World it had is written once more with no
@@ -1451,6 +1451,19 @@ is a computer's.
 3. Before each connection, ask `GET /services/:service_id/lease-request`.
 
 One that was removed and is advertised again waits for approval again.
+
+A machine in more than one network advertises to all of them: the service is
+declared in each network where its owner may declare one. An entry of the
+heartbeat's `services` that carries `org_id`, the id of one network, is
+declared in that network and in no other. The member can only narrow: the entry
+is declared nowhere it would not have been without it, and a heartbeat is
+refused (422 `kind_refused`) exactly when it would have been without it. A
+network named in which the entry would not have been declared (the machine has
+no place there, or its owner there may not declare the kind) declares nothing;
+the heartbeat is still 204. An `org_id` that is not an id is 422
+`invalid_request`, as any `services` that cannot be read. Nothing is withdrawn
+by it: a service that an earlier heartbeat declared in another network stays as
+it is until it is removed.
 
 ### An operator's path
 

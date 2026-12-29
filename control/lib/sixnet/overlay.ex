@@ -1798,18 +1798,6 @@ defmodule Sixnet.Overlay do
   end
 
   @doc """
-  The egress relay an organization's own agent-chosen requests leave through,
-  as a `Sixnet.Overlay.NodeService` id — or `nil` for this app's address.
-
-  Ungated: the caller is the looper harness naming its own looper's
-  organization, not a person, and the answer is a routing fact the request
-  then carries as `Sixnet.Net.Policy.exit`. See
-  `Sixnet.Overlay.EgressSelection.exit/1`.
-  """
-  @spec egress_exit(Ecto.UUID.t()) :: Ecto.UUID.t() | nil
-  defdelegate egress_exit(org_id), to: EgressSelection, as: :exit
-
-  @doc """
   One organization's egress as the page draws it, if the actor may read that
   organization — its nodes, the platform gateway, every egress relay as an exit,
   and the allowlist beyond the lit one.

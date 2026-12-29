@@ -71,6 +71,7 @@ defmodule Sixnet.Overlay.Grants do
   alias Sixnet.Overlay.Grants.Slot
   alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.ClaimExpiry
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
@@ -434,16 +435,15 @@ defmodule Sixnet.Overlay.Grants do
 
   @doc """
   The default paths to a service that are held by a node that is not the
-  organization's gateway: the paths `derive_platform_defaults/3` wrote for a
-  gateway that has since moved to another node, or has no approved listener.
+  organization's gateway: one whose listener there is removed or not approved,
+  or that never had one.
 
-  Nothing ends such a path when the gateway moves, and
   `Sixnet.Overlay.Render` draws none of them ("A default path to a service is
-  the gateway's"). These are the ones it would otherwise draw: active, to an
-  approved service that is not a gateway's listener and that others may reach,
-  with both ends holding a place in an open organization. For
-  `Sixnet.Release.policy_platform_machine_report/0`, so that an operator sees
-  them before the release that stops drawing them serves. Reads only.
+  the gateway's"). These are the ones that nothing else keeps out of a World:
+  active, to an approved service that is not a gateway's listener and that
+  others may reach, with both ends holding a place in an open organization
+  that no lapsed claim takes them out of (`Sixnet.Overlay.ClaimExpiry`). For
+  `Sixnet.Release.policy_platform_machine_report/0`. Reads only.
   """
   @spec default_paths_beside_the_gateway() :: [
           %{
@@ -477,19 +477,45 @@ defmodule Sixnet.Overlay.Grants do
       where: holder.status == :active and host.status == :active,
       where: is_nil(network.closed_at),
       order_by: [asc: network.id, asc: service.port, asc: path.id],
-      select: {network, path.grantee_node_id, service, holder.host_index, host.host_index}
+      select: {network, service, holder, host}
     )
     |> Repo.all()
-    |> Enum.reject(fn {network, holder, service, _from, _to} ->
-      Map.get(gateways, network.id) == holder or Kinds.reach(service) in [:gateway, :closed]
+    |> Enum.reject(fn {network, service, holder, _host} ->
+      Map.get(gateways, network.id) == holder.node_id or
+        Kinds.reach(service) in [:gateway, :closed]
     end)
-    |> Enum.map(fn {network, holder, service, from, to} ->
-      cidr = fn host_index ->
+    |> without_lapsed_places()
+    |> Enum.map(fn {network, service, holder, host} ->
+      cidr = fn %NodeGrant{host_index: host_index} ->
         %Postgrex.INET{address: address} = Prefix.address(network.overlay_prefix, host_index)
         "#{:inet.ntoa(address)}/128"
       end
 
-      %{network: network, node_id: holder, service: service, from: cidr.(from), to: cidr.(to)}
+      %{
+        network: network,
+        node_id: holder.node_id,
+        service: service,
+        from: cidr.(holder),
+        to: cidr.(host)
+      }
+    end)
+  end
+
+  # A place whose claim has lapsed is inactive to a render, so a path with
+  # such an end is drawn for nobody.
+  defp without_lapsed_places(paths) do
+    places =
+      for {network, _service, holder, host} <- paths,
+          place <- [holder, host],
+          do: %{place | organization: network}
+
+    live =
+      for %NodeGrant{status: :active, id: id} <- ClaimExpiry.view(places, ClaimExpiry.clock()),
+          into: MapSet.new(),
+          do: id
+
+    Enum.filter(paths, fn {_network, _service, holder, host} ->
+      holder.id in live and host.id in live
     end)
   end
 
