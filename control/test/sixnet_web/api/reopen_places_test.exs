@@ -205,6 +205,26 @@ defmodule SixnetWeb.Api.ReopenPlacesTest do
       assert %NodeGrant{status: :active} = place(ctx, new)
     end
 
+    test "gives nothing to a device the tenant has let go of", ctx do
+      node = registered_machine!(ctx)
+      due_while_closed!(ctx)
+
+      # Another tenant has it too, so it stays live.
+      theirs = credential!()
+      other = network!(theirs)
+      machine = machine!(theirs, other)
+      path = "/networks/#{other}/subjects/#{machine}/enrollments"
+      %{"enrollment" => material} = call!(theirs, :post, path, 201, %{})
+      brought = %{enrollment_id: material["enrollment_id"], nonce: material["nonce"]}
+      {:ok, _attached} = EnrollmentFlow.attach(Repo.get!(Node, node), brought)
+      call!(ctx.credential, :delete, "/nodes/#{node}", 200)
+      Repo.delete_all(Oban.Job)
+
+      reopen!(ctx)
+      assert %Node{status: :active} = Repo.get!(Node, node)
+      assert grants_queued(node) == []
+    end
+
     test "gives a device that another tenant has too its place here", ctx do
       theirs = credential!()
       other = network!(theirs)
@@ -241,11 +261,37 @@ defmodule SixnetWeb.Api.ReopenPlacesTest do
         call!(ctx.credential, :post, path, 201, %{label: "laptop"})
 
       node = registered!(Repo.get!(Enrollment, material["enrollment_id"]).preauth_key_id)
-      due_while_closed!(ctx)
+      refute place(ctx, node)
       assert GrantWorker.owed() == []
+      due_while_closed!(ctx)
 
       reopen!(ctx)
       assert %NodeGrant{status: :active} = place(ctx, node)
+    end
+
+    test "leaves the network closed where a grant cannot be queued", ctx do
+      registered_machine!(ctx)
+      due_while_closed!(ctx)
+
+      Repo.query!("""
+      CREATE FUNCTION refuse_a_grant_job() RETURNS trigger AS $$
+      BEGIN
+        IF NEW.worker = '#{inspect(GrantWorker)}' THEN
+          RAISE EXCEPTION 'this job is refused';
+        END IF;
+        RETURN NEW;
+      END
+      $$ LANGUAGE plpgsql
+      """)
+
+      Repo.query!("""
+      CREATE TRIGGER refuse_a_grant_job BEFORE INSERT ON oban_jobs
+      FOR EACH ROW EXECUTE FUNCTION refuse_a_grant_job()
+      """)
+
+      network = Repo.get!(Network, ctx.network)
+      assert_raise Postgrex.Error, fn -> Roster.reopen_network(network) end
+      assert %Network{closed_at: %DateTime{}} = Repo.reload!(network)
     end
   end
 

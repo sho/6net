@@ -71,8 +71,8 @@ defmodule Sixnet.Overlay.GrantWorker do
   Those jobs are not joined to one that is waiting already. The waiting one may
   start before the reopen commits, read the network as closed and be cancelled.
   The reopen's own can be started by nobody before the commit, so it reads the
-  network as open. Where both run, the second finds the place there and writes
-  nothing.
+  network as open. Where both run, the second finds the place there and, while it
+  is active, writes nothing.
 
   A job reads whether the network is open with no lock, so jobs that are running
   do not hold off a close. It waits, as any writer of the network does, for a

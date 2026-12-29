@@ -64,14 +64,17 @@ defmodule Sixnet.Overlay.ReopenPlacesConcurrencyTest do
 
       # The network is closed to everybody else until the reopen commits. The
       # job waits for nothing, and is cancelled.
-      assert %{cancelled: 1, success: 0} = unboxed(fn -> Oban.drain_queue(queue: :overlay) end)
+      assert %{cancelled: 1, success: 0} =
+               unboxed(fn -> Oban.drain_queue(queue: :overlay, with_safety: false) end)
 
       commit(reopen)
       keep_the_grants()
       assert [%{state: "cancelled"}, %{state: "available"}] = grants(node)
       refute place(ctx, node)
 
-      assert %{success: 1} = unboxed(fn -> Oban.drain_queue(queue: :overlay) end)
+      assert %{success: 1} =
+               unboxed(fn -> Oban.drain_queue(queue: :overlay, with_safety: false) end)
+
       assert %NodeGrant{status: :active} = place(ctx, node)
     end
   end
