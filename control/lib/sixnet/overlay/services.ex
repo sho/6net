@@ -347,14 +347,23 @@ defmodule Sixnet.Overlay.Services do
   `{:error, :runner_not_registered}`.
   A revoked node declares nothing at all: `{:error, :node_not_active}`. Nor
   does a node that is in the organization by a link, with the same answer: it
-  takes no service there (`active_node/2`).
+  takes no service there (`active_node/2`). That is asked again under the
+  ledger's organization lock, which a place that changes hands holds
+  (`Sixnet.Overlay.Grants`).
   A node the organization has not granted an address to is refused by the
   database, as `{:error, changeset}` on `:node_id`.
   """
   @spec declare(term(), Node.t(), map()) :: {:ok, NodeService.t()} | {:error, term()}
   def declare(actor, %Node{} = node, attrs) do
+    # Before the transaction, for a caller that goes on after the refusal in
+    # one of its own; the one below ends it.
     with {:ok, node} <- declaring(node, attrs) do
-      declare_listener(actor, node, attrs.organization_id, attrs)
+      AfterCommit.transact(fn ->
+        with :ok <- Grants.lock_org(NodeServiceEvent, attrs.organization_id),
+             {:ok, _still} <- active_node(node.id, attrs.organization_id) do
+          declare_listener(actor, node, attrs.organization_id, attrs)
+        end
+      end)
     end
   end
 
@@ -1142,8 +1151,11 @@ defmodule Sixnet.Overlay.Services do
   @spec approve(term(), NodeService.t(), String.t()) ::
           {:ok, NodeService.t()} | {:error, term()}
   def approve(actor, %NodeService{} = service, reason) do
+    # The lock first, which a place that changes hands holds while it withdraws
+    # the services on it: what is read below is from before that or after.
     AfterCommit.transact(fn ->
-      with {:ok, standing} <- approvable(service.id),
+      with :ok <- Grants.lock_org(NodeServiceEvent, service.organization_id),
+           {:ok, standing} <- approvable(service.id),
            {:ok, node} <- active_node(service.node_id, service.organization_id),
            :ok <- registered_runner(node, standing) do
         append_approval(actor, service, reason)

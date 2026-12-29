@@ -191,6 +191,25 @@ defmodule Sixnet.Overlay.Policies do
           %{closed: [Compiler.edge()], opened: [Compiler.edge()]}
   def gateway_difference(before, now), do: %{closed: before -- now, opened: now -- before}
 
+  @doc """
+  The edges a network's stored policy opens to these addresses, each a
+  `/128` as an edge names it: none for a network with no policy. `:unread` for
+  a stored policy the compiler could not take. Reads only.
+  """
+  @spec edges_to(Network.t(), [String.t()]) :: {:ok, [Compiler.edge()]} | :unread
+  def edges_to(%Network{id: org_id} = network, cidrs) do
+    case get(org_id) do
+      %NetworkPolicy{parsed_policy: %{} = parsed} ->
+        edges = parsed |> Compiler.compile(load_eval_opts(network)) |> Enum.uniq()
+        {:ok, Enum.filter(edges, &(elem(&1, 1) in cidrs))}
+
+      _no_policy ->
+        {:ok, []}
+    end
+  rescue
+    _raised -> :unread
+  end
+
   # Every open network's stored policy that there is an address to compile
   # against, in the order the reports print them.
   defp stored_policies do
@@ -659,7 +678,9 @@ defmodule Sixnet.Overlay.Policies do
   # them: its address and its name stay its device's, and a policy's tests ask
   # whose they are. Nothing else does, so a policy with no tests reads none.
   # The active ones are read here too. A place that ends or comes back between
-  # this and the read of the active places is then in one of the two.
+  # this and the read of the active places is then in one of the two. One that
+  # changes hands between them is answered as it was or as it is now: a save
+  # holds the lock that a hand-over takes, so only a validation can meet one.
   defp link_places(_network, %{"tests" => []}), do: []
 
   defp link_places(%Network{id: org_id}, _policy) do
