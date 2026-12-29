@@ -27,7 +27,7 @@ func TestADropInsTextIsReadAsSystemdReadsIt(t *testing.T) {
 		text string
 		sets bool
 		// only names the one reading that finds ExecStart, where the two
-		// differ: "new" is a systemd from 240 on.
+		// differ: "new" is systemd 252 and 257, "old" is 239.
 		only string
 	}{
 		"the key and its value":                  {text: "[Service]\nExecStart=" + command + "\n", sets: true},
@@ -61,12 +61,12 @@ func TestADropInsTextIsReadAsSystemdReadsIt(t *testing.T) {
 		"a value that names the key":  {text: "[Service]\nEnvironment=ExecStart=" + command + "\n"},
 		"nothing":                     {text: ""},
 
-		// A comment inside a line that runs on: dropped by a systemd from
-		// 240 on, which then joins the next line, and read as the end of
-		// what runs on by one before it.
+		// A comment inside a line that runs on: dropped by the newer
+		// systemd, which then joins the next line, and read as the end of
+		// what runs on by the older.
 		"after a comment inside a line that runs on": {text: "[Service]\nEnvironment=A=b \\\n# a comment\nExecStart=" + command + "\n", sets: true, only: "old"},
-		// And a comment that ends in a backslash: nothing to a systemd from
-		// 240 on, and the start of a line that runs on to one before it.
+		// And a comment that ends in a backslash: nothing to the newer
+		// systemd, and the start of a line that runs on to the older.
 		"after a comment that ends in a backslash": {text: "[Service]\n# a comment \\\nExecStart=" + command + "\n", sets: true, only: "new"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -75,10 +75,10 @@ func TestADropInsTextIsReadAsSystemdReadsIt(t *testing.T) {
 			}
 			wantNew, wantOld := tc.sets && tc.only != "old", tc.sets && tc.only != "new"
 			if got := execStartIn(tc.text, true); got != wantNew {
-				t.Errorf("as a systemd from 240 on reads it: %t, want %t", got, wantNew)
+				t.Errorf("as the newer systemd reads it: %t, want %t", got, wantNew)
 			}
 			if got := execStartIn(tc.text, false); got != wantOld {
-				t.Errorf("as a systemd before 240 reads it: %t, want %t", got, wantOld)
+				t.Errorf("as the older systemd reads it: %t, want %t", got, wantOld)
 			}
 		})
 	}

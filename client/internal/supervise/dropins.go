@@ -28,8 +28,8 @@ import (
 // The directories are taken in systemd's order: for each place on the load
 // path, `<unit>.d` and then the directory of each shorter name the unit's
 // ends in a dash at, longest first; and after all of those, for each place
-// again, the directory for every unit of the type (`service.d`), which a
-// systemd before 244 does not read at all.
+// again, the directory for every unit of the type (`service.d`), which an
+// older systemd may not read at all.
 //
 // A name that starts with a dot is not read by systemd, and is not here.
 func dropInFiles(root, unit string) ([]string, error) {
@@ -117,10 +117,11 @@ func dropInSetsExecStart(path string) (bool, error) {
 // setting ExecStart for a service: the key, in the section [Service], on a
 // line as systemd puts lines together.
 //
-// It is read twice. A systemd from 240 on passes over a comment line before
-// it joins lines, so a comment inside a line that runs on is dropped, and
-// one that ends in a backslash joins nothing. One before that joins first
-// and looks for the comment after. A file can be written to set ExecStart
+// It is read twice. A newer systemd (252 and 257, of those this was held
+// against) passes over a comment line before it joins lines, so a comment
+// inside a line that runs on is dropped, and one that ends in a backslash
+// joins nothing. An older one (239) joins first and looks for the comment
+// after. A file can be written to set ExecStart
 // for the one and not for the other, either way round, and which systemd
 // reads it next is not this program's to know.
 func readsAsExecStart(text string) bool {
@@ -132,7 +133,7 @@ func readsAsExecStart(text string) bool {
 const unitWhite = " \t\n\r"
 
 // execStartIn is conf-parser.c's config_parse and parse_line, for the one
-// question: commentsFirst is the reading of a systemd from 240 on.
+// question: commentsFirst is the reading of the newer systemd.
 //
 // A line that ends in a backslash that is not itself escaped runs on: the
 // backslash is read as a space and the next line is joined to it. `[name]`

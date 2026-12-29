@@ -2681,16 +2681,16 @@ machine that is in order is not refused:
   them.
 - **What is refused because it cannot be read.** A regular file the caller
   may not read, anything else that is no file, and a file with a carriage
-  return, a NUL or a byte-order mark in it, which one release of systemd
-  takes for the end of a line and another does not.
+  return, a NUL or a byte-order mark in it, which systemd may read
+  otherwise than this does.
 - **Where two releases of systemd differ**, both readings are made, and
-  either one that sets `ExecStart` is the refusal. A systemd from 240 on
-  drops a comment line before it joins lines; one before that joins first.
-  So a comment inside a line that runs on, or a comment that ends in a
-  backslash, with `ExecStart` after it, is refused on both, though each
-  release reads only one of the two as `ExecStart`. A systemd before 244
-  does not read `service.d`, and one there that sets `ExecStart` is refused
-  all the same.
+  either one that sets `ExecStart` is the refusal. systemd 252 and 257
+  drop a comment line before they join lines; systemd 239 joins first. So
+  a comment inside a line that runs on, or a comment that ends in a
+  backslash, with `ExecStart` after it, is refused on all three, though
+  each reads only one of the two as `ExecStart`. `service.d` is read
+  whatever the release (all three read it), though an older systemd may
+  not.
 
 systemd reads the drop-ins of every name a unit has, and a unit gets a
 second name by a link to its file. Those are not found by the unit's own
