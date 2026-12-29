@@ -23,46 +23,49 @@ const (
 // the whole decision — everything else in serve is the plumbing that
 // carries one of them out.
 //
-// The decision is over the whole set of approved services and not over one of
-// them: a node holds services in as many organizations as it has grants, the
-// relay generation binds every approved one, and a decision that watched only
-// the first would leave a second organization's listener unstarted.
+// The decision is over the whole set of approved services, and is about each
+// listener by itself: a node holds services in as many organizations as it has
+// grants, a decision that watched only the first would leave a second
+// organization's listener unstarted, and one that answered for the whole set
+// at once would close every organization's tunnels to change one listener.
 func TestReconcileFollowsTheDocumentAndNeverTheNode(t *testing.T) {
+	acme := listener{"acme", inAcme, 8443}
+	beta := listener{"beta", inBeta, 8443}
+
 	for _, c := range []struct {
 		name     string
 		document *config.Document
-		now      serving
+		now      []listener
 		want     decision
 	}{
 		{
 			name:     "approved and nothing is bound: bind it",
 			document: document(service{kind: "egress", state: "approved", port: 8443}),
-			now:      serving{},
-			want:     decision{do: startRelay, listeners: []listener{{"acme", inAcme, 8443}}},
+			want:     decision{do: rebind, start: []listener{acme}},
 		},
 		{
 			name:     "approved on the port already bound: nothing to do",
 			document: document(service{kind: "egress", state: "approved", port: 8443}),
-			now:      serving{up: true, listeners: []listener{{"acme", inAcme, 8443}}},
+			now:      []listener{acme},
 			want:     decision{do: noop},
 		},
 		{
-			name:     "approved on another port: rebind on the one the document names",
+			name:     "approved on another port: close the one, bind the one the document names",
 			document: document(service{kind: "egress", state: "approved", port: 9443}),
-			now:      serving{up: true, listeners: []listener{{"acme", inAcme, 8443}}},
-			want:     decision{do: restartRelay, listeners: []listener{{"acme", inAcme, 9443}}},
+			now:      []listener{acme},
+			want:     decision{do: rebind, stop: []listener{acme}, start: []listener{{"acme", inAcme, 9443}}},
 		},
 		{
 			name:     "declared but not approved: stop serving it",
 			document: document(service{kind: "egress", state: "declared", port: 8443}),
-			now:      serving{up: true, listeners: []listener{{"acme", inAcme, 8443}}},
-			want:     decision{do: stopRelay},
+			now:      []listener{acme},
+			want:     decision{do: rebind, stop: []listener{acme}},
 		},
 		{
 			name:     "the service is gone from the document: stop serving it",
 			document: document(),
-			now:      serving{up: true, listeners: []listener{{"acme", inAcme, 8443}}},
-			want:     decision{do: stopRelay},
+			now:      []listener{acme},
+			want:     decision{do: rebind, stop: []listener{acme}},
 		},
 		{
 			name: "the floor is above this binary: advertise nothing, keep serving",
@@ -71,41 +74,71 @@ func TestReconcileFollowsTheDocumentAndNeverTheNode(t *testing.T) {
 				d.CapverFloor = version.NodeCapver + 1
 				return d
 			}(),
-			now:  serving{up: true, listeners: []listener{{"acme", inAcme, 8443}}},
+			now:  []listener{acme},
+			want: decision{do: stopAdvertising},
+		},
+		{
+			name: "the floor is this binary's own: it is met, and the document is carried out",
+			document: func() *config.Document {
+				d := document(
+					service{kind: "egress", state: "approved", port: 8443},
+					service{kind: "egress", state: "approved", org: "beta", address: inBeta, port: 8443},
+				)
+				d.CapverFloor = version.NodeCapver
+				return d
+			}(),
+			now:  []listener{acme},
+			want: decision{do: rebind, start: []listener{{"beta", inBeta, 8443}}},
+		},
+		{
+			name: "the floor is above this binary and a service is newly approved: bind nothing",
+			document: func() *config.Document {
+				d := document(
+					service{kind: "egress", state: "approved", port: 8443},
+					service{kind: "egress", state: "approved", org: "beta", address: inBeta, port: 8443},
+				)
+				d.CapverFloor = version.NodeCapver + 1
+				return d
+			}(),
+			now:  []listener{acme},
 			want: decision{do: stopAdvertising},
 		},
 		{
 			name:     "nothing approved and nothing bound: nothing to do",
 			document: document(),
-			now:      serving{},
 			want:     decision{do: noop},
 		},
 		{
-			name: "a second organization's service is approved: rebind on both",
+			name: "a second organization's service is approved: bind it, and leave the first alone",
 			document: document(
 				service{kind: "egress", state: "approved", port: 8443},
 				service{kind: "egress", state: "approved", org: "beta", address: inBeta, port: 8443},
 			),
-			now: serving{up: true, listeners: []listener{{"acme", inAcme, 8443}}},
-			want: decision{do: restartRelay, listeners: []listener{
-				{"acme", inAcme, 8443}, {"beta", inBeta, 8443},
-			}},
+			now:  []listener{acme},
+			want: decision{do: rebind, start: []listener{beta}},
 		},
 		{
-			name: "one of two is withdrawn: rebind on the one that is left",
+			name: "one of two is withdrawn: close it, and leave the other alone",
 			document: document(
 				service{kind: "egress", state: "approved", org: "beta", address: inBeta, port: 8443},
 			),
-			now: serving{up: true, listeners: []listener{
-				{"acme", inAcme, 8443}, {"beta", inBeta, 8443},
-			}},
-			want: decision{do: restartRelay, listeners: []listener{{"beta", inBeta, 8443}}},
+			now:  []listener{acme, beta},
+			want: decision{do: rebind, stop: []listener{acme}},
 		},
 		{
-			name:     "the same port on a re-granted address: rebind on the address the document names",
+			name: "one of two moves to another port: close and bind that one, and leave the other alone",
+			document: document(
+				service{kind: "egress", state: "approved", port: 8443},
+				service{kind: "egress", state: "approved", org: "beta", address: inBeta, port: 9443},
+			),
+			now:  []listener{acme, beta},
+			want: decision{do: rebind, stop: []listener{beta}, start: []listener{{"beta", inBeta, 9443}}},
+		},
+		{
+			name:     "the same port on a re-granted address: close the one, bind on the address the document names",
 			document: document(service{kind: "egress", state: "approved", address: regranted, port: 8443}),
-			now:      serving{up: true, listeners: []listener{{"acme", inAcme, 8443}}},
-			want:     decision{do: restartRelay, listeners: []listener{{"acme", regranted, 8443}}},
+			now:      []listener{acme},
+			want:     decision{do: rebind, stop: []listener{acme}, start: []listener{{"acme", regranted, 8443}}},
 		},
 		{
 			name: "the same set in another order: nothing to do",
@@ -113,10 +146,25 @@ func TestReconcileFollowsTheDocumentAndNeverTheNode(t *testing.T) {
 				service{kind: "egress", state: "approved", org: "beta", address: inBeta, port: 8443},
 				service{kind: "egress", state: "approved", port: 8443},
 			),
-			now: serving{up: true, listeners: []listener{
-				{"acme", inAcme, 8443}, {"beta", inBeta, 8443},
-			}},
+			now:  []listener{acme, beta},
 			want: decision{do: noop},
+		},
+		{
+			name: "the same service written twice: one listener",
+			document: document(
+				service{kind: "egress", state: "approved", port: 8443},
+				service{kind: "egress", state: "approved", port: 8443},
+			),
+			want: decision{do: rebind, start: []listener{acme}},
+		},
+		{
+			name: "the same service written twice with another between: one listener each, in order",
+			document: document(
+				service{kind: "egress", state: "approved", org: "beta", address: inBeta, port: 8443},
+				service{kind: "egress", state: "approved", port: 8443},
+				service{kind: "egress", state: "approved", org: "beta", address: inBeta, port: 8443},
+			),
+			want: decision{do: rebind, start: []listener{acme, beta}},
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -138,8 +186,8 @@ func TestReconcileFindsTheApprovedServiceWhereverItIsInTheList(t *testing.T) {
 		service{kind: "egress", state: "approved", org: "beta", address: inBeta, port: 9443},
 	)
 
-	want := decision{do: startRelay, listeners: []listener{{"beta", inBeta, 9443}}}
-	if got := reconcile(doc, serving{}); !reflect.DeepEqual(got, want) {
+	want := decision{do: rebind, start: []listener{{"beta", inBeta, 9443}}}
+	if got := reconcile(doc, nil); !reflect.DeepEqual(got, want) {
 		t.Fatalf("reconcile = %s, want %s", got, want)
 	}
 }
