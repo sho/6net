@@ -22,14 +22,14 @@ defmodule Sixnet.Overlay.RenderMark do
 
   ## What `rendered_at` means
 
-  The database's `clock_timestamp()`, read inside the render's transaction
-  **after** the `overlay:render` lock is held and **before** the first row is
-  loaded. So the promise it carries is one-directional and that is the useful
-  direction: every event that had committed by this instant was visible to the
-  queries that followed it. An event that committed after it may or may not
-  have been seen, which is exactly what `Sixnet.Overlay.Renders` compares
-  against — with slack, because the event carries its writer's clock at INSERT
-  and not at commit.
+  The database's `clock_timestamp()`, read **after** the `overlay:render` lock
+  is held and **before** the moment the render's one snapshot is of
+  (`Sixnet.Overlay.Render.Store.locked_snapshot/1`). So the promise it carries
+  is one-directional and that is the useful direction: every event that had
+  committed by this instant was visible to the queries that followed it. An
+  event that committed after it may or may not have been seen, which is
+  exactly what `Sixnet.Overlay.Renders` compares against — with slack, because
+  the event carries its writer's clock at INSERT and not at commit.
 
   Derived state with one writer (`Sixnet.Overlay.Render.Store`), like every
   other rendered row: no append-only trigger, no `ledger_spec/0`, and free to
