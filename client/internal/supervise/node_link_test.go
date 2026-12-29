@@ -74,7 +74,7 @@ func TestAnIdentityThatIsALinkIsRefusedByAnInstallAndNotRead(t *testing.T) {
 				if !errors.Is(err, state.ErrNodeNotAFile) {
 					t.Fatalf("Install = %v, want state.ErrNodeNotAFile", err)
 				}
-				says(t, err, identity+put.says, "follows no link there", "Nothing was written, and nothing was stopped", "Remove it")
+				says(t, err, identity+put.says, "follows no link there", "Nothing was written, and nothing was stopped", "Put the identity's own file there in its place")
 				var would *WouldReplaceError
 				if errors.As(err, &would) {
 					t.Errorf("the refusal is to replace an identity, which was not read: %+v", *would)

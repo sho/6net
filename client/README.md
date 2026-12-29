@@ -3051,10 +3051,12 @@ there to any file on the machine: an install, which is root, read what the
 link led to and kept the link as what was staged. Now a link there, or
 anything else that is not a regular file, is a refusal that names it
 (`state.ErrEnrollmentNotAFile`), with nothing written and nothing stopped:
-remove it and install again. An install that has its enrollment from the
-environment, or finds an identity, does not read what is staged, and stages
-over the name without following it, as before. The daemon's own read of its
-directory is as it was.
+remove it and install again. An install that finds an identity does not read
+what is staged. One that has its enrollment from the environment reads it
+the same way, for the first date of an enrollment that carries none and for
+nothing else: what is not a staged copy there is no date, and no refusal.
+Both stage over the name without following it, as before. The daemon's own
+read of its directory is as it was.
 
 The identity in the daemon's directory (`node.json`) is read by an install
 the same way: from a file in that directory, with no link by its name
@@ -3063,7 +3065,8 @@ identity here, and the refusal to replace an identity named the node in that
 file. A link, anything else that is not a regular file, or a file with a
 second name, is a refusal that names it (`state.ErrNodeNotAFile`), a plain
 failure with nothing written and nothing stopped, whether or not the install
-has an enrollment: put the file itself there and install again. It is never
+has an enrollment: put the identity's own file there in its place, or remove
+what is there if it is not this machine's identity, and install again. It is never
 read as no identity. A file that does not parse is refused by where in it
 the reading stopped, and with nothing of what is in it. The daemon's own
 read of its identity is as it was, and follows a link.

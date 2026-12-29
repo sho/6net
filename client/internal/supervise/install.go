@@ -2216,7 +2216,7 @@ func settleEnrollment(opts Options) (*staging, error) {
 		return settleReplace(opts, node, fromEnv)
 	case errors.Is(err, state.ErrNodeNotAFile):
 		return nil, fmt.Errorf("supervise: %w. An install reads the daemon's identity from a file in %s itself, and follows no link there. "+
-			"Nothing was written, and nothing was stopped. Remove it, and run the install again", err, opts.StateDir)
+			"Nothing was written, and nothing was stopped. Put the identity's own file there in its place, or remove it if it is not this machine's identity, and run the install again", err, opts.StateDir)
 	case !state.IsNotEnrolled(err):
 		return nil, err
 	}
