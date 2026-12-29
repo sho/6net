@@ -9,10 +9,10 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
-	"time"
 
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/supervise"
 	"github.com/sho/6net/client/internal/sysenv"
 	"github.com/sho/6net/client/internal/tsnode"
@@ -48,10 +48,12 @@ type Service struct {
 	held   os.FileInfo
 	absent bool
 	// free asks whether nothing holds the lock on the directory that is
-	// held (Of, Probing), and freeWait stands in for how long a daemon is
-	// given to take it (supervise.Options.FreeWait).
-	free     func() (bool, error)
-	freeWait time.Duration
+	// held (Of, Probing). holds and kin stand in for the system's lock
+	// table and for what it says of a process (supervise.Options.Holds,
+	// Kin).
+	free  func() (bool, error)
+	holds func() []state.HeldDirectory
+	kin   func(pid int) (parent int, group string, err error)
 }
 
 // Of is the service asked about the state directory a departure holds, and
@@ -88,12 +90,12 @@ func (s Service) On(held os.FileInfo) Service {
 
 // Probing is the service asked, besides, whether its daemon holds the lock
 // on the directory that is held open: free answers whether nothing does
-// (state.Store.Free). A daemon holds its directory for as long as it runs.
-// A service that is running, by every name on the directory in hand, while
-// nothing holds that directory, has its daemon on another directory that
-// the name led to when it started, and Supervises and Uninstall refuse it
-// (supervise.ErrDaemonElsewhere). Linux asks; a service that is not
-// running is not asked.
+// (state.Store.Free). Supervises and Uninstall refuse a service that is
+// running, by every name on the directory in hand, when nothing holds that
+// directory and the system's lock table names a process of the service as
+// holding another state directory (supervise.ErrDaemonElsewhere). A
+// directory that is free is no refusal by itself: a daemon may take no lock.
+// Linux asks; a service that is not running is not asked.
 func (s Service) Probing(free func() (bool, error)) Service {
 	s.free = free
 	return s
@@ -120,7 +122,7 @@ func (s Service) Installed() bool {
 
 // unit is the installed service's unit, for the package that reads it.
 func (s Service) unit(goos, root string) supervise.Options {
-	return supervise.Options{Product: s.Product.Resolve(), GOOS: goos, Root: root, Show: s.show, Property: s.property, Process: s.process, Seen: s.seen, Held: s.held, Absent: s.absent, Free: s.free, FreeWait: s.freeWait}
+	return supervise.Options{Product: s.Product.Resolve(), GOOS: goos, Root: root, Show: s.show, Property: s.property, Process: s.process, Seen: s.seen, Held: s.held, Absent: s.absent, Free: s.free, Holds: s.holds, Kin: s.kin}
 }
 
 // CheckOwner prevents a second product taking over the host routes and DNS.

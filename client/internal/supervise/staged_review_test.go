@@ -625,7 +625,7 @@ func TestAFileSystemWithNoLocksIsRefusedBeforeAnythingIsStopped(t *testing.T) {
 			if code, _ := exitcodes.Of(err); !errors.Is(err, state.ErrNoLocks) || code != exitcodes.Usage {
 				t.Fatalf("Install = %v (exit code %d), want ErrNoLocks and %d", err, code, exitcodes.Usage)
 			}
-			says(t, err, "Nothing was written, and nothing was stopped")
+			says(t, err, "Nothing of the installation was written, and nothing was stopped")
 			if len(runner.calls) != 0 {
 				t.Errorf("commands were run, and the daemon was running:\n%v", runner.argv())
 			}
