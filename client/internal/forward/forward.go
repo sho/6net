@@ -169,7 +169,9 @@ type Forwarder struct {
 }
 
 // target is where the forward listens: this node's own address in the
-// service's organization, and the service's port.
+// service's organization, and the service's port. No other address: a node
+// with a place in a second organization holds an address there too, and the
+// door is not bound on it, whatever that organization's policy opens.
 type target struct {
 	address netip.Addr
 	port    uint16
@@ -274,6 +276,14 @@ func (f *Forwarder) target(document *config.Document, gateway netip.Addr) (targe
 		address, err := netip.ParseAddr(grant.Address)
 		if err != nil {
 			continue
+		}
+		// One address, and one of 6net's. The wildcard would answer at every
+		// address the node holds, so in each organization it has a place in,
+		// and only the service's own organization closes the port to its
+		// other devices.
+		if _, err := tsnode.OrgPrefix(address); err != nil {
+			return target{}, fmt.Sprintf("the address this node is given in %s, %q, is not one of 6net's, and a door is bound on no other",
+				service.Org, grant.Address)
 		}
 		if service.Kind == KindSiteRuntime {
 			trustedSocket := f.SiteRuntimeSocket

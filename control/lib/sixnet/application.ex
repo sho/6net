@@ -11,10 +11,20 @@ defmodule Sixnet.Application do
     :ok = Sixnet.Overlay.DerpRegions.load!()
     :ok = Sixnet.Overlay.DerpMetricsWorker.load!()
 
+    opts = [strategy: :one_for_one, name: Sixnet.Supervisor]
+    Supervisor.start_link(children(), opts)
+  end
+
+  @doc false
+  # In the order they start. The check of kinds' names comes straight after
+  # the repository it asks, and before whatever runs a job or takes a request.
+  @spec children() :: [Supervisor.child_spec() | module() | {module(), term()}]
+  def children do
     children = [
       SixnetWeb.Telemetry,
       Sixnet.Vault,
       Sixnet.Repo,
+      Sixnet.Overlay.ServiceKinds.NameCheck,
       {DNSCluster, query: Application.get_env(:sixnet, :dns_cluster_query) || :ignore},
       {Phoenix.PubSub, name: Sixnet.PubSub},
       {Oban, Application.fetch_env!(:sixnet, Oban)},
@@ -34,12 +44,7 @@ defmodule Sixnet.Application do
       SixnetWeb.Endpoint
     ]
 
-    children = maybe_add_overlay_listener(children)
-
-    # See https://elixir.hexdocs.pm/Supervisor.html
-    # for other strategies and supported options
-    opts = [strategy: :one_for_one, name: Sixnet.Supervisor]
-    Supervisor.start_link(children, opts)
+    maybe_add_overlay_listener(children)
   end
 
   # The listener nodes reach over the network. Off unless a deployment turns

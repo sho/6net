@@ -74,6 +74,7 @@ defmodule Sixnet.Overlay.Services do
   alias Sixnet.Overlay.ReachGrantEvent
   alias Sixnet.Overlay.ReachGrants
   alias Sixnet.Overlay.RenderWorker
+  alias Sixnet.Overlay.ServiceKind
   alias Sixnet.Overlay.ResourceChanges
   alias Sixnet.AfterCommit
   alias Sixnet.Repo
@@ -377,13 +378,41 @@ defmodule Sixnet.Overlay.Services do
   end
 
   defp declaring(%Node{id: node_id}, %{kind: kind, organization_id: org_id} = attrs) do
-    with {:ok, node} <- active_node(node_id, org_id),
-         :ok <- allowed_kind(node, kind),
+    with :ok <- takes_services(attrs),
+         {:ok, node} <- active_node(node_id, org_id),
+         :ok <- allowed_kind(node, placed_as(attrs)),
          :ok <- platform_owned_gateway(node, kind),
-         :ok <- registered_runner(node, attrs) do
+         :ok <- registered_runner(node, attrs),
+         :ok <- tenants_own_server(node, attrs) do
       {:ok, node}
     end
   end
+
+  # A tenant's own kind (`Sixnet.Overlay.ServiceKind`) comes with its
+  # definition, and is declared where the kind among the nine with its reach
+  # may be: an `open` one where `api` is, an `owner` one where `ssh` is. A
+  # `gateway` one goes where a tenant's own runner's door does and nowhere
+  # else: on a server the network owns that is no computer's, never a
+  # person's device or a case runtime's node. A word with no row that comes
+  # with no definition is in no owner's list, and is declared nowhere.
+  defp placed_as(%{definition: %ServiceKind{} = definition}), do: ServiceKind.twin(definition)
+  defp placed_as(%{kind: kind}), do: kind
+
+  defp tenants_own_server(%Node{} = node, %{
+         definition: %ServiceKind{reach: :gateway},
+         organization_id: org_id
+       }) do
+    if tenant_runner?(node, org_id), do: :ok, else: {:error, :kind_not_allowed_for_owner}
+  end
+
+  defp tenants_own_server(%Node{}, _attrs), do: :ok
+
+  # A retired kind takes no new service, and a withdrawn one of it is not
+  # entered again. One that stands never comes this way.
+  defp takes_services(%{definition: %ServiceKind{retired_at: at}}) when not is_nil(at),
+    do: {:error, :kind_retired}
+
+  defp takes_services(_attrs), do: :ok
 
   @doc """
   Declares a listener on a port, idempotently: the listener a port already
@@ -694,7 +723,15 @@ defmodule Sixnet.Overlay.Services do
       "desk_machine_id" => Map.get(attrs, :desk_machine_id)
     }
     |> rekinded(attrs)
+    |> answered(attrs)
   end
+
+  # A service of a tenant's own kind carries that kind's answers from here on
+  # (`Sixnet.Overlay.Kinds.copied/2`). One of the nine carries none.
+  defp answered(payload, %{definition: %ServiceKind{} = definition}),
+    do: Map.merge(payload, ServiceKind.answers(definition))
+
+  defp answered(payload, _attrs), do: payload
 
   # Only a listener's re-entry of a withdrawn row of another kind says so.
   defp rekinded(payload, %{rekinded_from: held}),

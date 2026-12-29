@@ -40,6 +40,7 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
     service = service!(credential, network, to, 8080)
     exit = service!(credential, network, to, 8443, "egress")
     site = site_computer!(credential, network)
+    call!(credential, :put, "/service-kinds/printer", 200, %{reach: "open"})
 
     %{"link" => %{"id" => link_id}, "token" => link_token} =
       call!(credential, :post, "/networks/#{partner}/links", 201, %{
@@ -81,7 +82,9 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
         "refusal_id" => refusal.id,
         "enrollment_id" => site.enrollment.id,
         "link_id" => link_id,
-        "port" => "7000"
+        "port" => "7000",
+        # A kind there is, to retire. The one defined under a key is new.
+        "name" => "printer"
       }
     }
   end
@@ -135,7 +138,9 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
       {:put, "/networks/:network_id/nodes/:node_id/tags"} => {%{tags: ["tag:web"]}, 200, 200},
       {:post, "/networks/:network_id/links"} => {%{consumer_slug: ctx.partner_slug}, 201, 409},
       {:post, "/networks/:network_id/links/accept"} => {%{token: ctx.link_token}, 200, 404},
-      {:delete, "/networks/:network_id/links/:link_id"} => {%{}, 200, 200}
+      {:delete, "/networks/:network_id/links/:link_id"} => {%{}, 200, 200},
+      {:put, "/service-kinds/:name"} => {%{reach: "owner"}, 200, 200},
+      {:delete, "/service-kinds/:name"} => {%{}, 200, 200}
     }
   end
 
@@ -144,11 +149,13 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
   # Sent as the person, whom the refusal calls need and the others record.
   defp send_keyed(ctx, {verb, route}, body, key, ids \\ nil) do
     headers = Map.put(acting(ctx.ids["person_id"]), "idempotency-key", key)
-    call(ctx.credential, verb, fill(route, ids || ids(ctx, route)), body, headers)
+    call(ctx.credential, verb, fill(route, ids || ids(ctx, {verb, route})), body, headers)
   end
 
   # A claim's expiry is a person's device's. Every other call is a machine's.
   defp ids(ctx, "/nodes/:node_id/claim-expiry"), do: %{ctx.ids | "node_id" => ctx.laptop}
+  defp ids(ctx, {:put, "/service-kinds/:name"}), do: %{ctx.ids | "name" => "scanner"}
+  defp ids(ctx, {_verb, route}) when is_binary(route), do: ids(ctx, route)
   defp ids(ctx, _route), do: ctx.ids
 
   defp replayed?(conn), do: get_resp_header(conn, "idempotency-replayed") == ["true"]
@@ -182,18 +189,24 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
       assert {other.status, other.resp_body} == {again, other.resp_body}
     end
 
-    test "#{verb} #{path} is refused under a key and leaves it free", ctx do
-      route = unquote(Macro.escape(route))
-      {body, _status, _again} = ctx |> calls() |> Map.fetch!(route)
+    # Defining a kind names nobody's record: another tenant's call defines a
+    # kind of its own. Its refusal under a key is
+    # `SixnetWeb.Api.ServiceKindsTest`'s.
+    if route != {:put, "/service-kinds/:name"} do
+      test "#{verb} #{path} is refused under a key and leaves it free", ctx do
+        route = unquote(Macro.escape(route))
+        {body, _status, _again} = ctx |> calls() |> Map.fetch!(route)
 
-      # Somebody else's network, person, node or enrolment. Every route names one of them.
-      stranger = credential!()
-      headers = Map.put(acting(ctx.ids["person_id"]), "idempotency-key", "one")
-      {verb, path} = route
-      conn = call(stranger, verb, fill(path, ctx.ids), body, headers)
+        # Somebody else's network, person, node, enrolment or kind. Every
+        # route names one of them.
+        stranger = credential!()
+        headers = Map.put(acting(ctx.ids["person_id"]), "idempotency-key", "one")
+        {verb, path} = route
+        conn = call(stranger, verb, fill(path, ctx.ids), body, headers)
 
-      assert {conn.status, conn.resp_body} == {404, ~s({"error":"not_found"})}
-      refute Repo.get_by(Key, key: "one")
+        assert {conn.status, conn.resp_body} == {404, ~s({"error":"not_found"})}
+        refute Repo.get_by(Key, key: "one")
+      end
     end
   end
 
