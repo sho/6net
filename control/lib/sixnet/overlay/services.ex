@@ -207,7 +207,8 @@ defmodule Sixnet.Overlay.Services do
   def waiting_runner_doors(org_id) do
     NodeService
     |> where([service], service.organization_id == ^org_id)
-    |> where([service], service.kind == :vmrunner and service.status == :declared)
+    |> where(^FirstClient.where_runner())
+    |> where([service], service.status == :declared)
     |> preload(:node)
     |> Repo.all()
     |> NodeClaims.with_nodes_seen(org_id)
@@ -448,7 +449,11 @@ defmodule Sixnet.Overlay.Services do
       own kind, and the `declared` records `rekinded_from`, so the history
       says the row changed kind and why. A live row of another kind is never
       re-kinded, nor is one of `server_kinds/0`, live or withdrawn, nor one
-      of a kind this release has no row for. A row's kind is part of what it is:
+      of a word this release has no row for that carries no answers of its
+      own. A withdrawn row of a kind its tenant defined is re-kinded as one of
+      a client's kinds is, whether or not the kind has been retired since
+      (`Sixnet.Overlay.Kinds.rekindable?/1`): retired, it is entered again as
+      nothing else. A row's kind is part of what it is:
       a withdrawn listener's owner may come back to its port — a Desk core
       that stopped, its door withdrawn, starts again — and finds it as it
       left it, not re-entered as whatever somebody allowed meanwhile (T-241).
@@ -485,8 +490,8 @@ defmodule Sixnet.Overlay.Services do
           {false, %NodeService{status: :removed, kind: ^kind, id: service_id}} ->
             reenter(actor, node, service_id, attrs)
 
-          {false, %NodeService{status: :removed, kind: held, id: service_id}} ->
-            if Keyword.get(opts, :rekind) == :listener and Kinds.rekindable?(held),
+          {false, %NodeService{status: :removed, kind: held, id: service_id} = withdrawn} ->
+            if Keyword.get(opts, :rekind) == :listener and Kinds.rekindable?(withdrawn),
               do: reenter(actor, node, service_id, Map.put(attrs, :rekinded_from, held)),
               else: {:error, {:port_taken, %{kind: held, withdrawn: true}}}
 
@@ -629,7 +634,8 @@ defmodule Sixnet.Overlay.Services do
     NodeService
     |> where([service], service.node_id == ^door.node_id)
     |> where([service], service.organization_id == ^door.organization_id)
-    |> where([service], service.kind == :desk and service.status != :removed)
+    |> where(^FirstClient.where_door())
+    |> where([service], service.status != :removed)
     |> where([service], service.desk_machine_id == ^desk_machine_id and service.id != ^door.id)
     |> Repo.all()
     |> Enum.reduce_while({:ok, []}, fn earlier, {:ok, withdrawn} ->
@@ -653,7 +659,8 @@ defmodule Sixnet.Overlay.Services do
   @spec stale_doors(pos_integer()) :: [NodeService.t()]
   def stale_doors(door_port) do
     NodeService
-    |> where([service], service.kind == :desk and service.status != :removed)
+    |> where(^FirstClient.where_door())
+    |> where([service], service.status != :removed)
     |> where([service], service.port != ^door_port)
     |> order_by([service], asc: service.inserted_at, asc: service.id)
     |> preload(:node)

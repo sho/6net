@@ -48,6 +48,7 @@ defmodule Sixnet.Overlay.RunnerDoorWorker do
 
   alias Sixnet.Actor
   alias Sixnet.Overlay.ComputerRunners
+  alias Sixnet.Overlay.FirstClient
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeService
@@ -85,7 +86,8 @@ defmodule Sixnet.Overlay.RunnerDoorWorker do
     configured = Enum.map(runners, & &1.node_id)
 
     NodeService
-    |> where([service], service.kind == :vmrunner and service.status != :removed)
+    |> where(^FirstClient.where_runner())
+    |> where([service], service.status != :removed)
     |> where([service], service.organization_id == ^Network.platform_id())
     |> where([service], service.node_id not in ^configured)
     |> order_by([service], service.id)

@@ -2022,7 +2022,7 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
             {:put, "#{services}/9200", %{kind: @words[others], approve: true}},
             # Another kind on a port of its own that is taken, live and withdrawn.
             {:put, "#{services}/9100", %{kind: "api"}},
-            {:put, "#{services}/9102", %{kind: "api", rekind: true}},
+            {:put, "#{services}/9102", %{kind: "api"}},
             {:post, "/networks/#{network}/refusals/#{ctx.services[name].refusal}/allow",
              %{kind: "api", reach: "all_my_machines"}},
             {:put, "/service-kinds/#{@words[others]}", %{reach: "team"}},

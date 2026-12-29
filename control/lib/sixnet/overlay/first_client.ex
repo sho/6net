@@ -158,6 +158,10 @@ defmodule Sixnet.Overlay.FirstClient do
   def runner_word("vmrunner"), do: {:ok, @runner}
   def runner_word(_word), do: :error
 
+  @doc "A runner's door, as a condition on a query whose first binding is the service."
+  @spec where_runner() :: Ecto.Query.dynamic_expr()
+  def where_runner, do: dynamic([service], service.kind == ^@runner)
+
   @doc """
   Whether what is being declared or approved is a runner's door in an
   organization, which exists only where a runner is registered.
