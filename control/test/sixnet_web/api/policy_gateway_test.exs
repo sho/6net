@@ -250,12 +250,13 @@ defmodule SixnetWeb.Api.PolicyGatewayTest do
 
   describe "which node the gateway is" do
     # A gateway is moved by removing its listener from one node and placing
-    # one on another. The node that had it keeps its address, and is a node
-    # like any other from the removal and not before. The node that takes it
-    # is the gateway from the moment its listener is declared, before it is
-    # approved.
-    test "a moved gateway: the old node until its listener is removed, the new one from its " <>
-           "declaration",
+    # one on another. The node that had it keeps its address, and is the
+    # platform's machine still: a policy gives it nothing once it is not the
+    # gateway (`SixnetWeb.Api.PolicyPlatformMachineTest`), as it opened
+    # nothing at it while it was. The node that takes the listener is the
+    # gateway from the moment the listener is declared, before it is approved.
+    test "a moved gateway: nothing at the old node before its listener is removed or after, " <>
+           "and the new one the gateway from its declaration",
          ctx do
       %{network: network, stranger: stranger, gateway: old} = ctx
       organization = Repo.get!(Network, network)
@@ -266,14 +267,15 @@ defmodule SixnetWeb.Api.PolicyGatewayTest do
       assert asked(ctx, stranger, old, @door) == "refused, port_not_declared"
       assert {[[_port, _same]], _there} = listener
 
-      # Its listener is removed, and its place is not: the range names it as
-      # it names any node. The network has no gateway, so nothing is rendered
-      # until it has one, and only the question can be asked.
+      # Its listener is removed, and its place is not: the range names it,
+      # and opens nothing at it. The device is told that the platform's path
+      # to the listener ended. The network has no gateway, so nothing is
+      # rendered until it has one, and only the question can be asked.
       {:ok, _removed} =
         Services.remove(Actor.system(:test), Grants.gateway_service(network), "moved")
 
       assert Repo.get_by!(NodeGrant, node_id: old, organization_id: network).status == :active
-      assert asked(ctx, stranger, old, @door) == "allowed, acl_policy"
+      assert asked(ctx, stranger, old, @door) == "refused, grant_expired"
 
       # Another of the platform's nodes is given an address here and its
       # listener is declared, and not approved.
@@ -298,17 +300,17 @@ defmodule SixnetWeb.Api.PolicyGatewayTest do
         })
 
       assert asked(ctx, stranger, new.id, @door) == "refused, no_grant"
-      assert asked(ctx, stranger, old, @door) == "allowed, acl_policy"
+      assert asked(ctx, stranger, old, @door) == "refused, grant_expired"
 
       # Approved: the network has its gateway, both are rendered, and the
       # Worlds say what the question was answered. The new node is reached at
-      # its listener and nowhere else; the old one at the policy's port.
+      # its listener and nowhere else; the old one nowhere.
       {:ok, _placed} = Overlay.place_gateway(platform, new, organization)
 
       assert asked(ctx, stranger, new.id, @door) == "refused, port_not_declared"
       assert at_both_ends(ctx, stranger, new.id) == listener
-      assert asked(ctx, stranger, old, @door) == "allowed, acl_policy"
-      assert at_both_ends(ctx, stranger, old) == {[[@door, @door]], [[@door, @door]]}
+      assert asked(ctx, stranger, old, @door) == "refused, grant_expired"
+      assert at_both_ends(ctx, stranger, old) == {[], []}
     end
 
     # The compiler is handed the listener while it is only declared, by every

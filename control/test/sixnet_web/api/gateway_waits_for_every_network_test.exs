@@ -381,12 +381,12 @@ defmodule SixnetWeb.Api.GatewayWaitsForEveryNetworkTest do
     end
   end
 
-  # A policy leaves the gateway out of `*` by its listener: the node of the
-  # network's gateway listener is the gateway to a policy, and a machine of
-  # the platform's with a place in the network and no such listener is a node
-  # like any other. The way there that a move leaves is held here, under a
-  # policy that opens everything to everything, and that a refused placement
-  # is not another.
+  # A move leaves the old node with its place in the network and no listener
+  # there. A policy gives such a machine nothing, at either end
+  # (`SixnetWeb.Api.PolicyPlatformMachineTest` holds that rule case by case).
+  # Here it is held along the way a move goes, under a policy that opens
+  # everything to everything, with what ends the place, and that a refused
+  # placement leaves no such machine.
   describe "a machine of the platform's with a place in a network and no gateway listener there" do
     setup :two_tenants
 
@@ -426,7 +426,8 @@ defmodule SixnetWeb.Api.GatewayWaitsForEveryNetworkTest do
           do: range
     end
 
-    test "is open to the tenant's policy once a move has taken its listener and left its place",
+    test "is given nothing by the tenant's policy once a move has taken its listener and " <>
+           "left its place",
          %{one: one, gateway: old, mine: mine} do
       # While it is the gateway: its own listener's port and no more.
       assert asked(one, mine, old) == "refused, port_not_declared"
@@ -450,18 +451,20 @@ defmodule SixnetWeb.Api.GatewayWaitsForEveryNetworkTest do
       assert Repo.get_by!(NodeGrant, node_id: old.id, organization_id: one.network).status ==
                :active
 
-      # The old node is the platform's machine still, and every port of it is
-      # the tenant's policy's to open, at both ends.
-      assert asked(one, mine, old) == "allowed, acl_policy"
-      assert open(one, mine, mine, old) == [[0, 65_535]]
-      assert open(one, old, mine, old) == [[0, 65_535]]
+      # The old node is the platform's machine still, and the policy that
+      # opens everything opens nothing at it, at either end. The device is
+      # told that the platform's path to its listener ended.
+      assert asked(one, mine, old) == "refused, grant_expired"
+      assert open(one, mine, mine, old) == []
+      assert open(one, old, mine, old) == []
 
       # The new one is the gateway.
       assert asked(one, mine, new) == "refused, port_not_declared"
       assert open(one, mine, mine, new) == [[443, 443]]
 
-      # What closes the old node today is the end of its place there, which
-      # no step of the move takes: the device's World then says nothing of it.
+      # The end of its place there, which no step of the move takes, is what
+      # takes it off the network: the device's World says nothing of it
+      # before that or after.
       held = address!(one.network, old.id)
       grant = Repo.get_by!(NodeGrant, node_id: old.id, organization_id: one.network)
       {:ok, _ended} = Grants.deactivate(actor(one.network), grant, "moved")
