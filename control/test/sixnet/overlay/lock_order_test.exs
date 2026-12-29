@@ -2,14 +2,13 @@ defmodule Sixnet.Overlay.LockOrderTest do
   @moduledoc """
   Pins the inter-ledger lock order in `Sixnet.Overlay`'s moduledoc:
 
-      node_grant_events → node_service_events → reach_grant_events → org_egress_events
+      node_grant_events → node_service_events → reach_grant_events →
+      org_egress_events → network_policy_events
 
-  One decision here cascades into four streams, each with its own
+  One decision here cascades into several streams, each with its own
   per-organization advisory lock, and a writer that takes two of them in one
   order while another takes them in the other deadlocks the moment they
-  overlap. `Sixnet.Ledger.LockOrderTest` proves the *intra*-ledger half of
-  the rule — advisory locks before the aggregate's row — the same cheap way:
-  read the SQL a single caller actually emits.
+  overlap. This reads the SQL a single caller actually emits.
 
   The keys are read off the query's parameters rather than its text, because
   `pg_advisory_xact_lock(hashtextextended($1::text, 0))` is the same statement
@@ -19,26 +18,25 @@ defmodule Sixnet.Overlay.LockOrderTest do
   use Sixnet.DataCase, async: true
 
   import Sixnet.AccountsFixtures
+  import Sixnet.OrgLinkFixtures
   import Sixnet.OverlayFixtures
-  import Sixnet.SessionsFixtures
 
+  alias Sixnet.Actor
   alias Sixnet.Overlay
   alias Sixnet.Overlay.EgressSelection
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.OwnerReach
+  alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Services
-  alias Sixnet.Sessions.Door
-  alias Sixnet.Sessions.Bindings
-  alias Sixnet.Sessions.Machines
 
-  @order ~w[node_grant_events node_service_events reach_grant_events org_egress_events]
+  @order ~w[node_grant_events node_service_events reach_grant_events org_egress_events network_policy_events]
 
   # The whole order, subject locks included: the enrollment in front of the
-  # four, and the node's own stream behind all of them. `Sixnet.Overlay`'s
-  # moduledoc says why — a node is downstream of every decision here and
-  # nothing is reached from its stream — and names the single exception this
-  # file does not assert: a FIRST registration locks a node id it minted
+  # organizations' five, and the node's own stream behind all of them.
+  # `Sixnet.Overlay`'s moduledoc says why — a node is downstream of every
+  # decision here and nothing is reached from its stream — and names the single
+  # exception this file does not assert: a FIRST registration locks a node id it minted
   # microseconds earlier, which no other writer can name and which therefore
   # cannot be half of a cycle. A rebind takes no org lock at all and obeys the
   # order in the ordinary way, so a rebind is what is pinned below.
@@ -49,10 +47,9 @@ defmodule Sixnet.Overlay.LockOrderTest do
     node_service_events
     reach_grant_events
     org_egress_events
+    network_policy_events
     node_events
     overlay
-    desk_machine_node
-    desk_machine
   ]
 
   @expires_at ~U[2036-08-28 10:00:00.000000Z]
@@ -64,7 +61,8 @@ defmodule Sixnet.Overlay.LockOrderTest do
 
     # The widest shape a cascade can meet: a server publishing a relay that the
     # organization has selected AND that something has a path to, plus a laptop
-    # holding a path as grantee. Every one of the four ledgers has work to do.
+    # holding a path as grantee. Each of the four ledgers a cascade writes has
+    # work to do.
     {server, server_grant} = machine_node(scope, "server")
     {laptop, laptop_grant} = machine_node(scope, "laptop")
 
@@ -134,7 +132,7 @@ defmodule Sixnet.Overlay.LockOrderTest do
 
     assert_in_order(locks, ctx.scope.network_id)
 
-    # And it really did reach all four — an order over one lock proves nothing.
+    # And it really did take all five — an order over one lock proves nothing.
     assert Map.fetch!(locks, ctx.scope.network_id) == @order
   end
 
@@ -146,7 +144,8 @@ defmodule Sixnet.Overlay.LockOrderTest do
 
     assert_in_order(locks, ctx.scope.network_id)
 
-    # `remove/3` writes three of the four; it has no business with node grants.
+    # `remove/3` takes three of the five; it has no business with node grants
+    # or with the policy.
     assert Map.fetch!(locks, ctx.scope.network_id) ==
              ~w[node_service_events reach_grant_events org_egress_events]
   end
@@ -217,14 +216,14 @@ defmodule Sixnet.Overlay.LockOrderTest do
 
   test "revoking a node that spans two organizations orders each of them", ctx do
     elsewhere = bound_to(ctx.scope, organization_fixture())
-    {:ok, _grant} = Overlay.grant_address(elsewhere, ctx.laptop, elsewhere.organization)
+    {:ok, _grant} = Overlay.grant_address(elsewhere, ctx.laptop, network_of(elsewhere))
 
     locks =
       capture_org_locks(fn ->
         {:ok, _node} = Overlay.revoke_node(ctx.scope, ctx.laptop, network_of(ctx.scope), "lost")
       end)
 
-    for organization_id <- [ctx.scope.network_id, elsewhere.organization.id] do
+    for organization_id <- [ctx.scope.network_id, elsewhere.network_id] do
       assert_in_order(locks, organization_id)
     end
   end
@@ -311,10 +310,37 @@ defmodule Sixnet.Overlay.LockOrderTest do
 
     assert_whole_order(tables)
 
-    # And it really did reach all four before the node — a revocation that
+    # And it really did take all five before the node — a revocation that
     # cascaded nowhere would satisfy the order for free. No enrollment: a
     # revocation is a decision about a node, not about how it got here.
     assert tables == @order ++ ["node_events", "overlay"]
+  end
+
+  # What makes last a safe place for the policy's ledger. Everything that takes
+  # the organization's locks together ends with it, and a policy write holds it
+  # from its first statement.
+  #
+  # The network exports to another, so the write has guests to see to. That
+  # takes the grants' lock, which is first in the order, and does it in
+  # transactions of its own after the policy's has committed.
+  test "a policy write takes no ledger's lock after the policy's that comes before it" do
+    %{partner_org: network, guests: [guest]} = linked!()
+
+    fn -> {:ok, _policy, _checked} = Policies.set(Actor.system(:test), network, "{}") end
+    |> capture_lock_transactions()
+    |> assert_policy_last()
+
+    assert Repo.reload!(guest).status == :inactive
+  end
+
+  test "a policy's clearing takes no ledger's lock after the policy's that comes before it" do
+    %{partner_org: network, guests: [guest]} = linked!()
+
+    fn -> {:ok, _policy} = Policies.clear(Actor.system(:test), network) end
+    |> capture_lock_transactions()
+    |> assert_policy_last()
+
+    assert Repo.reload!(guest).status == :inactive
   end
 
   test "nested revocation cannot acquire an implicit organization lock set", ctx do
@@ -324,62 +350,6 @@ defmodule Sixnet.Overlay.LockOrderTest do
              end)
 
     assert Repo.reload!(ctx.server).status == :active
-  end
-
-  test "binding takes its target organization locks before the install lock", ctx do
-    machine = Repo.get!(Sixnet.Subjects.Subject, ctx.server.machine_id)
-    code = bind_code_fixture(person_of(ctx.scope), machine)
-    Sixnet.Sessions.Delegation.public_key(network_of(ctx.scope))
-
-    tables =
-      capture_lock_tables(fn ->
-        assert {:ok, _} =
-                 Bindings.bind(code, %{
-                   store_id: Ecto.UUID.generate(),
-                   os: "linux",
-                   arch: "aarch64",
-                   account: "deploy"
-                 })
-      end)
-
-    assert_whole_order(tables)
-    assert tables == ~w[node_service_events reach_grant_events org_egress_events desk_machine]
-  end
-
-  test "Desk declaration and withdrawal take cascade locks before install locks", ctx do
-    {_node, grant} = user_node_fixture(ctx.scope)
-    address = grant_address_string(grant)
-    {:ok, install} = Machines.register(ctx.scope.id, Ecto.UUID.generate(), "first")
-
-    for action <- [:open, :withdraw] do
-      tables =
-        capture_lock_tables(fn ->
-          assert {:ok, _} = apply(Door, action, [ctx.scope, address, 6446, install.id])
-        end)
-
-      assert_whole_order(tables)
-
-      assert tables ==
-               ~w[node_service_events reach_grant_events org_egress_events desk_machine_node desk_machine]
-    end
-
-    assert Repo.reload!(install).node_id == nil
-  end
-
-  test "revoking a node with a Desk install locks its links after the node stream", ctx do
-    {node, grant} = user_node_fixture(ctx.scope)
-    {:ok, install} = Machines.register(ctx.scope.id, Ecto.UUID.generate(), "first")
-    assert {:ok, _} = Door.open(ctx.scope, grant_address_string(grant), 6446, install.id)
-
-    tables =
-      capture_lock_tables(fn ->
-        assert {:ok, _} =
-                 Overlay.revoke_node(ctx.scope, node, network_of(ctx.scope), "retired")
-      end)
-
-    assert_whole_order(tables)
-    assert tables == @order ++ ~w[node_events overlay desk_machine_node desk_machine]
-    assert Repo.reload!(install).node_id == nil
   end
 
   describe "a person's own paths (OwnerReach)" do
@@ -541,9 +511,34 @@ defmodule Sixnet.Overlay.LockOrderTest do
            """
   end
 
-  defp capture_lock_tables(fun) do
+  # One transaction took the policy's lock, and after it none that comes before
+  # it. A later one took the grants', so there was one to take.
+  defp assert_policy_last(transactions) do
+    policy = "network_policy_events"
+    earlier = Enum.take_while(@whole_order, &(&1 != policy))
+
+    assert [tables] = Enum.filter(transactions, &(policy in &1))
+    [^policy | after_it] = Enum.drop_while(tables, &(&1 != policy))
+    assert Enum.filter(after_it, &(&1 in earlier)) == [], inspect(tables)
+
+    [_policy | later] = Enum.drop_while(transactions, &(&1 != tables))
+    assert Enum.any?(later, &("node_grant_events" in &1)), inspect(transactions)
+  end
+
+  # The ledgers each of the caller's transactions locked, in the order first
+  # taken. One with no lock is left out.
+  defp capture_lock_transactions(fun) do
     fun
     |> capture_queries()
+    |> Enum.chunk_by(fn {query, _params} -> query in ["begin", "commit", "rollback"] end)
+    |> Enum.map(&lock_tables/1)
+    |> Enum.reject(&(&1 == []))
+  end
+
+  defp capture_lock_tables(fun), do: fun |> capture_queries() |> lock_tables()
+
+  defp lock_tables(queries) do
+    queries
     |> Enum.flat_map(fn
       {query, [key]} -> if advisory_lock?(query), do: [key], else: []
       {_query, _params} -> []

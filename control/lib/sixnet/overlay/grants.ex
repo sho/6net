@@ -100,7 +100,7 @@ defmodule Sixnet.Overlay.Grants do
 
   # The one order this context's organization-scoped ledgers take their org
   # locks in — `Sixnet.Overlay`'s moduledoc says why it is this order and
-  # what breaks without it. `deactivate/3` takes all four up front; every other
+  # what breaks without it. `deactivate/3` takes all five up front; every other
   # writer here reaches them in this order anyway.
   @lock_order [
     NodeGrantEvent,
@@ -1005,18 +1005,18 @@ defmodule Sixnet.Overlay.Grants do
   this call to sweep those too. Both halves act only on live rows, so on a
   clean ended grant they write nothing.
 
-  ## Why the four org locks are taken up front
+  ## Why the five org locks are taken up front
 
-  This is the widest cascade in the context — it writes all four
-  organization-scoped streams — and the order it would take their locks in
-  *emergently* is not stable: `remove_services/4` reaches `reach_grant_events`
+  This is the widest cascade in the context — it writes every
+  organization-scoped stream but the policy's — and the order it would take
+  their locks in *emergently* is not stable: `remove_services/4` reaches `reach_grant_events`
   only when a path exists and `org_egress_events` always, so a grant carrying a
   selected relay that nothing reaches, on a node that is itself a grantee
   somewhere, would take org egress **before** the reach grants and invert the
-  order in `Sixnet.Overlay`'s moduledoc. Taking all four here, in that
+  order in `Sixnet.Overlay`'s moduledoc. Taking all five here, in that
   order, before anything else, makes every lock below a re-entrant no-op and
   the order structural rather than a property of which rows happen to exist.
-  An advisory lock nobody contends is a hash and a memory write; four of them
+  An advisory lock nobody contends is a hash and a memory write; five of them
   are cheaper than one deadlock.
   """
   @spec deactivate(term(), NodeGrant.t(), String.t()) ::
