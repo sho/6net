@@ -459,13 +459,13 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   an `ip` entry of a `grants` or an `exports` rule, and those are the three
   the compiler reads.
 
-  `Sixnet.Overlay.Renders` asks the same of the stored policy in SQL, as a
-  path (`Sixnet.Overlay.Renders.port_path/0`), and the two are one question:
-  what queues a network's renders when a service is declared, and what the
-  reconciler says was owed, must name the same ports. So this answers what
-  the path answers of every document, one the parser would never write among
-  them, and a test asks both of documents made at random. What the path does,
-  said here:
+  `Sixnet.Overlay.Renders` asks the same of the stored policy in SQL
+  (`Sixnet.Overlay.Renders.named_ports/1`: every port the document names, as
+  one set of ranges), and the two are one question: what queues a network's
+  renders when a service is declared, and what the reconciler says was owed,
+  must name the same ports. So this answers what that set answers of every
+  document, one the parser would never write among them, and a test asks both
+  of documents made at random. What the set holds, said here:
 
     * every value under a key `port_ranges` is read, at any depth, in a map
       or in a list of maps;
