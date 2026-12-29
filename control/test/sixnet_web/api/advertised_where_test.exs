@@ -346,6 +346,64 @@ defmodule SixnetWeb.Api.AdvertisedWhereTest do
     assert declared(ctx.host, "egress") == %{ctx.one.network => :declared}
   end
 
+  ## What a tenant is told
+
+  # Every change the tenants were told of since the last time this was asked,
+  # less the moment of each.
+  defp told do
+    receive do
+      {:resource_changed, %Sixnet.Events{} = event} ->
+        [event |> Map.from_struct() |> Map.delete(:occurred_at) | told()]
+    after
+      200 -> []
+    end
+  end
+
+  # One `presence` change of the device, to each tenant that holds it: what a
+  # change of its version or of an address sends.
+  defp its_presence_changed(ctx) do
+    for tenant <- [ctx.one, ctx.two] do
+      %{
+        organization_id: tenant.network,
+        table: "node_presence",
+        operation: "update",
+        id: ctx.host.id,
+        source: "overlay_presence",
+        metadata: %{}
+      }
+    end
+  end
+
+  test "a beat whose member is not what the last beat's was tells each tenant once that the " <>
+         "device's presence changed, as any change of what it reports does, and nothing else",
+       ctx do
+    assert {204, nil} = beats(ctx.host, [door()])
+    Sixnet.Events.subscribe(ctx.one.network)
+    Sixnet.Events.subscribe(ctx.two.network)
+    _ = told()
+
+    # A beat that says what the last one said tells nobody, with the member
+    # or without.
+    assert {204, nil} = beats(ctx.host, [door()])
+    assert told() == []
+
+    # The first that carries the member.
+    assert {204, nil} = beats(ctx.host, [door(%{org_id: ctx.one.network})])
+    assert Enum.sort(told()) == Enum.sort(its_presence_changed(ctx))
+    assert {204, nil} = beats(ctx.host, [door(%{org_id: ctx.one.network})])
+    assert told() == []
+
+    # One that names another organization, as after a change of home.
+    assert {204, nil} = beats(ctx.host, [door(%{org_id: ctx.two.network})])
+    assert Enum.sort(told()) == Enum.sort(its_presence_changed(ctx))
+
+    # And one that no longer says.
+    assert {204, nil} = beats(ctx.host, [door()])
+    assert Enum.sort(told()) == Enum.sort(its_presence_changed(ctx))
+    assert {204, nil} = beats(ctx.host, [door()])
+    assert told() == []
+  end
+
   ## Nothing is withdrawn
 
   for {here, there} <- @sides do
