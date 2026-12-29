@@ -22,6 +22,7 @@ defmodule Sixnet.Overlay.UserGrantsTest do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.Platform
+  alias Sixnet.Overlay.Prefix
   alias Sixnet.Overlay.UserGrants
   alias Sixnet.Repo
 
@@ -191,6 +192,29 @@ defmodule Sixnet.Overlay.UserGrantsTest do
 
       assert back_id == there.id
       assert grant_of(node.id, left.id).dns_label == there.dns_label
+    end
+
+    test "every membership gained is a grant ensured by one run", %{scope: scope} do
+      {node, _grant} = user_node_fixture(scope)
+      joined = for _ <- 1..3, do: join_gated(scope).id
+
+      assert {:ok, %{ensured: ensured, ended: []}} = UserGrants.reconcile(scope.id)
+
+      assert Enum.sort(for grant <- ensured, do: grant.organization_id) == Enum.sort(joined)
+      for org_id <- joined, do: assert(%NodeGrant{status: :active} = grant_of(node.id, org_id))
+    end
+
+    test "any refusal but :obsolete ends the run, with nothing written", %{scope: scope} do
+      nodes = for _ <- 1..2, do: elem(user_node_fixture(scope), 0)
+      joined = for _ <- 1..3, do: join_gated(scope).id
+
+      # The organization a run comes to second has no address left: a node has
+      # its place in the first by then, and the third is still to come.
+      [_first, full, _third] = Enum.sort(joined)
+      Repo.insert!(%Grants.Slot{organization_id: full, host_index: Prefix.max_host_index()})
+
+      assert UserGrants.reconcile(scope.id) == {:error, :host_space_exhausted}
+      for node <- nodes, org_id <- joined, do: refute(grant_of(node.id, org_id))
     end
 
     test "a second run changes nothing", %{scope: scope} do
