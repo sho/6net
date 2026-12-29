@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"syscall"
-	"time"
 )
 
 // UnitStateDir reads back, from the unit that is installed, the state
@@ -303,6 +302,13 @@ func dropInDirs(unit string) []string {
 // The drop-ins systemd reads are the ones it says it reads. These are the
 // ones this could find by the unit's own name, so that one systemd lists and
 // this did not find is known for what it is.
+//
+// It is the reading of `leave`, `logout` and `uninstall`, which go on to ask
+// systemd for the command it starts the service with and compare it. So it
+// refuses more than systemd reads (a file systemd would pass over, the key
+// outside [Service]) and loses nothing by it. An install puts the question
+// by the files where systemd is not there to be asked, and reads them as
+// systemd does (dropInsSetNoExecStart).
 func dropInsLeaveExecStart(root, unit string) (seen []string, err error) {
 	for _, base := range unitLoadPath {
 		for _, name := range dropInDirs(unit) {
@@ -327,6 +333,14 @@ func dropInsLeaveExecStart(root, unit string) (seen []string, err error) {
 				}
 				if err := oneReading(string(text)); err != nil {
 					return nil, fmt.Errorf("its drop-in %s cannot be read as systemd reads it: %w", path, err)
+				}
+				// By systemd's reading of the file, which joins a line that
+				// ends in a backslash to the next (readsAsExecStart), and by
+				// any one line of it as well: this reading is for commands
+				// that ask systemd what it runs besides, and it refuses more
+				// than systemd reads.
+				if readsAsExecStart(string(text)) {
+					return nil, fmt.Errorf("its drop-in %s sets ExecStart", path)
 				}
 				for _, line := range strings.Split(string(text), "\n") {
 					if setsExecStart(line) {
@@ -741,17 +755,13 @@ func (o Options) daemonOnHeld(unit, unitDir string) error {
 	return o.daemonHolds(unit, unitDir, pid)
 }
 
-// DefaultFreeWait is how long a service's daemon that is running is given
-// to take the lock on its state directory, before a directory that is still
-// free is taken to be one the daemon is not on.
-const DefaultFreeWait = 3 * time.Second
+// ErrDaemonElsewhere is a service whose daemon the system's lock table
+// names as holding another state directory than the one in hand, which
+// nothing holds.
+var ErrDaemonElsewhere = errors.New("the service's daemon holds another state directory than the one this command was given")
 
-// ErrDaemonElsewhere is a service that is running while nothing holds the
-// state directory in hand: its daemon is on another directory.
-var ErrDaemonElsewhere = errors.New("nothing holds the state directory this command was given, which the daemon of a service that runs on it would")
-
-// daemonHolds is nil when something holds the lock on the directory in
-// hand, or the service's daemon is gone by the time it is asked again.
+// daemonHolds is nil unless the directory in hand is free and the system's
+// lock table names a process of the service as holding another.
 //
 // Everything before this compares names: the unit's directory, and what the
 // daemon finds by it, are the directory that is held. A name says where a
@@ -759,42 +769,33 @@ var ErrDaemonElsewhere = errors.New("nothing holds the state directory this comm
 // put in the place of the daemon's own, by a rename, a copy or a mount the
 // daemon also sees, answers to every name the daemon's did, and the daemon
 // is still on the one that was there before. What it cannot be made to do
-// is hold the daemon's lock: a daemon takes the lock on its directory before
-// it does anything else and keeps it until it ends. So a service with a
-// daemon, and a directory in hand that nothing holds, is a service for
-// another directory, and it is not stopped.
+// is hold the daemon's lock. So a service whose daemon holds another
+// directory, while the one in hand is free, is a service for that other
+// directory, and it is not stopped.
 //
-// A daemon that systemd has only just started has not taken its lock yet,
-// so the question is put again for a while (FreeWait), and to a daemon that
-// is still there each time: a service that has no daemon left has nothing
-// running anywhere, and is stopped as the names say.
+// It is refused on what the table shows, and not on a directory being free
+// under a daemon. A daemon that takes no lock is a daemon all the same
+// (daemonHasIt names which do and which do not): a service whose daemon
+// holds nothing is the directory's by its names, as it was before the lock
+// was asked at all, and is stopped as the names say. The lock is asked once
+// and nothing is waited for: the ask takes the lock for a moment, and a
+// daemon that comes for its directory in that moment ends busy.
 func (o Options) daemonHolds(unit, unitDir string, pid int) error {
 	if o.Free == nil {
 		return nil
 	}
-	wait := o.FreeWait
-	if wait <= 0 {
-		wait = DefaultFreeWait
+	free, err := o.Free()
+	if err != nil {
+		return fmt.Errorf("the service is running (process %d), and whether its daemon holds the state directory this command was given cannot be told: %w. Nothing was stopped", pid, err)
 	}
-	for began := time.Now(); ; {
-		free, err := o.Free()
-		if err != nil {
-			return fmt.Errorf("the service is running (process %d), and whether its daemon holds the state directory this command was given cannot be told: %w. Nothing was stopped", pid, err)
-		}
-		if !free {
-			return nil
-		}
-		if time.Since(began) >= wait {
-			return fmt.Errorf("the service is running (process %d), and %w: its unit names %s, which leads to this directory now, and its daemon is running on another, which that name led to when it started. Nothing was stopped. Restart the service so that it runs where its unit says, or stop it, and run this again", pid, ErrDaemonElsewhere, unitDir)
-		}
-		time.Sleep(wait / 30)
-		if _, pid, err = o.running(unit); err != nil {
-			return fmt.Errorf("systemd could not be asked whether the service is running: %w", err)
-		}
-		if pid == 0 {
-			return nil
-		}
+	if !free {
+		return nil
 	}
+	if elsewhere, onAnother := o.heldElsewhere(unit, pid); onAnother {
+		return fmt.Errorf("the service is running (process %d), and %w: its unit names %s, which leads to this directory now, and the system's lock table names process %d, which is that service's, as holding %s, which that name led to when the daemon started. "+
+			"Nothing was stopped. Restart the service so that it runs where its unit says, or stop it, and run this again", pid, ErrDaemonElsewhere, unitDir, elsewhere.PID, o.named(elsewhere))
+	}
+	return nil
 }
 
 // sameDirectory decides by name only what a name can decide: two plain paths

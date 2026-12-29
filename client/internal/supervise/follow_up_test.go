@@ -18,6 +18,10 @@ func saysRunning(active string, pid string, asked *int) func(string, []string) (
 		if strings.Join(properties, ",") == "LoadState,FragmentPath" {
 			return "LoadState=loaded\nFragmentPath=/etc/systemd/system/" + unit + "\n", nil
 		}
+		// Nor is which drop-ins it has read: none.
+		if strings.Join(properties, ",") == "DropInPaths" {
+			return "DropInPaths=\n", nil
+		}
 		*asked++
 		if strings.Join(properties, ",") != "ActiveState,MainPID" {
 			return "", errors.New("the test's systemd was asked something else: " + strings.Join(properties, ","))
