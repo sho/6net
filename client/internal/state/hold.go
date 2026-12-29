@@ -37,6 +37,18 @@ func Hold(dir string) (*Store, error) {
 	return &Store{Dir: dir, held: d, through: true}, nil
 }
 
+// Opened is a store on a directory the caller has open already, which reads
+// and deletes through it as Hold's does, and applies none of Hold's rules:
+// whose the directory is and who may write in it are the caller's to have
+// asked. It is for an install, which as root reads an enrollment out of a
+// person's directory and clears it from there a good while later, after a
+// daemon has been stopped: cleared by the directory's name, it would be
+// cleared from wherever that name led by then. The store writes nothing
+// (ErrHeldWrites), and closing it closes the directory.
+func Opened(d *os.File, dir string) *Store {
+	return &Store{Dir: dir, held: d, through: true}
+}
+
 // ErrHeldWrites is a write asked of a store that Hold made. Such a store is
 // for reading an identity and deleting it, through the directory that was
 // opened. A write goes by the directory's name, which may lead to another
@@ -73,11 +85,20 @@ func (s *Store) Lock() error {
 	if s.held == nil {
 		return errors.New("the state directory is not held")
 	}
-	return lock(s.held, unix.LOCK_EX)
+	if s.taken != nil {
+		return nil
+	}
+	taken, err := take(s.held, unix.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	s.taken = taken
+	return nil
 }
 
 // Free reports whether nothing holds the lock on the directory a held store
-// is on, and takes nothing: the lock is tried, shared, and let go at once.
+// is on, and keeps nothing: the lock is tried, shared, and let go at once.
+// A directory with no lock file yet is left with one (take).
 // A program that is running the device there holds it for as long as it
 // runs, so a directory that is free is one no such program is on, whatever
 // else says one is. It is for a command that is about to stop a service on
@@ -100,8 +121,9 @@ func (s *Store) Free() (bool, error) {
 	}
 	f := os.NewFile(uintptr(d), s.held.Name())
 	defer f.Close()
-	switch err := lock(f, unix.LOCK_SH); {
+	switch taken, err := take(f, unix.LOCK_SH); {
 	case err == nil:
+		taken.release()
 		return true, nil
 	case errors.Is(err, ErrBusy):
 		return false, nil
@@ -116,6 +138,8 @@ func (s *Store) Close() error {
 	if s.held == nil || !s.through {
 		return nil
 	}
+	s.taken.release()
+	s.taken = nil
 	return s.held.Close()
 }
 

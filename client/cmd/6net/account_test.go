@@ -21,7 +21,6 @@ import (
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/sixnet"
-	"golang.org/x/sys/unix"
 )
 
 func testCA(t *testing.T) string {
@@ -1110,14 +1109,7 @@ func TestCLILogoutServiceUninstallOrdering(t *testing.T) {
 		// Hold an exclusive flock simulating a running daemon; UninstallService
 		// releases it, proving logout contacts the server and uninstalls BEFORE
 		// acquiring exclusiveStateDir.
-		daemonLock, err := os.OpenFile(stateDir, os.O_RDONLY|unix.O_DIRECTORY, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer daemonLock.Close()
-		if err := unix.Flock(int(daemonLock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-			t.Fatal(err)
-		}
+		daemonLock := running(t, stateDir)
 
 		var mu sync.Mutex
 		var events []string

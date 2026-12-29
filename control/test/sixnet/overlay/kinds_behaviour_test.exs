@@ -740,20 +740,25 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
     # that has the same pair. It must answer every question as that one was
     # recorded answering, but where the table below says otherwise: answers
     # that belong to the nine's own rows and are never carried.
-    @never_another_kind [withdrawn_then_a_desk_door_on_its_port: "409 port_taken"]
+    #
+    # A runner's door is the server's and its port is never another kind's. A
+    # service that says it is the gateway's alone was put by its tenant, and
+    # withdrawn, its port is taken by the one declaration that may take a
+    # withdrawn service's, as a withdrawn `api`'s or `ssh`'s is.
+    @a_tenants_to_take [withdrawn_then_a_desk_door_on_its_port: "200 declared"]
 
     for {reach, carry, twin, owner, apart} <- [
-          {"open", "none", "api, on a person's device", :person, @never_another_kind},
-          {"owner", "none", "ssh", :person, @never_another_kind},
-          {"gateway", "socket", "vmrunner", :machine, []},
+          {"open", "none", "api, on a person's device", :person, []},
+          {"owner", "none", "ssh", :person, []},
+          {"gateway", "socket", "vmrunner", :machine, @a_tenants_to_take},
           # The gateway's alone and not carried: as the runner's door, unmarked.
-          {"gateway", "none", "vmrunner", :machine, [forwardable: false]},
+          {"gateway", "none", "vmrunner", :machine, [forwardable: false] ++ @a_tenants_to_take},
           # A socket is the gateway's alone: beside any other reach it is not
           # carried, and the service is otherwise what its reach says.
-          {"open", "socket", "api, on a person's device", :person, @never_another_kind},
-          {"owner", "socket", "ssh", :person, @never_another_kind},
+          {"open", "socket", "api, on a person's device", :person, []},
+          {"owner", "socket", "ssh", :person, []},
           # A word for `carry` this release does not know is not `socket`.
-          {"gateway", "pipe", "vmrunner", :machine, [forwardable: false]}
+          {"gateway", "pipe", "vmrunner", :machine, [forwardable: false] ++ @a_tenants_to_take}
         ] do
       test "reach #{reach}, carry #{carry}: as #{twin}", ctx do
         {reach, carry, twin} = {unquote(reach), unquote(carry), unquote(twin)}
@@ -764,6 +769,29 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
 
         answers = asked_of(ctx, id, node, machine_node!(ctx.credential, ctx.network))
         told(:service, "printer #{reach} #{carry}", answers)
+        assert answers == Map.merge(@service[twin], Map.new(unquote(apart)))
+      end
+    end
+
+    # The same, of a kind the tenant defined and a service it put through the
+    # API's own door and approved in the one call: every pair of answers a
+    # definition may hold. Nothing is written to the ledger by the test.
+    for {reach, carry, twin, owner, apart} <- [
+          {"open", "none", "api, on a person's device", :person, []},
+          {"owner", "none", "ssh", :person, []},
+          {"gateway", "socket", "vmrunner", :machine, @a_tenants_to_take},
+          {"gateway", "none", "vmrunner", :machine, [forwardable: false] ++ @a_tenants_to_take}
+        ] do
+      test "defined by the tenant with reach #{reach}, carry #{carry}, and put by it: as #{twin}",
+           ctx do
+        {reach, carry, twin} = {unquote(reach), unquote(carry), unquote(twin)}
+        %{id: id, node: node} = defined_and_put(ctx, "printer", reach, carry, unquote(owner))
+
+        assert %NodeService{kind: "printer", reach: ^reach, carry: ^carry, status: :approved} =
+                 Repo.get!(NodeService, id)
+
+        answers = asked_of(ctx, id, node, machine_node!(ctx.credential, ctx.network))
+        told(:service, "printer, defined, #{reach} #{carry}", answers)
         assert answers == Map.merge(@service[twin], Map.new(unquote(apart)))
       end
     end
@@ -1408,13 +1436,13 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       assert [[0, 65_535]] = opened(ctx, node)
     end
 
-    # The node that holds the door is the one that enforces it, and the
-    # declaration queues a render of that node: once it has run, the World the
-    # node holds shuts the door. The other machine's World is its own copy of
-    # the rule, and nothing here renders it again: it says the port is open
-    # until something else renders that machine, as it does today when a
-    # runner's door is approved. Recorded, and the next change's to mend.
-    test "of vmrunner: its declaration renders its own node, whose World then shuts the door",
+    # The node that holds the door is the one that enforces it, and every other
+    # node the policy joins to it holds its own copy of the rule. The
+    # declaration queues a render of them all, and once those have run each
+    # stored World shuts the door. `Sixnet.Overlay.FarEndsRenderTest` asks the
+    # same of every event of such a service.
+    test "of vmrunner: its declaration renders every node that holds the rule, and each " <>
+           "stored World then shuts the door",
          ctx do
       %{node: node, stranger: stranger} = ctx
       open_every_port(ctx)
@@ -1425,14 +1453,14 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
         for %{args: args} <- all_enqueued(worker: RenderWorker), do: args["node_id"]
       end
 
-      before = queued.()
+      Repo.delete_all(Oban.Job)
       assert heartbeat(ctx, node, "vmrunner", 7470) == "204 vmrunner declared"
-      assert queued.() -- before == [node]
-      assert stored(ctx, node, stranger) == [[0, 65_535]]
-
-      assert :ok = perform_job(RenderWorker, %{"node_id" => node})
-      assert stored(ctx, node, stranger) == [[0, 7469], [7471, 65_535]]
+      assert stranger in queued.()
       assert stored(ctx, stranger, stranger) == [[0, 65_535]]
+
+      for id <- queued.(), do: assert(:ok = perform_job(RenderWorker, %{"node_id" => id}))
+      assert stored(ctx, node, stranger) == [[0, 7469], [7471, 65_535]]
+      assert stored(ctx, stranger, stranger) == [[0, 7469], [7471, 65_535]]
     end
 
     # No call leaves a Sites computer's service declared: the one that places
@@ -1588,6 +1616,25 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
     {^word, :declared} = a_later_release_writes(ctx, id, [%{kind: "declared", payload: declared}])
     call!(ctx.credential, :put, "#{ctx.base}/services/#{id}/approval", 200)
     %{id: id, node: node}
+  end
+
+  # The same service as `of_its_own/5` makes, come by as a tenant comes by it:
+  # the kind defined, and the service put and approved through the API.
+  defp defined_and_put(ctx, word, reach, carry, owner) do
+    node =
+      case owner do
+        :machine ->
+          machine_node!(ctx.credential, ctx.network)
+
+        :person ->
+          person = member!(ctx.credential, ctx.network)
+          _sibling = node!(ctx.network, %{user_id: person})
+          node!(ctx.network, %{user_id: person})
+      end
+
+    answers = %{reach: reach, carry: carry}
+    call!(ctx.credential, :put, "/service-kinds/#{word}", 200, answers)
+    declared(ctx, node, %{kind: word})
   end
 
   defp node_of_service(id), do: Repo.get!(NodeService, id).node_id

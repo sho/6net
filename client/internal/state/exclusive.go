@@ -38,8 +38,10 @@ var ErrBusy = errors.New("the state directory is in use by another 6net program:
 // every two seconds to find the same file system.
 var ErrNoLocks = errors.New("the state directory is on a file system that does not take locks (flock), so nothing can tell whether another program is running this device. Keep the state directory on a local file system")
 
-// lock takes the exclusive lock on an open state directory without waiting.
-// A directory that is held is ErrBusy, with the exit code Temporary. Anything
+// lock takes one lock (flock) without waiting, on the open state directory d
+// or on its lock file, opened under the directory's name: take is what takes
+// a state directory's lock, and it takes both through here.
+// One that is held is ErrBusy, with the exit code Temporary. Anything
 // else the system answers is not busy and is not read as busy: a file system
 // with no locks is ErrNoLocks, with the exit code Usage, and the rest is the
 // system's own error, with none.
@@ -77,6 +79,17 @@ func As(uid int) (back func()) {
 	was := euid
 	euid = func() int { return uid }
 	return func() { euid = was }
+}
+
+// Answering makes every lock here answer err in place of asking the system,
+// until the function it returns is called. It is for a test of something
+// that takes these locks: a file system that takes none (ENOLCK, ENOSYS)
+// cannot be made without one, and a test that stands the answer in sees what
+// a caller on such a file system sees. No command calls it.
+func Answering(err error) (back func()) {
+	was := flock
+	flock = func(int, int) error { return err }
+	return func() { flock = was }
 }
 
 // OtherOwnerError reports a state directory that belongs to another account
@@ -237,9 +250,10 @@ func SameDir(d *os.File, dir string) bool {
 // path would still be of the one it gave. They stay the same directory for
 // as long as nobody renames it away, which the store can be asked (Held).
 //
-// Ownership covers staging, the whole of a session and leaving. The lock is on
-// the directory itself, so unlinking a file in it never lets a second writer
-// slip in. The directory must be this account's and writable by nobody else,
+// Ownership covers staging, the whole of a session and leaving. The lock is
+// the directory's lock file and the directory itself (take). Nothing unlinks
+// the lock file, so unlinking a file in the directory never lets a second
+// writer slip in. The directory must be this account's and writable by nobody else,
 // which is also what makes a file found in it this account's word. What it
 // refuses a directory for, OpenFit refuses it for.
 func Exclusive(dir string, fn func(*Store) error) error {
@@ -256,10 +270,14 @@ func Exclusive(dir string, fn func(*Store) error) error {
 		return err
 	}
 	defer d.Close()
-	if err := lock(d, unix.LOCK_EX); err != nil {
+	taken, err := take(d, unix.LOCK_EX)
+	if err != nil {
 		return err
 	}
-	return fn(&Store{Dir: dir, held: d})
+	defer taken.release()
+	// The store is told what it holds, so that a lock asked of it (Lock)
+	// is the one it has and not a second try for the same file.
+	return fn(&Store{Dir: dir, held: d, taken: taken})
 }
 
 // ErrReplaced is a state directory whose path has come to name another
@@ -324,7 +342,8 @@ func Occupy(dir string) (release func(), err error) {
 		return nil, err
 	}
 	which := occupant{dev: uint64(stat.Dev), ino: uint64(stat.Ino)}
-	if err := lock(d, unix.LOCK_EX); err != nil {
+	taken, err := take(d, unix.LOCK_EX)
+	if err != nil {
 		d.Close()
 		occupied.Lock()
 		ours := occupied.dirs[which]
@@ -346,9 +365,46 @@ func Occupy(dir string) (release func(), err error) {
 			occupied.Lock()
 			delete(occupied.dirs, which)
 			occupied.Unlock()
+			taken.release()
 			d.Close()
 		})
 	}, nil
+}
+
+// Unoccupied reports whether nothing holds the lock on a state directory, and
+// keeps nothing: the lock is tried, shared, and let go at once, as every
+// program takes it (take), so a directory with no lock file yet is left with
+// one. Like Occupy it applies none of Exclusive's rules about the directory
+// and follows links. It makes no directory: one that is not there is held by
+// nobody.
+//
+// It is for a caller that is about to stop a service and write beside the
+// directory before it takes the lock (an install that stages an enrollment),
+// and wants to know first what the lock would answer: a file system that
+// takes no locks is ErrNoLocks here as it would be there, with nothing
+// stopped for it, and a directory that is held is false. The try is shared so
+// that two asking at once do not each find the other (Store.Free).
+func Unoccupied(dir string) (bool, error) {
+	if dir == "" {
+		return false, errors.New("no state directory was given")
+	}
+	d, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer d.Close()
+	switch taken, err := take(d, unix.LOCK_SH); {
+	case err == nil:
+		taken.release()
+		return true, nil
+	case errors.Is(err, ErrBusy):
+		return false, nil
+	default:
+		return false, err
+	}
 }
 
 // occupant is a directory as the system knows it.

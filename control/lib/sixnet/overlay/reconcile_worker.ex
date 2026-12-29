@@ -26,6 +26,18 @@ defmodule Sixnet.Overlay.ReconcileWorker do
   computer's own node still has the World its computer's state calls for
   (`Sixnet.Overlay.ComputerNodes.mismatched_node_ids/1`).
 
+  ## What only the slack names waits behind
+
+  The comparison answers two lists (`Sixnet.Overlay.Renders.stale_nodes/1`):
+  the nodes owed a render on the raw comparison, and the nodes only the slack
+  suspects. The first, and a computer's node that is mismatched, are queued
+  where every render is. The second are queued behind
+  (`Sixnet.Overlay.RenderWorker.behind/0`): each has been rendered since its
+  last signal as far as the clocks say, and after an event that moved a whole
+  network the slack names that whole network on every pass for five minutes.
+  Queued with the rest, each of those passes put the network in front of a
+  render another organization's fact had just queued.
+
   ## A pass is bounded
 
   Each of the two answers at most `:reconcile_batch` nodes (500 by
@@ -87,13 +99,16 @@ defmodule Sixnet.Overlay.ReconcileWorker do
   def perform(%Oban.Job{}) do
     started = System.monotonic_time(:millisecond)
 
-    stale =
-      Enum.uniq(Renders.stale_node_ids() ++ ComputerNodes.mismatched_node_ids(Renders.batch()))
+    %{owed: certain, suspected: suspected} = Renders.stale_nodes()
+    mismatched = ComputerNodes.mismatched_node_ids(Renders.batch())
+    stale = Enum.uniq(certain ++ suspected ++ mismatched)
 
     skipped = recently_discarded(stale, DateTime.utc_now())
     owed = Enum.reject(stale, &MapSet.member?(skipped, &1))
 
-    {:ok, _jobs} = RenderWorker.enqueue(owed)
+    {first, later} = in_two(owed, suspected, mismatched)
+    {:ok, _jobs} = RenderWorker.enqueue(first)
+    {:ok, _jobs} = RenderWorker.enqueue(later, Oban, RenderWorker.behind())
 
     :telemetry.execute(
       @telemetry,
@@ -110,6 +125,21 @@ defmodule Sixnet.Overlay.ReconcileWorker do
     )
 
     :ok
+  end
+
+  @doc """
+  The nodes a pass queues, `owed`, in two and in their order: those queued
+  where every render is, and those queued behind
+  (`Sixnet.Overlay.RenderWorker.behind/0`). Behind go the nodes only the slack
+  suspects, `suspected`. A computer's node that is `mismatched` is owed a
+  render whatever the slack says of it, so it is never among them.
+  """
+  @spec in_two([Ecto.UUID.t()], [Ecto.UUID.t()], [Ecto.UUID.t()]) ::
+          {[Ecto.UUID.t()], [Ecto.UUID.t()]}
+  def in_two(owed, suspected, mismatched) do
+    behind = MapSet.new(suspected -- mismatched)
+    {later, first} = Enum.split_with(owed, &MapSet.member?(behind, &1))
+    {first, later}
   end
 
   # The newest render job per node, and the ones among them that are a discard

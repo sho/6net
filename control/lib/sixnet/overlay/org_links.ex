@@ -801,9 +801,12 @@ defmodule Sixnet.Overlay.OrgLinks do
   The nodes are the consumer's own, and whatever else holds a place there:
   its gateway, and the hosts other providers export to it. A provider with
   no active link, or whose consumers are all closed, queues nothing.
+
+  `opts` are `Sixnet.Overlay.RenderWorker.enqueue/3`'s.
   """
   @spec enqueue_consumers(Ecto.UUID.t()) :: {:ok, [Oban.Job.t()]}
-  def enqueue_consumers(provider_org_id) when is_binary(provider_org_id) do
+  @spec enqueue_consumers(Ecto.UUID.t(), priority: 0..9) :: {:ok, [Oban.Job.t()]}
+  def enqueue_consumers(provider_org_id, opts \\ []) when is_binary(provider_org_id) do
     from(g in NodeGrant,
       join: l in OrgLink,
       on: l.consumer_org_id == g.organization_id,
@@ -814,7 +817,7 @@ defmodule Sixnet.Overlay.OrgLinks do
       select: g.node_id
     )
     |> Repo.all()
-    |> RenderWorker.enqueue()
+    |> RenderWorker.enqueue(Oban, opts)
   end
 
   @doc "Consumer org slugs that currently have an active outgoing link from `provider_org_id`."

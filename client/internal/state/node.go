@@ -279,12 +279,13 @@ func (s *Store) HoldsMachine() bool {
 // who the node was given to, and the status snapshot written about the node
 // that is going.
 //
-// It is `6net install --replace`'s half of a re-enrolment, and it takes
+// It is the half of a re-enrolment that belongs to an install told to replace
+// the identity (supervise.Options.ReplaceIdentity), and it takes
 // both halves because either one left behind is a node that cannot come up.
 // node.json alone is a credential the mothership has revoked; the tsnet
 // directory alone is the node key a head that has forgotten this node answers
 // by asking for an interactive login, which is tsnode.ErrRejoinRefused and the
-// wreck the flag exists to clear.
+// wreck the option exists to clear.
 //
 // Everything else stays, the directory itself included. The bearer, the
 // remembered organization and an enrollment staged a moment ago are not this

@@ -35,6 +35,11 @@ config :sixnet, Sixnet.Vault, key: "uJSy9vr2kJCOgTaI8VQPRYCIT+VqwQZXRBtgerZXNAA=
 
 config :sixnet, Oban, testing: :manual
 
+# On for the tests, so every one of them runs where a tenant may define kinds
+# of service; a deployment has it off unless `SERVICE_KINDS` says otherwise,
+# and `SERVICE_KINDS=false mix test` runs them that way.
+config :sixnet, :service_kinds, true
+
 config :sixnet, Sixnet.Overlay.Traffic.Coverage, autoflush: false
 
 config :sixnet, Sixnet.Overlay,

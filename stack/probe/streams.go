@@ -229,6 +229,25 @@ func streamHandlers(mux *http.ServeMux, node *atomic.Pointer[tsnode.Node]) {
 	})
 }
 
+// behind is the program behind a door: it is no device, knows nothing of
+// 6net, and accepts streams on a unix socket. What reaches it was carried
+// there by a device's forward, and nothing else can: the socket is a file in
+// the run's directory.
+func behind(ctx context.Context, socket, dir string) error {
+	_ = os.Remove(socket)
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(socket)
+	go func() {
+		<-ctx.Done()
+		listener.Close()
+	}()
+	answerStreams(listener, dir)
+	return nil
+}
+
 // leased is a program on this machine that is no device, and reaches a
 // device's service the way such a program does: it asks the gateway for a
 // lease, and connects to the address on this machine the gateway answers

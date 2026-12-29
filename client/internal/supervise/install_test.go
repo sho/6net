@@ -28,9 +28,12 @@ import (
 // It stands in for launchd's memory too: `launchctl print` fails, as it does
 // for a label launchd has not loaded, unless the test says loaded.
 type fakeRunner struct {
-	calls  [][]string
-	fail   map[string]error
-	loaded bool
+	calls [][]string
+	// unstarted are the commands handed over on a context that had ended,
+	// which were not run.
+	unstarted [][]string
+	fail      map[string]error
+	loaded    bool
 	// printed is what `launchctl print` answers for a loaded label — launchd's
 	// page about the job, of which Install reads the job state alone.
 	printed string
@@ -41,7 +44,20 @@ type fakeRunner struct {
 	lingers int
 }
 
-func (f *fakeRunner) Run(_ context.Context, name string, args ...string) error {
+// Run is a command as exec.CommandContext runs one: on a context that has
+// ended it is not started, and the context's error is its failure. A runner
+// that ran everything it was handed hid every mistake of the kind "a command
+// on a context that had ended was read as an answer".
+func (f *fakeRunner) Run(ctx context.Context, name string, args ...string) error {
+	if err := ctx.Err(); err != nil {
+		f.unstarted = append(f.unstarted, append([]string{name}, args...))
+		return err
+	}
+	return f.run(name, args...)
+}
+
+// run is the command itself, once it has been started.
+func (f *fakeRunner) run(name string, args ...string) error {
 	f.calls = append(f.calls, append([]string{name}, args...))
 	if name != "launchctl" || len(args) == 0 {
 		return f.fail[name]
@@ -307,10 +323,11 @@ func TestInstallOnDarwinWritesThePlistAndBootstrapsIt(t *testing.T) {
 		t.Fatalf("plist =\n%s\nwant\n%s", got, want)
 	}
 
+	// launchd held no such label, so there was nothing to stop before the
+	// enrollment was staged, and the bootstrap is the start.
 	runner.wants(t,
 		"launchctl print system/io.6net.connector",
 		"launchctl bootstrap system "+plist,
-		"launchctl kickstart -k system/io.6net.connector",
 	)
 
 	if info, err := os.Stat(opts.LogDir); err != nil || !info.IsDir() {
@@ -352,8 +369,10 @@ func TestInstallOnLinuxCreatesTheServiceUserThenEnablesTheUnit(t *testing.T) {
 		"useradd --system --user-group --no-create-home --shell /usr/sbin/nologin 6net",
 		"chown -R 6net:6net "+opts.StateDir+" "+opts.LogDir,
 		"systemctl daemon-reload",
+		// The enrollment is staged here, as whoever runs the install, and is
+		// given to the daemon's account before the daemon is started on it.
+		"chown -R 6net:6net "+opts.StateDir+" "+opts.LogDir,
 		"systemctl enable --now 6net-connector",
-		"systemctl restart 6net-connector",
 	)
 }
 
@@ -408,8 +427,8 @@ func TestInstallOnLinuxWithAnInterfaceRunsAsRootAndMakesNoServiceUser(t *testing
 	runner.wants(t,
 		"chown -R root:root "+opts.StateDir+" "+opts.LogDir,
 		"systemctl daemon-reload",
+		"chown -R root:root "+opts.StateDir+" "+opts.LogDir,
 		"systemctl enable --now 6net-connector",
-		"systemctl restart 6net-connector",
 	)
 }
 
@@ -534,10 +553,11 @@ func TestInstallReinstallingTheSameUnitRestartsNothing(t *testing.T) {
 	}
 }
 
-// A darwin reinstall that staged material on a label launchd already holds
-// restarts it with kickstart and does not bootstrap it again, which launchd
-// would refuse.
-func TestInstallOnDarwinRestartsALoadedLabelWithoutBootstrappingIt(t *testing.T) {
+// A darwin reinstall that has material to stage, on a label launchd already
+// holds, boots the label out before it stages anything, waits for launchd to
+// have let it go, and bootstraps it after. A kickstart would restart a daemon
+// that had run on while its directory was changed.
+func TestInstallOnDarwinBootsALoadedLabelOutBeforeItStages(t *testing.T) {
 	opts := options(t, "darwin")
 	writeUnit(t, opts, unitOf(opts))
 	seedEnrollment(t, opts.SourceStateDir)
@@ -546,9 +566,12 @@ func TestInstallOnDarwinRestartsALoadedLabelWithoutBootstrappingIt(t *testing.T)
 	if err := Install(context.Background(), opts, runner); err != nil {
 		t.Fatalf("Install: %v", err)
 	}
+	plist := filepath.Join(opts.Root, "Library", "LaunchDaemons", "io.6net.connector.plist")
 	runner.wants(t,
 		"launchctl print system/io.6net.connector",
-		"launchctl kickstart -k system/io.6net.connector",
+		"launchctl bootout system/io.6net.connector",
+		"launchctl print system/io.6net.connector",
+		"launchctl bootstrap system "+plist,
 	)
 }
 
@@ -815,7 +838,7 @@ func TestInstallLeavesBothDirectoriesAloneWhenNothingFreshIsOnOffer(t *testing.T
 
 // Fresh material for a machine that already has a node is somebody re-enrolling
 // it, and that ends the node the mothership knows. The install will not decide
-// it: it names the node that is at stake and the flag that says go ahead.
+// it: it names the node that is at stake and what it was not told to do.
 func TestInstallRefusesFreshSourceMaterialForANodeThatHasAlreadyExchanged(t *testing.T) {
 	opts := options(t, "darwin")
 	node := exchanged(t, opts.StateDir)
@@ -826,10 +849,13 @@ func TestInstallRefusesFreshSourceMaterialForANodeThatHasAlreadyExchanged(t *tes
 	if err == nil {
 		t.Fatal("Install over an identity = nil error, want a refusal")
 	}
-	for _, want := range []string{node.NodeID, opts.SourceStateDir, "--replace"} {
+	for _, want := range []string{node.NodeID, opts.SourceStateDir, "replace the identity"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("Install error = %v, want it to mention %q", err, want)
 		}
+	}
+	if would := wouldReplace(t, err); would.StateDir != opts.StateDir || would.NodeID != node.NodeID || would.Offered != opts.SourceStateDir || would.ExpiresAt != enrollment().ExpiresAt {
+		t.Fatalf("the refusal carries %+v, want the directory, the node, where the enrollment is and when it runs out", *would)
 	}
 	if got, err := (&state.Store{Dir: opts.StateDir}).LoadNode(); err != nil || got != node {
 		t.Fatalf("a refused install disturbed the identity: %+v (%v)", got, err)
@@ -972,10 +998,13 @@ func TestInstallRefusesTheEnvironmentForAMachineThatAlreadyHasANode(t *testing.T
 	if err == nil {
 		t.Fatal("Install over an identity = nil error, want a refusal")
 	}
-	for _, want := range []string{node.NodeID, "OVERLAY_", "--replace"} {
+	for _, want := range []string{node.NodeID, "OVERLAY_", "replace the identity"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("Install error = %v, want it to mention %q", err, want)
 		}
+	}
+	if would := wouldReplace(t, err); would.NodeID != node.NodeID || !strings.Contains(would.Offered, "OVERLAY_") {
+		t.Fatalf("the refusal carries %+v, want the node and the environment", *would)
 	}
 	if got, err := (&state.Store{Dir: opts.StateDir}).LoadNode(); err != nil || got != node {
 		t.Fatalf("a refused install disturbed the identity: %+v (%v)", got, err)
@@ -1226,7 +1255,7 @@ func TestInstallLeavesAnAlreadyExchangedNodeAlone(t *testing.T) {
 // no --source-state-dir. The person's directory is then whatever $HOME names —
 // theirs, root's, or none at all — and with an identity in hand, nothing there
 // is a reinstall that keeps it. Material left there is refused rather than
-// traded for the identity, because Desk never passes --replace.
+// traded for the identity, because Desk never asks for it to be replaced.
 func TestRootsReinstallWithoutSudoKeepsTheIdentityWhateverHomeHolds(t *testing.T) {
 	t.Setenv("SUDO_USER", "")
 	t.Setenv("SIXNET_STATE_DIR", "")
@@ -1242,9 +1271,9 @@ func TestRootsReinstallWithoutSudoKeepsTheIdentityWhateverHomeHolds(t *testing.T
 		t.Setenv("HOME", home)
 		opts, node := rootInstall(t)
 
-		handoff, err := handoffEnrollment(opts)
-		if err != nil || len(handoff) != 0 {
-			t.Fatalf("HOME=%q: handoff = %v, %v; want a reinstall with nothing staged", home, handoff, err)
+		staged, err := settleEnrollment(opts)
+		if err != nil || staged != nil {
+			t.Fatalf("HOME=%q: settled on %+v, %v; want a reinstall with nothing staged", home, staged, err)
 		}
 		if got, err := (&state.Store{Dir: opts.StateDir}).LoadNode(); err != nil || got != node {
 			t.Fatalf("HOME=%q: the identity moved: %+v (%v)", home, got, err)
@@ -1254,10 +1283,11 @@ func TestRootsReinstallWithoutSudoKeepsTheIdentityWhateverHomeHolds(t *testing.T
 	t.Setenv("HOME", t.TempDir())
 	opts, node := rootInstall(t)
 	seedEnrollment(t, state.DefaultDir())
-	_, err := handoffEnrollment(opts)
-	if err == nil || !strings.Contains(err.Error(), "--replace") {
-		t.Fatalf("handoff with material in $HOME's directory = %v, want the --replace refusal", err)
+	_, err := settleEnrollment(opts)
+	if err == nil {
+		t.Fatal("handoff with material in $HOME's directory = nil error, want the refusal to replace the identity")
 	}
+	wouldReplace(t, err)
 	if got, err := (&state.Store{Dir: opts.StateDir}).LoadNode(); err != nil || got != node {
 		t.Fatalf("a refused handoff disturbed the identity: %+v (%v)", got, err)
 	}
@@ -1597,60 +1627,6 @@ func TestInstallWithReplaceClearsATsnetStateLeftWithoutANode(t *testing.T) {
 	}
 	if got := loadEnrollment(t, opts.StateDir); got != mintedEnrollment() {
 		t.Fatalf("staged enrollment = %+v, want %+v", got, mintedEnrollment())
-	}
-}
-
-// `enable --now` starts a unit that is stopped and does nothing to one that is
-// already running, and launchd's bootstrap is the same. So an install that
-// staged material and stopped there would leave a daemon serving the identity
-// it booted with while fresh material sat unread in its state directory — and
-// the pre-auth key in that material would burn its ten minutes waiting for
-// somebody to notice. Staging is only finished when the process has restarted
-// onto it.
-func TestInstallRestartsTheDaemonOntoTheMaterialItJustStaged(t *testing.T) {
-	for _, c := range []struct{ goos, want string }{
-		{"linux", "systemctl restart 6net-connector"},
-		{"darwin", "launchctl kickstart -k system/io.6net.connector"},
-	} {
-		t.Run(c.goos, func(t *testing.T) {
-			opts := options(t, c.goos)
-			seedEnrollment(t, opts.SourceStateDir)
-			runner := &fakeRunner{}
-			var out bytes.Buffer
-			opts.Out = &out
-
-			if err := Install(context.Background(), opts, runner); err != nil {
-				t.Fatalf("Install: %v", err)
-			}
-
-			argv := runner.argv()
-			if last := argv[len(argv)-1]; last != c.want {
-				t.Fatalf("activation ended with %q, want %q:\n%v", last, c.want, argv)
-			}
-			if !strings.Contains(out.String(), "restarted") {
-				t.Fatalf("summary does not say the daemon was restarted:\n%s", out.String())
-			}
-		})
-	}
-}
-
-// The same, for the environment and for a --replace: every source of staged
-// material owes the restart, because the daemon's in-memory identity and the
-// one on disk disagreeing is the same fault however the disk came to change.
-func TestInstallRestartsTheDaemonAfterReplacingAnIdentity(t *testing.T) {
-	opts := options(t, "linux")
-	opts.LookupEnv = environment(minted(t))
-	opts.ReplaceIdentity = true
-	exchanged(t, opts.StateDir)
-	runner := &fakeRunner{}
-
-	if err := Install(context.Background(), opts, runner); err != nil {
-		t.Fatalf("Install --replace: %v", err)
-	}
-
-	argv := runner.argv()
-	if last := argv[len(argv)-1]; last != "systemctl restart 6net-connector" {
-		t.Fatalf("activation ended with %q, want a restart:\n%v", last, argv)
 	}
 }
 

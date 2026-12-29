@@ -3,14 +3,29 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/hmac"
+	"crypto/pbkdf2"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/gateway"
+	"github.com/sho/6net/client/internal/tsnode"
 )
 
 // What the gateway does last: it waits for the inbound door, and then its
@@ -31,7 +46,7 @@ func TestDrainEndsTheContextAndThenWaitsForTheDoor(t *testing.T) {
 
 	var said []string
 	began := time.Now()
-	drain(stop, listening, 10*time.Second, func(format string, args ...any) {
+	drain(stop, nil, 0, listening, 10*time.Second, func(format string, args ...any) {
 		said = append(said, fmt.Sprintf(format, args...))
 	})
 	took := time.Since(began)
@@ -55,7 +70,7 @@ func TestDrainLeavesADoorThatWillNotLetGoAtItsBound(t *testing.T) {
 
 	var said []string
 	began := time.Now()
-	drain(func() {}, make(chan struct{}), bound, func(format string, args ...any) {
+	drain(func() {}, nil, 0, make(chan struct{}), bound, func(format string, args ...any) {
 		said = append(said, fmt.Sprintf(format, args...))
 	})
 	took := time.Since(began)
@@ -68,6 +83,226 @@ func TestDrainLeavesADoorThatWillNotLetGoAtItsBound(t *testing.T) {
 	}
 	if len(said) != 1 || !strings.Contains(said[0], "inbound door still held connections") {
 		t.Errorf("drain said %q of a door it gave up on, want one line that says so", said)
+	}
+}
+
+// The leases are closed as soon as the gateway begins to stop, before the
+// wait for the door: their close is a packet the node has to send, and the
+// wait is what it has to send it in.
+func TestDrainClosesTheLeasesBeforeItWaitsForTheDoor(t *testing.T) {
+	var (
+		stopped atomic.Bool
+		order   []string
+	)
+	listening := make(chan struct{})
+
+	drain(
+		func() { stopped.Store(true); order = append(order, "context ended") },
+		func() int {
+			if !stopped.Load() {
+				t.Error("the leases were closed before the gateway's context was ended")
+			}
+			order = append(order, "leases closed")
+			time.AfterFunc(100*time.Millisecond, func() { close(listening) })
+			return 0
+		},
+		0, listening, 10*time.Second, func(string, ...any) {},
+	)
+
+	select {
+	case <-listening:
+	default:
+		t.Error("drain returned before the door had let go")
+	}
+	if got := strings.Join(order, ", "); got != "context ended, leases closed" {
+		t.Errorf("drain did %q, want the context ended and then the leases closed", got)
+	}
+}
+
+// With no lease open a stop is not slowed at all: the linger is for the
+// close of a lease to leave the node, and there is none.
+func TestDrainAddsNothingToAStopWithNoLeaseOpen(t *testing.T) {
+	listening := make(chan struct{})
+	close(listening)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		drain(func() {}, func() int { return 0 }, time.Hour, listening, time.Hour, func(string, ...any) {})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a stop with no lease open and a door that had let go was still waiting 5 s on: the linger, or the door's bound, was added to it")
+	}
+}
+
+// With a lease open the node stays up for the linger, though the door lets
+// go at once; and no longer than the longer of the linger and the door: the
+// linger runs from when the leases were closed, and is not added to the wait
+// for the door.
+func TestDrainKeepsTheNodeUpForTheLingerWhenALeaseWasOpen(t *testing.T) {
+	const linger = 2 * time.Second
+
+	for name, lets := range map[string]time.Duration{
+		"the door lets go at once":           0,
+		"the door lets go inside the linger": 3 * linger / 4,
+		"the door lets go after the linger":  3 * linger / 2,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			listening := make(chan struct{})
+			began := time.Now()
+			drain(
+				func() { time.AfterFunc(lets, func() { close(listening) }) },
+				func() int { return 3 },
+				linger, listening, 10*time.Second, func(string, ...any) {},
+			)
+			took := time.Since(began)
+
+			// Were the linger added to the wait for the door, the two cases
+			// in which the door takes its time would be 3/4 of a linger and
+			// a whole one over.
+			want := max(linger, lets)
+			if took < want {
+				t.Errorf("the node was closed %s after the stop began, want no sooner than %s", took.Round(time.Millisecond), want)
+			}
+			if took > want+linger/2 {
+				t.Errorf("the stop took %s, want about %s: the linger is not added to the wait for the door", took.Round(time.Millisecond), want)
+			}
+		})
+	}
+}
+
+// What the gateway runs as it leaves is drain over its own leases: a lease
+// that is open is closed at both ends, a lease asked for afterwards is
+// refused, and the stop takes the linger and no more than the door's bound.
+func TestLeaveClosesTheGatewaysOwnLeases(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err == nil {
+			accepted <- conn
+		}
+	}()
+
+	const service = "0198f3c1-6f2a-7b3c-9d4e-5f6a7b8c9d0e"
+	secret := []byte("a secret that is long enough to sign with")
+	directory := &gateway.Services{}
+	grants, err := tsnode.ParseGrants([]tsnode.ConfigGrant{{Org: "acme", Address: "fd06:6e7:0:1::1", Label: "gateway"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory.Apply(&config.Document{Leasable: []config.Service{
+		{ID: service, Kind: "api", Org: "acme", Port: 4444, State: "approved", Address: "fd06:6e7:0:1::9"},
+	}}, grants)
+
+	var said []string
+	cfg := gateway.Config{Secret: secret}
+	leases := leaseDoor(cfg, directory, func(ctx context.Context, _ netip.Addr, _ netip.AddrPort) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
+	}, func(format string, args ...any) { said = append(said, fmt.Sprintf(format, args...)) })
+	api := httptest.NewServer(leases)
+	defer api.Close()
+
+	ask := func() *http.Response {
+		t.Helper()
+		request, err := http.NewRequest(http.MethodPost, api.URL+gateway.LeasePath, strings.NewReader(fmt.Sprintf(`{"node_service_id":%q}`, service)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A bearer as the app makes one (gateway.VerifyLeaseBearer says how).
+		key, err := pbkdf2.Key(sha256.New, string(secret), []byte("overlay gateway lease v1"), 1000, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := "lease:" + strconv.FormatInt(time.Now().Unix(), 10) + ":" + service
+		mac := hmac.New(sha256.New, key)
+		mac.Write([]byte(payload))
+		request.Header.Set("Authorization", "Bearer "+base64.RawURLEncoding.EncodeToString([]byte(payload))+
+			"."+base64.RawURLEncoding.EncodeToString(mac.Sum(nil)))
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+
+	response := ask()
+	var answer struct {
+		Host string `json:"host"`
+		Port int    `json:"port"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&answer); err != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("asking for a lease: %d, %v", response.StatusCode, err)
+	}
+	response.Body.Close()
+	caller, err := net.DialTimeout("tcp", net.JoinHostPort(answer.Host, strconv.Itoa(answer.Port)), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer caller.Close()
+	far := <-accepted
+	defer far.Close()
+
+	listening := make(chan struct{})
+	close(listening)
+	stopped := false
+	began := time.Now()
+	leave(func() { stopped = true }, leases, listening, func(string, ...any) {})
+	took := time.Since(began)
+
+	if !stopped {
+		t.Error("the gateway's context was not ended")
+	}
+	if took < gateway.LeaseLinger || took > gateway.InboundGrace+time.Second {
+		t.Errorf("leaving with a lease open took %s, want the linger of %s and no more than the door's bound of %s",
+			took.Round(time.Millisecond), gateway.LeaseLinger, gateway.InboundGrace+time.Second)
+	}
+	for name, end := range map[string]net.Conn{"the caller's": caller, "the service's": far} {
+		_ = end.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err := end.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("%s end of the lease was still open after the gateway left: %v", name, err)
+		}
+	}
+	if again := ask(); again.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("a lease asked for after the gateway left was answered %d, want 503", again.StatusCode)
+	}
+	if len(said) == 0 || !strings.Contains(strings.Join(said, "\n"), "1 lease(s) were open when this gateway began to stop") {
+		t.Errorf("the gateway did not say that it closed its lease: %q", said)
+	}
+}
+
+// The linger the gateway uses is inside what the stop already allows the
+// inbound door, so a stop with leases open is no longer than one whose door
+// is slow to let go.
+func TestTheLingerIsInsideTheStopsBound(t *testing.T) {
+	if bound := gateway.InboundGrace + time.Second; gateway.LeaseLinger >= bound {
+		t.Errorf("the linger is %s and the stop's bound is %s", gateway.LeaseLinger, bound)
+	}
+	if gateway.LeaseLinger <= 0 {
+		t.Error("there is no linger: a lease's close is given no time to leave the node")
+	}
+}
+
+// A gateway told to leave withdrawn connections open is told the same of
+// its leases, and one that was not is not.
+func TestTheOutboundDoorIsToldWhetherToLeaveWithdrawnLeasesOpen(t *testing.T) {
+	for _, leave := range []bool{false, true} {
+		cfg := gateway.Config{Secret: []byte("a secret")}
+		cfg.Join.LeaveWithdrawnOpen = leave
+
+		door := leaseDoor(cfg, &gateway.Services{}, nil, func(string, ...any) {})
+		if door.LeaveWithdrawnOpen != leave {
+			t.Errorf("told to leave withdrawn connections open: %t, and the outbound door was told %t", leave, door.LeaveWithdrawnOpen)
+		}
 	}
 }
 
@@ -90,7 +325,15 @@ func TestAStandInGatewayThatStops(t *testing.T) {
 		defer say("node closed")
 
 		ctx, stop := context.WithCancel(ctx)
-		defer drain(stop, make(chan struct{}), stoppingBound, say)
+		if os.Getenv("GATEWAY_STOPS") == "with a lease open" {
+			// The other thing a stop waits for: a door that lets go at once,
+			// and a lease whose close is given stoppingBound to leave.
+			let := make(chan struct{})
+			close(let)
+			defer drain(stop, func() int { say("leases closed"); return 1 }, stoppingBound, let, time.Hour, say)
+		} else {
+			defer drain(stop, nil, 0, make(chan struct{}), stoppingBound, say)
+		}
 
 		say("running")
 		<-ctx.Done()
@@ -105,14 +348,25 @@ func TestAStandInGatewayThatStops(t *testing.T) {
 // stop still ends at its bound, the node is still closed, and the exit code
 // is still the gateway's own.
 func TestASecondSignalNeitherCutsTheStopShortNorSkipsTheNode(t *testing.T) {
-	for _, signals := range [][2]syscall.Signal{
-		{syscall.SIGTERM, syscall.SIGTERM},
-		{syscall.SIGINT, syscall.SIGTERM},
-		{syscall.SIGTERM, syscall.SIGINT},
-	} {
-		t.Run(fmt.Sprintf("%s then %s", signals[0], signals[1]), func(t *testing.T) {
+	type stopping struct {
+		signals [2]syscall.Signal
+		holds   string
+	}
+	var cases []stopping
+	for _, holds := range []string{"a door that never lets go", "with a lease open"} {
+		for _, signals := range [][2]syscall.Signal{
+			{syscall.SIGTERM, syscall.SIGTERM},
+			{syscall.SIGINT, syscall.SIGTERM},
+			{syscall.SIGTERM, syscall.SIGINT},
+		} {
+			cases = append(cases, stopping{signals, holds})
+		}
+	}
+	for _, c := range cases {
+		signals := c.signals
+		t.Run(fmt.Sprintf("%s then %s, %s", signals[0], signals[1], c.holds), func(t *testing.T) {
 			command := exec.Command(os.Args[0], "-test.run=^TestAStandInGatewayThatStops$")
-			command.Env = append(os.Environ(), "GATEWAY_STOPS=1")
+			command.Env = append(os.Environ(), "GATEWAY_STOPS="+c.holds)
 
 			stdout, err := command.StdoutPipe()
 			if err != nil {

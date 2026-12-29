@@ -738,6 +738,26 @@ defmodule Sixnet.Overlay.Render do
   to say, so the document of a node no claim on has an expiry is the one it
   always was.
 
+  ## The gateway of each organization
+
+  `gateway` is one gateway, the home organization's (`home_for/6`). A node
+  with a place in more than one organization has a gateway in each, and a
+  port that is the gateway's alone is its own organization's gateway's. So
+  each of the node's `grants` that is a place of its own carries
+  `gateway_address`, the address of that organization's gateway there, from
+  `opts.gateway_addresses`: the map the World's `dns` records are written from
+  (`world_for/6`). The home's is the address `gateway` names.
+
+  It is left out, not written as `nil`, where the map has no address for the
+  organization, and on a place held through a link, whose organization's
+  gateway is not this node's. `Sixnet.Overlay.RenderWorker` writes no config
+  while an organization the node has a place of its own in has no gateway, so
+  in a document it stores every such place carries one.
+
+  The key came after nodes were in the field. A node that does not know it
+  reads past it, and a node that does reads a document without it as one that
+  names no gateway but the home's.
+
   Every other key is present even where its value is `nil`. The node decodes against
   `renderer_version`, and a missing key is indistinguishable from a renderer
   that broke.
@@ -754,13 +774,14 @@ defmodule Sixnet.Overlay.Render do
     grants_by_place = by_place(grants)
     origins = opts[:origins] || %{}
     expiries = opts[:claim_expiries] || %{}
+    gateways = opts[:gateway_addresses] || %{}
 
     %{
       "renderer_version" => @renderer_version,
       "revision" => opts.revision,
       "capver_floor" => opts.capver_floor,
       "node_id" => node.id,
-      "grants" => Enum.map(own_grants(grants, node.id), &place(&1, origins, expiries)),
+      "grants" => Enum.map(own_grants(grants, node.id), &place(&1, origins, expiries, gateways)),
       "services" => own_services(services, grants_by_place, node.id),
       "leasable" => leasable(node, services, grants_by_place, reach_grants, opts),
       "update" => %{
@@ -811,7 +832,7 @@ defmodule Sixnet.Overlay.Render do
     }
   end
 
-  defp place(%NodeGrant{} = grant, origins, expiries) do
+  defp place(%NodeGrant{} = grant, origins, expiries, gateways) do
     place = %{
       "org" => grant.organization.slug,
       "org_id" => grant.organization_id,
@@ -825,11 +846,25 @@ defmodule Sixnet.Overlay.Render do
         origin -> Map.put(place, "origin", origin)
       end
 
-    case Map.get(expiries, grant.organization.tenant_id) do
+    place =
+      case Map.get(expiries, grant.organization.tenant_id) do
+        nil -> place
+        expires_at -> Map.put(place, "expires_at", DateTime.to_iso8601(expires_at))
+      end
+
+    case gateway_of(grant, gateways) do
       nil -> place
-      expires_at -> Map.put(place, "expires_at", DateTime.to_iso8601(expires_at))
+      address -> Map.put(place, "gateway_address", address)
     end
   end
+
+  # The address of the organization's gateway there, for a place the node
+  # holds itself. A place held through a link is a guest's: the organization's
+  # gateway is not this node's, and the place names none.
+  defp gateway_of(%NodeGrant{link_id: nil, organization_id: org_id}, gateways),
+    do: Map.get(gateways, org_id)
+
+  defp gateway_of(%NodeGrant{}, _gateways), do: nil
 
   # The places a lapse took out, in the order `grants` lists the rest.
   defp lapsed(places, expiries) do

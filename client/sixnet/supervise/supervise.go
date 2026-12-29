@@ -15,6 +15,22 @@ var (
 	ErrPlaceBinaryPath      = internal.ErrPlaceBinaryPath
 	ErrBinaryAndPlaceBinary = internal.ErrBinaryAndPlaceBinary
 	ErrUntrustedBinary      = internal.ErrUntrustedBinary
+	// ErrUnitMasked is an Install refused, before anything is written,
+	// because the unit is masked: the first file by its name that systemd
+	// would read is a link to /dev/null or an empty file, wherever that
+	// file is and whether or not systemd has read it, or systemd has the
+	// unit as masked. The error names the mask and says what takes it away.
+	ErrUnitMasked = internal.ErrUnitMasked
+	// ErrUnitLeadsNowhere is an Install refused, before anything is written
+	// or stopped, because the first file by the unit's name that systemd
+	// would read is a link that leads nowhere: systemd enables no unit by
+	// that name while the link is there. The error names the link.
+	ErrUnitLeadsNowhere = internal.ErrUnitLeadsNowhere
+	// ErrUnitElsewhere is an Install with an enrollment to stage refused,
+	// before anything is written or stopped, because the service that is
+	// installed runs the daemon on another state directory than the one the
+	// install was given.
+	ErrUnitElsewhere = internal.ErrUnitElsewhere
 )
 
 type (
@@ -24,6 +40,11 @@ type (
 	Exec       = internal.Exec
 	StopError  = internal.StopError
 	Activation = internal.Activation
+	// WouldReplaceError is an Install refused because going on would replace
+	// the identity the machine holds, and Options.ReplaceIdentity was not
+	// set. Its text names no command-line flag: a program that gives its
+	// user one says so itself, from what the error carries (errors.As).
+	WouldReplaceError = internal.WouldReplaceError
 )
 
 // Install installs and activates the connector's system service unit.

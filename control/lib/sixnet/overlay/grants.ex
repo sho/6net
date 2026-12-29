@@ -474,15 +474,8 @@ defmodule Sixnet.Overlay.Grants do
   # approved service cannot outlive the grant behind it.
   def gateway_service(org_id) do
     Repo.one(
-      from(service in NodeService,
-        join: claim in NodeClaim,
-        on: claim.node_id == service.node_id and is_nil(claim.ended_at),
-        join: machine in Subject,
-        on: machine.id == claim.machine_id,
+      from(service in gateway_services(),
         where: service.organization_id == ^org_id,
-        where: service.kind == :gateway,
-        where: service.status == :approved,
-        where: machine.organization_id == ^Network.platform_id(),
         # `node_services_one_gateway_per_org` says there is at most one, so the
         # ordering decides nothing today. The id breaks the tie anyway: two rows
         # inserted in the same transaction share an `inserted_at`, and a query
@@ -491,6 +484,51 @@ defmodule Sixnet.Overlay.Grants do
         limit: 1
       )
     )
+  end
+
+  # Every listener that is some network's gateway. One rule, so that
+  # `gateway_service/1` and `networks_without_gateway/0` cannot disagree about
+  # a network.
+  defp gateway_services do
+    from(service in NodeService,
+      join: claim in NodeClaim,
+      on: claim.node_id == service.node_id and is_nil(claim.ended_at),
+      join: machine in Subject,
+      on: machine.id == claim.machine_id,
+      where: service.kind == :gateway,
+      where: service.status == :approved,
+      where: machine.organization_id == ^Network.platform_id()
+    )
+  end
+
+  @doc """
+  The open networks in which a node holds a place and there is no gateway, in
+  the order of their ids.
+
+  "No gateway" is `gateway_service/1` answering `nil`, which is what a render
+  waits for. A place is any node's: a device's, or the gateway's own where a
+  placement gave it an address and stopped before its listener was approved.
+  For `Sixnet.Overlay.GatewayPlacementWorker`. One query, whatever the number
+  of networks.
+  """
+  @spec networks_without_gateway() :: [Network.t()]
+  def networks_without_gateway do
+    placed =
+      from(grant in NodeGrant,
+        where: grant.organization_id == parent_as(:network).id and grant.status == :active
+      )
+
+    serving =
+      from(service in gateway_services(),
+        where: service.organization_id == parent_as(:network).id
+      )
+
+    from(network in Network.open(),
+      as: :network,
+      where: exists(placed) and not exists(serving),
+      order_by: network.id
+    )
+    |> Repo.all()
   end
 
   @doc """

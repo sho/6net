@@ -69,7 +69,7 @@ func followForward(t *testing.T, configs *config.Client, forwarder *forward.Forw
 	ended := make(chan error, 1)
 	go func() {
 		ended <- follow(ctx, configs, forwarder, func(document *config.Document) error {
-			return carryOut(ctx, forwarder, document, &relayGeneration{}, &advertisement{}, Attendance{}, nil, t.Logf)
+			return carryOut(ctx, forwarder, document, &relays{}, &advertisement{}, t.Logf)
 		}, func(*config.Document) {})
 	}()
 	return ended
@@ -128,7 +128,7 @@ func TestAFailedBindIsTriedAgainOnAnUnchangedPoll(t *testing.T) {
 func TestAForwardingNodeRunsNoRelay(t *testing.T) {
 	document := forwardDocument(markedRunner,
 		config.Service{Kind: "egress", Org: "acme", Port: 8443, State: "approved"})
-	if d := reconcile(document, serving{}); d.do != startRelay {
+	if d := reconcile(document, nil); d.do != rebind || len(d.start) != 1 {
 		t.Fatalf("the document asks for %s, so this test proves nothing", d)
 	}
 
@@ -142,11 +142,11 @@ func TestAForwardingNodeRunsNoRelay(t *testing.T) {
 	}
 	t.Cleanup(forwarder.Stop)
 
-	relay := &relayGeneration{}
-	if err := carryOut(context.Background(), forwarder, document, relay, &advertisement{}, Attendance{}, nil, t.Logf); err != nil {
+	relay := &relays{}
+	if err := carryOut(context.Background(), forwarder, document, relay, &advertisement{}, t.Logf); err != nil {
 		t.Fatal(err)
 	}
-	if relay.serving().up {
+	if relay.up() {
 		t.Fatal("a forwarding node started an egress relay")
 	}
 	if binds != 1 {

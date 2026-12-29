@@ -3,11 +3,14 @@
 # run. Each one asserts on an HTTP request sent over the overlay between two
 # devices.
 #
-# The control plane has two tenants here. Scenarios a to f, k to n, t, v and x drive it as
-# the first, a script with a credential, over /api/v1. Scenarios g to j go through
-# the second, the accounts service: a person signs in there with the link in a
-# mail, and each of their devices joins with `6net login`. Scenarios p to s
-# are about one device that both tenants hold.
+# The control plane has three tenants here. Scenarios a to f, k to n, t and v
+# to x drive it as the first, a script with a credential, over /api/v1.
+# Scenarios g to j go through the second, the accounts service: a person signs
+# in there with the link in a mail, and each of their devices joins with `6net
+# login`. Scenarios p to s are about one device that both of those hold.
+# Scenario w has the third, a script with a credential of its own
+# (`TENANT=other`), so that a device two tenants hold needs no accounts
+# service.
 #
 # A device is stack/probe: the client's own daemon, with a socket beside it
 # that this file asks to listen and to fetch. In scenarios k and l one device
@@ -36,6 +39,7 @@ title_s="a sign-in lapses and 6net login renews it: out of the person's organisa
 title_t="the certificate authority's root is replaced under two running devices, with one of them and the control plane restarted part-way"
 title_u="a device two tenants hold, while one tenant's claim lapses and is renewed: the other is shown no change, and its traffic goes on"
 title_v="a place two devices shared ends, by a membership, a link or a path: nothing passes between them, and neither lists the other"
+title_w="a runner's door on a machine two tenants hold: its own organisation's gateway reaches it, and nothing of it listens at the machine's address in the other's"
 title_x="a connection that is open when access to it is withdrawn is closed at both ends, and the same device's other connections go on"
 
 # The scenarios that sign a person in. stack/run builds and starts the
@@ -127,7 +131,7 @@ place_gateway() { # NETWORK
 # then one a minute, and a device waits for it, so the later ones are named by
 # the time their scenario comes. Scenario f is about the first few, and runs
 # before this. Only those of the scenarios that are to run are made.
-NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme k-acme l-acme m-acme n-acme p-acme q-acme r-acme s-acme t-acme u-acme v-acme v-north v-south v-wait x-north x-south"
+NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme k-acme l-acme m-acme n-acme p-acme q-acme r-acme s-acme t-acme u-acme v-acme v-north v-south v-wait w-north x-north x-south"
 
 prepare_networks() { # "a,c" or nothing for all
   local slug id
@@ -220,6 +224,26 @@ node() { cat "$RUN/dev/$1.node"; }
 
 address() { # DEVICE NETWORK: the device's address in that organisation
   api_ok GET "/networks/$2/nodes/$(node "$1")" | jq -er '.address'
+}
+
+# address_when_added DEVICE NETWORK: the address of a device that `6net join`
+# has just added to that organisation. Waited for: the command says "was
+# added" when the control plane has taken the enrolment, and the device is
+# among the organisation's nodes once its grant there has been made, which is
+# a moment later ("Its new addresses arrive in a moment"). Read once, straight
+# after the command, the node can be answered 404.
+address_when_added() {
+  local path began=$SECONDS deadline=$((SECONDS + ${ADDED_WAIT:-30}))
+  path=/networks/$2/nodes/$(node "$1")
+  until
+    api GET "$path" > "$RUN/api.out"
+    case $(cat "$RUN/api.status") in 2*) jq -e '.address | strings' "$RUN/api.out" > /dev/null 2>&1 ;; *) false ;; esac
+  do
+    [ "$SECONDS" -lt "$deadline" ] ||
+      fail "$((SECONDS - began)) s after $1 was added, GET $path answered $(cat "$RUN/api.status") and no address: $(head -c 300 "$RUN/api.out")"
+    sleep 0.3
+  done
+  jq -r '.address' "$RUN/api.out"
 }
 
 listen() { # DEVICE ADDRESS PORT: serves "<device>:<port>" there
@@ -1481,7 +1505,7 @@ scenario_p() {
     fail "6net join did not say that the machine was added: $(tail -n 3 "$RUN/log/add-p3.log" | cut -c1-400)"
   [ "$(jq -r .node_id "$RUN/dev/p3/node.json")" = "$node3" ] || fail "the device's identity changed"
   kill -0 "$pid3" 2> /dev/null || fail "the device's daemon stopped"
-  c2=$(address p3 "$net")
+  c2=$(address_when_added p3 "$net")
   holds p3 "$c" "$c2"
   ok "with --yes the enrolment the refusal left unused adds it: the same node and daemon, $c as before and now $c2"
   knows p3 2
@@ -1594,7 +1618,7 @@ scenario_r() {
   [ "$(jq -r .origin "$RUN/dev/r1/node.json")" = "$ACCOUNTS" ] ||
     fail "the device holds the origin $(jq -r .origin "$RUN/dev/r1/node.json"), and not the one it had, $ACCOUNTS"
   kill -0 "$pid" 2> /dev/null || fail "the device's daemon stopped"
-  a2=$(address r1 "$net")
+  a2=$(address_when_added r1 "$net")
   holds r1 "$a" "$a2"
   ok "a device that logged in is added with an organisation's enrolment and the organisation's origin: the same node and daemon, $a as before and now $a2"
   ok "it is told that it keeps the origin it has, and holds it still"
@@ -1666,7 +1690,7 @@ scenario_s() {
   api_ok POST "/networks/$net/members/$cy/enrollments" '{"label": "s1"}' > "$RUN/dev/s1.second"
   joins_too s1 "$RUN/dev/s1.second" "$ACCOUNTS" --yes
   [ "$code" = 0 ] || fail "6net join --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-s1.log" | cut -c1-260)"
-  a2=$(address s1 "$net")
+  a2=$(address_when_added s1 "$net")
   holds s1 "$a" "$a2"
   knows s1 2
   listen s3 "$c" 8080
@@ -1972,7 +1996,8 @@ told() {
 }
 
 # restart_gateway: stops the gateway and starts it again on the identity it
-# keeps. It asks for a certificate as it starts.
+# keeps. It asks for a certificate as it starts. $RUN/gateway.gone is when
+# the one that was stopped was gone, before the next was started.
 restart_gateway() {
   local pid served deadline=$((SECONDS + 20))
   pid=$(cat "$RUN/pids/gateway")
@@ -1982,6 +2007,7 @@ restart_gateway() {
     [ "$SECONDS" -lt "$deadline" ] || fail "the gateway did not stop when told to"
     sleep 0.2
   done
+  clock > "$RUN/gateway.gone"
   launch_gateway
   deadline=$((SECONDS + 60))
   until [ "$(grep -c 'gateway: serving' "$RUN/log/gateway.log")" -gt "$served" ]; do
@@ -2304,45 +2330,93 @@ told_why() {
     fail "neither end of the stream $1 was told that access to it was withdrawn: $(ends "$1")"
 }
 
-# lease_closed_why NAME: why a stream through a gateway lease ended is said
-# where somebody can read it. Two nodes hold a lease's connection across the
-# overlay, the gateway that dialled it and the device that accepted it, and
-# each closes it by its own rules, a grace after its own map lost the rule.
-# Which is first is not for a scenario to say. When the device is, its
-# program is told why, as told_why has it. When the gateway is, both ends
-# read the end of the stream and no more: the program that asked for the
-# lease has a plain connection to the gateway, which nothing is said over,
-# and the device's program reads the gateway's close before its own node
-# closes anything. Then the gateway's own log is where the reason is: it says
-# that it closed the connection, from its own address to the device's address
-# and port, because access to it was withdrawn. So either will do, and a
-# stream that ended with neither is a failure: an end told why, or that line
-# of the gateway's, for this connection and no other. The addresses and the
-# port are the ones the listening end has for the connection. Three seconds
-# are given for the gateway's line, which is written after the close
-# (GATEWAY_LINE_WAIT, for the harness's own test, which waits for nothing).
+# lease_closed_why NAME SERVICE [directory]: why a stream through a gateway
+# lease ended is said where somebody can read it. SERVICE is the node service
+# the lease was to. Three things close a lease whose service is withdrawn,
+# and which is first is not for a scenario to say:
+#
+#   - the device's node, a grace after its own map lost the rule. Its program
+#     is then told why, as told_why has it;
+#   - the gateway, a grace after the service left its directory, which is the
+#     control plane's word to it. It says which lease it closed, by the
+#     address and port it was to, the address it was from and the node
+#     service, and that the service was withdrawn;
+#   - the gateway's node, a grace after its own map lost the rule. It says
+#     that it closed the connection, from its own address to the device's
+#     address and port, because access to it was withdrawn.
+#
+# When either of the gateway's is first, both ends read the end of the stream
+# and no more: the program that asked for the lease has a plain connection to
+# the gateway, which nothing is said over, and the device's program reads the
+# gateway's close before its own node closes anything. Then the gateway's log
+# is where the reason is. So any of the three will do, and a stream that
+# ended with none is a failure: an end told why, or a line of the gateway's
+# for this connection and no other. The addresses and the port are the ones
+# the listening end has for the connection.
+#
+# With "directory" only the gateway's line about the lease will do: for a
+# service removed while no node can be given other rules, where the
+# directory is the one thing that can have closed it.
+#
+# Three seconds are given for the gateway's line, which is written after the
+# close (GATEWAY_LINE_WAIT, for the harness's own test, which waits for
+# nothing).
 lease_closed_why() {
-  local line deadline=$((SECONDS + ${GATEWAY_LINE_WAIT:-3}))
-  line=$(jq -er '
+  local service=$2 by=${3:-} node lease said deadline=$((SECONDS + ${GATEWAY_LINE_WAIT:-3}))
+  node=$(jq -er '
     def parts: capture("^\\[(?<address>[0-9a-f:]+)\\]:(?<port>[0-9]+)$");
     (.remote | parts) as $from | (.local | parts) as $to |
     "closed the connection from \($from.address) to \($to.address) port \($to.port): access to it was withdrawn"' \
-    "$RUN/streams/$1.listen.json" 2> /dev/null) ||
+    "$RUN/streams/$1.listen.json" 2> /dev/null) &&
+    lease=$(jq -er '
+      def parts: capture("^\\[(?<address>[0-9a-f:]+)\\]:(?<port>[0-9]+)$");
+      (.remote | parts) as $from | (.local | parts) as $to |
+      "closed the lease to [\($to.address)]:\($to.port) from \($from.address) in "' \
+      "$RUN/streams/$1.listen.json" 2> /dev/null) ||
     fail "the listening end of the stream $1 does not say which connection it was: $(ends "$1")"
   while :; do
-    if jq -es 'any(.[]; [(.read_err // ""), (.write_err // "")] | any(contains("access to it was withdrawn")))' \
+    if [ -z "$by" ] && jq -es 'any(.[]; [(.read_err // ""), (.write_err // "")] | any(contains("access to it was withdrawn")))' \
       "$RUN/streams/$1.dial.json" "$RUN/streams/$1.listen.json" > /dev/null 2>&1; then
       ok "an end of the stream $1 was told that access to it was withdrawn"
       return
     fi
-    if grep -qF -- "$line" "$RUN/log/gateway.log" 2> /dev/null; then
-      ok "neither end of the stream $1 was told why it ended, and the gateway said why: $line"
+    said=$(grep -F -- "$lease" "$RUN/log/gateway.log" 2> /dev/null |
+      grep -F -m 1 -- "(node service $service): the service was withdrawn") || said=
+    if [ -n "$said" ]; then
+      ok "neither end of the stream $1 was told why it ended, and the gateway said which lease it closed and why: $(printf '%s' "$said" | cut -c1-300)"
+      return
+    fi
+    if [ -z "$by" ] && grep -qF -- "$node" "$RUN/log/gateway.log" 2> /dev/null; then
+      ok "neither end of the stream $1 was told why it ended, and the gateway said why: $node"
       return
     fi
     [ "$SECONDS" -lt "$deadline" ] || break
     sleep 0.5
   done
-  fail "neither end of the stream $1 was told that access to it was withdrawn, and the gateway did not say that it closed it for that: $(ends "$1"); the line looked for in the gateway's log: $line"
+  if [ -n "$by" ]; then
+    fail "the gateway did not say that it closed the lease of the stream $1 because its service was withdrawn: $(ends "$1"); the line looked for in the gateway's log: $lease… (node service $service): the service was withdrawn"
+  fi
+  fail "neither end of the stream $1 was told that access to it was withdrawn, and the gateway did not say that it closed it for that: $(ends "$1"); the lines looked for in the gateway's log: $lease… (node service $service): the service was withdrawn; or $node"
+}
+
+# told_at_the_stop NAME: the listening end of a stream through a gateway
+# lease was told by the gateway that was stopped, as it stopped, and not by
+# the one started after it. Its reading ended with the end of the stream,
+# which only the gateway that held the connection can send; or it ended, in
+# whatever way, before that gateway was gone ($RUN/gateway.gone, which
+# restart_gateway writes).
+#
+# `severed` does not say this. A gateway that stops and tells the far end
+# nothing leaves it holding a connection to nobody. The gateway started next
+# has the same address and knows nothing of the connection, so it refuses
+# the next line sent on it, and the far end reads a reset: seconds after the
+# stop, and inside the bound `severed` allows.
+told_at_the_stop() {
+  local gone
+  gone=$(cat "$RUN/gateway.gone" 2> /dev/null) || fail "nothing says when the gateway that was stopped was gone"
+  jq -e --argjson gone "$gone" '(.read_err // "") == "EOF" or ((.read_err // "") != "" and .read_err_at <= $gone)' \
+    "$RUN/streams/$1.listen.json" > /dev/null 2>&1 ||
+    fail "the listening end of the stream $1 was not told by the gateway that was stopped: its reading did not end with the end of the stream, nor before that gateway was gone, $(jq -n --argjson gone "$gone" --argjson w "${withdrawn:-0}" '$gone - $w | . * 10 | round / 10') s after the stop began: $(ends "$1")"
 }
 
 # received NAME: how many lines the listening end of the stream has had.
@@ -2373,8 +2447,32 @@ paused() {
   [ -z "$answered" ] || fail "the $1 process was stopped, and $2 still answered: nothing was learned"
 }
 
+# removed_unheard NETWORK SERVICE: the head is stopped where it stands, the
+# service is removed, and $BOUND seconds and one more later the head goes on.
+# While it is stopped no node is given other rules, the gateway's node among
+# them, so what closes meanwhile was closed without the head. $withdrawn is
+# when the service was removed. Nothing between the stop and the going on can
+# end the scenario, so the head is never left stopped; before it goes on it
+# is asked for its health, as `paused` asks.
+removed_unheard() {
+  local answered= status
+  kill -STOP "$(cat "$RUN/pids/head")"
+  withdrawn=$(clock)
+  api DELETE "/networks/$1/services/$2" > /dev/null
+  status=$(cat "$RUN/api.status")
+  sleep "$((BOUND + 1))"
+  curl -s -o /dev/null --max-time 2 "$HEAD/health" && answered=1
+  kill -CONT "$(cat "$RUN/pids/head")"
+  case $status in
+    2*) ;;
+    *) fail "DELETE /networks/$1/services/$2 answered $status with the head stopped" ;;
+  esac
+  [ -z "$answered" ] || fail "the head process was stopped, and $HEAD/health still answered: nothing was learned"
+}
+
 scenario_x() {
   local north south ada bob cy a_n a_s b_n b_s c_n d_n node revoked unheld at given running service withdrawn had
+  local south_service
   local all="one kept two lease-north lease-south left"
   north=$(net x-north)
   south=$(net x-south)
@@ -2417,8 +2515,8 @@ scenario_x() {
   stream two x1 "$a_s" "$b_s" 9201
   service=$(api_ok PUT "/networks/$north/nodes/$(node x2)/services/9103" '{"kind": "api", "approve": true}' | jq -er .id)
   leased lease-north "$north" "$service"
-  leased lease-south "$south" \
-    "$(api_ok PUT "/networks/$south/nodes/$(node x2)/services/9203" '{"kind": "api", "approve": true}' | jq -er .id)"
+  south_service=$(api_ok PUT "/networks/$south/nodes/$(node x2)/services/9203" '{"kind": "api", "approve": true}' | jq -er .id)
+  leased lease-south "$south" "$south_service"
   flows "six streams are open: three between two devices, two in one organisation and one in another, one through a gateway lease into each, and one between two devices told to leave theirs open" $all
 
   # What must not close a connection comes first, so that it is tried on
@@ -2483,14 +2581,44 @@ scenario_x() {
   kill -0 "$(cat "$RUN/pids/dev-x1")" 2> /dev/null || fail "the device's daemon stopped when its person left one of its two organisations"
 
   # A service a lease is open to is removed. The device that had it is still
-  # the gateway's peer, through its other services. The gateway and the
-  # device each close the connection, and who is first changes what the two
-  # ends read: lease_closed_why has what is asked whichever it is.
+  # the gateway's peer, through its other services. The head is running, so
+  # three things close the lease, the gateway by its directory, the gateway's
+  # node and the device's node, and who is first changes what the two ends
+  # read: lease_closed_why has what is asked whichever it is.
   withdrawn=$(clock)
   api_ok DELETE "/networks/$north/services/$service" > /dev/null
   severed "after the service it was leased to was removed" lease-north
-  lease_closed_why lease-north
+  lease_closed_why lease-north "$service"
   flows "the lease into the other organisation goes on, and the stream there" lease-south two
+
+  # The gateway's directory is the control plane's word to the gateway, and
+  # not the head's. With the head stopped where it stands no node's rules
+  # change, and the service the other lease is open to is removed: the lease
+  # is closed all the same, by the gateway alone, which says which lease it
+  # closed and why; and the stream between the two devices there, which
+  # nothing was taken from, goes on.
+  removed_unheard "$south" "$south_service"
+  severed "after the service it was leased to was removed while the head was stopped" lease-south
+  lease_closed_why lease-south "$south_service" directory
+  flows "the stream between the two devices in that organisation goes on" two
+
+  # The gateway is stopped with a lease open, as a deploy of it stops it. The
+  # service is declared again and leased again, and nothing is withdrawn: the
+  # gateway closes the lease at both ends as it stops, and says that it did.
+  # Without that the device's end would hold a connection to a gateway that
+  # is gone, and read nothing until the gateway started next refused a line
+  # of it: so the device's end has to have been told by the one that stopped.
+  service=$(api_ok PUT "/networks/$north/nodes/$(node x2)/services/9103" '{"kind": "api", "approve": true}' | jq -er .id)
+  leased lease-stop "$north" "$service"
+  flows "a lease to the service declared again is open" lease-stop
+  had=$(grep -c 'gateway: 1 lease(s) were open when this gateway began to stop, and were closed at both ends' "$RUN/log/gateway.log" || true)
+  withdrawn=$(clock)
+  restart_gateway
+  severed "after the gateway was stopped" lease-stop
+  told_at_the_stop lease-stop
+  [ "$(grep -c 'gateway: 1 lease(s) were open when this gateway began to stop, and were closed at both ends' "$RUN/log/gateway.log" || true)" -gt "$had" ] ||
+    fail "the gateway was stopped with one lease open, and did not say it closed it: $(grep 'began to stop' "$RUN/log/gateway.log" | tail -n 1 | cut -c1-260)"
+  ok "stopped with a lease open, the gateway told the device's end as it stopped, said it closed one lease at both ends, and is serving again"
 }
 
 # Scenario v: what is left between devices when a place they shared ends, by
@@ -2557,22 +2685,24 @@ denied() {
     fail "asked whether $2 may reach $3 on $4, the control plane says $(head -c 200 "$RUN/check.json")"
 }
 
-# gateway_declared NETWORK: puts the service of the organisation's gateway
-# back to `declared`, which is what it is before it is approved. Nothing a
-# tenant may ask does that, so this writes the row in the stack's own control
-# database, through the control plane's release. The control plane is told
-# nothing: each device in the organisation waits for a gateway from its next
-# render on, and holds until then what it held.
-gateway_declared() {
+# gateway_removed NETWORK: marks the service of the organisation's gateway
+# removed, on the node that is still the gateway there. A service only
+# declared would do for a moment: the control plane places the gateway again
+# each minute where a network has none, and approves it. A removed one it
+# leaves as it is. Nothing a tenant may ask removes it, so this writes the row
+# in the stack's own control database, through the control plane's release.
+# The control plane is told nothing: each device in the organisation waits
+# for a gateway from its next render on, and holds until then what it held.
+gateway_removed() {
   NETWORK=$1 control_eval '
     {:ok, 1, _started} =
       Ecto.Migrator.with_repo(Sixnet.Repo, fn repo ->
         repo.query!(
           "UPDATE node_services SET status = $1 WHERE kind = $2 AND organization_id = $3",
-          ["declared", "gateway", Ecto.UUID.dump!(System.fetch_env!("NETWORK"))]
+          ["removed", "gateway", Ecto.UUID.dump!(System.fetch_env!("NETWORK"))]
         ).num_rows
-      end)' > "$RUN/log/gateway-declared.log" 2>&1 ||
-    fail "the gateway's service could not be put back to declared: $(tail -n 1 "$RUN/log/gateway-declared.log" | cut -c1-260)"
+      end)' > "$RUN/log/gateway-removed.log" 2>&1 ||
+    fail "the gateway's service could not be marked removed: $(tail -n 1 "$RUN/log/gateway-removed.log" | cut -c1-260)"
 }
 
 # rendered DEVICE: how the control plane's last render of the device ended,
@@ -2777,7 +2907,7 @@ scenario_v() {
 
   # A path revoked while a device waits for a gateway. A device waits when
   # any organisation it is in has no approved gateway, and two of these five
-  # are in a second organisation whose gateway is taken away (gateway_declared
+  # are in a second organisation whose gateway is taken away (gateway_removed
   # says how). Four paths are revoked: to a device that waits, from one that
   # waits, between the two that wait, and to one that waits from a device
   # that keeps another path to it. The fifth device then loses its only place
@@ -2840,7 +2970,7 @@ scenario_v() {
   reaches "and a path from it to one of the two" v12 "$r" v10 "$w1" 8085
   knocks "a device of the second organisation and that organisation's gateway" v10 "$h1" "$gate" "$gate_port"
   ok "and the second organisation's gateway answers a device of it at its listener"
-  gateway_declared "$hold"
+  gateway_removed "$hold"
   first=$SECONDS
   for path in "$path_a" "$path_b" "$path_c" "$path_d"; do
     api_ok DELETE "/networks/$net/reach/$path" > /dev/null
@@ -2883,6 +3013,180 @@ scenario_v() {
 }
 
 # ---------------------------------------------------------------------------
+# A door (scenario w).
+#
+# A door is a service only its organisation's gateway may reach: here a
+# runner's, which a machine that runs computers carries to a socket. Two
+# things keep it. The control plane leaves the door's port out of every rule
+# of the door's own organisation, whatever its policy opens, so no other
+# device there is let in. And the client binds the door on the machine's
+# address in that organisation and on no other address the machine holds.
+#
+# The second is what matters on a machine that has a place in another
+# organisation too, another tenant's. There the other organisation's policy
+# decides what reaches the machine's address, as it does for any device: the
+# control plane shuts no port in one tenant's rules for a service another
+# tenant holds, and says so when asked. What keeps the door there is that
+# nothing of it listens.
+
+# behind SOCKET: a program on this machine that is no device and knows nothing
+# of 6net accepts streams on that socket, as the program behind a door does.
+behind() {
+  "$RUN/bin/stackprobe" --door "$1" --streams "$RUN/streams" >> "$RUN/log/door.log" 2>&1 &
+  echo $! > "$RUN/pids/dev-door"
+  local deadline=$((SECONDS + 15))
+  until [ -S "$1" ]; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "the program behind the door did not start: $(tail -n 1 "$RUN/log/door.log" | cut -c1-200)"
+    sleep 0.2
+  done
+}
+
+# machine_joined DEVICE NETWORK: joined, for a machine's node, which is named
+# after the machine and has no person's name after a dot.
+machine_joined() {
+  grep -q "exchanged: node" "$RUN/log/dev-$1.log" &&
+    api GET "/networks/$2/nodes" |
+    jq -er --arg n "$1" '.nodes[] | select(.status == "active" and .name == $n) | .node_id' > "$RUN/dev/$1.node" &&
+    [ "$(probe "$1" http://probe/addresses | jq length)" -ge 1 ]
+}
+
+# runner NAME NETWORK SOCKET: a machine of the tenant's own joins the network
+# and carries its runner's door to that socket, as a runner's host does: the
+# daemon with `--forward vmrunner=SOCKET`. Waits for it to have joined, as
+# device does.
+runner() {
+  local name=$1 net=$2 socket=$3 machine deadline=$((SECONDS + 150))
+  machine=$(uuid)
+  mkdir -m 700 "$RUN/dev/$name"
+  api_ok PUT "/networks/$net/subjects/$machine" "$(jq -n --arg l "$name" '{kind: "machine", label: $l}')" > /dev/null
+  api_ok POST "/networks/$net/subjects/$machine/enrollments" > "$RUN/dev/$name.enrollment"
+  (
+    export TS_DEBUG_USE_DERP_HTTP=1
+    exec "$RUN/bin/stackprobe" --state-dir "$RUN/dev/$name" --control "$RUN/dev/$name.sock" \
+      --origin "$CONTROL" --file "$RUN/dev/$name.enrollment" --hostname "$name" --forward "vmrunner=$socket"
+  ) >> "$RUN/log/dev-$name.log" 2>&1 &
+  echo $! > "$RUN/pids/dev-$name"
+  until machine_joined "$name" "$net" > /dev/null 2>&1; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "$name did not join"
+    kill -0 "$(cat "$RUN/pids/dev-$name")" 2> /dev/null ||
+      fail "$name stopped before it had joined: $(tail -n 1 "$RUN/log/dev-$name.log" | cut -c1-260)"
+    sleep 0.3
+  done
+}
+
+# door_of NETWORK DEVICE: waits for the runner's door the device's heartbeat
+# declares there. $door is then its id and $state its state.
+door_of() {
+  local deadline=$((SECONDS + 60)) found
+  until
+    found=$(api GET "/networks/$1/services?kind=vmrunner&node_id=$(node "$2")" |
+      jq -er '(.services // .)[] | "\(.id) \(.state)"' 2> /dev/null | head -n 1 | grep .)
+  do
+    [ "$SECONDS" -lt "$deadline" ] || fail "$2's heartbeat declared no runner's door in a minute"
+    sleep 1
+  done
+  door=${found%% *} state=${found#* }
+}
+
+# allowed NETWORK FROM TO PORT: asked, the control plane says the first device
+# may reach that port of the second.
+allowed() {
+  api_ok GET "/networks/$1/check?from=$(node "$2")&to=$(node "$3")&port=$4" > "$RUN/check.json"
+  [ "$(jq -r .allowed "$RUN/check.json")" = true ] ||
+    fail "asked whether $2 may reach $3 on $4, the control plane says $(head -c 200 "$RUN/check.json")"
+}
+
+# turned_away WHAT FROM FROM-ADDRESS TO-ADDRESS PORT: the request reaches the
+# machine it was sent to and is refused there, because nothing listens on
+# that port: three times running, and each inside a second. That is not a
+# request the overlay does not carry. A dropped one is never answered, and
+# the probe gives up on it when its time is out (blocked).
+turned_away() {
+  local run=0 began
+  while [ "$run" -lt 3 ]; do
+    began=$(clock)
+    fetch "$2" "$3" "$4" "$5" 4s > /dev/null
+    [ "$(cat "$RUN/fetch.status")" = 502 ] ||
+      fail "$1: $2's probe answered $(cat "$RUN/fetch.status") for [$4]:$5 ($(head -c 200 "$RUN/fetch.body"))"
+    grep -qi 'refused' "$RUN/fetch.body" && jq -en --argjson b "$began" --argjson n "$(clock)" '$n - $b < 1' > /dev/null ||
+      fail "$1: the request to [$4]:$5 was not refused by the machine: $(head -c 200 "$RUN/fetch.body")"
+    run=$((run + 1))
+  done
+  ok "$1"
+}
+
+scenario_w() {
+  local north south socket door state a_n a_s c q ada quin pat open
+  north=$(net w-north)
+  socket=$RUN/dev/w1.door
+  mkdir -p "$RUN/streams"
+  open='{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]}'
+
+  # A machine of the scripted tenant's own that runs computers, and the
+  # program its runner is. Its heartbeat says it has a runner, which declares
+  # the door and no more.
+  behind "$socket"
+  runner w1 "$north" "$socket"
+  a_n=$(address w1 "$north")
+  door_of "$north" w1
+  [ "$state" = declared ] || fail "the door the heartbeat declared is $state, and not declared"
+  grep -qF "forward vmrunner=$socket: nothing bound" "$RUN/log/dev-w1.log" ||
+    fail "the machine does not say that it binds nothing for a door nobody approved: $(grep -F 'forward ' "$RUN/log/dev-w1.log" | tail -n 2 | cut -c1-300)"
+  ok "a machine's heartbeat declares its runner's door, and until it is approved the machine binds nothing"
+
+  api_ok PUT "/networks/$north/services/$door/approval" > /dev/null
+  leased w-door "$north" "$door"
+  grep -qF "forward vmrunner=$socket: serving [$a_n]:7470" "$RUN/log/dev-w1.log" ||
+    fail "the machine does not say that it serves the door at [$a_n]:7470: $(grep -F 'forward ' "$RUN/log/dev-w1.log" | tail -n 2 | cut -c1-300)"
+  ok "approved, it is bound at [$a_n]:7470, and the organisation's gateway reaches the program behind it: a stream through a lease flows"
+
+  # The door's own organisation, under a policy that opens every port of
+  # every device to every device. The control plane leaves the door's port out.
+  ada=$(person w-ada "$north")
+  device w3 "$north" "$ada"
+  c=$(address w3 "$north")
+  listen w1 "$a_n" 8080
+  api_ok PUT "/networks/$north/policy" "$(jq -n --arg p "$open" '{policy: $p}')" > /dev/null
+  reaches "under a policy that opens every port, a device of the door's organisation reaches another port of the machine" w3 "$c" w1 "$a_n" 8080
+  denied "$north" w3 w1 7470
+  blocked "and not the door's: the control plane leaves it out of the rule, and says so" w3 "$c" "$a_n" 7470
+
+  # Another tenant, with an organisation of its own and a device in it. The
+  # machine's operator adds the machine to that organisation as well, with an
+  # enrolment the other tenant minted for a person of its own and `6net
+  # join`: the same node, with a second address.
+  south=$(TENANT=other network w-south)
+  quin=$(TENANT=other person w-quin "$south")
+  pat=$(TENANT=other person w-pat "$south")
+  TENANT=other device w2 "$south" "$quin"
+  q=$(TENANT=other address w2 "$south")
+  TENANT=other api_ok POST "/networks/$south/members/$pat/enrollments" '{"label": "w1"}' > "$RUN/dev/w1.second"
+  joins_too w1 "$RUN/dev/w1.second" "$CONTROL" --yes
+  [ "$code" = 0 ] || fail "6net join --yes ended with exit code $code: $(tail -n 1 "$RUN/log/add-w1.log" | cut -c1-260)"
+  a_s=$(TENANT=other address w1 "$south")
+  holds w1 "$a_n" "$a_s"
+  ok "the machine is added to another tenant's organisation: the same node, $a_n as before and now $a_s"
+
+  # That organisation's policy opens every port too, and it has no door: the
+  # door is the first tenant's. So its rules let its device in at the door's
+  # port of the machine's address there, and the control plane says so.
+  TENANT=other api_ok PUT "/networks/$south/policy" "$(jq -n --arg p "$open" '{policy: $p}')" > /dev/null
+  listen w1 "$a_s" 8080
+  reaches "the other tenant's device reaches a port a program listens on at the machine's address there" w2 "$q" w1 "$a_s" 8080
+  TENANT=other allowed "$south" w2 w1 7470
+  ok "asked about the door's port there, the control plane answers by that organisation's own policy: allowed"
+  turned_away "and a request to it is refused by the machine: nothing of the door listens at [$a_s]:7470" w2 "$q" "$a_s" 7470
+
+  # The door is where it was, and was never anywhere else.
+  flows "the stream through the door's own gateway flowed throughout" w-door
+  leased w-door-again "$north" "$door"
+  ok "a new lease from the door's own organisation reaches the program behind it"
+  [ "$(grep -cF "forward vmrunner=$socket: serving" "$RUN/log/dev-w1.log")" = 1 ] ||
+    fail "the machine bound the door more than once: $(grep -F 'forward ' "$RUN/log/dev-w1.log" | cut -c1-200 | tr '\n' ';')"
+  ok "the machine bound the door once, at its address in the door's organisation"
+}
+
+# ---------------------------------------------------------------------------
 
 stop_devices() {
   local f
@@ -2911,7 +3215,7 @@ remove_devices() {
   for f in "$RUN"/dev/*.node; do
     [ -e "$f" ] || continue
     id=$(cat "$f")
-    for tenant in stack accounts; do
+    for tenant in stack other accounts; do
       [ -e "$RUN/secrets/tenant-$tenant.header" ] || continue
       TENANT=$tenant api DELETE "/nodes/$id" > /dev/null
       case $(cat "$RUN/api.status") in
@@ -2943,7 +3247,7 @@ head_calls() {
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
 # Scenario v runs last: it leaves an organisation without its gateway.
-ORDER="f a b c d e k l m n g h i j p q r s u x t v"
+ORDER="f a b c d e k l m n w g h i j p q r s u x t v"
 
 run_scenarios() { # "a,c" or nothing for all
   local wanted=${1:-} id title known step said code failed=0 lines= prepared=
