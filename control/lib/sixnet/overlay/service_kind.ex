@@ -94,6 +94,18 @@ defmodule Sixnet.Overlay.ServiceKind do
     end
   end
 
+  @doc """
+  The kind among the nine that says where a service of this kind may be
+  declared, and by whom: `:api` for `:open`, `:ssh` for `:owner` and
+  `:vmrunner` for `:gateway`, each the kind of the control plane's own with
+  that reach which a node of the tenant's carries. A tenant's kind is never
+  declared where its twin may not be (`Sixnet.Overlay.Services`).
+  """
+  @spec twin(t()) :: :api | :ssh | :vmrunner
+  def twin(%__MODULE__{reach: :open}), do: :api
+  def twin(%__MODULE__{reach: :owner}), do: :ssh
+  def twin(%__MODULE__{reach: :gateway}), do: :vmrunner
+
   @doc "The words a service of this kind carries, as its `declared` event says them."
   @spec answers(t()) :: %{String.t() => String.t()}
   def answers(%__MODULE__{reach: reach, carry: carry}),

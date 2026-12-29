@@ -768,6 +768,29 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
       end
     end
 
+    # The same, of a kind the tenant defined and a service it put through the
+    # API's own door and approved in the one call: every pair of answers a
+    # definition may hold. Nothing is written to the ledger by the test.
+    for {reach, carry, twin, owner, apart} <- [
+          {"open", "none", "api, on a person's device", :person, @never_another_kind},
+          {"owner", "none", "ssh", :person, @never_another_kind},
+          {"gateway", "socket", "vmrunner", :machine, []},
+          {"gateway", "none", "vmrunner", :machine, [forwardable: false]}
+        ] do
+      test "defined by the tenant with reach #{reach}, carry #{carry}, and put by it: as #{twin}",
+           ctx do
+        {reach, carry, twin} = {unquote(reach), unquote(carry), unquote(twin)}
+        %{id: id, node: node} = defined_and_put(ctx, "printer", reach, carry, unquote(owner))
+
+        assert %NodeService{kind: "printer", reach: ^reach, carry: ^carry, status: :approved} =
+                 Repo.get!(NodeService, id)
+
+        answers = asked_of(ctx, id, node, machine_node!(ctx.credential, ctx.network))
+        told(:service, "printer, defined, #{reach} #{carry}", answers)
+        assert answers == Map.merge(@service[twin], Map.new(unquote(apart)))
+      end
+    end
+
     # A word this release does not know for `reach`, or none at all, is the
     # closed answer: what a service with no row answered before any could
     # carry one.
@@ -1588,6 +1611,25 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
     {^word, :declared} = a_later_release_writes(ctx, id, [%{kind: "declared", payload: declared}])
     call!(ctx.credential, :put, "#{ctx.base}/services/#{id}/approval", 200)
     %{id: id, node: node}
+  end
+
+  # The same service as `of_its_own/5` makes, come by as a tenant comes by it:
+  # the kind defined, and the service put and approved through the API.
+  defp defined_and_put(ctx, word, reach, carry, owner) do
+    node =
+      case owner do
+        :machine ->
+          machine_node!(ctx.credential, ctx.network)
+
+        :person ->
+          person = member!(ctx.credential, ctx.network)
+          _sibling = node!(ctx.network, %{user_id: person})
+          node!(ctx.network, %{user_id: person})
+      end
+
+    answers = %{reach: reach, carry: carry}
+    call!(ctx.credential, :put, "/service-kinds/#{word}", 200, answers)
+    declared(ctx, node, %{kind: word})
   end
 
   defp node_of_service(id), do: Repo.get!(NodeService, id).node_id
