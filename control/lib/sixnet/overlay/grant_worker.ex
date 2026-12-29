@@ -42,6 +42,10 @@ defmodule Sixnet.Overlay.GrantWorker do
   let go of the node before the job ran is `:obsolete`, however live the node is
   elsewhere.
 
+  A tenant has one claim on a node, whichever of its networks it is by. A
+  machine or a runtime is of one network, so a job for another network gives
+  its node nothing: that is `:obsolete` too.
+
   ## No enrollment lock
 
   `ensure/4` takes `node_grant_events → reach_grant_events → node_events`, after
@@ -102,6 +106,8 @@ defmodule Sixnet.Overlay.GrantWorker do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.UserGrants
   alias Sixnet.Repo
+  alias Sixnet.Subjects
+  alias Sixnet.Subjects.Subject
 
   @telemetry [:sixnet, :overlay, :grant]
 
@@ -213,10 +219,10 @@ defmodule Sixnet.Overlay.GrantWorker do
   Grants the node named in `args`, and reports what it came to.
 
   `:ok` whenever the node is granted or the grant is already there, and `:ok`
-  for an `:obsolete` one — a node revoked or gone, or a person removed from the
-  organization, since the job was enqueued — which is a job that is done rather
-  than one that failed. A closed organization
-  gives no new node a place: `{:cancel, :organization_closed}`, and no
+  for an `:obsolete` one — a node revoked or gone, a person removed from the
+  organization, or a node that is another network's machine now, since the job
+  was enqueued — which is a job that is done rather than one that failed. A
+  closed organization gives no new node a place: `{:cancel, :organization_closed}`, and no
   telemetry. Any other error returns
   `{:error, reason}` so Oban retries. The `#{inspect(@telemetry)}` telemetry
   event names the outcome: `:granted`, `:obsolete`, or the failing reason.
@@ -263,9 +269,19 @@ defmodule Sixnet.Overlay.GrantWorker do
   # The tenant let go of the node since: the node may well be another's still.
   defp place(%Node{status: :revoked}, _actor, _organization, _opts), do: {:error, :obsolete}
 
-  defp place(%Node{user_id: nil} = node, actor, organization, opts) do
+  # `ensure/4` asks again under its locks that the node is this owner's, and a
+  # machine or a runtime never moves to another network, so what is read here
+  # holds there.
+  defp place(%Node{user_id: nil} = node, actor, %{id: org_id} = organization, opts) do
     owner_id = node.machine_id || node.case_runtime_id
-    Grants.ensure(actor, node, organization, Keyword.put(opts, :owner_id, owner_id))
+
+    case Subjects.get(owner_id) do
+      %Subject{organization_id: ^org_id} ->
+        Grants.ensure(actor, node, organization, Keyword.put(opts, :owner_id, owner_id))
+
+      _another_networks ->
+        {:error, :obsolete}
+    end
   end
 
   defp place(%Node{} = node, actor, organization, opts),

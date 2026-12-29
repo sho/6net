@@ -2,7 +2,8 @@ defmodule SixnetWeb.Api.ReopenPlacesTest do
   @moduledoc """
   A reopen gives each machine and runtime registered in the network its place,
   if it has none, and `Sixnet.Release.machines_without_a_place/1` lists those
-  of the networks that are open and queues the same grants when told to.
+  of the networks that are open and queues the same grants when told to. Then
+  a grant that is still waiting when the device has become another machine's.
   """
 
   # Not async: these revoke nodes that have keys, which takes one lock for the
@@ -74,6 +75,15 @@ defmodule SixnetWeb.Api.ReopenPlacesTest do
     runtime = Repo.get!(Subject, id)
     {:ok, %{enrollment: held}} = Overlay.create_enrollment_for_runtime(actor(ctx), runtime)
     registered!(Repo.reload!(held).preauth_key_id)
+  end
+
+  # Attaches the device to a new machine of this network.
+  defp attach!(credential, network, node) do
+    machine = machine!(credential, network)
+    path = "/networks/#{network}/subjects/#{machine}/enrollments"
+    %{"enrollment" => material} = call!(credential, :post, path, 201, %{})
+    brought = %{enrollment_id: material["enrollment_id"], nonce: material["nonce"]}
+    {:ok, _attached} = EnrollmentFlow.attach(Repo.get!(Node, node), brought)
   end
 
   defp place(ctx, node),
@@ -211,12 +221,7 @@ defmodule SixnetWeb.Api.ReopenPlacesTest do
 
       # Another tenant has it too, so it stays live.
       theirs = credential!()
-      other = network!(theirs)
-      machine = machine!(theirs, other)
-      path = "/networks/#{other}/subjects/#{machine}/enrollments"
-      %{"enrollment" => material} = call!(theirs, :post, path, 201, %{})
-      brought = %{enrollment_id: material["enrollment_id"], nonce: material["nonce"]}
-      {:ok, _attached} = EnrollmentFlow.attach(Repo.get!(Node, node), brought)
+      attach!(theirs, network!(theirs), node)
       call!(ctx.credential, :delete, "/nodes/#{node}", 200)
       Repo.delete_all(Oban.Job)
 
@@ -229,11 +234,7 @@ defmodule SixnetWeb.Api.ReopenPlacesTest do
       theirs = credential!()
       other = network!(theirs)
       device = machine_node!(theirs, other)
-      machine = machine!(ctx.credential, ctx.network)
-      path = "#{ctx.base}/subjects/#{machine}/enrollments"
-      %{"enrollment" => material} = call!(ctx.credential, :post, path, 201, %{})
-      brought = %{enrollment_id: material["enrollment_id"], nonce: material["nonce"]}
-      {:ok, _attached} = EnrollmentFlow.attach(Repo.get!(Node, device), brought)
+      attach!(ctx.credential, ctx.network, device)
       due_while_closed!(ctx)
       refute place(ctx, device)
 
@@ -292,6 +293,50 @@ defmodule SixnetWeb.Api.ReopenPlacesTest do
       network = Repo.get!(Network, ctx.network)
       assert_raise Postgrex.Error, fn -> Roster.reopen_network(network) end
       assert %Network{closed_at: %DateTime{}} = Repo.reload!(network)
+    end
+  end
+
+  describe "a grant that is waiting" do
+    # The device's tenant lets it go, and has it again by a machine of this
+    # network. Another tenant has it all along, so it stays live.
+    defp enrolled_again!(ctx, network, node) do
+      theirs = credential!()
+      attach!(theirs, network!(theirs), node)
+      call!(ctx.credential, :delete, "/nodes/#{node}", 200)
+      attach!(ctx.credential, network, node)
+    end
+
+    test "gives no place where the device is another network's machine now", ctx do
+      node = registered_machine!(ctx)
+      other = network!(ctx.credential)
+      enrolled_again!(ctx, other, node)
+      assert GrantWorker.owed(ctx.network) == []
+
+      run_jobs()
+      refute place(ctx, node)
+      assert %NodeGrant{status: :active} = place(%{ctx | network: other}, node)
+    end
+
+    test "leaves a place that has ended as it is, where the device is another network's now",
+         ctx do
+      node = registered_machine!(ctx)
+      [args] = grants_queued(node)
+      run_jobs()
+      enrolled_again!(ctx, network!(ctx.credential), node)
+      ended = kinds(ctx, node)
+
+      assert :ok = GrantWorker.perform(%Oban.Job{args: args})
+      assert %NodeGrant{status: :inactive} = place(ctx, node)
+      assert kinds(ctx, node) == ended
+    end
+
+    test "gives the place where the device is another machine of the same network", ctx do
+      node = registered_machine!(ctx)
+      [args] = grants_queued(node)
+      enrolled_again!(ctx, ctx.network, node)
+
+      assert :ok = GrantWorker.perform(%Oban.Job{args: args})
+      assert kinds(ctx, node) == ["granted"]
     end
   end
 
