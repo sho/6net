@@ -122,10 +122,15 @@ key is good at a time.
 The dry run names the node whose listener it would remove from the platform's
 own network and the node it would place there, with the time that node
 joined. Check that it is the node you started. If it is not, do not name it.
-Discard it by the id the dry run printed, stop the gateway that joined as it,
-and begin again from step 1:
+Discard it by the id the dry run printed, stop the gateway that joined as it
+and delete the key's file, which step 1 does not write over. Then begin again
+from step 1:
 
     bin/sixnet eval 'Sixnet.Release.gateway_move_discard("<node id>")'
+
+Start the next gateway with an empty state directory. One started on the
+directory of the node that was revoked is that node still, and does not use the
+new key.
 
 The node is revoked, here and at the head, and no network is changed. To delete
 it at the head alone changes nothing here: the head does not report it, so the
@@ -217,13 +222,17 @@ not. The reasons:
 installation then has no gateway. Every network not yet moved keeps the old
 node and is served by it. A network that was moved has none: its devices keep
 the connections and the configuration they have and are given no other until
-there is a gateway, and an enrolment there answers 409 `no_gateway`. Start
-again from step 1 with another node; the old node is not gone back to. The key
-is minted in this state too. Once `gateway_move_begin/1` has named the node
+there is a gateway, an enrolment there answers 409 `no_gateway`, and a lease
+request 409 `not_leasable`. Start again from step 1 with another node, on an
+empty state directory as in step 2; the old node is not gone back to. The key
+is minted in this state too. Do not run `bootstrap_gateway/1` here: it has no
+dry run, and would name a node that joined before the one that was revoked and
+was never discarded. Once `gateway_move_begin/1` has named the node
 that joined with it, a job places it within its minute in every network that
 has no gateway, and `gateway_move_out_of(:all)` moves the ones that kept the
 old node. Each network then has the one gateway, and the devices, services and
-paths its tenant had. Step 3 is due again as well, since the lease setting
+paths its tenant had; a closed network that had been moved is given its gateway
+within about a minute of being reopened. Step 3 is due again as well, since the lease setting
 names the gateway that was revoked.
 
 **It prints `kept` for a network.** The new node's own listener there was

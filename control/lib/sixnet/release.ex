@@ -226,7 +226,7 @@ defmodule Sixnet.Release do
       {:ok, {:revoked, node}} ->
         IO.puts("""
         revoked node #{node.id} (#{node.name}, head node #{node.head_node_id}): no move goes to it
-        No network's gateway was changed. Stop that gateway, and mint another key with gateway_move_key/1.
+        No network's gateway was changed. Stop that gateway and delete the key's file, then mint another key with gateway_move_key/1.
         """)
 
       {:ok, {:already_revoked, node}} ->
