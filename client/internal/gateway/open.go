@@ -301,12 +301,8 @@ func (l *Lease) sever(c *carried) (closed, connected bool) {
 // as the end of the stream: what was on its way to it has been cut short, and
 // an answer or a request cut short must not read as a whole one. The copy
 // says nothing to either end from when the lease is given up (piped.over), so
-// the reset is what each is told. An end reads the end of the stream only
-// where the other had ended its side before.
-//
-// A reset also drops what was queued for an end that is not reading. Closed
-// the ordinary way, its connection would hold that for as long as the end
-// went on not reading, with the lease over and its slot given to another.
+// the reset is what the give-up tells each. Nothing that was queued for either
+// end is kept.
 //
 // A lease closed because its service was withdrawn reads the end of the
 // stream (sever); the two are told apart by the gateway's log.

@@ -56,10 +56,12 @@ import (
 // the lease is closed under it, and what it had not read is gone: it reads an
 // error and not the end of the stream, so the answer is not taken for whole.
 //
-// **Both ends of a lease that is given up read an error**, and the end of the
-// stream only where the other end had ended its side before: what was cut
-// short must not read as the whole of it. Nothing that was queued for either
-// end is kept (abandon, in open.go).
+// **Both ends of a lease that is given up are reset**: what was cut short must
+// not read as the whole of it. The give-up itself tells neither end that the
+// other has ended its side, and nothing that was queued for either end is kept
+// (abandon, in open.go). The first call on an end that meets the reset, a read
+// that has taken what had arrived or a write, gets the error. Only that call
+// does: after it a read says the end of the stream, and a write fails.
 //
 // **A lease whose caller has not ended its direction is not touched** for
 // saying nothing, nor is the service: a connection held open and idle, as one

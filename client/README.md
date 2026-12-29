@@ -2249,13 +2249,17 @@ a device removed.
   service id): its caller had ended its side, and the service said nothing
   for 10m0s`, or `the service took nothing of what its caller sent`, or `its
   caller took nothing of what the service sent`. Both ends are closed with a
-  reset, so a caller that is still waiting and a service that reads again
-  each read an error, after what had reached them, and not the end of the
-  stream: an answer or a request cut short must not read as a whole one. An
-  end reads the end of the stream only where the other had ended its side.
-  What the gateway had queued for either end is dropped with the lease. A
-  lease closed for a withdrawal, or because the gateway stops, reads the end
-  of the stream at both ends, as above.
+  reset, because an answer or a request cut short must not read as a whole
+  one, and what the gateway had queued for either end is dropped with the
+  lease. The give-up itself tells neither end that the other has ended its
+  side. An end can still read what had reached it, and the first call on it
+  that meets the reset, a read or a write, gets the error. Only that call
+  gets it: after it a read says the end of the stream and a write fails, so
+  a program that reads and writes at once has to heed the error of either.
+  The reset is sent once. A service that is only waiting to read, and to
+  which that one packet is lost, learns of it at its next write or by its
+  own keep-alive. A lease closed for a withdrawal, or because the gateway
+  stops, reads the end of the stream at both ends, as above.
   `OVERLAY_LEASE_SILENCE` sets another time, of a minute or more.
 
   What this does not do:
@@ -2266,11 +2270,6 @@ a device removed.
     needs more than ten minutes to take what is waiting for it, the lease
     is closed under it and what it had not read is gone. It reads an error
     and not the end of the stream, so the answer is not taken for whole.
-  - Only a lease the gateway gives up is reset. One that ends in another
-    way, for a withdrawal or because both its ends have finished, is closed
-    the ordinary way, and what was queued for a service that is not reading
-    stays in the gateway's memory after it, until the service takes it or
-    its connection ends.
   - A service that says a byte inside each ten minutes keeps a lease whose
     caller ended its side and stays, for as long as it goes on. A service
     that takes a trickle of what its caller sent keeps the lease after the
