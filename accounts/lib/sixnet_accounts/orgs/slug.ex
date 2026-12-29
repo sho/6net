@@ -15,6 +15,10 @@ defmodule SixnetAccounts.Orgs.Slug do
   @alphabet ~c"abcdefghijkmnpqrstuvwxyz23456789"
   # What the control API accepts.
   @accepted ~r/\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\z/
+  # And what it refuses of that: a slug of the form of an id, which a device
+  # reads as one. `new/1` never makes it, since an id ends in a group of
+  # twelve and a slug made here in one of five.
+  @id_form ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/
 
   @doc "A new slug for a name. Two calls give two slugs."
   @spec new(String.t()) :: String.t()
@@ -26,7 +30,7 @@ defmodule SixnetAccounts.Orgs.Slug do
 
   @doc "Whether the control API would accept it."
   @spec valid?(String.t()) :: boolean()
-  def valid?(slug), do: slug =~ @accepted
+  def valid?(slug), do: slug =~ @accepted and not (slug =~ @id_form)
 
   defp name_part(name) do
     name

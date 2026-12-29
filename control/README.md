@@ -385,6 +385,32 @@ network, so a device in two networks is two places:
 Run it once more when only this release runs, and do the same with what it
 lists. There is no migration.
 
+### A new slug has not the form of an id, at the deploy that first has that rule
+
+A new network's slug may not have the form of an id (32 hexadecimal digits in
+groups of 8, 4, 4, 4 and 12): creating one is 422 `invalid`, each time it is
+sent. So a tenant that makes networks must refuse the form in its own check of a
+slug, and that check is deployed before this release is.
+
+**Before this release serves, run the report:**
+
+    bin/sixnet eval 'Sixnet.Release.slugs_of_id_form_report()'
+
+It writes nothing and holds up nothing. It lists, for each tenant, the networks
+whose slug has the form, closed ones included, and counts them:
+
+    tenant <id>: 2 networks
+      network <id> (<slug>)
+      network <id> (<slug>), closed
+    2 networks of 1 tenants have a slug of the form of an id
+
+- **`0 networks`**: go on.
+- **A network is listed**: it keeps its slug and is read, renamed, linked, closed
+  and reopened as any other. Tell its tenant that a forward
+  (`--forward vmrunner@…`) names it by its id. It does not hold up the deploy.
+
+There is no migration.
+
 ### Rolling back to this release from a later one
 
 A service's kind is stored as a word. A later release may write a word this
@@ -1273,7 +1299,7 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 
 | Call | What it does |
 |---|---|
-| `PUT /api/v1/networks/:id` | Creates the network with a `name` and `slug`, or renames it. The slug is fixed once made. 409 `network_limit`: the tenant has made all the networks it may, closed ones included. 503 `prefix_space_exhausted`: no prefix is left for any tenant, and sending it again will not help. Neither makes a network, and renaming still works |
+| `PUT /api/v1/networks/:id` | Creates the network with a `name` and `slug`, or renames it. The slug is fixed once made. 422 `invalid` with `fields.slug`: a new slug is not one (lower-case letters, digits and hyphens, 63 at most, begun and ended by a letter or a digit), or has the form of an id (32 hexadecimal digits in groups of 8, 4, 4, 4 and 12), which a device reads as an id; only a new slug is asked. 409 `network_limit`: the tenant has made all the networks it may, closed ones included. 503 `prefix_space_exhausted`: no prefix is left for any tenant, and sending it again will not help. Neither makes a network, and renaming still works |
 | `GET /api/v1/networks/:id` | Reads it, with its address prefix and its `gateway` (`address` and `port`), null until one is placed there |
 | `PUT /api/v1/networks/:id/closure` | Closes it: memberships end, nodes keep their credentials and addresses, and the network carries nothing. Safe to send again |
 | `DELETE /api/v1/networks/:id/closure` | Reopens it and restores the memberships the close ended |

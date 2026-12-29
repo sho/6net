@@ -39,6 +39,12 @@ defmodule Sixnet.Api do
   slug is fixed from then on, because every name in the network hangs under
   it; sending a different one later is `{:error, :slug_fixed}`.
 
+  A new slug may not have the form of an id (`Network.slug_of_id_form?/1`). A
+  device reads the name of an organization as an id or as a slug by its form,
+  never as both (`idWord` in the client's forwarder). Only a new slug is
+  asked: a call that repeats the slug that is stored renames, whatever its
+  form.
+
   A tenant that has made as many networks as it may, closed ones included, is
   `{:error, :network_limit}`, and can still rename the ones it has. When the
   installation has no prefix left for anyone it is
@@ -91,11 +97,18 @@ defmodule Sixnet.Api do
     |> Ecto.Changeset.validate_required([:name, :slug])
     |> Ecto.Changeset.validate_length(:name, max: 200)
     |> Ecto.Changeset.validate_format(:slug, ~r/\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\z/)
+    |> Ecto.Changeset.validate_change(:slug, &not_an_id/2)
     |> Ecto.Changeset.unique_constraint(:slug)
     |> Ecto.Changeset.unique_constraint(:id, name: :networks_pkey)
     |> Repo.insert()
   end
 
+  defp not_an_id(:slug, slug) do
+    if Network.slug_of_id_form?(slug), do: [slug: "has the form of an id"], else: []
+  end
+
+  # The slug sent is compared with the one stored and is not judged: only a new
+  # one is.
   defp rename(%Network{} = network, attrs) do
     case attrs do
       %{"slug" => slug} when slug != network.slug ->
