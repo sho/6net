@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
-	"github.com/sho/6net/client/sixnet/exitcodes"
 )
 
 // A directory that is held while its lock file is free is held by a 6net

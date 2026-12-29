@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
-	"github.com/sho/6net/client/sixnet/exitcodes"
 )
 
 // nothingDone fails the test unless the install ran nothing, left the unit as

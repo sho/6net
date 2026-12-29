@@ -513,17 +513,21 @@ func TestRealSystemdDisagreesWithAFileItDoesNotRunAsWritten(t *testing.T) {
 	} {
 		files := r.files
 		t.Run(name, func(t *testing.T) {
-			var made []string
+			var made, above []string
 			unmake := ifMadeHere(controlDir)
 			t.Cleanup(func() {
 				stopped(t, "/var/lib/6net", "/b")
 				for _, path := range made {
 					os.RemoveAll(path)
 				}
+				for _, dir := range above {
+					os.Remove(dir)
+				}
 				unmake()
 				reload(t)
 			})
 			for path, text := range files {
+				above = append(above, absentAbove(path)...)
 				write(t, path, text)
 				made = append(made, path)
 				if strings.HasSuffix(filepath.Dir(path), ".d") {

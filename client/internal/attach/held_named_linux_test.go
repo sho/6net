@@ -10,8 +10,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
-	"github.com/sho/6net/client/sixnet/exitcodes"
 )
 
 // The command itself, beside a directory held as a 6net from before the lock
