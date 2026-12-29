@@ -1455,7 +1455,9 @@ is declared nowhere it would not have been without it, and a heartbeat is
 refused (422 `kind_refused`) exactly when it would have been without it. A
 network named in which the entry would not have been declared (the machine has
 no place there, or its owner there may not declare the kind) declares nothing;
-the heartbeat is still 204. An `org_id` that is not an id is 422
+the heartbeat is still 204, and the log says so when what is left out changes.
+A port that is not a TCP port is 422 `invalid_request` whatever the entry
+names. An `org_id` that is not an id is 422
 `invalid_request`, as any `services` that cannot be read. Nothing is withdrawn
 by it: a service that an earlier heartbeat declared in another network stays as
 it is until it is removed.
