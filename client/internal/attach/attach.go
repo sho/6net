@@ -34,6 +34,7 @@ import (
 	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/terminal"
 )
 
 // DefaultWait is how long a running daemon is given to take an enrolment and
@@ -253,6 +254,7 @@ func Run(ctx context.Context, opts Options, deps Deps) (Result, error) {
 		if !errors.Is(err, state.ErrBusy) {
 			return result, err
 		}
+		busy := err
 		watched, err := store.Watched()
 		if err != nil {
 			return Result{}, fmt.Errorf("the state directory is in use, and whether by a 6net daemon cannot be told: %w. Nothing was added and the enrolment was not spent", err)
@@ -261,7 +263,7 @@ func Run(ctx context.Context, opts Options, deps Deps) (Result, error) {
 			return handoff(ctx, store, opts, deps)
 		}
 		if time.Since(began) >= watcherWait {
-			return Result{}, exitcodes.Wrap(exitcodes.Temporary, ErrNoWatcher)
+			return Result{}, exitcodes.Wrap(exitcodes.Temporary, noWatcher(busy))
 		}
 		select {
 		case <-ctx.Done():
@@ -279,6 +281,36 @@ const DefaultWatcherWait = 5 * time.Second
 // takes no enrolments, so that none was left for it. Nothing was presented,
 // and the enrolment is not spent.
 var ErrNoWatcher = errors.New("the state directory is in use by a program that does not take enrolments: an application that runs this device itself, a relay or a proxy, a 6net daemon older than this command, or a command that is still changing the identity. Nothing was added, and the enrolment was not spent. Stop that program, or restart the older daemon, and run this again")
+
+// noWatcher is ErrNoWatcher for a directory that busy found held. Where busy
+// names the process the system's lock table has for the directory's lock
+// (state.HeldDirError: a directory held while its lock file is free, by a
+// 6net from before the lock was a file or by another program), the process
+// is named here too. Every other command that finds such a directory says
+// who holds it, and this one said only that something did.
+func noWatcher(busy error) error {
+	var held *state.HeldDirError
+	if !errors.As(busy, &held) || held.PID <= 0 {
+		return ErrNoWatcher
+	}
+	return &unwatched{held: held}
+}
+
+// unwatched is ErrNoWatcher with the holder the lock table names. It is
+// ErrNoWatcher to errors.Is, and the state.HeldDirError it was made from to
+// errors.As.
+type unwatched struct{ held *state.HeldDirError }
+
+func (e *unwatched) Error() string {
+	who := fmt.Sprintf("process %d", e.held.PID)
+	if name := terminal.Text(e.held.Command); name != "" {
+		who += " (" + name + ")"
+	}
+	return fmt.Sprintf("%v. The system's lock table names %s as the one that took the directory's lock, which may not be what holds it now", ErrNoWatcher, who)
+}
+
+func (e *unwatched) Is(target error) bool { return target == ErrNoWatcher }
+func (e *unwatched) Unwrap() error        { return e.held }
 
 // inline is the path with no daemon: this process holds the state directory.
 func inline(ctx context.Context, store *state.Store, opts Options, deps Deps) (Result, error) {

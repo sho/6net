@@ -189,6 +189,8 @@ func TestADirectoryHeldWhileTheServiceHasNoProcessIsBusyBeforeAnythingIsWritten(
 			} else {
 				runner.printed = launchdWaiting
 			}
+			// No daemon, so nothing of the service's holds the directory.
+			runner.letGo()
 			release, err := state.Occupy(opts.StateDir)
 			if err != nil {
 				t.Fatal(err)
@@ -202,7 +204,7 @@ func TestADirectoryHeldWhileTheServiceHasNoProcessIsBusyBeforeAnythingIsWritten(
 					t.Fatalf("try %d: Install = %v (exit code %d), want busy and %d", try, err, code, exitcodes.Temporary)
 				}
 				says(t, err, "It is not the installed service, which has no process running",
-					"Nothing was written, and nothing was stopped", "Run install again once the directory is free")
+					"Nothing of the installation was written, and nothing was stopped", "Run install again once the directory is free")
 				refusedWithNothingDone(t, opts, runner, unit, before)
 			}
 			whole(t, opts.StateDir, node)
@@ -220,7 +222,7 @@ func TestADirectoryHeldUnderAServiceThatCannotBeAskedAboutIsBusy(t *testing.T) {
 			t.Fatalf("Install = %v (exit code %d), want busy and %d", err, code, exitcodes.Temporary)
 		}
 		says(t, err, append([]string{"Whether it is the installed service's daemon that holds it is not known",
-			"Nothing was written, and nothing was stopped"}, phrases...)...)
+			"Nothing of the installation was written, and nothing was stopped"}, phrases...)...)
 	}
 
 	// systemd answers what the unit's reading asks, and then no more.
@@ -236,6 +238,8 @@ func TestADirectoryHeldUnderAServiceThatCannotBeAskedAboutIsBusy(t *testing.T) {
 			}
 			return answers(unit, properties)
 		}
+		// Held, and by whom is not known: here by this test.
+		runner.letGo()
 		release, err := state.Occupy(opts.StateDir)
 		if err != nil {
 			t.Fatal(err)
@@ -452,8 +456,10 @@ func TestAnInstallOverAUnitThatDoesNotReadBack(t *testing.T) {
 				switch {
 				case tc.down:
 					opts.Show = saysRunning("inactive", "0", &asked)
+					runner.letGo()
 				case tc.between:
 					opts.Show = saysRunning("activating", "0", &asked)
+					runner.letGo()
 				}
 				// What runs is what the unit starts.
 				if words, ok := systemdWords(strings.TrimPrefix(strings.Split(text[strings.Index(text, "ExecStart="):], "\n")[0], "ExecStart=")); ok {
@@ -643,6 +649,10 @@ func TestAnInstallRefusesADaemonStartedOnAnotherDirectoryThanItsUnitNames(t *tes
 			if tc.pid != "" {
 				asked := 0
 				opts.Show = saysRunning("activating", tc.pid, &asked)
+			}
+			if tc.pid == "0" {
+				// No process, so nothing of the service's holds the directory.
+				runner.letGo()
 			}
 			opts.Process = tc.process(given, other)
 			text, before, otherBefore := unitText(t, opts), everything(t, given), everything(t, other)

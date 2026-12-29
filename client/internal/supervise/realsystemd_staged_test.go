@@ -611,7 +611,7 @@ func TestRealSystemdInstallIsBusyOnADirectoryADaemonRunByHandHolds(t *testing.T)
 		t.Errorf("exit code %d, want %d", code, exitcodes.Temporary)
 	}
 	says(t, err, "It is not the installed service, which has no process running",
-		"Nothing was written, and nothing was stopped", "Run install again once the directory is free")
+		"Nothing of the installation was written, and nothing was stopped", "Run install again once the directory is free")
 	if len(runner.lines) != 0 {
 		t.Errorf("the install ran %q", runner.lines)
 	}
@@ -1137,7 +1137,7 @@ func TestRealSystemdInstallIsBusyOnAHeldDirectoryWhileTheServiceIsBetweenTwoStar
 		if code, _ := exitcodes.Of(err); !errors.Is(err, state.ErrBusy) || code != exitcodes.Temporary {
 			t.Fatalf("try %d: Install = %v (exit code %d), want busy and %d", try, err, code, exitcodes.Temporary)
 		}
-		says(t, err, "It is not the installed service, which has no process running", "Nothing was written, and nothing was stopped")
+		says(t, err, "It is not the installed service, which has no process running", "Nothing of the installation was written, and nothing was stopped")
 		if len(runner.lines) != 0 {
 			t.Errorf("try %d: the install ran %q", try, runner.lines)
 		}

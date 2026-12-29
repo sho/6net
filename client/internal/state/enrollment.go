@@ -1,9 +1,14 @@
 package state
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
+
+	"golang.org/x/sys/unix"
 )
 
 // enrollmentFile holds what `6net join --stage` was handed: the
@@ -70,6 +75,85 @@ func (s *Store) LoadEnrollment() (Enrollment, error) {
 		return Enrollment{}, ErrNoEnrollment
 	}
 	return enrollment, nil
+}
+
+// ErrEnrollmentNotAFile is enrollment material that is not a file in the
+// state directory itself: a symbolic link by its name, a directory, a pipe.
+var ErrEnrollmentNotAFile = errors.New("the staged enrollment is not a regular file in the state directory")
+
+// maxEnrollment bounds what LoadStagedEnrollment reads. Real material is a
+// few hundred bytes.
+const maxEnrollment = 64 << 10
+
+// LoadStagedEnrollment is LoadEnrollment for a reader that is not the
+// account the directory belongs to: an install, which runs as root and reads
+// what is staged in the directory of the account the daemon runs as.
+//
+// What it reads is a regular file in the directory itself. A symbolic link by
+// the file's name is not followed, and is ErrEnrollmentNotAFile, as is
+// anything else there that is no regular file. The account whose directory
+// it is can put a link there to any file on the machine, and a reader that
+// followed it would read that file as root and take what it said for the
+// enrollment staged here. A pipe is not waited on, and a file larger than any
+// enrollment is not read to its end.
+func (s *Store) LoadStagedEnrollment() (Enrollment, error) {
+	path := filepath.Join(s.Dir, enrollmentFile)
+	const flags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK
+	var fd int
+	var err error
+	if dir, ok := s.at(); ok {
+		fd, err = openat(dir, enrollmentFile, flags)
+	} else {
+		fd, err = openat(unix.AT_FDCWD, path, flags)
+	}
+	switch {
+	case err == unix.ENOENT:
+		return Enrollment{}, ErrNoEnrollment
+	case err == unix.ELOOP || err == unix.EMLINK:
+		// What an open that follows no link answers for a link.
+		return Enrollment{}, fmt.Errorf("%w: %s is a symbolic link", ErrEnrollmentNotAFile, path)
+	case err != nil:
+		return Enrollment{}, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return Enrollment{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return Enrollment{}, fmt.Errorf("%w: %s is %s", ErrEnrollmentNotAFile, path, kindOf(info.Mode()))
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxEnrollment+1))
+	if err != nil {
+		return Enrollment{}, fmt.Errorf("reading %s: %w", path, err)
+	}
+	if len(data) > maxEnrollment {
+		return Enrollment{}, fmt.Errorf("%s is larger than any enrollment", path)
+	}
+	var enrollment Enrollment
+	if err := json.Unmarshal(data, &enrollment); err != nil {
+		return Enrollment{}, fmt.Errorf("parsing %s: %w", path, err)
+	}
+	if enrollment.PreauthKey == "" {
+		return Enrollment{}, ErrNoEnrollment
+	}
+	return enrollment, nil
+}
+
+// kindOf says what a thing that is no regular file is.
+func kindOf(mode os.FileMode) string {
+	switch {
+	case mode.IsDir():
+		return "a directory"
+	case mode&os.ModeNamedPipe != 0:
+		return "a pipe"
+	case mode&os.ModeSocket != 0:
+		return "a socket"
+	case mode&os.ModeDevice != 0:
+		return "a device"
+	}
+	return "not a regular file"
 }
 
 // SaveEnrollment writes the enrollment material, owner-readable only.

@@ -66,6 +66,23 @@ func ifMadeHere(dir string) func() {
 	return func() { os.Remove(dir) }
 }
 
+// absentAbove names the directories above path that are not there, the
+// deepest first: the ones a write of path makes on its way, which a test
+// then removes (os.Remove, so one that came to hold something else stays).
+// A test that put a generator in /etc/systemd/system-generators, or a
+// drop-in under /etc/systemd/system.attached, used to leave those behind,
+// empty, on a systemd that ships without them.
+func absentAbove(path string) []string {
+	var absent []string
+	for dir := filepath.Dir(path); dir != "/" && dir != "."; dir = filepath.Dir(dir) {
+		if _, err := os.Lstat(dir); err == nil {
+			break
+		}
+		absent = append(absent, dir)
+	}
+	return absent
+}
+
 func reload(t *testing.T) {
 	t.Helper()
 	if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
@@ -370,17 +387,23 @@ func TestRealSystemdRefusesWhatTheUnitDoesNotSay(t *testing.T) {
 
 	for name, r := range rows {
 		t.Run(name, func(t *testing.T) {
-			var made []string
+			var made, above []string
 			unmake := ifMadeHere(controlDir)
 			t.Cleanup(func() {
 				stopped(t, "/var/lib/6net", "/b")
 				for _, path := range made {
 					os.RemoveAll(path)
 				}
+				// What the files' own directories were made under, where this
+				// test made it: the deepest first, and only when empty.
+				for _, dir := range above {
+					os.Remove(dir)
+				}
 				unmake()
 				reload(t)
 			})
 			for path, text := range r.files {
+				above = append(above, absentAbove(path)...)
 				write(t, path, text)
 				made = append(made, path)
 				if strings.HasSuffix(filepath.Dir(path), ".d") || strings.Contains(path, "/sixnet-test/") {

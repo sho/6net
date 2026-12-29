@@ -34,13 +34,23 @@ var (
 // and handed the open directory to another, and ended, is still the one
 // named. So the name is said as the table's, and nothing is done to it.
 func holderOf(d *os.File) (pid int, command string) {
+	if all := holdersOf(d); len(all) > 0 {
+		return all[0].PID, all[0].Command
+	}
+	return 0, ""
+}
+
+// holdersOf is every process the table names as holding a lock on d, in the
+// table's order: one for a lock that is exclusive, and as many as there are
+// for one that is shared.
+func holdersOf(d *os.File) []LockHolder {
 	var st unix.Stat_t
 	if unix.Fstat(int(d.Fd()), &st) != nil {
-		return 0, ""
+		return nil
 	}
 	f, err := os.Open(procLocks)
 	if err != nil {
-		return 0, ""
+		return nil
 	}
 	defer f.Close()
 	want := []string{
@@ -48,6 +58,7 @@ func holderOf(d *os.File) (pid int, command string) {
 		strconv.FormatUint(uint64(unix.Minor(uint64(st.Dev))), 16),
 		strconv.FormatUint(st.Ino, 10),
 	}
+	var all []LockHolder
 	lines := bufio.NewScanner(f)
 	for lines.Scan() {
 		// 1: FLOCK  ADVISORY  WRITE 1234 fd:01:5678 0 EOF
@@ -76,7 +87,7 @@ func holderOf(d *os.File) (pid int, command string) {
 		// can give a process any name: the terminal's controls are taken
 		// out of it here, before it is anybody's to print.
 		name, _ := os.ReadFile(filepath.Join(procDir, strconv.Itoa(n), "comm"))
-		return n, terminal.Text(strings.TrimSpace(string(name)))
+		all = append(all, LockHolder{PID: n, Command: terminal.Text(strings.TrimSpace(string(name)))})
 	}
-	return 0, ""
+	return all
 }

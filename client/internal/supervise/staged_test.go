@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,6 +30,11 @@ type stepped struct {
 	// given is told each command with the context it was given, for a test
 	// of which context that is, whether or not that context lets it start.
 	given func(ctx context.Context, line string)
+	// stops is the command that stops the service, and letGo what the
+	// service's daemon does when it has run: it lets its state directory go
+	// (heldAsADaemonHolds). A stop that fails stops nothing.
+	stops string
+	letGo func()
 }
 
 func (s *stepped) Run(ctx context.Context, name string, args ...string) error {
@@ -48,8 +54,40 @@ func (s *stepped) Run(ctx context.Context, name string, args ...string) error {
 	}
 	// A context that before ended, ended while the command ran: the command
 	// was started, and is taken to have finished.
-	return s.fakeRunner.run(name, args...)
+	err := s.fakeRunner.run(name, args...)
+	if err == nil && s.letGo != nil && strings.Join(append([]string{name}, args...), " ") == s.stops {
+		s.letGo()
+	}
+	return err
 }
+
+// heldAsADaemonHolds takes the lock on a state directory as a daemon that
+// runs holds it, making the directory when it is not there, and answers what
+// lets it go. A service that systemd says has a process, over a directory
+// nothing holds, is a service whose daemon is on another directory, and an
+// install refuses it (daemonHasIt): so a fixture that says a daemon runs has
+// it hold its directory until it is stopped.
+func heldAsADaemonHolds(t *testing.T, dir string) func() {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Flock(int(d.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		d.Close()
+		t.Fatalf("holding %s as its daemon does: %v", dir, err)
+	}
+	var once sync.Once
+	letGo := func() { once.Do(func() { d.Close() }) }
+	t.Cleanup(letGo)
+	return letGo
+}
+
+// daemonPID is the process the fixtures' systemd says the service has.
+const daemonPID = 4242
 
 func (s *stepped) Output(ctx context.Context, name string, args ...string) (string, error) {
 	err := s.Run(ctx, name, args...)
@@ -82,7 +120,15 @@ func served(t *testing.T, goos string) (Options, *stepped) {
 		// The daemon that is running was started with the unit's command.
 		opts.Process = startedWith(unitOf(opts).args()...)
 	}
-	return opts, &stepped{fakeRunner: &fakeRunner{loaded: true, printed: launchdRunning}}
+	runner := &stepped{fakeRunner: &fakeRunner{loaded: true, printed: launchdRunning}, letGo: func() {}}
+	if goos == "linux" {
+		// And it holds its state directory until it is stopped, which is
+		// what the system's lock table says of it.
+		runner.stops = commandsOf(t, opts).stop
+		runner.letGo = heldAsADaemonHolds(t, opts.StateDir)
+		opts.Holders = func(string) []int { return []int{daemonPID} }
+	}
+	return opts, runner
 }
 
 // startedWith is a machine whose every process was started with argv.
@@ -199,7 +245,7 @@ func TestAnInstallLeavesTheLockFileAndNothingElse(t *testing.T) {
 		if !errors.Is(err, state.ErrBusy) {
 			t.Fatalf("Install = %v, want busy", err)
 		}
-		says(t, err, "Nothing was written, and nothing was stopped")
+		says(t, err, "Nothing of the installation was written, and nothing was stopped")
 		if got, want := all(t, opts.StateDir), before+"\n"+filepath.Join(opts.StateDir, lockFile); got != want {
 			t.Errorf("after the refusal the directory holds:\n%s\nwant what it held and the lock file:\n%s", got, want)
 		}
@@ -456,6 +502,8 @@ func TestAServiceBetweenTwoStartsIsStoppedToo(t *testing.T) {
 	opts, runner, _ := replacing(t, "linux")
 	asked := 0
 	opts.Show = saysRunning("activating", "0", &asked)
+	// No process, so nothing of the service's holds the directory.
+	runner.letGo()
 	if err := Install(context.Background(), opts, runner); err != nil {
 		t.Fatal(err)
 	}
@@ -595,6 +643,8 @@ func TestADirectoryStillHeldAfterTheStopIsBusyAndNothingIsDiscarded(t *testing.T
 			before := everything(t, opts.StateDir)
 			runner.before = func(line string) error {
 				if line == c.stop {
+					// The daemon lets go, and something else has it at once.
+					runner.letGo()
 					release, err := state.Occupy(opts.StateDir)
 					if err != nil {
 						t.Fatal(err)
@@ -655,7 +705,7 @@ func TestADirectoryHeldWithNoServiceRunningIsBusyBeforeAnythingIsWritten(t *test
 			if code, _ := exitcodes.Of(err); !errors.Is(err, state.ErrBusy) || code != exitcodes.Temporary {
 				t.Fatalf("Install = %v (exit code %d), want busy and %d", err, code, exitcodes.Temporary)
 			}
-			says(t, err, "It is not the installed service, which has no process running", "Nothing was written, and nothing was stopped",
+			says(t, err, "It is not the installed service, which has no process running", "Nothing of the installation was written, and nothing was stopped",
 				"Run install again once the directory is free")
 			p, _ := platformFor(opts.withDefaults())
 			for _, path := range []string{p.unitPath, opts.LogDir} {
@@ -688,6 +738,9 @@ func TestADirectoryHeldByTheServicesOwnDaemonIsNoRefusal(t *testing.T) {
 		t.Run(goos, func(t *testing.T) {
 			opts, runner, _ := replacing(t, goos)
 			c := commandsOf(t, opts)
+			// The daemon here is this test's, held as a current daemon holds
+			// it, lock file and all.
+			runner.letGo()
 			daemon, err := state.Occupy(opts.StateDir)
 			if err != nil {
 				t.Fatal(err)
@@ -768,6 +821,7 @@ func TestARestartThatFailsAfterARefusalIsReported(t *testing.T) {
 				runner.before = func(line string) error {
 					switch {
 					case line == c.stop && held:
+						runner.letGo()
 						release, err := state.Occupy(opts.StateDir)
 						if err != nil {
 							t.Fatal(err)
@@ -897,9 +951,11 @@ func TestADiscardThatStopsPartWayLeavesTheServiceStopped(t *testing.T) {
 	opts, runner, _ := replacing(t, "linux")
 	// The lock file is there, as a daemon that ran on the directory left
 	// it: in a directory nothing can be made in, nothing would make it.
+	runner.letGo()
 	if !free(t, opts.StateDir) {
 		t.Fatal("the directory is held before the install")
 	}
+	runner.letGo = heldAsADaemonHolds(t, opts.StateDir)
 	// tsnet's directory can be emptied and cannot be removed.
 	if err := os.Chmod(opts.StateDir, 0o500); err != nil {
 		t.Fatal(err)
@@ -923,6 +979,9 @@ func TestADiscardThatStopsPartWayLeavesTheServiceStopped(t *testing.T) {
 		t.Fatal(err)
 	}
 	again := &stepped{fakeRunner: &fakeRunner{}}
+	// The service was left stopped, and systemd says so.
+	asked := 0
+	opts.Show = saysRunning("inactive", "0", &asked)
 	if err := Install(context.Background(), opts, again); err != nil {
 		t.Fatalf("the same command again: %v", err)
 	}
@@ -968,6 +1027,11 @@ func TestStagingThatFailsAfterTheDiscardLeavesTheServiceStopped(t *testing.T) {
 				t.Fatal(err)
 			}
 			again := &stepped{fakeRunner: &fakeRunner{}}
+			if goos == "linux" {
+				// The service was left stopped, and systemd says so.
+				asked := 0
+				opts.Show = saysRunning("inactive", "0", &asked)
+			}
 			if err := Install(context.Background(), opts, again); err != nil {
 				t.Fatalf("the same command again: %v", err)
 			}
