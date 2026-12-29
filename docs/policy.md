@@ -277,6 +277,14 @@ anything in the consumer, the consumer's gateway included: none is opened for
 it, and allowing a connection it was refused opens nothing. A relay on it is
 not an exit the consumer can select.
 
+A device that is there by a link stays for as long as the link stands and the
+export names it. It is not there by its owner's membership, and a person whose
+device is exported is ordinarily no member of the consumer. Their joining or
+leaving the consumer, or a third organisation, leaves the device where the
+link put it. The provider is another matter: the device goes from the consumer
+when its place in the provider ends, as it does when its owner leaves the
+provider.
+
 Either organisation may revoke the link, with `6net link revoke`, and the
 provider may change or remove its export. Either ends the access. A device
 that came by a link cannot be exported onward to a third organisation.
