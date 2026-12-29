@@ -569,6 +569,66 @@ func TestRunStoppedDuringTheExchangeIsACleanStop(t *testing.T) {
 	}
 }
 
+// The same with the real join: a device whose head does not answer goes on
+// trying to come up, and a stop in the middle of that ends the join with the
+// engine's own account of a cancelled context, through every layer that
+// passes it up. Run takes that for the stop it is.
+func TestRunStoppedDuringARealJoinIsACleanStop(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	head := tsnodetest.NewHead(t)
+	dir := t.TempDir()
+	head.Enroll(t, ctx, filepath.Join(dir, state.TSNetDir))
+	head.Answer(tsnodetest.Outages()["502"])
+
+	store := &state.Store{Dir: dir}
+	if err := store.SaveNode(state.Node{
+		NodeID: "node-1", NodeCredential: "cred", LastRevision: state.NoRevision,
+		HeadURL: head.URL, Hostname: "device",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	deps := Default(t.Logf)
+	var joinEnded atomic.Pointer[error]
+	join := deps.Join
+	deps.Join = func(ctx context.Context, env enroll.Env, noAddress func(context.Context) bool) (Session, error) {
+		session, err := join(ctx, env, noAddress)
+		joinEnded.Store(&err)
+		return session, err
+	}
+	deps.Attend = func(context.Context, Options, Attendance) error {
+		t.Error("a daemon whose head does not answer went on to serve")
+		return nil
+	}
+
+	told, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	go func() { done <- Run(told, Options{StateDir: dir}, deps) }()
+
+	// Still joining a while later.
+	select {
+	case err := <-done:
+		t.Fatalf("Run = %v while the head did not answer, want it still joining", err)
+	case <-time.After(2 * time.Second):
+	}
+	stop()
+	select {
+	case err := <-done:
+		ended := joinEnded.Load()
+		if ended == nil || *ended == nil || !errors.Is(*ended, context.Canceled) {
+			t.Fatalf("the join ended with %v, want an error that is a cancelled context's", ended)
+		}
+		t.Logf("the join ended with: %v", *ended)
+		if err != nil {
+			t.Fatalf("Run = %v, want a clean stop", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the daemon did not stop")
+	}
+}
+
 // A waiting daemon writes its wait down at the first look and again once the
 // mark is thirty seconds old, and at no look between: often enough that its
 // status never goes stale while it runs, and no oftener.
