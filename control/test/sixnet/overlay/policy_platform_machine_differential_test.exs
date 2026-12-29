@@ -21,8 +21,10 @@ defmodule Sixnet.Overlay.PolicyPlatformMachineDifferentialTest do
   The compile before the rule is the comparison, not a stored answer, so
   nothing here says what a selector covers. In the installation `side` is the
   organization with such a machine: `acme`'s gateway has a second place there,
-  `side`'s policy names it by address at each end, a person of `side` has a
-  claim on it, and `*` covers it.
+  `side`'s policy names it by address at each end, in a rule of one protocol,
+  a rule of every protocol and a rule to every port, a person of `side` has a
+  claim on it, and `*` covers it. Then `acme`'s own gateway is moved away, and
+  everything `acme`'s policy says of it is said of such a machine.
 
   A render narrows a compile to the addresses of one node (`:touching`). For
   every node, the machine among them, the narrowed compile is the whole one's
@@ -34,8 +36,11 @@ defmodule Sixnet.Overlay.PolicyPlatformMachineDifferentialTest do
   use SixnetWeb.ConnCase, async: false
   use Oban.Testing, repo: Sixnet.Repo
 
+  alias Sixnet.Actor
   alias Sixnet.GeneratedInstallation
+  alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Policy.Compiler
+  alias Sixnet.Overlay.Services
 
   @moduletag timeout: 300_000
 
@@ -62,6 +67,22 @@ defmodule Sixnet.Overlay.PolicyPlatformMachineDifferentialTest do
 
       assert Map.new(later, fn {id, one} -> {id, one.now} end) !=
                Map.new(first, fn {id, one} -> {id, one.now} end)
+
+      # And when `acme`'s gateway has moved away: its listener is removed and
+      # the node keeps its place. `acme`'s policy names it by every kind of
+      # selector there is, in `acls` and in `grants`, by itself and through a
+      # group, at each end. All of that is now at a machine, and is lost.
+      acme = installation.organizations.acme
+      assert Map.fetch!(later, acme).machines == []
+      listener = Grants.gateway_service(acme)
+      {:ok, _removed} = Services.remove(Actor.system(:test, network_id: acme), listener, "moved")
+
+      moved = compared(GeneratedInstallation.policy_input())
+      assert %{machines: [%{node_id: node}], lost: lost} = Map.fetch!(moved, acme)
+      assert node == installation.gateway_node
+      {_at, cidrs} = Map.fetch!(moved, acme).found
+      assert Enum.any?(lost, fn {_src, dst, _proto, _range} -> dst in cidrs end)
+      assert Enum.any?(lost, fn {src, _dst, _proto, _range} -> src in cidrs end)
     end
   end
 

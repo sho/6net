@@ -800,14 +800,32 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
          fn -> call!(one.credential, :get, "/networks/#{one.network}/map", 200) end, once},
         {"a check", [{Render, :compile_policy_edges, :compile}],
          fn -> asked(one, one.laptop, one.server) end, once},
-        # The policy's own test compiles it once, and the write once more.
+        # A write runs the policy's own test, which compiles it at the test's
+        # source, and counts no edges.
         {"a policy written, with a test of its own",
+         [
+           {Tester, :run_one, :compile},
+           {Warnings, :check_platform_machines, :naming_platform_machines},
+           {Warnings, :check_gateway, :naming_the_gateway}
+         ], fn -> policy!(one, old, written) end,
+         &(Enum.sort(&1) ==
+             [compile: :known, naming_platform_machines: :known, naming_the_gateway: :known])},
+        # Asked whether it would be taken, it is compiled whole as well, for
+        # the count of its edges.
+        {"a policy validated, with a test of its own",
          [
            {Policies, :validate, :compile},
            {Tester, :run_one, :compile},
            {Warnings, :check_platform_machines, :naming_platform_machines},
            {Warnings, :check_gateway, :naming_the_gateway}
-         ], fn -> policy!(one, old, written) end,
+         ],
+         fn ->
+           body = %{
+             policy: Jason.encode!(Map.put(written, :hosts, %{was: address!(one.network, old)}))
+           }
+
+           call!(one.credential, :post, "/networks/#{one.network}/policy/validate", 200, body)
+         end,
          &(Enum.sort(&1) ==
              [
                compile: :known,
@@ -863,6 +881,99 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
 
     test "there is no other in the source" do
       assert Enum.sort(calls_in_source()) == Enum.sort(@calls)
+    end
+  end
+
+  describe "a move of the gateway" do
+    # Every other test here renders a node itself to read its World. This one
+    # runs no render by hand: each act of the move queues the renders, and
+    # the queue is what takes the old node's rule out of both ends' Worlds.
+    test "queues a render of each node in the network at each act, and the queue takes " <>
+           "the old node's rule out of both Worlds",
+         %{one: one, old: old} do
+      policy!(one, old, %{acls: [rule("was", "*:#{@door}")]})
+      run_jobs()
+
+      queued = fn ->
+        for job <- all_enqueued(worker: RenderWorker), uniq: true, do: job.args["node_id"]
+      end
+
+      # The door from the old node to the server, in each one's stored World.
+      stored = fn ->
+        [src, dst] = for node <- [old, one.server], do: cidr(one, node)
+
+        for reader <- [old, one.server] do
+          for %{"src" => ^src, "dst" => ^dst, "port_ranges" => ranges} <-
+                Store.latest_world(reader).rendered["filters"],
+              range <- ranges,
+              do: range
+        end
+      end
+
+      assert stored.() == [[[@door, @door]], [[@door, @door]]]
+
+      platform = platform_scope(overlay_scope_fixture())
+      machine = machine_fixture(%{organization: system_org_fixture()})
+      node = %{name: "gateway-two", machine_id: machine.id, head_node_id: "hn-gateway-two"}
+      {:ok, new} = Overlay.enroll_node(platform, node)
+      :ok = remove!(Network.platform_id())
+
+      {:ok, _placed} =
+        Overlay.place_gateway(platform, new, Repo.get!(Network, Network.platform_id()))
+
+      run_jobs()
+      assert queued.() == []
+      in_network = [old, one.laptop, one.server]
+
+      # The old node's listener leaves the network. From then it is a machine
+      # that is not the gateway. The network waits for a gateway, and a node
+      # that waits holds the World it had less what has ended since: the
+      # rule from the old node has, and goes from both ends before the new
+      # node is placed.
+      {:ok, _removed} =
+        Services.remove(actor(one.network), listener(one.network), "moving the gateway")
+
+      assert in_network -- queued.() == []
+      run_jobs()
+      assert Grants.gateway_service(one.network) == nil
+      assert stored.() == [[], []]
+
+      {:ok, _placed} = Overlay.place_gateway(platform, new, Repo.get!(Network, one.network))
+      assert [new.id | in_network] -- queued.() == []
+      run_jobs()
+      assert stored.() == [[], []]
+    end
+  end
+
+  describe "a tenant's own kind of service that only the gateway reaches" do
+    # Its port is the gateway's alone: a rule from the gateway is given it,
+    # and the gateway holds a path of its own to it. The node the gateway
+    # moved away from has neither.
+    test "is not reached by the node the gateway moved away from, by a rule or by the " <>
+           "gateway's path",
+         %{one: one, old: old} do
+      call!(one.credential, :put, "/service-kinds/printer", 200, %{reach: "gateway"})
+      service = "/networks/#{one.network}/nodes/#{one.server}/services/#{@door}"
+
+      assert %{"kind" => "printer"} =
+               call!(one.credential, :put, service, 200, %{kind: "printer", approve: true})
+
+      policy!(one, old, %{acls: [rule("was", "*:#{@door}")]})
+      run_jobs()
+
+      {here, there} = at_both_ends(one, old, one.server)
+      assert [@door, @door] in here and [@door, @door] in there
+      assert asked(one, old, one.server) =~ "allowed, "
+
+      new = move!(one)
+
+      assert at_both_ends(one, old, one.server) == @nothing
+      assert asked(one, old, one.server) == "refused, grant_expired"
+      # The gateway the network has now holds the path, and is not named by
+      # the rule: `was` is the old node's address.
+      assert asked(one, new, one.server) == "allowed, platform_default"
+      {here, there} = at_both_ends(one, new, one.server)
+      assert [@door, @door] in here and [@door, @door] in there
     end
   end
 
