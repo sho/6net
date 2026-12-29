@@ -36,6 +36,10 @@ defmodule Sixnet.Overlay.Render.Store do
   loses nothing by these functions taking it again. Every writer of these three
   tables takes this lock; that is the invariant to review against.
 
+  A render holds it as its session's lock and not its transaction's
+  (`locked_snapshot/1`). The two forms are one lock: each excludes the other
+  between sessions, and a session that has one is given the other at once.
+
   ## What a World write is
 
   A World revision and the change that announces it are written **together**,
@@ -118,6 +122,9 @@ defmodule Sixnet.Overlay.Render.Store do
   alias Sixnet.AfterCommit
   alias Sixnet.Events
   alias Sixnet.Repo
+  alias Sixnet.Snapshot
+
+  require Logger
 
   @lock_key "overlay:render"
 
@@ -157,13 +164,11 @@ defmodule Sixnet.Overlay.Render.Store do
   Takes the `overlay:render` lock inside the caller's transaction.
 
   Every function below takes it for itself, so a caller that only writes needs
-  this never. It is public for the one caller that has to hold it across a
-  DECISION as well as a write: `Sixnet.Overlay.RenderWorker` reads the
-  latest revision, renders, compares and only then writes, and "did this World
-  move?" and the answer must not be separable — two renders that both read the
-  old document would otherwise each write a revision for one change.
+  this never. It is public for a caller that has to hold it across a DECISION
+  as well as a write. A render has to too, and holds it another way
+  (`locked_snapshot/1`).
 
-  It is here rather than in the worker because the lock has one home. A second
+  It is here rather than in its callers because the lock has one home. A second
   `pg_advisory_xact_lock('overlay:render')` written anywhere else is a second
   place the key can be misspelled, and a misspelled key locks nothing while
   looking exactly like this one.
@@ -225,6 +230,72 @@ defmodule Sixnet.Overlay.Render.Store do
   end
 
   @doc """
+  Runs `fun` in a transaction that reads one moment (`Sixnet.Snapshot`), with
+  the `overlay:render` lock held from before that moment until after the
+  commit. `fun` is given the database's clock as it was between the lock and
+  the moment, and may be run more than once.
+
+  For a render. It reads the latest revision, renders, compares and only then
+  writes, and "did this World move?" and the answer must not be separable: two
+  renders that both read the old document would otherwise each write a
+  revision for one change.
+
+    * **The lock is taken before the moment**, so everything its last holder
+      wrote is seen, the node's last revision and the last `seq` among it. A
+      lock asked for inside the transaction would fix the moment before the
+      wait. So it is the session's, on a connection held throughout.
+    * **The clock is read before the moment**, so everything that had
+      committed by the instant a mark claims is seen (`mark_rendered/4`).
+    * **The lock is given back after the commit**, so the next to hold it sees
+      all of this.
+
+  A session's lock outlives a transaction. It is given back whatever `fun`
+  does. Where the database does not answer that it was, the session is ended,
+  which releases it, as the pool ends the session of a process that dies here.
+
+  The wait, `fun` and the commit have one checkout's time, the fifteen seconds
+  that a transaction which waits for the lock itself has.
+
+  Raises inside a transaction: the moment would be the caller's, and might be
+  from before the lock.
+  """
+  @spec locked_snapshot((DateTime.t() -> {:ok, result} | {:error, reason})) ::
+          {:ok, result} | {:error, reason}
+        when result: var, reason: var
+  def locked_snapshot(fun) when is_function(fun, 1) do
+    if Repo.in_transaction?() do
+      raise ArgumentError,
+            "Sixnet.Overlay.Render.Store.locked_snapshot/1 must be called outside a " <>
+              "transaction: it takes the render lock before the moment it reads"
+    end
+
+    Repo.checkout(fn ->
+      Repo.query!("SELECT pg_advisory_lock(hashtextextended($1::text, 0))", [@lock_key])
+
+      try do
+        at = wall_clock(Repo)
+        Snapshot.transact(fn -> fun.(at) end)
+      after
+        give_back()
+      end
+    end)
+  end
+
+  defp give_back do
+    case Repo.query("SELECT pg_advisory_unlock(hashtextextended($1::text, 0))", [@lock_key]) do
+      {:ok, %{rows: [[true]]}} ->
+        :ok
+
+      _held_or_unknown ->
+        Logger.error("The render lock was not given back; ending the session that holds it")
+
+        # The answer is the connection closing under the question.
+        _closed = Repo.query("SELECT pg_terminate_backend(pg_backend_pid())")
+        :ok
+    end
+  end
+
+  @doc """
   The numbers of a node's newest stored World and config, 0 for one it has
   none of. Under `lock!/1` they are the newest there will be until the
   caller's transaction ends.
@@ -265,7 +336,10 @@ defmodule Sixnet.Overlay.Render.Store do
   @spec clock(Ecto.Repo.t()) :: DateTime.t()
   def clock(repo) do
     in_transaction!(repo)
+    wall_clock(repo)
+  end
 
+  defp wall_clock(repo) do
     %Postgrex.Result{rows: [[%DateTime{} = at]]} =
       Ecto.Adapters.SQL.query!(repo, "SELECT clock_timestamp()", [])
 
@@ -280,9 +354,10 @@ defmodule Sixnet.Overlay.Render.Store do
   `Sixnet.Overlay.Renders.stale_node_ids/1` reads it, and a node whose
   documents did not move is a node that has nonetheless been looked at.
 
-  `rendered_at` is the `clock/1` the render took after the lock and before the
-  load, passed in rather than read here so that the instant the mark claims is
-  the instant the load actually happened.
+  `rendered_at` is the clock the render was given: read after the lock and
+  before the moment the load is of (`locked_snapshot/1`), and passed in rather
+  than read here, so that whatever had committed by the instant the mark claims
+  is in what was loaded.
   """
   @spec mark_rendered(Ecto.Repo.t(), Ecto.UUID.t(), DateTime.t(), atom()) ::
           {:ok, RenderMark.t()} | {:error, term()}
