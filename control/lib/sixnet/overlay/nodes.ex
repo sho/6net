@@ -743,8 +743,10 @@ defmodule Sixnet.Overlay.Nodes do
   end
 
   defp revoke_locked(actor, node, reason, seeded) do
-    # Render inserts take a foreign-key lock on the node. Take its lock before
-    # the projection updates the row, so render and revoke cannot invert them.
+    # For the order of the locks (`Sixnet.Overlay`, which `LockOrderTest`
+    # holds): `overlay:render` comes before `overlay:derp_revocations`, and the
+    # projection takes that one for the keys it closes. The removal, which is
+    # what the render lock is for, is written after the projection.
     Store.lock!(Repo)
 
     with {:ok, node} <-

@@ -753,6 +753,102 @@ defmodule Sixnet.Overlay.RenderWorkerTest do
     end
   end
 
+  # A fact is rendered because it queues its renders in its own transaction. A
+  # caller outside one is a sweep of facts that have committed. Source does not
+  # say which a caller is, so each says it here.
+  describe "who queues renders" do
+    @in_the_facts_transaction [
+      "ca_rotation.ex enqueue_fleet",
+      "egress_selection.ex append",
+      "grants.ex deactivate_link_guest",
+      "grants.ex enqueue_after_grant_change",
+      "nodes.ex append",
+      "nodes.ex render_tenant_places",
+      "org_links.ex close",
+      "org_links.ex enqueue_consumers",
+      "org_links.ex reconcile",
+      "policies.ex clear",
+      "policies.ex set",
+      "reach_grants.ex append",
+      "roster.ex close_network",
+      "roster.ex reopen_network",
+      "services.ex append_projected"
+    ]
+
+    @outside_any [
+      # `rerender/0`; `stage/0` and `retire/1` are in theirs.
+      "ca_rotation.ex enqueue_fleet",
+      "derp_convergence.ex rerender",
+      # Both of its steps.
+      "far_ends_worker.ex steps",
+      "node_update/reconciler.ex perform",
+      "org_links.ex enqueue_consumers",
+      "origin_backfill.ex run",
+      "reconcile_worker.ex perform"
+    ]
+
+    test "is one of these, in its fact's transaction or outside any" do
+      listed = Enum.uniq(@in_the_facts_transaction ++ @outside_any)
+
+      assert {[], []} == {callers() -- listed, listed -- callers()}, """
+      Not listed: #{inspect(callers() -- listed)}
+      Listed and not there: #{inspect(listed -- callers())}
+
+      Put each function that queues renders in the list it belongs to. One that
+      a fact calls queues them in the transaction that writes the fact
+      (`Sixnet.Overlay.RenderWorker.enqueue/3`).
+      """
+    end
+
+    @doors [
+      RenderWorker: :enqueue,
+      RenderWorker: :enqueue_organization,
+      Overlay: :enqueue_network_render,
+      Overlay: :enqueue_organization_render
+    ]
+
+    defp callers do
+      for path <- Path.wildcard("lib/**/*.ex"),
+          {name, body} <- functions(path),
+          calls?(body),
+          uniq: true do
+        "#{Path.relative_to(path, "lib/sixnet/overlay")} #{name}"
+      end
+    end
+
+    defp functions(path) do
+      {_ast, found} =
+        path
+        |> File.read!()
+        |> Code.string_to_quoted!()
+        |> Macro.prewalk([], fn
+          {kind, _, [head | body]} = node, found when kind in [:def, :defp] ->
+            {node, [{named(head), body} | found]}
+
+          node, found ->
+            {node, found}
+        end)
+
+      found
+    end
+
+    defp named({:when, _, [head | _]}), do: named(head)
+    defp named({name, _, _}), do: name
+
+    defp calls?(body) do
+      {_ast, calls?} =
+        Macro.prewalk(body, false, fn
+          {{:., _, [{:__aliases__, _, module}, name]}, _, _} = node, calls? ->
+            {node, calls? or {List.last(module), name} in @doors}
+
+          node, calls? ->
+            {node, calls?}
+        end)
+
+      calls?
+    end
+  end
+
   describe "the index on waiting renders" do
     # Every `SELECT` the worker makes on `oban_jobs` while `fun` runs, with
     # the values it was given.
@@ -765,7 +861,7 @@ defmodule Sixnet.Overlay.RenderWorkerTest do
           handler,
           [:sixnet, :repo, :query],
           fn _event, _measurements, %{query: query, params: params}, _config ->
-            if self() == test and query =~ ~r/^SELECT .* FROM "oban_jobs"/ do
+            if self() == test and query =~ ~r/^(SELECT|UPDATE) .*FROM "oban_jobs"/ do
               send(test, {:lookup, query, params})
             end
           end,
@@ -821,8 +917,11 @@ defmodule Sixnet.Overlay.RenderWorkerTest do
 
       # Outside a transaction the lookup passes over a job a render holds, and
       # inside one it has no need to: its own jobs are held by nobody.
-      assert outside =~ "FOR KEY SHARE SKIP LOCKED"
-      refute inside =~ "FOR KEY SHARE"
+      # It writes the job it joins, which a transaction does not to its own.
+      assert outside =~ "FOR UPDATE SKIP LOCKED"
+      assert outside =~ ~s(UPDATE "oban_jobs")
+      refute inside =~ "FOR UPDATE"
+      refute inside =~ "UPDATE"
 
       # The index is partial: the planner reads it only for a query that says,
       # in so many words, what its predicate says. A worker renamed, or a state

@@ -84,9 +84,9 @@ defmodule Sixnet.Overlay do
       node_service_events → reach_grant_events → org_egress_events → node_events (subject)
 
   Membership changes and personal enrollment take the person's `user_grants`
-  lock first. Revocation then takes `overlay:render` before updating the node
-  projection, so the removal row commits with the revoke and a render's
-  foreign-key lock on the node cannot invert the order.
+  lock first. Revocation then takes `overlay:render`, under which the removal
+  row is written and commits with the revoke, before it updates the node
+  projection, which may take `overlay:derp_revocations`.
 
   A transaction that needs the locks of several organizations takes them all
   in one sorted pass and none after it, because one taken later may sort before

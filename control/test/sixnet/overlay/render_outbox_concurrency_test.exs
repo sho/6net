@@ -312,6 +312,33 @@ defmodule Sixnet.Overlay.RenderOutboxConcurrencyTest do
       assert again.conflict?
     end
 
+    # The render has fixed the moment it reads and has not cancelled yet, so
+    # the job it is about to cancel is one nothing holds.
+    test "a job is joined that a running render has yet to cancel, and the render has the " <>
+           "caller's fact",
+         ctx do
+      _first = service!(ctx, 20_033)
+      _second = service!(ctx, 20_034)
+      assert [_first, second] = waiting(ctx.server)
+      assert [job] = take(ctx.server, 1)
+
+      rendering =
+        paused_after("SET TRANSACTION ISOLATION LEVEL", fn -> run(job) end, fn ->
+          Repo.query!("SELECT count(*) FROM oban_jobs")
+        end)
+
+      # A fact that queues no job, and then a sweep that found it.
+      unboxed(fn ->
+        network = from(n in Network, where: n.id == ^ctx.scope.network_id)
+        {1, _} = Repo.update_all(network, set: [closed_at: DateTime.utc_now()])
+        assert {:ok, [joined]} = RenderWorker.enqueue([ctx.server.id])
+        assert joined.id == second.id
+      end)
+
+      assert renders_of(ctx.server, fn -> resume(rendering) end) == [:closed]
+      assert waiting(ctx.server) == []
+    end
+
     test "a job a queue starts between the lookup and its answer has read the caller's fact",
          ctx do
       service = service!(ctx, 20_032)
@@ -325,7 +352,7 @@ defmodule Sixnet.Overlay.RenderOutboxConcurrencyTest do
 
       # A caller outside a transaction looks the waiting job up and stops.
       joining =
-        paused_after(~s(SELECT o0."id"), fn ->
+        paused_after(~s(UPDATE "oban_jobs"), fn ->
           unboxed(fn -> RenderWorker.enqueue([ctx.server.id]) end)
         end)
 
@@ -392,11 +419,11 @@ defmodule Sixnet.Overlay.RenderOutboxConcurrencyTest do
       assert Map.new(states) == %{"completed" => 1, "cancelled" => 9}
     end
 
-    # A fact that commits after a render has taken its lock is not one the
+    # A fact that commits after the moment a render reads is not one the
     # render can vouch for, whether it commits before the render's first read
-    # or after its last.
+    # of a fact or after its last. The moment is its cancel's.
     for {moment, statement} <- [
-          {"read the clock", "SELECT clock_timestamp()"},
+          {"cancelled the jobs behind it", ~s(SELECT o0."id" FROM "oban_jobs")},
           {"written its mark", ~s(INSERT INTO "overlay_render_marks")}
         ] do
       test "a fact that commits once a render has #{moment} keeps its own render", ctx do
@@ -423,24 +450,31 @@ defmodule Sixnet.Overlay.RenderOutboxConcurrencyTest do
 
     # The other side of the same line: a fact that commits while a render
     # holds the lock and has not yet cancelled is read by that render.
-    test "a fact that commits before a render's cancel is cancelled, and rendered by it", ctx do
-      service = service!(ctx, 20_022)
-      {:ok, service} = unboxed(fn -> Overlay.approve_service(ctx.scope, service, "ours") end)
-      render_everything(ctx)
+    for {moment, statement} <- [
+          {"taken its lock", "SELECT pg_advisory_lock"},
+          {"read the clock", "SELECT clock_timestamp()"}
+        ] do
+      test "a fact that commits once a render has #{moment}, before its cancel, is cancelled, " <>
+             "and rendered by it",
+           ctx do
+        service = service!(ctx, 20_022)
+        {:ok, service} = unboxed(fn -> Overlay.approve_service(ctx.scope, service, "ours") end)
+        render_everything(ctx)
 
-      _other = service!(ctx, 20_023)
-      assert [job] = take(ctx.server, 1)
+        _other = service!(ctx, 20_023)
+        assert [job] = take(ctx.server, 1)
 
-      rendering = paused_after("SELECT pg_advisory_xact_lock", fn -> run(job) end)
+        rendering = paused_after(unquote(statement), fn -> run(job) end)
 
-      {:ok, _reach} = unboxed(fn -> grant(ctx, service) end)
-      assert [%Oban.Job{} = own] = waiting(ctx.server)
+        {:ok, _reach} = unboxed(fn -> grant(ctx, service) end)
+        assert [%Oban.Job{} = own] = waiting(ctx.server)
 
-      resume(rendering)
+        resume(rendering)
 
-      assert waiting(ctx.server) == []
-      assert unboxed(fn -> Repo.get!(Oban.Job, own.id) end).state == "cancelled"
-      assert shows?(ctx, 20_022)
+        assert waiting(ctx.server) == []
+        assert unboxed(fn -> Repo.get!(Oban.Job, own.id) end).state == "cancelled"
+        assert shows?(ctx, 20_022)
+      end
     end
 
     test "a render killed after it cancelled the jobs behind it leaves them waiting", ctx do
@@ -754,8 +788,9 @@ defmodule Sixnet.Overlay.RenderOutboxConcurrencyTest do
   # ── Renders stopped part of the way through ───────────────────────────────
 
   # Runs `fun` in a process of its own and stops it when it has run the first
-  # statement that begins with `statement`, having told the test.
-  defp paused_after(statement, fun) do
+  # statement that begins with `statement`, having told the test. `first` is
+  # run there before it stops, on the connection the statement was run on.
+  defp paused_after(statement, fun, first \\ fn -> :ok end) do
     handler = {__MODULE__, make_ref()}
     test = self()
 
@@ -766,6 +801,7 @@ defmodule Sixnet.Overlay.RenderOutboxConcurrencyTest do
         fn _event, _measurements, %{query: query}, _config ->
           if Process.get(handler) == :armed and String.starts_with?(query, statement) do
             Process.put(handler, :spent)
+            first.()
             send(test, {:paused, self()})
 
             receive do
