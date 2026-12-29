@@ -219,9 +219,10 @@ func (e *makeError) Is(target error) bool { return target == errCannotMake }
 // system that keeps its locks on a server (NFS) gives an exclusive one only
 // to a descriptor that may write. Where the file is there and cannot be
 // opened for writing (a file system that is read-only, a file its owner
-// took its own write bit off), it is opened for reading, which is all a
-// local file system asks: a state directory that cannot be written in is
-// then locked as it was before, with a file an earlier run made.
+// took its own write bit off, one marked immutable), it is opened for
+// reading, which is all a local file system asks: a state directory that
+// cannot be written in is then locked as it was before, with a file an
+// earlier run made.
 //
 // A file it makes is empty, owner-only, and the directory owner's: a command
 // run as root on a directory the service's account owns leaves a file that
@@ -251,7 +252,10 @@ func openLockFile(d *os.File, exclusive bool) (*os.File, error) {
 		// Without waiting on what is opened: a pipe put there by this name
 		// would otherwise hold the open until somebody wrote to it.
 		fd, err := openat(dirfd, lockFile, access|unix.O_NOFOLLOW|unix.O_NONBLOCK)
-		if exclusive && (err == unix.EROFS || err == unix.EACCES) {
+		if exclusive && (err == unix.EROFS || err == unix.EACCES || err == unix.EPERM) {
+			// Not to be written: on a read-only file system, with its
+			// owner's write bit off, or marked so that nothing may change
+			// it. It is read, as it was before it was opened for writing.
 			fd, err = openat(dirfd, lockFile, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK)
 		}
 		made := false
