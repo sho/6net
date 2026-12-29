@@ -1510,6 +1510,19 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
     # no gateway to move.
     test "is of a network as it is next rendered, and says nothing of one with no gateway",
          %{one: one, two: two, old: old} do
+      network = one.network
+
+      # The server's door is the gateway's alone: a service of a kind the
+      # tenant defined that only the gateway reaches. A rule from the gateway
+      # is given such a port once the listener is approved, and as the
+      # listener is stored below, declared, it is not: the path to the server
+      # is there only in the network as it is next rendered.
+      call!(one.credential, :put, "/service-kinds/printer", 200, %{reach: "gateway"})
+      service = "/networks/#{network}/nodes/#{one.server}/services/#{@door}"
+
+      assert %{"kind" => "printer"} =
+               call!(one.credential, :put, service, 200, %{kind: "printer", approve: true})
+
       for tenant <- [one, two] do
         policy!(tenant, old, %{acls: [rule("was", "*:#{@door}")]})
       end
@@ -1522,16 +1535,6 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
       )
 
       :ok = remove!(two.network)
-      network = one.network
-
-      # The server's door is made the gateway's alone. A rule from the gateway
-      # is given such a port once the listener is approved, and as the
-      # listener is stored now, declared, it is not: the path to the server is
-      # there only in the network as it is next rendered.
-      service = "/networks/#{network}/nodes/#{one.server}/services/#{@door}"
-
-      assert %{"id" => _id} =
-               call!(one.credential, :put, service, 200, %{kind: "api", approve: true})
 
       [at_old, at_server] = for node <- [old, one.server], do: cidr(one, node)
 

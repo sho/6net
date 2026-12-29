@@ -3,8 +3,8 @@ defmodule SixnetWeb.GatewayMoveTest do
   The gateway moved from one node to another by the operator's commands alone
   (`Sixnet.Release.gateway_move_key/1`, `gateway_move_begin/1` and
   `gateway_move_out_of/2`), as `docs/gateway-move.md` has them: the head
-  reports the node that joins with the key, the minute's job places it, and a
-  tenant enrols over HTTP before, during and after.
+  reports the node that joins with the key, each network is moved in one
+  transaction, and a tenant enrols over HTTP before, during and after.
   """
 
   # Not async, for the reason `SixnetWeb.GatewayBootstrapTest` is not.
@@ -38,6 +38,7 @@ defmodule SixnetWeb.GatewayMoveTest do
   alias Sixnet.Overlay.Platform
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Render.Store
+  alias Sixnet.Overlay.RenderMark
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Overlay.Services
   alias Sixnet.Release
@@ -172,6 +173,78 @@ defmodule SixnetWeb.GatewayMoveTest do
     :ok
   end
 
+  # The facts the two ledgers a move writes hold for one network.
+  defp facts(network) do
+    for ledger <- [NodeGrantEvent, NodeServiceEvent] do
+      Repo.aggregate(from(event in ledger, where: event.organization_id == ^network), :count)
+    end
+  end
+
+  # The node of the network's approved gateway listener, whatever else is so.
+  defp approved_in(network) do
+    Repo.one(
+      from(service in NodeService,
+        where: service.organization_id == ^network,
+        where: service.kind == :gateway and service.status == :approved,
+        select: service.node_id
+      )
+    )
+  end
+
+  # What a command printed, and what it raised when it had.
+  defp failed(command) do
+    printed = capture_io(fn -> send(self(), {:raised, assert_raise(RuntimeError, command)}) end)
+    assert_received {:raised, error}
+    {printed, Exception.message(error)}
+  end
+
+  # Runs `run` with `step` after each query it makes: a step between any two
+  # of the run's own, in its process and so in its transaction where it has
+  # one. Not after the beginning or the end of a transaction, where the
+  # connection is the transaction's still and the process is no longer in
+  # one, so a step that asked anything would wait for its own connection.
+  # The step's own queries are not stepped. One that raises is dropped by
+  # `:telemetry`, which is what the last line is for.
+  defp stepped(run, step) do
+    test = self()
+    handler = {__MODULE__, make_ref()}
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:sixnet, :repo, :query],
+        fn _event, _measurements, metadata, _config ->
+          if self() == test and Process.get(:stepping) != true and
+               metadata.query not in ["begin", "commit", "rollback"] do
+            Process.put(:stepping, true)
+            step.(metadata)
+            Process.put(:stepping, false)
+          end
+        end,
+        nil
+      )
+
+    result = run.()
+    assert :telemetry.detach(handler) == :ok
+    result
+  end
+
+  defp seen do
+    Stream.repeatedly(fn -> receive(do: ({:seen, seen} -> seen), after: (0 -> :none)) end)
+    |> Enum.take_while(&(&1 != :none))
+  end
+
+  # A third network with a device, and the new node named the gateway. The
+  # three networks in the order a run takes them.
+  defp begun!(%{path: path, credential: credential, one: one, two: two}) do
+    three = network!(credential)
+    _device = device!(credential, three)
+    new = joined!(path)
+    begin()
+    run_jobs()
+    {new, Enum.sort([one, two, three])}
+  end
+
   describe "a move, by its three commands" do
     test "takes the gateway to the node that joined, one network at a time, and each " <>
            "command run again or out of order removes nothing",
@@ -258,43 +331,43 @@ defmodule SixnetWeb.GatewayMoveTest do
       old_held = world(old)
 
       did = out_of(one)
-      assert did =~ "network #{one} (#{slug.(one)}): removed the gateway listener of node #{old}"
+
+      assert did =~
+               "network #{one} (#{slug.(one)}): removed the gateway listener of node #{old}, " <>
+                 "and placed the gateway here"
+
       refute did =~ two
       assert did =~ "1 listeners removed, 0 would be"
 
-      # Until the job's minute the network has no gateway. Its device keeps
-      # the World it had, the old gateway in it, and so does the old node,
-      # for every network: it is rendered for all its networks or for none.
-      run_jobs()
-      assert gateway_of(one) == nil and gateway_of(two) == old
-      assert placed?(old, one)
-      assert world(device).revision == held.revision
-      assert world(old).revision == old_held.revision
-      assert {201, _enrolled} = enrol(credential, two)
-
-      # The minute's job places the new node there. The device's World names
-      # it, and the old node keeps its place.
-      minute!()
+      # The network has the new node for its gateway at once, and an enrolment
+      # there is given it. The old node keeps its place. The other network
+      # is as it was.
       assert gateway_of(one) == new and gateway_of(two) == old
       {:ok, %{address: now}} = Grants.gateway_endpoint(one)
       assert now != was
       assert {201, %{"enrollment" => %{"gateway_addr" => ^now}}} = enrol(credential, one)
-      assert world(device).revision > held.revision
-      assert Jason.encode!(world(device).rendered) =~ now
+      assert {201, _enrolled} = enrol(credential, two)
       assert placed?(old, one)
       assert Policies.platform_machines_of(one) == MapSet.new([old, new])
 
-      # The rest. An enrolment does not wait for the job's minute: it places
-      # the gateway in a network that has none, as it does in a new network.
+      # The device's World names the new gateway.
+      run_jobs()
+      assert world(device).revision > held.revision
+      assert Jason.encode!(world(device).rendered) =~ now
+
+      # The job's minute finds nothing to place.
+      before = ledgers()
+      minute!()
+      assert ledgers() == before
+
+      # The rest.
       did = out_of(:all)
       assert did =~ "network #{two} (#{slug.(two)}): removed the gateway listener of node #{old}"
       refute did =~ one
       assert did =~ "1 listeners removed"
-      run_jobs()
-      assert gateway_of(two) == nil
-      assert {201, %{"enrollment" => %{"gateway_addr" => in_two}}} = enrol(credential, two)
       assert gateway_of(two) == new
-      assert {:ok, %{address: ^in_two}} = Grants.gateway_endpoint(two)
+      {:ok, %{address: in_two}} = Grants.gateway_endpoint(two)
+      assert {201, %{"enrollment" => %{"gateway_addr" => ^in_two}}} = enrol(credential, two)
       run_jobs()
       assert world(old).revision > old_held.revision
 
@@ -316,7 +389,6 @@ defmodule SixnetWeb.GatewayMoveTest do
       second = joined!(path)
       begin()
       out_of(one)
-      minute!()
       assert gateway_of(one) == second and gateway_of(two) == old
 
       File.rm!(path)
@@ -333,7 +405,6 @@ defmodule SixnetWeb.GatewayMoveTest do
 
       assert did =~ "network #{two} (#{slug.(two)}): removed the gateway listener of node #{old}"
       assert did =~ "2 listeners removed"
-      minute!()
       assert gateway_of(one) == third and gateway_of(two) == third
 
       before = ledgers()
@@ -538,7 +609,6 @@ defmodule SixnetWeb.GatewayMoveTest do
       new = joined!(path)
       begin()
       out_of(one)
-      minute!()
       assert gateway_of(one) == new
 
       :ok = remove!(one, new)
@@ -561,6 +631,197 @@ defmodule SixnetWeb.GatewayMoveTest do
       assert out_of(one) =~ "0 listeners removed, 0 would be, 1 kept"
       assert ledgers() == before
       assert gateway_of(one) == old
+    end
+  end
+
+  describe "one network's move" do
+    # What another session would find is what is there outside a transaction.
+    # The read is after every query of the move, so one of them is between
+    # the removal and the placement.
+    test "leaves the network with a gateway in every state that is not inside its transaction",
+         %{path: path, old: old, one: one, two: two} do
+      new = joined!(path)
+      begin()
+      run_jobs()
+      look = fn -> {Repo.in_transaction?(), gateway_of(one)} end
+
+      stepped(fn -> out_of(one) end, fn _query -> send(self(), {:seen, look.()}) end)
+      seen = seen() ++ [look.()]
+
+      assert {true, nil} in seen
+      assert Enum.dedup(for {false, gateway} <- seen, do: gateway) == [old, new]
+      assert gateway_of(two) == old
+    end
+
+    test "renders a device there once, with the old gateway's rule out and the new one's " <>
+           "in, and leaves no node waiting for a gateway",
+         %{path: path, credential: credential, one: one, devices: devices} do
+      device = Map.fetch!(devices, one)
+      peer = device!(credential, one)
+      _new = joined!(path)
+      begin()
+      run_jobs()
+      {:ok, %{address: was}} = Grants.gateway_endpoint(one)
+      held = for node <- [device, peer], into: %{}, do: {node, Store.latest_world(node)}
+      for {_node, world} <- held, do: assert(Jason.encode!(world.rendered) =~ was)
+
+      out_of(one)
+      queued = for job <- all_enqueued(worker: RenderWorker), do: job.args["node_id"]
+      assert Enum.count(queued, &(&1 == device)) == 1
+      run_jobs()
+
+      {:ok, %{address: now}} = Grants.gateway_endpoint(one)
+
+      for {node, before} <- held do
+        world = Store.latest_world(node)
+        assert world.revision == before.revision + 1
+        assert Jason.encode!(world.rendered) =~ now
+        refute Jason.encode!(world.rendered) =~ was
+      end
+
+      refute Repo.exists?(from(mark in RenderMark, where: mark.outcome == :awaiting_gateway))
+    end
+
+    # The database refusing what is asked between the two steps stands for
+    # whatever ends a run there.
+    test "is whole or not at all in each network when a run ends between the two steps",
+         %{old: old} = context do
+      {new, [first, second, third] = networks} = begun!(context)
+      before = Map.new(networks, &{&1, facts(&1)})
+
+      stop = fn _query ->
+        if Process.get(:stopped) != true and Repo.in_transaction?() and gateway_of(second) == nil do
+          Process.put(:stopped, true)
+          {:error, %Postgrex.Error{}} = Repo.query("SELECT 1/0")
+        end
+      end
+
+      stepped(fn -> assert_raise Postgrex.Error, fn -> out_of(:all) end end, stop)
+      assert Process.get(:stopped)
+
+      assert Enum.map(networks, &gateway_of/1) == [new, old, old]
+      assert facts(first) != before[first]
+      assert facts(second) == before[second]
+      assert facts(third) == before[third]
+
+      # Run again, it moves the two that are left.
+      assert out_of(:all) =~ "2 listeners removed, 0 would be"
+      assert Enum.map(networks, &gateway_of/1) == [new, new, new]
+    end
+
+    # A place is not given twice, so a network where the new node's place has
+    # ended refuses its placement.
+    test "is taken back where the gateway is refused, which is said, and the other " <>
+           "networks are moved",
+         %{old: old} = context do
+      {new, [first, second, third] = networks} = begun!(context)
+      slug = fn network -> Repo.get!(Network, network).slug end
+      actor = Actor.system(:test, network_id: Network.platform_id())
+      {:ok, place} = Grants.grant(actor, Repo.get!(Node, new), Repo.get!(Network, second))
+      {:ok, _ended} = Grants.deactivate(actor, place, "test")
+      run_jobs()
+      before = facts(second)
+
+      would = out_of(:all, dry_run: true)
+      assert would =~ "0 listeners removed, 3 would be"
+
+      {printed, raised} = failed(fn -> Release.gateway_move_out_of(:all) end)
+
+      for moved <- [first, third] do
+        assert printed =~
+                 "network #{moved} (#{slug.(moved)}): removed the gateway listener of node #{old}, " <>
+                   "and placed the gateway here"
+      end
+
+      assert printed =~
+               "network #{second} (#{slug.(second)}): FAILED: the gateway listener of node " <>
+                 "#{old} stands as it did, and the gateway was not placed here: "
+
+      assert printed =~ "2 listeners removed, 0 would be, 1 FAILED"
+      assert raised =~ "1 networks were not moved, and are as they were."
+      assert Enum.map(networks, &gateway_of/1) == [new, old, new]
+      assert facts(second) == before
+
+      # Run again, it is refused again and nothing else is left to move.
+      {printed, _raised} = failed(fn -> Release.gateway_move_out_of(:all) end)
+      assert printed =~ "0 listeners removed, 0 would be, 1 FAILED"
+      assert facts(second) == before
+    end
+
+    # The revocation is between the read that finds the gateway and the first
+    # network's move.
+    test "is refused in every network when the new node is revoked while the command runs",
+         %{path: path, old: old, one: one, two: two} do
+      new = joined!(path)
+      begin()
+      run_jobs()
+      before = for network <- [one, two], do: facts(network)
+      actor = Actor.system(:test, network_id: Network.platform_id())
+      platform = Repo.get!(Network, Network.platform_id())
+
+      revoke = fn _query ->
+        if Process.get(:revoked) != true do
+          Process.put(:revoked, true)
+          {:ok, _revoked} = Overlay.revoke_node(actor, Repo.get!(Node, new), platform, "test")
+        end
+      end
+
+      assert {:ok, %{steps: steps}} = stepped(fn -> GatewayMove.out_of(:all) end, revoke)
+      assert Repo.get!(Node, new).status == :revoked
+
+      assert [{:error, :node_not_active}, {:error, :node_not_active}] =
+               Enum.map(steps, & &1.result)
+
+      assert gateway_of(one) == old and gateway_of(two) == old
+      assert for(network <- [one, two], do: facts(network)) == before
+    end
+
+    # Closing a network ends nothing in it, and it is opened again as it was:
+    # with the gateway it would then have had.
+    test "is made in a closed network as in any other",
+         %{path: path, old: old, credential: credential, one: one, two: two} do
+      new = joined!(path)
+      begin()
+      call!(credential, :put, "/networks/#{two}/closure", 200)
+      run_jobs()
+      assert approved_in(two) == old
+
+      assert out_of(:all) =~ "2 listeners removed, 0 would be"
+      assert approved_in(one) == new and approved_in(two) == new
+    end
+
+    # Two runs at once: the second has the lock when the first is done.
+    test "removes nothing where another run removed the listener first, and the job " <>
+           "places the gateway in a network left with none",
+         %{path: path, old: old, one: one, two: two} do
+      new = joined!(path)
+      begin()
+      run_jobs()
+      before = facts(one)
+
+      beaten = fn
+        %{query: "SELECT pg_try_advisory_xact_lock" <> _rest, params: [_class, ^one]} ->
+          if Process.get(:beaten) != true do
+            Process.put(:beaten, true)
+            :ok = remove!(one, old)
+            send(self(), {:seen, facts(one)})
+          end
+
+        _query ->
+          :ok
+      end
+
+      did = stepped(fn -> out_of(one) end, beaten)
+      assert [removed] = seen()
+      assert removed != before
+
+      assert did =~ "nothing removed: the gateway listener of node #{old} was removed while"
+      assert did =~ "0 listeners removed, 0 would be, 1 removed by another run"
+      assert facts(one) == removed
+      assert gateway_of(one) == nil and gateway_of(two) == old
+
+      minute!()
+      assert gateway_of(one) == new and gateway_of(two) == old
     end
   end
 

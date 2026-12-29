@@ -259,9 +259,10 @@ defmodule Sixnet.Release do
   end
 
   @doc """
-  Removes the old node's gateway listener from one network, or from every
-  network with `:all`, so that the minute's job places the new gateway there.
-  `dry_run: true` lists what it would remove and writes nothing:
+  Moves one network to the new gateway, or every network with `:all`: in each
+  it removes the old node's gateway listener and places the new gateway, in
+  one transaction, so that no network is left without a gateway between the
+  two. `dry_run: true` lists what it would do and writes nothing:
 
       bin/sixnet eval 'Sixnet.Release.gateway_move_out_of(:all, dry_run: true)'
       bin/sixnet eval 'Sixnet.Release.gateway_move_out_of("<network id>")'
@@ -270,7 +271,10 @@ defmodule Sixnet.Release do
   It prints a line for each listener, by network and node. It removes only the
   listener of a node that is not the installation's gateway, so before
   `gateway_move_begin/1`, and run a second time, it removes nothing and says
-  so. The old node keeps its place and its address in the network.
+  so. The old node keeps its place and its address in the network. A network
+  where the gateway cannot be placed is left as it was and printed as
+  `FAILED` with the reason; the others are moved, and the command ends with
+  an error that says how many were not.
   """
   def gateway_move_out_of(target, opts \\ []) when target == :all or is_binary(target) do
     case with_services(fn -> GatewayMove.out_of(target, opts) end) do
@@ -278,6 +282,7 @@ defmodule Sixnet.Release do
         count = fn result -> Enum.count(steps, &(&1.result == result)) end
         failed = Enum.count(steps, &match?(%{result: {:error, _reason}}, &1))
         kept = Enum.count(steps, &match?(%{result: {:kept, _reason}}, &1))
+        gone = count.(:gone)
 
         IO.puts(
           Enum.join(
@@ -286,6 +291,7 @@ defmodule Sixnet.Release do
                 "the gateway is node #{gateway.id} (#{gateway.name}): " <>
                   "#{count.(:removed)} listeners removed, #{count.(:would_remove)} would be" <>
                   if(kept > 0, do: ", #{kept} kept", else: "") <>
+                  if(gone > 0, do: ", #{gone} removed by another run", else: "") <>
                   if(failed > 0, do: ", #{failed} FAILED", else: "") <>
                   if(steps == [], do: ". There is no other node's listener to remove.", else: "")
               ],
@@ -293,7 +299,10 @@ defmodule Sixnet.Release do
           )
         )
 
-        if failed > 0, do: raise("#{failed} listeners were not removed. Run it again.")
+        if failed > 0 do
+          raise "#{failed} networks were not moved, and are as they were. Each is named " <>
+                  "above with its reason."
+        end
 
       {:error, :no_gateway} ->
         raise "The installation has no gateway, so nothing was removed. " <>
@@ -308,22 +317,30 @@ defmodule Sixnet.Release do
     did =
       case result do
         :removed ->
-          "removed the gateway listener of node #{node_id}"
+          "removed the gateway listener of node #{node_id}, and placed the gateway here"
 
         :would_remove ->
-          "would remove the gateway listener of node #{node_id}"
+          "would remove the gateway listener of node #{node_id}, and place the gateway here"
+
+        :gone ->
+          "nothing removed: the gateway listener of node #{node_id} was removed while " <>
+            "this ran"
 
         {:kept, :gateway_removed} ->
           "kept the gateway listener of node #{node_id}: " <>
             "the gateway's own listener here was removed before, and would not be placed again"
 
         {:error, reason} ->
-          "FAILED to remove the gateway listener of node #{node_id}: " <>
-            inspect(reason)
+          "FAILED: the gateway listener of node #{node_id} stands as it did, and the " <>
+            "gateway was not placed here: " <> refusal(reason)
       end
 
     "network #{network.id} (#{network.slug}): #{did}"
   end
+
+  # A changeset is printed by what it refused, and not with the row it was of.
+  defp refusal(%Ecto.Changeset{errors: errors}), do: inspect(errors)
+  defp refusal(reason), do: inspect(reason)
 
   @doc """
   Moves Gentility's network into a tenant, once, on an installation nothing has
