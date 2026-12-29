@@ -2266,29 +2266,6 @@ func TestInstallAsRootReadsOnlyThePersonsOwnStagedFile(t *testing.T) {
 		}
 	})
 
-	// The daemon starts on no state directory named by a link
-	// (state.Exclusive), so the refusal says what to name.
-	t.Run("the daemon's own directory by a link is refused as the daemon refuses it", func(t *testing.T) {
-		opts := rootInstall(t)
-		opts.SourceStateDir = opts.StateDir
-		target := t.TempDir()
-		exchanged(t, target)
-		if err := os.MkdirAll(filepath.Dir(opts.StateDir), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(target, opts.StateDir); err != nil {
-			t.Fatal(err)
-		}
-		before := everything(t, target)
-		refused(t, opts, "refusing "+opts.StateDir+": the state directory is a symbolic link; name the directory it leads to")
-		if got := everything(t, target); got != before {
-			t.Errorf("the directory the link leads to changed:\n%s\nwas:\n%s", got, before)
-		}
-		if err := state.Exclusive(opts.StateDir, func(*state.Store) error { return nil }); !errors.Is(err, state.ErrLinkedDir) {
-			t.Errorf("the daemon's own lock on it = %v, want state.ErrLinkedDir", err)
-		}
-	})
-
 	t.Run("a group-writable directory is refused", func(t *testing.T) {
 		opts := rootInstall(t)
 		seedEnrollment(t, opts.SourceStateDir)

@@ -87,6 +87,9 @@ type (
 )
 
 // Install installs and activates the connector's system service unit.
+//
+// A state directory that is itself a symbolic link is refused before anything
+// is written or stopped, as the daemon refuses one.
 func Install(ctx context.Context, opts Options, runner Runner) error {
 	return internal.Install(ctx, opts, runner)
 }

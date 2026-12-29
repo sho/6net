@@ -2728,7 +2728,8 @@ discarded for it (`Options.ReplaceIdentity`). That install changes the
 daemon's state directory, and it does so with the daemon stopped and the
 directory held:
 
-1. It refuses what it can refuse by reading or by asking: a second identity
+1. It refuses what it can refuse by reading or by asking: a state directory
+   that is itself a symbolic link (below), a second identity
    without `ReplaceIdentity`, an enrollment that was used already for the
    identity that is there, one a daemon has begun to join with, where the
    install was told to replace an identity and there is none yet, an
@@ -2761,6 +2762,11 @@ Before, steps 6 and 7 were done under the daemon that was running, which was
 restarted after. That daemon went on as the node it had in memory over a
 directory that held another, and could write its key and its status back
 into it.
+
+The daemon does not start on a state directory that is itself a symbolic
+link, so no install puts a service on one, whatever is in the directory and
+whether or not there is anything to stage. Name the directory the link leads
+to. A link earlier in the path is followed.
 
 The refusal of a second identity is a `*supervise.WouldReplaceError`
 (`errors.As`), which carries the state directory, the node the machine is,
@@ -3214,8 +3220,8 @@ identity's own file there in its place, or remove what is there if it is not
 this machine's identity, and install again. It is never read as no identity.
 A file that does not parse is refused by where in it the reading stopped,
 and with nothing of what is in it. The daemon's own read of its identity
-follows a link. A state directory whose own path is a loop of links is
-refused as that.
+follows a link. A state directory whose path goes through a loop of links is
+refused as that. One that is itself a link is refused before it is read.
 
 The questions an install puts to the state directory's lock leave an empty
 lock file (`.lock`) in a directory that had none, as every program that

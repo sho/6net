@@ -759,6 +759,21 @@ func serviceName(label string) string {
 	return strings.Join(parts, "-")
 }
 
+// stateDirNoLink refuses a state directory that is itself a symbolic link,
+// wherever it leads and whoever made it (state.ErrLinkedDir). The daemon takes
+// its directory by no link (state.Exclusive), so a service installed on one
+// would not start. A link earlier in the path is followed, by both.
+func stateDirNoLink(dir string) error {
+	// A directory that is not there is made. One that cannot be looked at is
+	// for whatever reads it next to say.
+	info, err := os.Lstat(dir)
+	if err != nil || info.Mode()&fs.ModeSymlink == 0 {
+		return nil
+	}
+	return fmt.Errorf("supervise: refusing %s: %w. The daemon does not start on a state directory that is named by a link. "+
+		"Nothing was written, and nothing was stopped", dir, state.ErrLinkedDir)
+}
+
 // Install puts the connector under this machine's supervisor and leaves it
 // running.
 //
@@ -778,6 +793,9 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	}
 	if opts.PlaceBinary != "" && (!filepath.IsAbs(opts.PlaceBinary) || filepath.Clean(opts.PlaceBinary) != opts.PlaceBinary) {
 		return fmt.Errorf("%w: got %q", ErrPlaceBinaryPath, opts.PlaceBinary)
+	}
+	if err := stateDirNoLink(opts.StateDir); err != nil {
+		return err
 	}
 
 	p, err := platformFor(opts)
@@ -2427,10 +2445,6 @@ func loadSourceEnrollment(opts Options, source string) (state.Enrollment, *os.Fi
 	}
 	if err != nil {
 		return none, nil, fmt.Errorf("supervise: reading %s: %w", source, err)
-	}
-	if dir.Mode()&fs.ModeSymlink != 0 && source == opts.StateDir {
-		return none, nil, fmt.Errorf("supervise: refusing %s: %w. A daemon does not start on a state directory that is named by a link. "+
-			"Nothing was written, and nothing was stopped", source, state.ErrLinkedDir)
 	}
 	person, err := sourceOwner(source, dir)
 	if err != nil {
