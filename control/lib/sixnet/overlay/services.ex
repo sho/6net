@@ -810,8 +810,10 @@ defmodule Sixnet.Overlay.Services do
   may not declare the kind) declares nothing and is logged, not refused: a place ends
   between two of the node's documents, and a refusal is of the whole heartbeat.
   It is logged when what is left out changes, and not on every beat
-  (`Sixnet.Overlay.LeftOut`). Its port is still held to what a port is: one
-  that would fail the heartbeat without the member fails it with it.
+  (`Sixnet.Overlay.LeftOut`).
+
+  A port outside 1 to 65535 is refused, whichever organization its entry
+  names and where it names none.
 
   Nothing is withdrawn by it either. A listener an earlier beat declared in
   another organization stays as it is until a person removes it.
@@ -858,25 +860,27 @@ defmodule Sixnet.Overlay.Services do
   # different projection error surfaces, so a partial batch is never a raise.
   defp declare_into_each(%Node{} = node, declarations) do
     declarations
-    |> Enum.reduce_while({:ok, []}, fn
-      {:left_out, organization_id, declaration}, {:ok, acc} ->
-        case port_refused(node, organization_id, declaration) do
-          nil -> {:cont, {:ok, acc}}
-          refused -> {:halt, {:error, refused}}
-        end
-
-      {organization_id, declaration}, {:ok, acc} ->
-        case ensure_declared(node, organization_id, declaration) do
-          {:ok, service} -> {:cont, {:ok, acc ++ [service]}}
-          {:error, reason} -> {:halt, {:error, reason}}
-        end
+    |> Enum.reduce_while({:ok, []}, fn entry, {:ok, acc} ->
+      case declare_entry(node, entry) do
+        {:ok, services} -> {:cont, {:ok, acc ++ services}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
     end)
   end
 
-  # What declaring an entry's port would have been refused with, or nil. An
-  # entry that names an organization it may not be declared in is written
-  # nowhere, so nothing else asks this of its port.
-  defp port_refused(%Node{} = node, organization_id, declaration) do
+  defp declare_entry(node, {:left_out, organization_id, declaration}) do
+    with :ok <- port_in_range(node, organization_id, declaration), do: {:ok, []}
+  end
+
+  defp declare_entry(node, {organization_id, declaration}) do
+    with :ok <- port_in_range(node, organization_id, declaration),
+         {:ok, service} <- ensure_declared(node, organization_id, declaration),
+         do: {:ok, [service]}
+  end
+
+  # Asked before the port is looked up: the column holds four bytes, and a
+  # query for a number past them raises.
+  defp port_in_range(%Node{} = node, organization_id, declaration) do
     attrs =
       Map.merge(declaration, %{
         node_id: node.id,
@@ -885,7 +889,7 @@ defmodule Sixnet.Overlay.Services do
       })
 
     changeset = NodeService.changeset(%NodeService{}, attrs)
-    if Keyword.has_key?(changeset.errors, :port), do: changeset
+    if Keyword.has_key?(changeset.errors, :port), do: {:error, changeset}, else: :ok
   end
 
   # One line for a beat, and only when it leaves out what the last one did
@@ -923,7 +927,7 @@ defmodule Sixnet.Overlay.Services do
   # so a kind goes where its owner may declare it, and is refused only where no
   # owner of the device may.
   #
-  # An entry that names an organization is narrowed to it last (`only_in/3`),
+  # An entry that names an organization is narrowed to it last (`only_in/2`),
   # once what is admitted and what is refused have been decided without it.
   defp parse_advertised(places, advertised) do
     Enum.reduce_while(advertised, {:ok, []}, fn entry, {:ok, acc} ->

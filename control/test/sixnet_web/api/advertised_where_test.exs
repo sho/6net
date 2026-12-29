@@ -350,12 +350,30 @@ defmodule SixnetWeb.Api.AdvertisedWhereTest do
     assert beat.() == []
   end
 
-  test "a port that is none is refused as it is without the member, wherever the entry names",
-       ctx do
-    refused = {422, %{"error" => "invalid_request"}}
+  test "a service left out does not keep what comes after it from being declared", ctx do
+    nowhere = door(%{org_id: UUIDv7.generate()})
+    assert {204, nil} = beats(ctx.host, [nowhere, %{kind: "egress", port: 8443}])
+    assert declared(ctx.host) == %{}
 
-    for port <- [-1, 0, 65_536, 70_000],
-        member <- [%{}, %{org_id: ctx.one.network}, %{org_id: UUIDv7.generate()}] do
+    assert declared(ctx.host, "egress") ==
+             %{ctx.one.network => :declared, ctx.two.network => :declared}
+  end
+
+  test "a port that is none is refused, whichever organization the entry names, or none", ctx do
+    refused = {422, %{"error" => "invalid_request"}}
+    third = tenant!("https://three.example")
+
+    # The last three are past what the column holds.
+    for port <- [-1, 0, 65_536, 70_000, 2 ** 31, 2 ** 63, -(2 ** 31) - 1],
+        member <- [
+          %{},
+          %{org_id: nil},
+          %{org_id: ctx.one.network},
+          %{org_id: ctx.two.network},
+          %{org_id: third.network},
+          %{org_id: UUIDv7.generate()},
+          %{org_id: "acme"}
+        ] do
       entry = door(Map.put(member, :port, port))
       assert beats(ctx.host, [entry]) == refused, inspect(entry)
       assert declared(ctx.host) == %{}
