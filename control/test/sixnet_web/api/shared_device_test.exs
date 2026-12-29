@@ -1054,10 +1054,12 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       assert named.(config) == Map.take(named.(whole), one.networks)
       refute_leaks(config, for(network <- two.networks, do: named.(whole)[network]))
 
-      # They come back where they were. The render finds nothing to write,
-      # and the document is the one the device held throughout.
+      # They come back where they were. The render gives the device's World
+      # the way those gateways have to its services again, which went with
+      # them, and finds nothing to write in the config: the document is the
+      # one the device held throughout.
       gateway!.(two, :approved)
-      assert outcome.() == :unchanged
+      assert outcome.() == :rendered
       assert document.() == whole
     end
 

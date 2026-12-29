@@ -141,7 +141,7 @@ defmodule Sixnet.Overlay.PolicyDocTest do
 
   test "what the page lists as accepted and matching nothing is" do
     prefix = acme().overlay_prefix
-    nobody = %{grants: [], subjects_by_handle: %{}}
+    nobody = %{grants: [], subjects_by_handle: %{}, platform_machines: MapSet.new()}
 
     # An IPv4 address is read as a name: accepted, with a warning.
     assert {:ok, parsed} =

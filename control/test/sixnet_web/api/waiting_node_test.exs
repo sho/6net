@@ -24,6 +24,7 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.Platform
   alias Sixnet.Overlay.ReachGrant
   alias Sixnet.Overlay.ReachGrants
   alias Sixnet.Overlay.ReachGrantSweeper
@@ -460,6 +461,28 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
     })
   end
 
+  # Both documents of a node as it holds them once these networks' gateways
+  # are away. The way a gateway has to a service is the gateway's
+  # (`Sixnet.Overlay.Render`, "A default path to a service is the
+  # gateway's"), and a network with no gateway has none: the World is
+  # without each rule from one of those gateways, under its next number
+  # where it had one. Nothing else of it changes, and the config is the one
+  # it had.
+  defp gatewayless(%{"world" => %{"rendered" => rendered} = world} = documents, networks) do
+    gateway = Platform.gateway_node().id
+    gateways = for network <- networks, do: address!(network, gateway) <> "/128"
+
+    case Enum.split_with(rendered["filters"], &(&1["src"] in gateways)) do
+      {[], _all} ->
+        documents
+
+      {_from_a_gateway, kept} ->
+        revision = world["revision"] + 1
+        rendered = %{rendered | "filters" => kept, "revision" => revision}
+        %{documents | "world" => %{world | "rendered" => rendered, "revision" => revision}}
+    end
+  end
+
   defp less(%{"src" => source, "dst" => to} = rule, {from, gone_to, port}) do
     key = if Map.has_key?(rule, "ports"), do: "ports", else: "port_ranges"
     gone = if key == "ports", do: port, else: [port, port]
@@ -503,12 +526,15 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
         for id <- ends, do: assert(lets?(before[id]["world"]["rendered"], path), "#{id}")
         assert allowed?.()
 
-        # The gateways go, and nothing a node holds changes for that.
+        # The gateways go, and a node goes on holding what it held, but for
+        # the way a gateway that is away had to its services.
         gateway!(away, :declared)
         waiting = Enum.filter(ends, &(outcome(&1) == :awaiting_gateway))
         assert laptop.id in waiting
         if unquote(who) == :the_paths_own, do: assert(waiting == ends)
-        assert read.() == before
+        held = read.()
+        assert held == Map.new(before, fn {id, whole} -> {id, gatewayless(whole, away)} end)
+        for id <- ends, do: assert(lets?(held[id]["world"]["rendered"], path), "#{id}")
 
         # The path ends. Whatever ends it queues a render of each end with
         # it, and that render is what takes the path out.
@@ -519,7 +545,7 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
         ended = read.()
 
         for id <- ends do
-          was = before[id]
+          was = held[id]
           now = ended[id]
           refute lets?(now["world"]["rendered"], path), "#{id}"
 
@@ -778,14 +804,19 @@ defmodule SixnetWeb.Api.WaitingNodeTest do
       doors!(one, ["door:9999"])
       assert ports_to(laptop, here, there) == [old.port]
       drawn_by_an_earlier_release!([laptop, old.node_id], here, there, 9999)
-      held = head_world(laptop)
       assert Enum.sort(ports_to(laptop, here, there)) == Enum.sort([old.port, 9999])
       assert [%{"name" => "sixnet.internal"}] = records.(laptop)
 
+      # The node that had the listener is now a machine of the platform's
+      # that is not the gateway here, and a policy gives nothing at one. So
+      # the port the policy asks for goes at once, though the policy still
+      # asks for it, and the listener's port is what is kept.
       {:ok, _removed} = Services.remove(Actor.system(:test), old, "moved")
       run_jobs()
       assert outcome(laptop) == :awaiting_gateway
-      assert head_world(laptop) == held
+      assert ports_to(laptop, here, there) == [old.port]
+      assert ports_to(old.node_id, here, there) == [old.port]
+      assert [%{"name" => "sixnet.internal"}] = records.(laptop)
 
       assert Repo.get_by!(NodeGrant, node_id: old.node_id, organization_id: second).status ==
                :active

@@ -350,6 +350,27 @@ defmodule Sixnet.Overlay.NodeClaims do
     )
   end
 
+  @doc """
+  The live claims by a machine of the platform's, for a query to join on
+  `node_id`: the nodes that are the platform's own machines, in whichever
+  network they hold a place.
+
+  The one rule for what the platform's machine is. A network's gateway is a
+  listener on one (`Sixnet.Overlay.Grants.gateway_service/1`), and a tenant's
+  policy opens nothing at one (`Sixnet.Overlay.Policies.platform_machines/1`).
+  A tenant writes neither half of it: the claim is the platform's own, and the
+  machine is in the platform's network, which no tenant's credential reaches.
+  """
+  @spec of_platform_machines() :: Ecto.Query.t()
+  def of_platform_machines do
+    from(claim in NodeClaim,
+      join: machine in Subject,
+      on: machine.id == claim.machine_id,
+      where: is_nil(claim.ended_at),
+      where: machine.organization_id == ^Network.platform_id()
+    )
+  end
+
   @doc "A subject's live nodes, in the order they were claimed, as its tenant has them."
   @spec active_nodes(:machine_id | :user_id | :case_runtime_id, Ecto.UUID.t()) :: [Node.t()]
   def active_nodes(owner, subject_id)
