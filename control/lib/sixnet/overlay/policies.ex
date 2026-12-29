@@ -655,11 +655,15 @@ defmodule Sixnet.Overlay.Policies do
   defp wrap_diagnostics({:error, diagnostics}), do: {:error, {:invalid_policy, diagnostics}}
 
   defp load_eval_opts(%Network{id: org_id}) do
-    grants =
+    # The places there are, and those a link made that have ended: the address
+    # and the name of one stay its device's, and a policy's tests ask.
+    {grants, ended_link_places} =
       NodeGrant
-      |> where([g], g.organization_id == ^org_id and g.status == :active)
+      |> where([g], g.organization_id == ^org_id)
+      |> where([g], g.status == :active or not is_nil(g.link_id))
       |> preload(:organization)
       |> Repo.all()
+      |> Enum.split_with(&(&1.status == :active))
 
     services =
       NodeService
@@ -690,6 +694,7 @@ defmodule Sixnet.Overlay.Policies do
       subjects_by_handle: subjects_by_handle,
       links_by_id: link_ctx.links_by_id,
       link_ceilings: link_ctx.link_ceilings,
+      ended_link_places: ended_link_places,
       active_import_slugs: link_ctx.provider_slugs,
       active_export_slugs: OrgLinks.active_export_slugs(org_id)
     }

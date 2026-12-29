@@ -34,6 +34,16 @@ defmodule Sixnet.Overlay.Policy.Tester do
   A person is one person by either name: a device synthesised for a member's
   `user:<id>` carries their handle, as one synthesised for the handle carries
   their id, and a rule that names them either way opens it.
+
+  No device is synthesised in the place of one that is there by a link. A
+  policy opens nothing at such a device but by a `link:` rule, within what the
+  other side exports, and nothing from it. So its address, a `hosts` alias of
+  that address and its own name there are answered as the device itself is: by
+  the edges compiled at it, and there are none once its place has ended. A
+  place's address and name are never given to another device, so they stay that
+  device's then. A range names none of these devices, in a test as in a rule:
+  one that no other device is in is given a device at an address in it that no
+  link's device has, and none if there is no such address.
   """
 
   alias Sixnet.Overlay.Network
@@ -46,6 +56,10 @@ defmodule Sixnet.Overlay.Policy.Tester do
 
   @doc """
   Runs every entry in `parsed_policy["tests"]`.
+
+  `opts` are `Sixnet.Overlay.Policy.Compiler.compile/2`'s, and with them:
+    * `:subjects_by_handle` — `%{lowercased_handle => subject}` for live members.
+    * `:ended_link_places` — the `NodeGrant`s a link made here that have ended.
 
   Returns `{:ok, passed_count}` or `{:error, [diagnostic]}`.
   """
@@ -166,6 +180,9 @@ defmodule Sixnet.Overlay.Policy.Tester do
     claims = Map.get(opts, :claims, %{})
     links_by_id = Map.get(opts, :links_by_id, %{})
 
+    by_a_link =
+      Enum.filter(grants, & &1.link_id) ++ Map.get(opts, :ended_link_places, [])
+
     %{
       grants: grants,
       endpoints: Enum.map(grants, &endpoint(&1, claims, links_by_id)),
@@ -173,6 +190,8 @@ defmodule Sixnet.Overlay.Policy.Tester do
       links_by_id: links_by_id,
       link_ceilings: Map.get(opts, :link_ceilings, %{}),
       used_indices: MapSet.new(grants, & &1.host_index),
+      link_indices: MapSet.new(by_a_link, & &1.host_index),
+      link_names: Map.new(by_a_link, &{&1.dns_label, &1.host_index}),
       next_synthetic: 0xFFFF_0000,
       hosts: Map.get(policy, "hosts", %{}),
       subjects_by_handle: Map.get(opts, :subjects_by_handle, %{}),
@@ -363,13 +382,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
             )
 
           nil ->
-            syn_user_id = deterministic_uuid(lower)
-
-            add_synthetic_grant(
-              %{user_id: syn_user_id, handle: lower, dns_label: lower, tags: []},
-              nil,
-              state
-            )
+            add_synthetic_for_name(lower, state)
         end
     end
   end
@@ -380,24 +393,56 @@ defmodule Sixnet.Overlay.Policy.Tester do
     Enum.find_value(state.subjects_by_handle, fn {handle, %{id: id}} -> id == uuid && handle end)
   end
 
-  defp add_synthetic_for_cidr(cidr_str, label, state) do
-    case Validator.parse_ipv6_cidr(cidr_str) do
-      {:ok, addr_tuple, _mask} ->
-        case Prefix.locate(%Postgrex.INET{address: addr_tuple, netmask: 128}) do
-          {:ok, _prefix, host_index} ->
-            add_synthetic_grant(
-              %{user_id: nil, handle: nil, dns_label: label, tags: []},
-              host_index,
-              state
-            )
+  # A name that is no member's and no device's of the organization's own.
+  defp add_synthetic_for_name(name, state) do
+    case state.link_names do
+      %{^name => host_index} ->
+        {link_device_cidr(host_index, state), state}
 
-          {:error, _} ->
-            {nil, state}
-        end
-
-      {:error, _} ->
-        {nil, state}
+      _no_device ->
+        add_synthetic_grant(
+          %{user_id: deterministic_uuid(name), handle: name, dns_label: name, tags: []},
+          nil,
+          state
+        )
     end
+  end
+
+  defp add_synthetic_for_cidr(cidr_str, label, state) do
+    with {:ok, addr_tuple, mask} <- Validator.parse_ipv6_cidr(cidr_str),
+         {:ok, _prefix, first} <-
+           Prefix.locate(%Postgrex.INET{address: addr_tuple, netmask: 128}) do
+      free = Enum.find(first..last_in(first, mask), &(&1 not in state.link_indices))
+
+      cond do
+        free ->
+          add_synthetic_grant(
+            %{user_id: nil, handle: nil, dns_label: label, tags: []},
+            free,
+            state
+          )
+
+        mask == 128 ->
+          {link_device_cidr(first, state), state}
+
+        true ->
+          {nil, state}
+      end
+    else
+      {:error, _} -> {nil, state}
+    end
+  end
+
+  # The last host index of the range `mask` long that `index` is in.
+  defp last_in(index, mask) do
+    size = Integer.pow(2, 128 - mask)
+    min(index - rem(index, size) + size - 1, Prefix.max_host_index())
+  end
+
+  # The address of a device that is there by a link, as an edge writes it.
+  defp link_device_cidr(host_index, state) do
+    %Postgrex.INET{address: address} = Prefix.address(state.network.overlay_prefix, host_index)
+    "#{:inet.ntoa(address)}/128"
   end
 
   defp add_synthetic_grant(claim_info, forced_index, state) do
