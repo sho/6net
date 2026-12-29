@@ -1455,6 +1455,12 @@ defmodule Sixnet.Overlay.KindsBehaviourTest do
 
       Repo.delete_all(Oban.Job)
       assert heartbeat(ctx, node, "vmrunner", 7470) == "204 vmrunner declared"
+
+      # The declaration leaves one job that queues them (`FarEndsWorker`),
+      # and they are queued once it has run.
+      refute stranger in queued.()
+      assert [fan_out] = all_enqueued(worker: Sixnet.Overlay.FarEndsWorker)
+      assert :ok = perform_job(Sixnet.Overlay.FarEndsWorker, fan_out.args)
       assert stranger in queued.()
       assert stored(ctx, stranger, stranger) == [[0, 65_535]]
 
