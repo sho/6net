@@ -228,6 +228,33 @@ defmodule Sixnet.Overlay.LockOrderTest do
     end
   end
 
+  # Two callers that each need both organizations' locks take them in the order
+  # of the organizations' ids, one organization's whole and then the next's.
+  test "the locks of two organizations are taken in the order of their ids, however they are named",
+       ctx do
+    elsewhere = bound_to(ctx.scope, organization_fixture())
+    {:ok, _grant} = Overlay.grant_address(elsewhere, ctx.laptop, network_of(elsewhere))
+    ids = Enum.sort([ctx.scope.network_id, elsewhere.network_id])
+    in_order = for id <- ids, table <- @order, do: "#{table}:org:#{id}"
+
+    named_backwards =
+      capture_lock_keys(fn ->
+        {:ok, :ok} =
+          Repo.transaction(fn -> Grants.lock_organizations(Enum.reverse(ids)) end)
+      end)
+
+    assert named_backwards == in_order
+
+    # A node in both, whose own lock comes after every one of them.
+    revoked =
+      capture_lock_keys(fn ->
+        {:ok, _node} = Overlay.revoke_node(ctx.scope, ctx.laptop, network_of(ctx.scope), "lost")
+      end)
+
+    assert Enum.take(revoked, length(in_order) + 1) ==
+             in_order ++ ["node_events:#{ctx.laptop.id}"]
+  end
+
   test "deselecting a removed relay locks before it reads, and locks even with nothing to do",
        ctx do
     # A relay nothing has selected: the read below finds no row, and the lock is
@@ -537,13 +564,18 @@ defmodule Sixnet.Overlay.LockOrderTest do
 
   defp capture_lock_tables(fun), do: fun |> capture_queries() |> lock_tables()
 
-  defp lock_tables(queries) do
+  # The key of every lock, in the order first taken.
+  defp capture_lock_keys(fun), do: fun |> capture_queries() |> lock_keys()
+
+  defp lock_tables(queries),
+    do: queries |> lock_keys() |> Enum.map(&(&1 |> String.split(":") |> hd())) |> Enum.uniq()
+
+  defp lock_keys(queries) do
     queries
     |> Enum.flat_map(fn
       {query, [key]} -> if advisory_lock?(query), do: [key], else: []
       {_query, _params} -> []
     end)
-    |> Enum.map(&(&1 |> String.split(":") |> hd()))
     |> Enum.uniq()
   end
 
