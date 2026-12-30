@@ -4,9 +4,10 @@ defmodule SixnetWeb.Api.PolicyController do
   services, reach, refusals and the exit.
   """
 
-  use SixnetWeb.Api.Reply, unkeyed: [:validate_policy]
+  use SixnetWeb.Api.Reply, claimed: [:put_policy], unkeyed: [:validate_policy]
 
   alias Sixnet.Api.Policy
+  alias SixnetWeb.Api.Reply
 
   ## Services
 
@@ -143,10 +144,9 @@ defmodule SixnetWeb.Api.PolicyController do
   def put_policy(conn, %{"network_id" => network_id} = params) do
     %{tenant: tenant, actor: actor} = conn.assigns
 
-    answer(
-      Policy.put_policy(tenant, actor, network_id, params["policy"], expected_etag(conn)),
-      & &1
-    )
+    # What `answer/2` makes of a save, kept with the policy it writes.
+    opts = [record: &Reply.record(conn, {200, &1})] ++ expected_etag(conn)
+    answer(Policy.put_policy(tenant, actor, network_id, params["policy"], opts), & &1)
   end
 
   def delete_policy(conn, %{"network_id" => network_id}) do

@@ -791,7 +791,7 @@ defmodule Sixnet.Overlay.RenderWorkerTest do
       "org_links.ex enqueue_consumers",
       "org_links.ex reconcile",
       "policies.ex clear",
-      "policies.ex set",
+      "policies.ex write",
       "reach_grants.ex append",
       "roster.ex close_network",
       "roster.ex reopen_network",

@@ -2287,13 +2287,12 @@ every tenant and are not settings.
   `grants` and `exports`, with a group as its members each time a rule names
   it. A group of 200 people named in 50 rules is 10,000.
 - **The time its tests take: 8 seconds**, all together, at a check and at a
-  save (`Sixnet.Overlay.Policy.Tester.budget_ms/0`). A save holds the network's
-  policy lock while they run. Waiting for that lock is not counted, and reading
-  the document is. The one
-  diagnostic, at `$.tests`, says how many tests finished. How long they take
-  depends on how busy the server is, so the same policy may pass when it is
-  sent again; one with fewer tests, or fewer targets in a test, finishes
-  sooner.
+  save (`Sixnet.Overlay.Policy.Tester.budget_ms/0`), reading the document
+  among it. They run before the save takes the network's policy lock, so
+  nothing else waits for them. The one diagnostic, at `$.tests`, says how many
+  tests finished. How long they take depends on how busy the server is, so the
+  same policy may pass when it is sent again; one with fewer tests, or fewer
+  targets in a test, finishes sooner.
 
 A client has to wait longer than that to hear the answer. 6net's sign-in
 service gives a policy call 10 seconds (`@read_ms` in
@@ -2312,6 +2311,31 @@ The refusal lists `diagnostics`, each with a `path`, a `message` and a `code`:
 
 At most 100 are listed, and then one at `$` that says how many more there are.
 
+### What a save's tests promise
+
+`PUT /networks/:id/policy` reads the network once, runs the policy's tests on
+what it read, and only then takes the network's policy lock and writes. The
+tests are not run again under the lock. So a save that succeeds says that every
+test held for the network as it was at one moment, up to about 8 seconds before
+the policy was written. The `warnings` are of the same moment.
+
+What can change between that moment and the write, and what the save then does:
+
+- **A device joins, leaves, is revoked, changes hands or has its tags changed,
+  or a link or the gateway does.** The policy is saved, and every device is
+  rendered from the network as it is by then. A test might now be answered
+  otherwise. It is asked again when the policy is next checked or saved, as it
+  is for any change that comes after a save.
+- **Somebody else saves or clears the policy.** With `If-Match` the save is 409
+  `etag_mismatch` and nothing is written. The header is looked at before the
+  tests, and again under the lock, which is what decides. Without it both saves
+  are written, and the last to finish is the policy in force, whichever was
+  sent first. A client that edits a policy it has read should send `If-Match`.
+- **The network is closed.** The save is 409 `network_closed` and nothing is
+  written.
+
+Whether a document is a policy at all does not hang on any of these.
+
 ### Sending a call again
 
 Every call that changes something takes an `Idempotency-Key` of up to 255
@@ -2321,8 +2345,14 @@ days.
 
 - The same key with a different call or actor is 422 `idempotency_key_reused`.
 - 409 `idempotency_key_in_use` means the first is still running: send it again
-  later. If the service died during an enrolment or a node's revocation this
-  lasts up to five minutes, and the call then runs again.
+  later. Where an enrolment, a node's revocation or the save of a policy ended
+  in a 500, or the service died, the key is in use for up to five minutes, and
+  the same call then runs again. The key stays that call's: another document
+  under it is 422 `idempotency_key_reused`.
+- A policy is written at most once for a key, and its answer is kept with it.
+  From the moment it is written the key answers with that, whatever became of
+  the service. A save that finds another call has taken its key over writes
+  nothing, and is 409 `idempotency_key_in_use` too.
 - A call that was refused does not spend its key. Nothing it began is left
   open, so it can be sent again with the same key.
 - 503 `retry` means what the call was about changed while it ran: ending a
@@ -2339,8 +2369,9 @@ to 500 (100 if absent). `wait` holds the call for up to 30 seconds when there
 is nothing yet.
 
 An event names a `network_id`, a `resource` (`nodes`, `presence`, `services`,
-`reach`, `refusals`, `exit` or `traffic`) and the `record_id` that changed,
-where it is one record. It does not say what the record became: read that.
+`reach`, `refusals`, `exit`, `policy` or `traffic`) and the `record_id` that
+changed, where it is one record. It does not say what the record became: read
+that.
 
 `traffic` means new byte counts were kept for the network, and `GET /traffic`
 now answers with them. Counts are kept once a minute while nodes report any, so

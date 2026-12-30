@@ -554,18 +554,23 @@ defmodule Sixnet.Api.Policy do
     with {:ok, _network} <- Lookup.network(tenant, network_id), do: {:error, :invalid}
   end
 
-  @doc "Replaces the network's JSON access control policy."
+  @doc """
+  Replaces the network's JSON access control policy.
+
+  `opts` are `Sixnet.Overlay.Policies.set/4`'s, but that `:record` is called
+  with the view this answers.
+  """
   @spec put_policy(Tenant.t(), Actor.t(), term(), term(), keyword()) :: {:ok, map()} | error()
   def put_policy(tenant, actor, network_id, raw_policy, opts \\ [])
 
   def put_policy(tenant, actor, network_id, raw_policy, opts) when is_binary(raw_policy) do
+    record = Keyword.get(opts, :record, fn _view -> :ok end)
+    opts = Keyword.put(opts, :record, &record.(saved_view(&1, &2)))
+
     with {:ok, network} <- Lookup.network(tenant, network_id),
          {:ok, policy, meta} <-
            Overlay.set_policy(in_network(actor, network), network, raw_policy, opts) do
-      {:ok,
-       policy_view(policy)
-       |> Map.put(:tests_passed, meta.tests_passed)
-       |> Map.put(:warnings, meta.warnings)}
+      {:ok, saved_view(policy, meta)}
     end
   end
 
@@ -581,6 +586,9 @@ defmodule Sixnet.Api.Policy do
       {:ok, policy_view(policy)}
     end
   end
+
+  defp saved_view(policy, %{tests_passed: _, warnings: _} = checked),
+    do: Map.merge(policy_view(policy), checked)
 
   defp policy_view(policy) do
     %{

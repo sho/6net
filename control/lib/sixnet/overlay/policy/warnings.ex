@@ -44,6 +44,8 @@ defmodule Sixnet.Overlay.Policy.Warnings do
     active_export_slugs = Map.get(opts, :active_export_slugs, MapSet.new())
     active_import_slugs = Map.get(opts, :active_import_slugs, MapSet.new())
 
+    platforms = Compiler.naming_the_platforms(policy, Map.put_new(opts, :grants, []))
+
     ctx = %{
       local_labels: local_labels,
       known_handles: known_handles,
@@ -56,8 +58,8 @@ defmodule Sixnet.Overlay.Policy.Warnings do
       check_acls(Map.get(policy, "acls", []), ctx) ++
       check_grants(Map.get(policy, "grants", []), ctx) ++
       check_exports(Map.get(policy, "exports", []), ctx) ++
-      check_gateway(policy, opts) ++
-      check_platform_machines(policy, opts)
+      check_gateway(platforms.gateway) ++
+      check_platform_machines(platforms.machines)
   end
 
   # An entry that names a machine of the platform's which is not the gateway,
@@ -65,9 +67,8 @@ defmodule Sixnet.Overlay.Policy.Warnings do
   # such a machine nothing at either end (`Sixnet.Overlay.Policy.Compiler`).
   # It is the gateway's old node part way through a move, still named by an
   # address or a label a rule was written with.
-  defp check_platform_machines(policy, opts) do
-    for %{others: 0} = naming <-
-          Compiler.naming_platform_machines(policy, Map.put_new(opts, :grants, [])) do
+  defp check_platform_machines(machines) do
+    for %{others: 0} = naming <- machines do
       %{
         path: naming.path,
         code: "platform_machine_#{end_of(naming.side)}",
@@ -97,9 +98,8 @@ defmodule Sixnet.Overlay.Policy.Warnings do
   # A destination that names the gateway and nothing else opens nothing: no
   # rule opens anything at the gateway (`Sixnet.Overlay.Policy.Compiler`). One
   # that names other nodes too opens those, as `*` does, and is not a mistake.
-  defp check_gateway(policy, opts) do
-    for %{side: :dst, others: 0} = naming <-
-          Compiler.naming_the_gateway(policy, Map.put_new(opts, :grants, [])) do
+  defp check_gateway(gateway) do
+    for %{side: :dst, others: 0} = naming <- gateway do
       %{
         path: naming.path,
         code: "gateway_destination",

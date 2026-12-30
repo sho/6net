@@ -148,6 +148,30 @@ defmodule Sixnet.Overlay.PolicyWithoutEdgesTest do
     assert Enum.count(seen, &(&1 == 0)) > 50
   end
 
+  test "what names the gateway or a machine of the platform's is one answer, on random policies" do
+    seen =
+      for seed <- 1..1_500, own? <- [false, true] do
+        %{policy: policy, opts: opts} = RandomPolicy.build(seed)
+        policy = if own?, do: to_self(policy), else: policy
+
+        gateway =
+          policy |> Compiler.naming_the_gateway(opts) |> Enum.map(&Map.delete(&1, :at_gateway))
+
+        machines = Compiler.naming_platform_machines(policy, opts)
+
+        assert Compiler.naming_the_platforms(policy, opts) == %{
+                 gateway: gateway,
+                 machines: machines
+               },
+               "seed #{seed}"
+
+        {gateway != [], machines != []}
+      end
+
+    for both <- [{true, false}, {false, true}, {true, true}, {false, false}],
+        do: assert(Enum.count(seen, &(&1 == both)) > 100, inspect(both))
+  end
+
   # The policy with each rule of its `acls` to `autogroup:self` on every port,
   # and no grant.
   defp to_self(policy) do
@@ -304,6 +328,44 @@ defmodule Sixnet.Overlay.PolicyWithoutEdgesTest do
     once = work.(200)
     twice = work.(400)
     assert twice < 3 * once, "#{once}, then #{twice}"
+  end
+
+  # Four devices, and three prefixes of them all in a group that five rules name.
+  test "the warnings look a selector up once, and none where there is nothing to name" do
+    network = network()
+    opts = Map.put(devices(network, 4, fn _at -> nil end), :subjects_by_handle, %{})
+    address = :inet.ntoa(network.overlay_prefix.address)
+    [widest | _] = prefixes = for length <- [80, 90, 100], do: "#{address}/#{length}"
+
+    policy =
+      policy(network, %{
+        "groups" => %{"group:all" => prefixes},
+        "acls" =>
+          for(port <- 1..5, do: acl(["group:all"], ["group:all:#{port}", "[#{widest}]:#{port}"]))
+      })
+
+    # A prefix is made a range each time it is looked up.
+    asked = fn opts ->
+      TracedCalls.during([{Validator, :cidr_range, 2}], fn ->
+        send(self(), {:warned, Enum.map(Warnings.check(policy, opts), & &1.code)})
+      end)
+      |> length()
+    end
+
+    assert asked.(opts) == 0
+    assert_received {:warned, before}
+
+    # The group on either side, and a prefix as a destination.
+    [first | _] = opts.grants
+    gateway = %NodeService{node_id: first.node_id, kind: :gateway, port: 8443, status: :approved}
+
+    for services <- [[gateway], []] do
+      opts =
+        Map.merge(opts, %{services: services, platform_machines: MapSet.new([first.node_id])})
+
+      assert asked.(opts) == 3 + 3 + 1
+      assert_received {:warned, ^before}
+    end
   end
 
   # And what it holds: a process that is ended when it holds more than a few
