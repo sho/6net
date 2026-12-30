@@ -1904,6 +1904,75 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     refute State.paused?()
   end
 
+  # The page of an invitation, where every answer to a change is lost once too.
+  test "somebody who is invited says which of their devices come in with them", ctx do
+    native = ctx.native
+    {ada_browser, ada} = signed_up(unique_email())
+    {_bob_browser, bob} = signed_up(unique_email())
+    {:ok, nook} = Orgs.create(bob, "Nook")
+    deliver_all()
+    nook = Repo.reload!(nook)
+
+    [laptop, phone] =
+      for label <- ["laptop", "phone"] do
+        token = cli_login!(ctx, ada_browser, label)
+        material = enrol!(ctx, token, label)["enrollment"]
+        node = addressed!(native, Repo.reload!(Orgs.personal(ada)).id, register!(material))
+        read_events_until(fn -> Repo.get(Device, node) end)
+        node
+      end
+
+    # Opens an invitation, and joins with these devices ticked. Returns the ones
+    # that the page had ticked.
+    joins = fn ticked ->
+      {:ok, _invite, invite} = Invites.create(bob, nook.id, nil)
+      browser = ada_browser |> post("/invites", %{"token" => invite}) |> recycle()
+      page = browser |> get("/invites/confirm") |> html_response(200)
+
+      form =
+        for [_all, node, claim, shown] <-
+              Regex.scan(
+                ~r{name="devices\[([^\]]+)\]\[claim\]" value="([^"]+)".*?\[shown\]" value="(\w+)"}s,
+                page
+              ),
+            into: %{} do
+          box = if node in ticked, do: %{"in" => "1"}, else: %{}
+          {node, Map.merge(%{"claim" => claim, "shown" => shown}, box)}
+        end
+
+      assert Enum.sort(Map.keys(form)) == Enum.sort([laptop, phone])
+      joined = post(browser, "/invites/accept", %{"devices" => form})
+      assert redirected_to(joined) == "/orgs/#{nook.slug}"
+      deliver_all()
+      for {node, %{"shown" => "in"}} <- form, do: node
+    end
+
+    had_a_place? = fn node ->
+      path = "/networks/#{nook.id}/timeline"
+      api!(native, :get, path, 200) |> inspect(limit: :infinity) |> String.contains?(node)
+    end
+
+    # The phone is left out, and was never in.
+    assert Enum.sort(joins.([laptop])) == Enum.sort([laptop, phone])
+    addressed!(native, nook.id, laptop)
+    assert {404, _body} = api(native, :get, "/networks/#{nook.id}/nodes/#{phone}")
+    assert had_a_place?.(laptop)
+    refute had_a_place?.(phone)
+    kept_out = ada_browser |> get("/devices/#{phone}") |> html_response(200)
+    assert kept_out =~ "You keep it out"
+
+    # That holds when she leaves and is invited again, until she ticks it.
+    assert ada_browser |> post("/orgs/#{nook.slug}/leave") |> redirected_to()
+    deliver_all()
+    assert joins.([laptop, phone]) == [laptop]
+    for node <- [laptop, phone], do: addressed!(native, nook.id, node)
+
+    for method <- ["PUT", "DELETE"],
+        do: assert({method, "/api/v1/networks/#{nook.id}/nodes/#{phone}/absence"} in Lossy.lost())
+
+    refute State.paused?()
+  end
+
   # The design's check that the test does not pass for the wrong reason.
   test "with Ada's membership of Acme withheld, step 5 fails", ctx do
     native = ctx.native

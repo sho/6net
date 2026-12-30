@@ -152,6 +152,39 @@ defmodule SixnetAccounts.InvitesTest do
       assert {:ok, :joined, _org} = Invites.accept(account!(), token, "somebody else")
     end
 
+    test "is asked about without being used, and answers as accepting it would",
+         %{bob: bob, org: org} do
+      ada = account!("ada@example.com")
+      eve = account!()
+      ask = fn account, token -> Invites.open_to(account, token, unique_caller()) end
+
+      {:ok, _invite, token} = Invites.create(bob, org.id, "ada@example.com")
+      assert {:ok, :open, %{id: id}} = ask.(ada, token)
+      assert id == org.id
+      assert ask.(eve, token) == {:error, :wrong_account}
+      assert {:ok, :already_member, _org} = ask.(bob, token)
+      assert ask.(ada, "nonsense") == {:error, :invalid_invite}
+      assert ask.(%{ada | state: :closing}, token) == {:error, :account_closed}
+      assert [%{accepted_at: nil}] = Repo.all(Invite)
+      assert adds(org, ada) == 0
+
+      {:ok, invite, link} = Invites.create(bob, org.id, nil)
+      assert {:ok, :open, _org} = ask.(eve, link)
+      age(invite, [:expires_at], 8 * 86_400)
+      assert ask.(eve, link) == {:error, :invite_expired}
+      Invites.revoke(bob, org.id, invite.id)
+
+      {:ok, _joined, _org} = Invites.accept(ada, token, unique_caller())
+      assert {:ok, :already_member, _org} = ask.(ada, token)
+      assert ask.(%{eve | email: "ada@example.com"}, token) == {:error, :invite_used}
+
+      {:ok, _invite, link} = Invites.create(bob, org.id, nil)
+      for _n <- 1..(Orgs.member_limit() - 2), do: membership!(org, account!())
+      assert ask.(eve, link) == {:error, :org_full}
+      {:ok, _org} = Orgs.close(bob, org.id)
+      assert ask.(eve, link) == {:error, :org_closed}
+    end
+
     test "needs an active account", %{bob: bob, org: org} do
       {:ok, _invite, token} = Invites.create(bob, org.id, nil)
       ada = account!()

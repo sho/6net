@@ -11,9 +11,10 @@ defmodule SixnetAccounts.Cli.Absences do
   ## Who
 
   Everything here is about the account's own device, by this service's row for
-  it, in a shared organisation that the account is a member of. For any other
-  device nothing is sent, and the answer is the same whoever has it. The control
-  API is told who is signed in and holds them to be the device's person as well.
+  it, in a shared organisation that the account is a member of, or that it may
+  join (`joining/2`, `before_joining/3`). For any other device nothing is sent,
+  and the answer is the same whoever has it. The control API is told who is
+  signed in and holds them to be the device's person as well.
 
   No list of what somebody keeps out is given for anybody but themselves:
   `read/2` asks for the account's own, and there is no argument to ask for
@@ -35,6 +36,14 @@ defmodule SixnetAccounts.Cli.Absences do
   all (`SixnetAccounts.Control.Events`). So a device is never kept out of it, and
   is kept out of another only once it is listed there. Otherwise one that is in
   no network would be taken for one that is gone.
+
+  ## Before joining
+
+  Somebody who is invited says which of their devices come in with them. What
+  they say is sent before they are a member, so a device they leave out is never
+  in. Where it cannot all be done they do not join, and what was done is not
+  taken back, nor is it when the joining itself fails: it keeps a device out,
+  and the page shows it when it is opened again.
   """
 
   import Ecto.Query
@@ -82,6 +91,42 @@ defmodule SixnetAccounts.Cli.Absences do
           elsewhere: non_neg_integer()
         }
 
+  @typedoc """
+  What somebody who may join an organisation is shown. `devices` are theirs
+  that would come in with them: `:not_ready` where the organisation's network is
+  not made yet, and `:unknown` where the control API did not say what they keep
+  out. `choice` is whether they may choose for it now. `asks` is whether an owner
+  lets each new device in.
+  """
+  @type joining :: %{
+          devices:
+            [
+              %{
+                node_id: Ecto.UUID.t(),
+                name: String.t() | nil,
+                claim: String.t(),
+                kept_out: boolean(),
+                choice: boolean()
+              }
+            ]
+            | :not_ready
+            | :unknown,
+          asks: boolean() | :unknown
+        }
+
+  @typedoc """
+  What the page's form gave back of each device it showed, by its node id: the
+  claim it was shown with, whether it was shown as kept out (nil where there was
+  nothing to choose), and whether it is to come in.
+  """
+  @type said :: %{
+          optional(String.t()) => %{
+            claim: String.t(),
+            kept_out: boolean() | nil,
+            comes_in: boolean()
+          }
+        }
+
   @type refusal ::
           :no_such_device
           | :not_found
@@ -125,14 +170,20 @@ defmodule SixnetAccounts.Cli.Absences do
     MapSet.size(others) - Repo.aggregate(closed, :count)
   end
 
-  # The networks the account keeps the device out of. One row that cannot be
+  # The networks the account keeps the device out of.
+  defp kept_out(account, %Device{node_id: node_id}) do
+    with rows when is_list(rows) <- absences(account),
+         do: for({network, ^node_id} <- rows, into: MapSet.new(), do: network)
+  end
+
+  # Each network and device that the account keeps apart. One row that cannot be
   # read is a choice of theirs that would be missing.
-  defp kept_out(%Account{id: id} = account, %Device{node_id: node_id}) do
+  defp absences(%Account{id: id} = account) do
     with {:ok, %{"absences" => rows}} when is_list(rows) <-
            Direct.read(account, "/people/#{id}/absences"),
          read = Enum.map(rows, &absence/1),
          false <- :unread in read do
-      for {network, ^node_id} <- read, into: MapSet.new(), do: network
+      read
     else
       _not_said -> :unknown
     end
@@ -204,6 +255,99 @@ defmodule SixnetAccounts.Cli.Absences do
     end
   end
 
+  ## Before joining
+
+  @doc """
+  The account's devices, for the page that asks whether to join an organisation.
+  The caller knows that they may join it.
+  """
+  @spec joining(Account.t(), Org.t()) :: joining()
+  def joining(%Account{}, %Org{personal: false, prefix: nil}),
+    do: %{devices: :not_ready, asks: :unknown}
+
+  def joining(%Account{} = account, %Org{personal: false} = org),
+    do: %{devices: coming(account, org), asks: asks?(account, org)}
+
+  defp coming(account, org) do
+    with [_one | _more] = devices <- theirs(account),
+         rows when is_list(rows) <- absences(account) do
+      for {device, changeable} <- devices do
+        %{
+          node_id: device.node_id,
+          name: device.name,
+          claim: device.enrollment_id || "",
+          kept_out: {org.id, device.node_id} in rows,
+          choice: changeable == :yes
+        }
+      end
+    end
+  end
+
+  # One that is being removed is on its way out of everything.
+  defp theirs(%Account{id: id} = account) do
+    devices =
+      Repo.all(
+        from(d in Device,
+          where: d.account_id == ^id and is_nil(d.removed_at),
+          order_by: [d.first_seen_at, d.node_id]
+        )
+      )
+
+    for device <- devices,
+        changeable = changeable(account, device),
+        changeable != :being_removed,
+        do: {device, changeable}
+  end
+
+  defp asks?(account, org) do
+    case Direct.read(account, "/networks/#{org.id}") do
+      {:ok, %{"device_approval" => asks?}} when is_boolean(asks?) -> asks?
+      _not_said -> :unknown
+    end
+  end
+
+  @doc """
+  Has the account's devices stand as the page's form says, before the account
+  joins the organisation. The caller knows that they may join it, and lets them
+  only where this is `:ok`.
+
+  Each device that is to stay out is kept out, whatever it was shown as. One
+  that is to come in is let back only where it was shown as kept out. A device
+  that the form does not tell of, or tells of by another claim, is
+  `:devices_changed`, and nothing is sent. The first that is refused ends it.
+  """
+  @spec before_joining(Account.t(), Org.t(), said()) ::
+          :ok | {:error, :devices_changed | refusal()}
+  def before_joining(%Account{}, %Org{personal: false, prefix: nil}, _said), do: :ok
+
+  def before_joining(%Account{} = account, %Org{personal: false} = org, said) do
+    devices = theirs(account)
+
+    if Enum.all?(devices, fn {device, _changeable} -> shown?(device, said) end) do
+      Enum.reduce_while(devices, :ok, fn {device, _changeable}, :ok ->
+        case choose(account, org, device, said[device.node_id]) do
+          :ok -> {:cont, :ok}
+          refused -> {:halt, refused}
+        end
+      end)
+    else
+      {:error, :devices_changed}
+    end
+  end
+
+  defp shown?(%Device{} = device, said) do
+    case said[device.node_id] do
+      %{claim: claim} -> up_to_date(device, claim) == :ok
+      nil -> false
+    end
+  end
+
+  defp choose(_account, _org, _device, %{kept_out: nil}), do: :ok
+  defp choose(_account, _org, _device, %{comes_in: true, kept_out: false}), do: :ok
+
+  defp choose(account, org, device, %{comes_in: comes_in?, claim: claim}),
+    do: put_there(account, device, org, claim, not comes_in?)
+
   ## Changing
 
   @doc """
@@ -234,12 +378,16 @@ defmodule SixnetAccounts.Cli.Absences do
   defp put(account, node_id, slug, said, absent?) do
     with {:ok, device} <- own(account, node_id),
          {:ok, org} <- shared(account, slug),
-         :ok <- may(changeable(account, device), absent?),
-         :ok <- up_to_date(device, said),
-         {:ok, claim} <- claim(account, device),
-         :ok <- set(account, device, org, claim, absent?) do
+         :ok <- put_there(account, device, org, said, absent?) do
       {:ok, org, device}
     end
+  end
+
+  defp put_there(account, device, org, said, absent?) do
+    with :ok <- may(changeable(account, device), absent?),
+         :ok <- up_to_date(device, said),
+         {:ok, claim} <- claim(account, device),
+         do: set(account, device, org, claim, absent?)
   end
 
   defp set(account, device, org, claim, absent?) do

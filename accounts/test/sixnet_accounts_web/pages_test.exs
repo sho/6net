@@ -141,7 +141,7 @@ defmodule SixnetAccountsWeb.PagesTest do
     page = conn |> get("/login") |> html_response(200)
     assert page =~ ~s(<body class="shell-auth">)
     assert page =~ ~s(<link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">)
-    assert page =~ ~s(<link rel="stylesheet" href="/app.css?v=3">)
+    assert page =~ ~s(<link rel="stylesheet" href="/app.css?v=4">)
     refute page =~ "aria-current"
 
     icon = get(conn, "/favicon.svg")

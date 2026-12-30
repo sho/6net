@@ -655,12 +655,43 @@ nothing of it is kept here, so:
 - 6net does not say that a person keeps a device out. An owner sees that the
   device is not there.
 
+### On the page of an invitation
+
+Somebody who opens an invitation they can accept is shown their devices, each
+with a box that is ticked unless they keep the device out of that organisation
+already. The page also says whether an owner lets each new device in.
+
+- What they choose is sent before they are a member, so a device they leave out
+  is never in. Each choice is one call, as on the device's page: an unticked
+  device is kept out, and one that is ticked after being kept out is let back.
+- They join only if all of it was done. Otherwise the page is shown again with
+  what they chose, and says that they have not joined. Nothing that was done is
+  taken back, then or when the joining itself is refused: a device stays out,
+  and its box is not ticked when the page is opened again.
+- If a device was added or signed in again since the page was opened, nothing is
+  sent and the page is shown again.
+- Nothing is sent for somebody who cannot accept the invitation, or who is a
+  member already.
+- A page that could not be told what they keep out says so, answers 503 and has
+  no button to join. One that could not be told whether an owner lets devices in
+  says that, and they can still join.
+- A device that has not finished joining 6net is listed with no box. Where the
+  organisation's network is not made yet there are no boxes at all. Both can be
+  kept out afterwards, on the device's page.
+- A device that this service has not read of yet, since it joined 6net only a
+  moment ago, is not listed. It comes in with its person, and can be kept out
+  afterwards in the same way.
+
+`6net accept` asks nothing: every device comes in that its person does not keep
+out of the organisation already.
+
 ### Deploying the device page
 
 Deploy every instance of `control/` first, at a release where only a device's own
 person may call `PUT` and `DELETE /networks/:id/nodes/:node_id/absence` and `GET
 /people/:id/absences`. There is no migration here. Before a `control/` without
-them the page says that it could not show this, and offers nothing.
+them the page says that it could not show this, and offers nothing, and nobody
+who has a device can join by the page of an invitation.
 
 **Before going back to a release of this service without the page**, note that a
 device that is kept out stays out, and its person has no page to let it back on.
