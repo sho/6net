@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -915,6 +916,23 @@ func throughLease(t *testing.T, lease *Lease) net.Conn {
 	return conn
 }
 
+// isReset connects to a lease that reaches no service, and fails unless the
+// caller is reset. The reset can come before the caller's connect has
+// returned, and the connect then fails with it.
+func isReset(t *testing.T, answer leaseGranted) {
+	t.Helper()
+
+	caller, err := net.DialTimeout("tcp", net.JoinHostPort(answer.Host, strconv.Itoa(answer.Port)), 2*time.Second)
+	if errors.Is(err, syscall.ECONNRESET) {
+		return
+	}
+	if err != nil {
+		t.Fatalf("dialling the lease: %v", err)
+	}
+	defer caller.Close()
+	readsPart(t, "caller", caller, "")
+}
+
 // unanswered is a dial the far end never answers: it ends when its context
 // does, with that context's error, as the netstack's own dial does.
 func unanswered(ctx context.Context) (net.Conn, error) {
@@ -970,13 +988,7 @@ func TestLeaseDoesNotDialAgainAfterARefusal(t *testing.T) {
 	}, log.logf)
 	lease.DialAttempt = 50 * time.Millisecond
 
-	conn := throughLease(t, lease)
-
-	// The gateway closes the caller's socket when the dial fails.
-	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if _, err := conn.Read(make([]byte, 1)); err == nil {
-		t.Fatal("the lease answered over a connection that was refused")
-	}
+	isReset(t, granted(t, askForLease(t, leaseAPI(t, lease), leasedService)))
 
 	// Long enough for three more attempts, had it been trying again.
 	time.Sleep(200 * time.Millisecond)
@@ -1000,13 +1012,9 @@ func TestLeaseStopsDiallingAtItsBudget(t *testing.T) {
 	lease.DialAttempt = 50 * time.Millisecond
 	lease.DialTimeout = 220 * time.Millisecond
 
-	conn := throughLease(t, lease)
+	answer := granted(t, askForLease(t, leaseAPI(t, lease), leasedService))
 	began := time.Now()
-
-	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if _, err := conn.Read(make([]byte, 1)); err == nil {
-		t.Fatal("the lease answered over a connection that never opened")
-	}
+	isReset(t, answer)
 
 	if spent := time.Since(began); spent > time.Second {
 		t.Errorf("the lease went on dialling for %s past a 220ms budget", spent)

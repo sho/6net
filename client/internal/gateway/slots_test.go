@@ -411,10 +411,7 @@ func TestTheSlotComesBackHoweverALeaseEnds(t *testing.T) {
 			d.mu.Lock()
 			d.dialErr = errors.New("connection refused")
 			d.mu.Unlock()
-			caller := (&carrying{t: t}).connected(d.granted(acmeDatabase))
-			if _, ended := ends(caller, 5*time.Second); !ended {
-				t.Error("a lease whose onward dial failed was not closed towards its caller")
-			}
+			isReset(t, d.granted(acmeDatabase))
 		},
 		"its service says nothing after its caller's side has ended": func(_ *testing.T, d *door) {
 			d.lease.Silence = 200 * time.Millisecond
