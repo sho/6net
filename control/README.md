@@ -590,6 +590,38 @@ No rows is the answer to hope for. If it names a network, decide about it
 before the deploy: whoever owns the policy makes it smaller first, or knows
 that their next save will be refused until they do.
 
+### A machine's node is replaced when the new one joins, at the deploy that first has that rule
+
+[Replacing a machine's node](#replacing-a-machines-node) revokes the older
+nodes once the new one has joined. The process that serves the exchange queues
+that, so one of an earlier release queues nothing: a machine that joins through
+it during the deploy keeps its older node beside the new one. The same is so
+after a rollback, for material minted before it. There is no migration.
+
+Once only this release runs, and again after a rollback, list the machines with
+more than one live node. This only reads:
+
+```sql
+SELECT c.tenant_id, s.organization_id AS network_id, c.machine_id,
+       array_agg(c.node_id ORDER BY c.claimed_at, c.id) AS nodes
+FROM node_claims c
+JOIN nodes n ON n.id = c.node_id AND n.status = 'active'
+JOIN subjects s ON s.id = c.machine_id AND s.computer_id IS NULL
+WHERE c.ended_at IS NULL AND c.tenant_id IS NOT NULL
+GROUP BY 1, 2, 3 HAVING count(*) > 1
+ORDER BY 1, 2, 3;
+```
+
+No rows is the answer to hope for. `nodes` has the newest last. A machine whose
+new node is joining at that moment is listed too, so run it again in a minute.
+For one still listed, the tenant looks at which node it uses and sends `DELETE
+/nodes/:node_id` for the others. The next node that joins with `replace: true`
+takes them all.
+
+A revocation that fails ten times, over about twenty minutes, is not tried
+again and leaves the same. Its `Sixnet.Overlay.ReplacementWorker` row in
+`oban_jobs` is `discarded` and has the reason, for seven days.
+
 ### Rolling back to this release from a later one
 
 A service's kind is stored as a word. A later release may write a word this
@@ -1488,7 +1520,7 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 | `DELETE /api/v1/networks/:id/members/:person_id` | Ends the membership and withdraws the addresses their nodes had there by it. A device of theirs that is there by a [link](../docs/policy.md#links-between-organisations) keeps its address: that is the link's. A member removed while the network is closed is not restored when it reopens |
 | `PUT /api/v1/networks/:id/subjects/:subject_id` | Creates a `machine`, `runtime` or `computer` (`kind`), or changes its `label`. A `computer` may have a `purpose`, set when it is made: `site_runtime`, for the one that runs the network's [Sites](#a-networks-sites-computer). Naming another later is 409 `purpose_fixed` |
 | `DELETE /api/v1/networks/:id/subjects/:subject_id` | Removes it. A machine's nodes are revoked |
-| `POST /api/v1/networks/:id/subjects/:subject_id/enrollments` | Mints a machine's join material, returned once. A machine with a live node is refused unless `replace` is true, which revokes that node once the new material is minted: if the call fails the node keeps working. In a closed network it is 409 `network_closed`, with nothing minted and no node revoked. The network's gateway is placed with the first enrolment |
+| `POST /api/v1/networks/:id/subjects/:subject_id/enrollments` | Mints a machine's join material, returned once. A machine with a live node is refused unless `replace` is true. Then `replaces` has the ids of its live nodes, which are revoked [when the new one has joined](#replacing-a-machines-node), and `replaced` is always `[]`. In a closed network it is 409 `network_closed`, with nothing minted and no node revoked. The network's gateway is placed with the first enrolment |
 | `POST /api/v1/networks/:id/computers/:computer_id/enrollments` | Lets a computer's machine join: see [a computer's node](#a-computers-node) |
 | `DELETE /api/v1/networks/:id/computers/:computer_id/nodes` | Revokes every node of the computer's machines and ends their open enrolments, with an optional `reason`. The computer and its machines stay, and may join again. Works on a removed computer and in a closed network. Answers `computer_id` and the node ids `revoked` |
 | `GET /api/v1/networks/:id/subjects/:subject_id/presence?since=` | Whether a live node of the machine, runtime or computer has joined or been heard from after `since`, an RFC 3339 time (ever, if absent): `seen_since`, and `last_seen_at` or null |
@@ -1629,6 +1661,32 @@ Nodes report more often while somebody reads it, so close it when nobody is
 looking. It ends when the tenant's credential is replaced or disabled. Connect
 again whenever it ends: a new `snapshot` fills the gap. Errors come before the
 stream, as JSON.
+
+### Replacing a machine's node
+
+`POST /subjects/:subject_id/enrollments` with `replace: true` mints join
+material for a machine that has a live node. The call revokes nothing. Its
+answer has `replaces`, the ids of the machine's live nodes, and `replaced`,
+which is always `[]`.
+
+- **When a node joins with the material**, the machine's older nodes are
+  revoked, all or none, with the call's `reason`. A node joins by exchanging
+  the enrolment, and a device that is on the network already by being
+  [attached](#one-device-two-tenants) with it. The revocation follows within
+  moments, so for that long the machine has both. Each node revoked is an
+  [event](#events), and `GET /nodes/:node_id` then gives its `status` as
+  `revoked`.
+- **If no node joins**, because the material is not used, lapses or is
+  [taken back](#taking-back-an-enrolment), the machine's nodes stay as they are.
+- **Of two nodes that join**, the one that registered last stays.
+
+A machine with no live node is enrolled the same with `replace: true` as
+without it, and `replaces` is `[]`.
+
+`replace` is not a way to cut a machine off. For one that is lost or stolen,
+send `DELETE /nodes/:node_id` for its node, or
+`DELETE /networks/:id/subjects/:subject_id` for the machine. Either takes
+effect before it answers.
 
 ### Taking back an enrolment
 

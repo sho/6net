@@ -207,6 +207,7 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   alias Sixnet.Overlay.NodeKey
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.Render.Store
+  alias Sixnet.Overlay.ReplacementWorker
   alias Sixnet.Overlay.NodeSubject
   alias Sixnet.Overlay.UserGrants
   alias Sixnet.Overlay.UserGrantWorker
@@ -365,13 +366,18 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   `machine` must belong to the actor's organization —
   `Sixnet.Overlay.NodeSubject` refuses before anything is appended. For the
   gateway that organization is the platform's, and
-  `Sixnet.Overlay.create_enrollment_for_machine/2` is the door that also
+  `Sixnet.Overlay.create_enrollment_for_machine/3` is the door that also
   asks whether this actor may decide it.
 
   The refusals are `create_for_runtime/2`'s, minus `:runtime_already_enrolled`:
   `{:error, :head_unavailable}`, `{:error, :not_minting}`,
   `{:error, :enrollment_gone}`, `{:error, :subject_not_in_organization}` and
   `{:error, :organization_closed}`.
+
+  `replace: true` in `opts`, with a `:reason`, is written down with the
+  enrollment and changes nothing here. Once a node has joined by it, by
+  `exchange/2` or `attach/2`, the machine's older nodes are revoked
+  (`Sixnet.Overlay.ReplacementWorker`).
 
   A machine made for a loop's computer is `{:error, :computer_machine}`: its
   node is its guest's alone, by the join trade
@@ -381,12 +387,21 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
           {:ok, minted()}
           | {:error,
              :head_unavailable | :not_minting | :enrollment_gone | :computer_machine | term()}
-  def create_for_machine(%Actor{}, %Subject{kind: "machine", computer_id: computer_id})
+  @spec create_for_machine(Actor.t(), Subject.t(), keyword()) ::
+          {:ok, minted()}
+          | {:error,
+             :head_unavailable | :not_minting | :enrollment_gone | :computer_machine | term()}
+  def create_for_machine(actor, machine, opts \\ [])
+
+  def create_for_machine(%Actor{}, %Subject{kind: "machine", computer_id: computer_id}, _opts)
       when is_binary(computer_id),
       do: {:error, :computer_machine}
 
-  def create_for_machine(%Actor{} = actor, %Subject{kind: "machine", id: machine_id}) do
-    subject = %{machine_id: machine_id}
+  def create_for_machine(%Actor{} = actor, %Subject{kind: "machine", id: machine_id}, opts) do
+    subject =
+      if Keyword.get(opts, :replace, false),
+        do: %{machine_id: machine_id, replace: true, reason: Keyword.fetch!(opts, :reason)},
+        else: %{machine_id: machine_id}
 
     with :ok <- NodeSubject.in_organization(actor, subject), do: mint_or_abandon(actor, subject)
   end
@@ -1354,7 +1369,8 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
              machine_key: machine_key(node.id),
              head_node_id: node.head_node_id
            }),
-         {:ok, _spent} <- Enrollments.exchange(actor, bound),
+         {:ok, spent} <- Enrollments.exchange(actor, bound),
+         :ok <- ReplacementWorker.enqueue(spent),
          :ok <- enqueue_grants(node.id, grant_organizations(enrollment), registered_event_id),
          :ok <- reconcile_person(enrollment) do
       {:ok, {attached(enrollment, node.id), enrollment.preauth_key_id}}
@@ -1463,7 +1479,8 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
 
   # The exchange proper: the credential, the token where the enrollment names a
   # runtime, the material that makes the next hour idempotent, and the fact.
-  # In that order, because each one is what the next is a record of.
+  # In that order, because each one is what the next is a record of. Then what
+  # the node replaces, which is a job's to revoke.
   defp issue_material(%Enrollment{} = enrollment, %Node{} = node) do
     actor = actor(Repo.get!(Network, enrollment.organization_id))
     {credential, credential_hash} = Credentials.mint()
@@ -1472,7 +1489,8 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
          {:ok, runtime_token} <- issue_runtime_token(actor, node, enrollment),
          material = %{"node_credential" => credential, "runtime_token" => runtime_token},
          {:ok, _expires_at} <- Enrollments.store_material(enrollment, material),
-         {:ok, _exchanged} <- Enrollments.exchange(actor, enrollment) do
+         {:ok, exchanged} <- Enrollments.exchange(actor, enrollment),
+         :ok <- ReplacementWorker.enqueue(exchanged) do
       {:ok, exchanged(node, material)}
     end
   end

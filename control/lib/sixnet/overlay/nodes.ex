@@ -45,6 +45,7 @@ defmodule Sixnet.Overlay.Nodes do
   alias Sixnet.Overlay.ClaimExpiry
   alias Sixnet.Overlay.ClaimLapseWorker
   alias Sixnet.Overlay.DerpRevocations
+  alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.Enrollments
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Node
@@ -590,6 +591,61 @@ defmodule Sixnet.Overlay.Nodes do
   def release_together(actor, nodes, tenant_id, reason) do
     false = Repo.in_transaction?()
     attempt(Enum.map(nodes, & &1.id), &release(actor, &1, tenant_id, reason, &2))
+  end
+
+  @doc """
+  Ends the tenant's claim on every live node a machine had before the one this
+  enrollment put on the network: all of them, or none. Answers their ids.
+
+  Each is `release/4`. The enrollment's own node is locked with them, and which
+  of them are older is read again under the locks. If the claim the enrollment
+  made has ended, nothing is: the machine's other nodes are not taken for one it
+  no longer has.
+
+  `{:error, :node_not_in_organization}` where one of them is not the
+  enrollment's organization's to revoke (`revocable_in/2`).
+  """
+  @spec release_older(term(), Enrollment.t(), String.t()) ::
+          {:ok, [Ecto.UUID.t()]} | {:error, term()}
+  def release_older(actor, %Enrollment{id: enrollment_id} = enrollment, reason) do
+    false = Repo.in_transaction?()
+
+    with_fresh_orgs(fn ->
+      AfterCommit.transact(fn ->
+        case older_than(enrollment_id) do
+          {_claim, []} -> {:ok, []}
+          {claim, older} -> release_older_locked(actor, enrollment, claim, older, reason)
+        end
+      end)
+    end)
+  end
+
+  defp release_older_locked(actor, enrollment, claim, older, reason) do
+    seeded = older |> Enum.flat_map(&revocation_org_ids/1) |> MapSet.new()
+
+    with :ok <- Grants.lock_organizations(MapSet.to_list(seeded)),
+         {:ok, _locked} <- each_node(Enum.sort([claim.node_id | older]), &lock_node/1),
+         {_claim, still} = older_than(enrollment.id),
+         nodes = for(id <- still, id in older, do: Repo.get!(Node, id)),
+         :ok <- all_revocable_in(nodes, enrollment.organization_id) do
+      each_node(nodes, fn node ->
+        with {:ok, _released} <- release(actor, node, claim.tenant_id, reason, seeded),
+             do: {:ok, node.id}
+      end)
+    end
+  end
+
+  defp older_than(enrollment_id) do
+    case NodeClaims.live_by(enrollment_id) do
+      nil -> {nil, []}
+      %NodeClaim{} = claim -> {claim, NodeClaims.older(claim)}
+    end
+  end
+
+  defp all_revocable_in(nodes, org_id) do
+    Enum.find_value(nodes, :ok, fn node ->
+      with :ok <- revocable_in(node, %{id: org_id}), do: nil
+    end)
   end
 
   @doc """
