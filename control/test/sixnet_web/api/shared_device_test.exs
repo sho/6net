@@ -1997,13 +1997,18 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
         |> Repo.preload(:organization)
       end
 
-      refused = fn port, at ->
+      refused_over = fn port, at, until ->
         [from, to] = [place.(ctx.two.server), place.(ctx.laptop.id)]
         node = Repo.get!(Node, ctx.laptop.id)
-        reach_refusal_fixture(node, from, to, port: port, at: at).id
+        reach_refusal_fixture(node, from, to, port: port, at: at, until: until).id
       end
 
-      Map.merge(ctx, %{base: "/networks/#{network}/refusals", second: second, refused: refused})
+      Map.merge(ctx, %{
+        base: "/networks/#{network}/refusals",
+        second: second,
+        refused: &refused_over.(&1, &2, &2),
+        refused_over: refused_over
+      })
     end
 
     defp hand_over!(ctx) do
@@ -2063,16 +2068,20 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       hand_over!(ctx)
       # Tried before the change, and reported after it.
       late = ctx.refused.(23, tried)
+      # Tried first before the change and last after it, in one report.
+      across = ctx.refused_over.(24, tried, DateTime.utc_now())
 
       assert refusals(ctx, ctx.second, "read") == []
-      for id <- [ahead, late], do: refusal(ctx, ctx.second, "read", id, 404)
+      for id <- [ahead, late, across], do: refusal(ctx, ctx.second, "read", id, 404)
 
       # Nor does the later time of the first person's lend its id to the entry
       # the second has for the same connection.
       own = ctx.refused.(22, DateTime.utc_now())
       assert refusals(ctx, ctx.second, "read") == [{22, own, 1}]
       assert %{"id" => ^own, "count" => 1} = refusal(ctx, ctx.second, "read", own, 200)
-      assert [{22, ^ahead, 2}, {23, ^late, 1}] = refusals(ctx, ctx.second, "manage")
+
+      assert refusals(ctx, ctx.second, "manage") ==
+               [{22, ahead, 2}, {23, late, 1}, {24, across, 1}]
     end
   end
 

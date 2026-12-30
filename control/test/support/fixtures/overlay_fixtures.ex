@@ -450,7 +450,8 @@ defmodule Sixnet.OverlayFixtures do
 
   @doc """
   One refused attempt `destination` reported: `source` → `destination`, on
-  `:port` (8080), `:count` times (1), last seen `:at` (now).
+  `:port` (8080), `:count` times (1), first seen `:at` (now) and last seen
+  `:until` (`:at`).
   """
   @spec reach_refusal_fixture(
           Overlay.Node.t(),
@@ -472,7 +473,7 @@ defmodule Sixnet.OverlayFixtures do
             port: Keyword.get(opts, :port, 8080),
             count: Keyword.get(opts, :count, 1),
             first_seen_at: at,
-            last_seen_at: at
+            last_seen_at: Keyword.get(opts, :until, at)
           }
         ],
         overflow: 0
