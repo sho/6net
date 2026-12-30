@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 )
 
@@ -101,14 +102,23 @@ func TestAFarEndThatTakesNothingIsGivenUpAndItsQueueWithIt(t *testing.T) {
 
 // One that is only slow has all of it, though it needs many times the limit.
 func TestAFarEndThatTakesSlowlyIsGivenAllOfIt(t *testing.T) {
-	near, far := newInMemory(t).dial()
+	m := newInMemory(t)
+	// The far end's system holds little, so nearly all of it is waited for.
+	room := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4 << 10, Default: 64 << 10, Max: 64 << 10}
+	if err := m.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &room); err != nil {
+		t.Fatal(err)
+	}
+	near, far := m.dial()
 	sent := fills(t, near)
-	// The far end's system makes room in steps of half of what it holds, so
-	// a step is a few of these reads.
 	const limit = 3 * finishLimit
-	done := finishing(near, limit)
+	done, waited := make(chan bool, 1), make(chan time.Duration, 1)
+	go func() {
+		began := time.Now()
+		done <- near.Finish(limit)
+		waited <- time.Since(began)
+	}()
 
-	began, got := time.Now(), 0
+	got := 0
 	some := make([]byte, sent/16)
 	for {
 		time.Sleep(limit / 7)
@@ -125,10 +135,10 @@ func TestAFarEndThatTakesSlowlyIsGivenAllOfIt(t *testing.T) {
 	if got != sent {
 		t.Errorf("the far end read %d bytes and the end of the stream, want %d", got, sent)
 	}
-	if took := time.Since(began); took < 2*limit {
-		t.Errorf("it took %s, so this did not show a far end that needs more than the limit", took)
-	}
 	finished(t, done, 5*time.Second, false)
+	if waited := <-waited; waited < limit {
+		t.Errorf("it was waited for %s, so this did not show a far end that needs more than the limit of %s", waited, limit)
+	}
 }
 
 // What the far end says meanwhile does not cost it what is queued for it: a
@@ -156,6 +166,43 @@ func TestAFarEndThatIsStillTalkingIsGivenAllOfIt(t *testing.T) {
 	finished(t, done, 5*time.Second, false)
 }
 
+// What the far end says is read, and does not fill the connection: a far end
+// that has to say all it has before it reads anything would read nothing.
+func TestWhatTheFarEndSaysIsThrownAway(t *testing.T) {
+	near, far := newInMemory(t).dial()
+	fills(t, near)
+	unread := func() int {
+		n, err := near.own.GetSockOptInt(tcpip.ReceiveQueueSizeOption)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	until := func(what string, so func() bool) {
+		t.Helper()
+		for end := time.Now().Add(10 * time.Second); !so(); time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("never so: %s (%d bytes are unread)", what, unread())
+			}
+		}
+	}
+	const said = 16 << 10
+	if _, err := far.Write(make([]byte, said)); err != nil {
+		t.Fatal(err)
+	}
+	until("what the far end said has come", func() bool { return unread() == said })
+
+	done := finishing(near, time.Minute)
+	until("what the far end said is read", func() bool { return unread() == 0 })
+	select {
+	case <-done:
+		t.Error("the far end, which has not taken all of it, was not waited for")
+	default:
+	}
+	_ = near.Close()
+	finished(t, done, 5*time.Second, false)
+}
+
 // Nothing is waited for where nothing is owed, or nobody is left to take it.
 func TestNothingIsWaitedForWhereNothingIsOwed(t *testing.T) {
 	const limit = time.Minute
@@ -165,6 +212,9 @@ func TestNothingIsWaitedForWhereNothingIsOwed(t *testing.T) {
 		"the far end hung up with it unread": func(t *testing.T, near *resettable, far net.Conn) {
 			fills(t, near)
 			_ = far.Close()
+		},
+		"the connection was over before its endpoint was found": func(_ *testing.T, near *resettable, _ net.Conn) {
+			near.own = nil
 		},
 		"the connection was reset": func(t *testing.T, near *resettable, _ net.Conn) {
 			fills(t, near)
@@ -176,6 +226,9 @@ func TestNothingIsWaitedForWhereNothingIsOwed(t *testing.T) {
 			open(t, near, far)
 			c(t, near, far)
 			finished(t, finishing(near, limit), 5*time.Second, false)
+			if !near.closed.Load() {
+				t.Error("the connection was finished with and is not closed")
+			}
 		})
 	}
 }

@@ -501,6 +501,30 @@ func TestOverARealNodeALeaseIsNotHeldOpenByAnEndThatHasStopped(t *testing.T) {
 			t.Errorf("the gateway closed a lease whose service was answering:\n%s", said)
 		}
 	})
+
+	// Last, for no lease is made once the gateway has begun to stop. A lease
+	// that waits for its service is open still, and the stop closes it and
+	// does not wait. Its service has the rest for as long as the node is up.
+	t.Run("a gateway that stops with something queued", func(t *testing.T) {
+		o.lease.Silence = time.Minute // so that no limit ends it first
+		caller, far, _ := open(t)
+		queued := leaves(t, caller)
+		callerEnds(t, caller)
+		_ = far.(interface{ CloseWrite() error }).CloseWrite()
+		_ = caller.SetReadDeadline(time.Now().Add(10 * time.Second))
+		if got, err := io.Copy(io.Discard, caller); got != 0 || err != nil {
+			t.Errorf("the caller read %d bytes and then %v, want the end of its answer", got, err)
+		}
+
+		if closed := o.lease.Stop(); closed != 1 {
+			t.Errorf("the stop closed %d leases, want the one that waits for its service", closed)
+		}
+		back(t)
+		if queued() == 0 {
+			t.Error("nothing was queued when the slot came back, so this did not show that it is not waited for")
+		}
+		whole(t, far)
+	})
 }
 
 // sendsUntilFull writes to conn until nothing more is taken for a while.
