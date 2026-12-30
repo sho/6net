@@ -1,0 +1,96 @@
+defmodule Sixnet.Overlay.PlaceAbsence do
+  @moduledoc """
+  That a person keeps a device of theirs out of a network.
+
+  A device that is absent from a network has no place there, its own or a
+  link's, whoever would give it one: no membership, no link and no decision of
+  the network's. Its other places are as they were.
+
+  An absence is of one claim, the one the network's tenant has on the device,
+  and lasts as long as the claim does. A person who leaves the network and comes
+  back finds the device absent still, unless it was the last of the tenant's
+  they were in, which ends the claim. One the tenant let go and claims again is
+  a new claim, and is absent from nothing. An absence may be set where the
+  person is no member yet.
+
+  `Sixnet.Overlay.UserGrants.keep_out/4` sets one and
+  `Sixnet.Overlay.UserGrants.end_absence/4` ends it, under the network's grant
+  lock, which every writer of a place holds while it decides. What reads it:
+
+    * `Sixnet.Overlay.Grants`, before it makes or brings back a place;
+    * `Sixnet.Overlay.DeviceApproval.waiting/0`: a device that is absent does
+      not wait for approval, which could not let it in;
+    * `Sixnet.Overlay.OrgLinks`, which asks for no place on behalf of one.
+  """
+
+  use Sixnet.Schema
+
+  import Ecto.Query
+
+  alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Repo
+
+  @primary_key false
+
+  schema "place_absences" do
+    belongs_to :claim, NodeClaim, primary_key: true
+    belongs_to :organization, Network, primary_key: true
+    field :inserted_at, :utc_datetime_usec
+  end
+
+  @doc """
+  The absence of the claim `:claim` from the network `:network`, for a query
+  that has the two under those names.
+  """
+  @spec here() :: Ecto.Query.t()
+  def here do
+    from(absence in __MODULE__,
+      where: absence.claim_id == parent_as(:claim).id,
+      where: absence.organization_id == parent_as(:network).id
+    )
+  end
+
+  @doc "Whether the device is absent from the network."
+  @spec absent?(Ecto.UUID.t(), Ecto.UUID.t()) :: boolean()
+  def absent?(node_id, network_id), do: node_ids(network_id, [node_id]) != []
+
+  @doc "Those of these devices that are absent from the network."
+  @spec node_ids(Ecto.UUID.t(), [Ecto.UUID.t()]) :: [Ecto.UUID.t()]
+  def node_ids(network_id, node_ids) do
+    Repo.all(
+      from(absence in __MODULE__,
+        join: claim in assoc(absence, :claim),
+        where: absence.organization_id == ^network_id,
+        where: claim.node_id in ^node_ids and is_nil(claim.ended_at),
+        select: claim.node_id
+      )
+    )
+  end
+
+  @doc "Sets the claim's absence from the network. One there already stays as it is."
+  @spec put(Ecto.UUID.t(), Ecto.UUID.t()) :: :ok
+  def put(claim_id, network_id) do
+    absence = %{
+      claim_id: claim_id,
+      organization_id: network_id,
+      inserted_at: DateTime.utc_now()
+    }
+
+    Repo.insert_all(__MODULE__, [absence], on_conflict: :nothing)
+    :ok
+  end
+
+  @doc "Ends the claim's absence from the network, and says whether there was one."
+  @spec delete(Ecto.UUID.t(), Ecto.UUID.t()) :: boolean()
+  def delete(claim_id, network_id) do
+    {deleted, _rows} =
+      Repo.delete_all(
+        from(absence in __MODULE__,
+          where: absence.claim_id == ^claim_id and absence.organization_id == ^network_id
+        )
+      )
+
+    deleted == 1
+  end
+end

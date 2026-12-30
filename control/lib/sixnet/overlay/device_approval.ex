@@ -24,6 +24,10 @@ defmodule Sixnet.Overlay.DeviceApproval do
   A place that is a link's is not the device's own. The device keeps it while it
   waits, as the link's, and accepting the link was the consent to that one.
 
+  A device its person keeps out of the network does not wait
+  (`Sixnet.Overlay.PlaceAbsence`): no decision of the network's lets it in. It
+  waits from when its person ends that.
+
   A machine's device, a runtime's and the gateway never wait: no member has them.
   Nor does anything in a closed network, which has no live member.
 
@@ -50,13 +54,11 @@ defmodule Sixnet.Overlay.DeviceApproval do
   alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
+  alias Sixnet.Overlay.PlaceAbsence
   alias Sixnet.Overlay.UserGrantWorker
   alias Sixnet.Repo
   alias Sixnet.Subjects.Membership
   alias Sixnet.Subjects.Subject
-
-  # How many jobs are written at once.
-  @insert_batch 500
 
   @type device :: %{
           node_id: Ecto.UUID.t(),
@@ -91,7 +93,8 @@ defmodule Sixnet.Overlay.DeviceApproval do
       join: node in Node,
       on: node.id == claim.node_id,
       where: network.device_approval and is_nil(claim.ended_at) and is_nil(membership.ended_at),
-      where: node.status == :active and not exists(own)
+      where: node.status == :active and not exists(own),
+      where: not exists(PlaceAbsence.here())
     )
   end
 
@@ -161,7 +164,7 @@ defmodule Sixnet.Overlay.DeviceApproval do
 
     with {:ok, changed} <-
            network |> Ecto.Changeset.change(device_approval: asks?) |> Repo.update() do
-      :ok = reconcile_each(waited)
+      :ok = UserGrantWorker.enqueue_each(waited)
       {:ok, changed}
     end
   end
@@ -174,21 +177,5 @@ defmodule Sixnet.Overlay.DeviceApproval do
         select: claim.user_id
       )
     )
-  end
-
-  # A run of its own for each person, whether or not one waits already, as at a
-  # reopen (`Sixnet.Overlay.GrantWorker`, "At a reopen"). A run that another
-  # transaction has queued and not committed may never be there to join. This
-  # one is there once the change is, and is started by nobody before. Where two
-  # run, the second finds the places there and writes nothing. They are queued
-  # together, because the network's locks are held meanwhile.
-  defp reconcile_each(user_ids) do
-    for batch <- Enum.chunk_every(user_ids, @insert_batch) do
-      batch
-      |> Enum.map(&UserGrantWorker.new(%{user_id: &1}, unique: false))
-      |> Oban.insert_all()
-    end
-
-    :ok
   end
 end

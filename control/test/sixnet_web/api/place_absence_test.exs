@@ -1,0 +1,512 @@
+defmodule SixnetWeb.Api.PlaceAbsenceTest do
+  @moduledoc """
+  `PUT` and `DELETE /networks/:network_id/nodes/:node_id/absence`: a device its
+  person keeps out of a network has no place there, whoever would give it one,
+  until its person ends that.
+  """
+
+  use SixnetWeb.ConnCase, async: true
+  use Oban.Testing, repo: Sixnet.Repo
+
+  import Ecto.Query
+  import Sixnet.OrgLinkFixtures
+  import SixnetWeb.ApiHelpers
+
+  alias Sixnet.Actor
+  alias Sixnet.Overlay
+  alias Sixnet.Overlay.ClaimExpirySweeper
+  alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.GrantWorker
+  alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeGrantEvent
+  alias Sixnet.Overlay.Nodes
+  alias Sixnet.Overlay.OrgLinks
+  alias Sixnet.Overlay.PlaceAbsence
+  alias Sixnet.Overlay.UserGrantWorker
+  alias Sixnet.Repo
+
+  # A World rendered with no login origin says so.
+  @moduletag :capture_log
+
+  # Of the device, unless another is named.
+  defp absence(ctx, verb, network, status \\ 200, opts \\ []) do
+    node = Keyword.get(opts, :node, ctx.laptop)
+    body = Keyword.get(opts, :body, %{enrollment_id: ctx.enrollment})
+    path = "/networks/#{network}/nodes/#{node}/absence"
+    call!(Keyword.get(opts, :cred, ctx.cred), verb, path, status, body, acting(ctx.person))
+  end
+
+  defp keep_out!(ctx, network) do
+    assert absence(ctx, :put, network) ==
+             %{"network_id" => network, "node_id" => ctx.laptop, "absent" => true}
+  end
+
+  defp let_back!(ctx, network) do
+    assert absence(ctx, :delete, network) ==
+             %{"network_id" => network, "node_id" => ctx.laptop, "absent" => false}
+  end
+
+  defp place(ctx, verb, network, status) do
+    path = "/networks/#{network}/nodes/#{ctx.laptop}/place"
+    call!(ctx.cred, verb, path, status, %{enrollment_id: ctx.enrollment}, acting(ctx.person))
+  end
+
+  defp member(ctx, verb, network),
+    do: call!(ctx.cred, verb, "/networks/#{network}/members/#{ctx.person}", 200)
+
+  defp approval(ctx, verb, network),
+    do: call!(ctx.cred, verb, "/networks/#{network}/device-approval", 200)
+
+  defp waiting(ctx, network) do
+    %{"waiting" => devices} = call!(ctx.cred, :get, "/networks/#{network}/waiting", 200)
+    for device <- devices, do: device["node_id"]
+  end
+
+  defp join!(cred, network, person) do
+    path = "/networks/#{network}/members/#{person}/enrollments"
+    %{"enrollment" => material} = call!(cred, :post, path, 201, %{label: "laptop"})
+    %{laptop: register!(material).id, enrollment: material["enrollment_id"]}
+  end
+
+  defp row(ctx, network),
+    do: Repo.get_by(NodeGrant, node_id: ctx.laptop, organization_id: network)
+
+  # The kinds of the events of the device's place, each with who it was by.
+  defp story(ctx, network) do
+    %NodeGrant{id: id} = row(ctx, network)
+    events = from(e in NodeGrantEvent, where: e.node_grant_id == ^id, order_by: e.seq)
+    for event <- Repo.all(events), do: {event.kind, event.actor_kind}
+  end
+
+  # As a tenant sees it: listed there, or not there at all.
+  defp in?(ctx, network) do
+    %{"nodes" => nodes} = call!(ctx.cred, :get, "/networks/#{network}/nodes", 200)
+    listed = Enum.any?(nodes, &(&1["node_id"] == ctx.laptop))
+    status = if listed, do: 200, else: 404
+    call!(ctx.cred, :get, "/networks/#{network}/nodes/#{ctx.laptop}", status)
+    listed
+  end
+
+  # Everything that gives a person's device a place, asked for at once.
+  defp reconciled!(ctx, networks) do
+    assert :ok = perform_job(UserGrantWorker, %{user_id: ctx.person})
+
+    for network <- networks do
+      args = %{
+        node_id: ctx.laptop,
+        organization_id: network,
+        registered_event_id: UUIDv7.generate()
+      }
+
+      assert :ok = perform_job(GrantWorker, args)
+    end
+
+    sweep()
+  end
+
+  defp sweep, do: OrgLinks.sweep(Actor.system(:link_sweep))
+
+  # The people whose reconcile is queued, each run as the queue would.
+  defp run_queued do
+    for %{args: %{"user_id" => person} = args} <- all_enqueued(worker: UserGrantWorker) do
+      assert :ok = perform_job(UserGrantWorker, args)
+      person
+    end
+  end
+
+  describe "a laptop of a person's in two networks" do
+    setup do
+      platform!()
+      cred = credential!()
+      [home, work] = [network!(cred), network!(cred)]
+      for network <- [home, work], do: place_gateway!(cred, network)
+      person = member!(cred, home)
+
+      ctx =
+        Map.merge(
+          %{cred: cred, home: home, work: work, person: person},
+          join!(cred, home, person)
+        )
+
+      member(ctx, :put, work)
+      reconciled!(ctx, [home, work])
+      assert in?(ctx, home) and in?(ctx, work)
+      ctx
+    end
+
+    test "leaves the one its person keeps it out of, and nothing else", ctx do
+      service = service!(ctx.cred, ctx.work, ctx.laptop, 8080)
+      at_home = {row(ctx, ctx.home), story(ctx, ctx.home)}
+      keep_out!(ctx, ctx.work)
+
+      refute in?(ctx, ctx.work)
+      assert in?(ctx, ctx.home)
+      assert {row(ctx, ctx.home), story(ctx, ctx.home)} == at_home
+      assert List.last(story(ctx, ctx.work)) == {"deactivated", "user"}
+      %{"services" => services} = call!(ctx.cred, :get, "/networks/#{ctx.work}/services", 200)
+      refute Enum.any?(services, &(&1["id"] == service and &1["status"] == "approved"))
+      home = ctx.home
+      assert %{"network_ids" => [^home]} = call!(ctx.cred, :get, "/nodes/#{ctx.laptop}", 200)
+
+      # Asked for again it is as it is.
+      before = story(ctx, ctx.work)
+      keep_out!(ctx, ctx.work)
+      assert story(ctx, ctx.work) == before
+    end
+
+    test "is let back in at its address by nothing but its person", ctx do
+      %{cred: cred, work: work, person: person} = ctx
+      before = row(ctx, work)
+      keep_out!(ctx, work)
+      told = story(ctx, work)
+
+      reconciled!(ctx, [work])
+      for verb <- [:delete, :put], do: member(ctx, verb, work)
+      reconciled!(ctx, [work])
+      for verb <- [:put, :delete], do: call!(cred, verb, "/networks/#{work}/closure", 200)
+      reconciled!(ctx, [work])
+      assert %{"error" => "absent"} = place(ctx, :put, work, 409)
+      assert %{"error" => "not_found"} = place(ctx, :delete, work, 404)
+
+      actor = Actor.system(:test, network_id: work)
+      [node, network] = [Repo.get!(Node, ctx.laptop), Repo.get!(Network, work)]
+      assert Grants.ensure(actor, node, network, approved: true) == {:error, :obsolete}
+      refute in?(ctx, work)
+      assert story(ctx, work) == told
+
+      emptied_queue()
+      let_back!(ctx, work)
+      assert run_queued() == [person]
+      assert in?(ctx, work)
+      now = row(ctx, work)
+
+      assert {now.id, now.host_index, now.dns_label} ==
+               {before.id, before.host_index, before.dns_label}
+
+      # One that is not absent is as it is, and nothing is queued for it.
+      emptied_queue()
+      let_back!(ctx, work)
+      assert run_queued() == []
+      assert in?(ctx, work)
+    end
+
+    test "is kept out before its person joins, and is never in", ctx do
+      %{cred: cred, person: person} = ctx
+      club = network!(cred)
+      place_gateway!(cred, club)
+      keep_out!(ctx, club)
+      member(ctx, :put, club)
+      reconciled!(ctx, [club])
+      refute in?(ctx, club)
+      assert row(ctx, club) == nil
+
+      # Nor by a decision that no route makes.
+      actor = Actor.new(:user, id: person, network_id: club, role: :manage)
+      [node, network] = [Repo.get!(Node, ctx.laptop), Repo.get!(Network, club)]
+      assert Overlay.grant_address(actor, node, network) == {:error, :absent}
+
+      let_back!(ctx, club)
+      run_queued()
+      assert in?(ctx, club)
+      assert [{"granted", _by}] = story(ctx, club)
+    end
+
+    test "is kept out of that network alone, and no other device with it", ctx do
+      %{cred: cred, home: home, work: work, laptop: laptop, person: person} = ctx
+      phone = Map.merge(ctx, join!(cred, home, person))
+      reconciled!(phone, [work])
+      [club, den] = [network!(cred), network!(cred)]
+      for network <- [club, den], do: place_gateway!(cred, network)
+      approval(ctx, :put, club)
+      keep_out!(ctx, work)
+      keep_out!(phone, club)
+      for network <- [club, den], do: member(ctx, :put, network)
+      for device <- [ctx, phone], do: reconciled!(device, [work, club, den])
+
+      assert waiting(ctx, club) == [laptop]
+      assert in?(ctx, den) and in?(phone, den) and in?(phone, work)
+
+      # Let back into one, it is out of the other still, and so is the phone.
+      keep_out!(ctx, den)
+      keep_out!(phone, work)
+      let_back!(ctx, work)
+      for device <- [ctx, phone], do: reconciled!(device, [work, den])
+      assert in?(ctx, work)
+      refute in?(ctx, den)
+      refute in?(phone, work)
+      assert waiting(ctx, club) == [laptop]
+    end
+
+    test "is refused a place for the network's own reasons first", ctx do
+      %{cred: cred, work: work} = ctx
+      keep_out!(ctx, work)
+      member(ctx, :delete, work)
+      assert %{"error" => "not_a_member"} = place(ctx, :put, work, 409)
+      call!(cred, :put, "/networks/#{work}/closure", 200)
+      assert %{"error" => "network_closed"} = place(ctx, :put, work, 409)
+
+      bare = network!(cred)
+      member(ctx, :put, bare)
+      assert %{"error" => "no_gateway"} = place(ctx, :put, bare, 409)
+      keep_out!(ctx, bare)
+      assert %{"error" => "absent"} = place(ctx, :put, bare, 409)
+    end
+
+    test "leaves by the same call again, where it was given a place all the same", ctx do
+      %{work: work} = ctx
+      keep_out!(ctx, work)
+      # As by an instance that does not know of absences.
+      absences = Repo.all(PlaceAbsence)
+      Repo.delete_all(PlaceAbsence)
+      place(ctx, :put, work, 200)
+
+      Repo.insert_all(
+        PlaceAbsence,
+        for(a <- absences, do: Map.take(a, PlaceAbsence.__schema__(:fields)))
+      )
+
+      assert in?(ctx, work)
+
+      keep_out!(ctx, work)
+      refute in?(ctx, work)
+    end
+
+    test "stays out after a decision of the network's, whatever its person does", ctx do
+      %{work: work} = ctx
+      place(ctx, :delete, work, 200)
+      told = story(ctx, work)
+      keep_out!(ctx, work)
+      assert %{"status" => "removed"} = place(ctx, :delete, work, 200)
+      let_back!(ctx, work)
+      reconciled!(ctx, [work])
+      refute in?(ctx, work)
+      assert story(ctx, work) == told
+
+      place(ctx, :put, work, 200)
+      assert in?(ctx, work)
+    end
+
+    test "does not wait for approval while it is kept out, and does after", ctx do
+      %{work: work, laptop: laptop} = ctx
+      approval(ctx, :put, work)
+      assert in?(ctx, work)
+      keep_out!(ctx, work)
+      assert waiting(ctx, work) == []
+      assert %{"error" => "absent"} = place(ctx, :put, work, 409)
+
+      let_back!(ctx, work)
+      assert waiting(ctx, work) == [laptop]
+      run_queued()
+      refute in?(ctx, work)
+
+      # Kept out while it waits, it is off the list, and on it again after.
+      keep_out!(ctx, work)
+      assert waiting(ctx, work) == []
+      let_back!(ctx, work)
+      assert waiting(ctx, work) == [laptop]
+      place(ctx, :put, work, 200)
+      assert in?(ctx, work)
+    end
+
+    test "is not let in when the network stops asking", ctx do
+      %{work: work, person: person} = ctx
+      approval(ctx, :put, work)
+      keep_out!(ctx, work)
+      emptied_queue()
+      approval(ctx, :delete, work)
+      assert run_queued() == []
+      reconciled!(ctx, [work])
+      refute in?(ctx, work)
+
+      emptied_queue()
+      let_back!(ctx, work)
+      assert run_queued() == [person]
+      assert in?(ctx, work)
+    end
+
+    test "is kept out of a closed network, and is out when it reopens", ctx do
+      %{cred: cred, work: work} = ctx
+      call!(cred, :put, "/networks/#{work}/closure", 200)
+      keep_out!(ctx, work)
+      call!(cred, :delete, "/networks/#{work}/closure", 200)
+      reconciled!(ctx, [work])
+      refute in?(ctx, work)
+
+      # And let back while it is closed, it is in once it is open.
+      call!(cred, :put, "/networks/#{work}/closure", 200)
+      let_back!(ctx, work)
+      run_queued()
+      call!(cred, :delete, "/networks/#{work}/closure", 200)
+      reconciled!(ctx, [work])
+      assert in?(ctx, work)
+    end
+
+    test "is kept out through a lapse of its claim, and not once it is joined anew", ctx do
+      %{cred: cred, home: home, work: work} = ctx
+      keep_out!(ctx, work)
+      expiry = "/nodes/#{ctx.laptop}/claim-expiry"
+      at = DateTime.utc_now() |> DateTime.add(-60) |> DateTime.to_iso8601()
+      call!(cred, :put, expiry, 200, %{expires_at: at, shorten: true})
+      {:ok, _swept} = ClaimExpirySweeper.sweep()
+      call!(cred, :put, expiry, 200, %{expires_at: nil})
+      reconciled!(ctx, [work])
+      refute in?(ctx, work)
+
+      # Another tenant has it, so it is the same device that is claimed again.
+      other = credential!()
+      theirs = network!(other)
+      claimed!(ctx.laptop, theirs, member!(other, theirs))
+      call!(cred, :delete, "/nodes/#{ctx.laptop}", 200)
+      claimed!(ctx.laptop, home, ctx.person)
+      assert %{"error" => "claim_changed"} = absence(ctx, :delete, work, 409)
+      reconciled!(ctx, [work])
+      assert in?(ctx, work)
+      refute PlaceAbsence.absent?(ctx.laptop, work)
+    end
+
+    test "is another tenant's as it was", ctx do
+      other = credential!()
+      theirs = network!(other)
+      place_gateway!(other, theirs)
+      person = member!(other, theirs)
+      claimed!(ctx.laptop, theirs, person)
+      them = %{ctx | cred: other, person: person, enrollment: nil}
+      reconciled!(them, [theirs])
+      assert in?(them, theirs)
+
+      for network <- [ctx.home, ctx.work], do: keep_out!(ctx, network)
+      reconciled!(them, [theirs])
+      assert in?(them, theirs)
+      assert %{"network_ids" => []} = call!(ctx.cred, :get, "/nodes/#{ctx.laptop}", 200)
+
+      # Neither can say anything of the other's.
+      assert %{"error" => "not_found"} = absence(ctx, :put, theirs, 404)
+      assert %{"error" => "not_found"} = absence(them, :delete, ctx.work, 404)
+      refute in?(ctx, ctx.work)
+    end
+
+    test "is not kept out by a call that does not name it", ctx do
+      %{cred: cred, home: home, work: work} = ctx
+      server = machine_node!(cred, work)
+
+      gateway =
+        Repo.one!(
+          from(s in Overlay.NodeService,
+            where: s.organization_id == ^work and s.kind == :gateway,
+            select: s.node_id
+          )
+        )
+
+      for verb <- [:put, :delete] do
+        for body <- [%{}, %{enrollment_id: "laptop"}],
+            do: assert(%{"error" => "invalid"} = absence(ctx, verb, work, 422, body: body))
+
+        for id <- [nil, UUIDv7.generate()] do
+          body = %{enrollment_id: id}
+          assert %{"error" => "claim_changed"} = absence(ctx, verb, work, 409, body: body)
+        end
+
+        opts = [node: server, body: %{enrollment_id: nil}]
+        assert %{"error" => "not_a_persons_device"} = absence(ctx, verb, work, 409, opts)
+
+        for opts <- [[node: gateway], [node: UUIDv7.generate()], [cred: credential!()]],
+            do: assert(%{"error" => "not_found"} = absence(ctx, verb, work, 404, opts))
+      end
+
+      assert in?(ctx, home) and in?(ctx, work)
+      assert Repo.aggregate(PlaceAbsence, :count) == 0
+    end
+  end
+
+  # The phone is a member's of the provider, exported to the consumer.
+  describe "a device that is there by a link" do
+    setup do
+      ctx = linked!()
+      phone = node!(ctx.partner, %{user_id: ctx.ops_id})
+      tag!(ctx, phone)
+      ctx = Map.merge(ctx, %{laptop: phone, person: ctx.ops_id, enrollment: nil})
+      assert %NodeGrant{status: :active, link_id: link} = row(ctx, ctx.acme)
+      assert link == ctx.link_id
+      ctx
+    end
+
+    test "leaves, and no link brings it back until its person does", ctx do
+      %{acme: acme, link_id: link} = ctx
+      keep_out!(ctx, acme)
+      assert %NodeGrant{status: :inactive} = row(ctx, acme)
+      assert in?(ctx, ctx.partner)
+      told = story(ctx, acme)
+
+      # The sweep asks the writer for nothing, and the writer gives nothing.
+      sweep()
+      export!(ctx)
+      name = {"phone", ctx.partner_org.slug}
+      actor = Actor.system(:test, network_id: acme)
+      assert {:ok, :left} = Grants.ensure_link_guest(actor, ctx.laptop, ctx.acme_org, link, name)
+      assert story(ctx, acme) == told
+
+      let_back!(ctx, acme)
+      sweep()
+      assert %NodeGrant{status: :active, link_id: ^link} = row(ctx, acme)
+    end
+
+    test "is nobody's to place while its person is a member, nor when they leave", ctx do
+      %{acme: acme, link_id: link, person: person} = ctx
+      keep_out!(ctx, acme)
+      member(ctx, :put, acme)
+      reconciled!(ctx, [acme])
+      assert %NodeGrant{status: :inactive} = row(ctx, acme)
+      assert OrgLinks.link_places_of_members() == []
+      emptied_queue()
+      sweep()
+      assert run_queued() == []
+
+      # Its own from here on, by its person's membership.
+      let_back!(ctx, acme)
+      assert run_queued() == [person]
+      assert %NodeGrant{status: :active, link_id: nil} = row(ctx, acme)
+
+      keep_out!(ctx, acme)
+      member(ctx, :delete, acme)
+      reconciled!(ctx, [acme])
+      assert %NodeGrant{status: :inactive, link_id: nil} = row(ctx, acme)
+      assert %{to_links: []} = OrgLinks.hand_overs()
+
+      let_back!(ctx, acme)
+      assert %{to_links: [%{node_id: node}]} = OrgLinks.hand_overs()
+      assert node == ctx.laptop
+      sweep()
+      assert %NodeGrant{status: :active, link_id: ^link} = row(ctx, acme)
+    end
+
+    test "waits after, where the consumer asks and its person is a member", ctx do
+      %{acme: acme, link_id: link, laptop: phone} = ctx
+      approval(ctx, :put, acme)
+      member(ctx, :put, acme)
+      reconciled!(ctx, [acme])
+      assert %NodeGrant{status: :active, link_id: ^link} = row(ctx, acme)
+
+      keep_out!(ctx, acme)
+      assert waiting(ctx, acme) == []
+      let_back!(ctx, acme)
+      reconciled!(ctx, [acme])
+      assert %NodeGrant{status: :inactive} = row(ctx, acme)
+      assert waiting(ctx, acme) == [phone]
+    end
+
+    test "leaves the consumer when its person keeps it out of the provider", ctx do
+      keep_out!(ctx, ctx.partner)
+      assert %NodeGrant{status: :inactive} = row(ctx, ctx.partner)
+      assert %NodeGrant{status: :inactive} = row(ctx, ctx.acme)
+    end
+  end
+
+  # Claimed for the person by the network's tenant, with no enrolment.
+  defp claimed!(node, network, person) do
+    actor = Actor.system(:test, network_id: network)
+    attrs = %{name: "work laptop", user_id: person}
+    {:ok, _node} = Nodes.claim(actor, Repo.get!(Node, node), attrs)
+  end
+end

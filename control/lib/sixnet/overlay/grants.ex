@@ -128,6 +128,7 @@ defmodule Sixnet.Overlay.Grants do
   alias Sixnet.Overlay.OrgLink
   alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.OwnerReach
+  alias Sixnet.Overlay.PlaceAbsence
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Policy.Validator
   alias Sixnet.Overlay.Prefix
@@ -186,7 +187,8 @@ defmodule Sixnet.Overlay.Grants do
   this node must refuse it too — otherwise a seized laptop re-enters the
   network through the one tenant that had no reason to know. A live node the
   organization's tenant has no claim on is `{:error, :node_not_claimed}`: it is
-  somebody else's device (`Sixnet.Overlay.NodeClaims`). Read from the row
+  somebody else's device (`Sixnet.Overlay.NodeClaims`), and one its person keeps
+  out of the organization is `{:error, :absent}`. Read from the row
   rather than from the struct the caller is holding, which may have been
   enrolled long enough ago to be wrong.
   """
@@ -212,9 +214,11 @@ defmodule Sixnet.Overlay.Grants do
              :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node.id, Repo),
              :ok <- node_active(node.id),
              %Node{status: :active} = node <-
-               Node |> Repo.get!(node.id) |> NodeClaims.seen_in(org_id) do
+               Node |> Repo.get!(node.id) |> NodeClaims.seen_in(org_id),
+             false <- PlaceAbsence.absent?(node.id, org_id) do
           place_grant(actor, grant_id, node, org_id, [])
         else
+          true -> {:error, :absent}
           %Node{} -> {:error, :node_not_claimed}
           {:error, reason} -> {:error, reason}
         end
@@ -278,6 +282,13 @@ defmodule Sixnet.Overlay.Grants do
   `:approved` in `opts` says that somebody decided about this device in this
   network, and is `Sixnet.Overlay.UserGrants.put_place/4`'s alone. A place of its
   own that is active is answered as it stands, whatever the network asks.
+
+  ## A device its person keeps out
+
+  One that is absent from the network (`Sixnet.Overlay.PlaceAbsence`) is
+  `:obsolete` too, whatever is in `opts`. It is asked under the locks an absence
+  is written under, and so it is by `grant/3`, `{:error, :absent}`, and by
+  `ensure_link_guest/5`.
 
   ## A place that is a link's
 
@@ -383,6 +394,9 @@ defmodule Sixnet.Overlay.Grants do
         cond do
           match?(%NodeGrant{status: :active, link_id: nil}, place) ->
             {:ok, place}
+
+          PlaceAbsence.absent?(node_id, org_id) ->
+            {:error, :obsolete}
 
           opts[:approved] != true and DeviceApproval.waiting?(node_id, org_id) ->
             {:error, :obsolete}
@@ -1350,7 +1364,8 @@ defmodule Sixnet.Overlay.Grants do
 
   The membership is read under the person's lock, which this takes before the
   consumer's. A device that has another owner by then is `{:ok, :left}` as well,
-  for the next pass to decide.
+  for the next pass to decide, and so is one its person keeps out of
+  `consumer_org` (`Sixnet.Overlay.PlaceAbsence`).
 
   The link is read again under the consumer's grant lock, and a link that is
   not active there, or is not into this organization, is
@@ -1428,6 +1443,9 @@ defmodule Sixnet.Overlay.Grants do
          :ok <- link_active(link_id, org_id) do
       cond do
         person_of(node_id, org_id) != owner_id ->
+          {:ok, :left}
+
+        owner_id && PlaceAbsence.absent?(node_id, org_id) ->
           {:ok, :left}
 
         owner_id && Subjects.live_membership(org_id, owner_id) ->

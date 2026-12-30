@@ -89,6 +89,7 @@ defmodule Sixnet.Overlay.OrgLinks do
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.OrgEgress
   alias Sixnet.Overlay.OrgLink
+  alias Sixnet.Overlay.PlaceAbsence
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Policy.Compiler
   alias Sixnet.Overlay.ReachGrant
@@ -666,7 +667,9 @@ defmodule Sixnet.Overlay.OrgLinks do
   owner is a live member of the network: the owner's next
   `Sixnet.Overlay.UserGrants.reconcile/1` makes each the device's own. Not one of
   a device that waits for approval there, which no reconcile does
-  (`Sixnet.Overlay.DeviceApproval`): it is the link's until it is approved.
+  (`Sixnet.Overlay.DeviceApproval`): it is the link's until it is approved. Nor
+  one of a device its person keeps out of the network
+  (`Sixnet.Overlay.PlaceAbsence`).
 
   In an open network with a gateway: a reconcile places a device in no other.
   Reads only. In the order of the network's slug, then the device's label.
@@ -683,9 +686,11 @@ defmodule Sixnet.Overlay.OrgLinks do
       from(place in NodeGrant,
         as: :place,
         join: network in assoc(place, :organization),
+        as: :network,
         join: node in Node,
         on: node.id == place.node_id and node.status == :active,
         join: claim in NodeClaim,
+        as: :claim,
         on:
           claim.node_id == place.node_id and is_nil(claim.ended_at) and
             fragment("? IS NOT DISTINCT FROM ?", claim.tenant_id, network.tenant_id),
@@ -694,7 +699,7 @@ defmodule Sixnet.Overlay.OrgLinks do
           membership.organization_id == network.id and membership.user_id == claim.user_id and
             is_nil(membership.ended_at),
         where: not is_nil(place.link_id) and is_nil(network.closed_at),
-        where: not exists(waiting),
+        where: not exists(waiting) and not exists(PlaceAbsence.here()),
         select: %{
           network: network,
           node_id: place.node_id,
@@ -796,9 +801,12 @@ defmodule Sixnet.Overlay.OrgLinks do
   end
 
   # Of these nodes, the people's whose own place in the link's consumer has
-  # ended, not by an administrator, and who are no members there.
+  # ended, not by an administrator, and who are no members there. Not one its
+  # person keeps out.
   defp ended_of_people(%OrgLink{consumer_org: consumer, provider_org: provider}, node_ids) do
-    node_ids = node_ids -- of_members(consumer.id, node_ids)
+    node_ids =
+      (node_ids -- of_members(consumer.id, node_ids)) --
+        PlaceAbsence.node_ids(consumer.id, node_ids)
 
     from(claim in NodeClaims.live_in(consumer.id),
       join: place in NodeGrant,
@@ -1072,9 +1080,15 @@ defmodule Sixnet.Overlay.OrgLinks do
       exported = compute_provider_exports(provider.id, consumer.slug)
       guests = active_guests(link)
 
-      # In the consumer in their own right, or to be. The writer asks this
-      # again under its locks; here it saves asking the writer.
-      theirs = Map.drop(exported, of_members(consumer.id, Map.keys(exported)))
+      # Not those in the consumer in their own right, or to be, nor those their
+      # person keeps out of it. The writer asks this again under its locks; here
+      # it saves asking the writer.
+      node_ids = Map.keys(exported)
+
+      theirs =
+        exported
+        |> Map.drop(of_members(consumer.id, node_ids))
+        |> Map.drop(PlaceAbsence.node_ids(consumer.id, node_ids))
 
       wanted =
         case mode do
