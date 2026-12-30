@@ -21,7 +21,9 @@ defmodule SixnetAccounts.Cli.Shares do
   listed there no more, for whatever reason. A share does not come back by
   itself: its person asks for it again, and each asking is sent.
   The shares in force are read from the control API when asked for (`live/2`),
-  not copied.
+  not copied. A port can be open there with no share here, where this service's
+  database was restored: `unshare/3` closes that one too, and nothing here opens
+  one that its person did not ask for.
   """
 
   import Ecto.Query
@@ -134,23 +136,32 @@ defmodule SixnetAccounts.Cli.Shares do
   Stops sharing a port of the token's device in one organisation: `%{"org" =>
   slug, "port" => 1..65535}`. Stopping what is not shared is not an error.
 
+  Where no share is live here, the control API is asked what it has on the port,
+  and that is closed. `{:error, :retry}` when it does not answer, or not so that
+  it can be read: nothing is written then, and the port may be open.
+
   Returns the command that takes it away, or the one already doing so, or
-  `nil` when there is nothing to send: it was never shared, or its share was
-  never sent and is cancelled instead.
+  `nil` when there is nothing to send, since nothing is on the port there. A share
+  that is live here is followed by its removal though it was never sent.
   """
   @spec unshare(Account.t(), CliToken.t(), map()) ::
           {:ok, Org.t(), Command.t() | nil} | {:error, error()}
   def unshare(%Account{} = account, %CliToken{} = token, params) do
     with {:ok, node_id} <- joined(account, token),
          {:ok, slug, port} <- place(params),
-         {:ok, org, _role} <- Orgs.for_member(account, slug) do
+         {:ok, org, _role} <- Orgs.for_member(account, slug),
+         {:ok, left} <- left_there(org.id, node_id, port) do
       Repo.transact(fn ->
         with {:ok, account} <- Accounts.lock_active(account.id),
              {:ok, _token} <- Tokens.lock_live(token.id),
              org = Orgs.lock(org.id) do
           case live_share(org.id, node_id, port) do
-            nil -> {:ok, {org, unfinished_unshare(org.id, node_id, port)}}
-            share -> {:ok, {org, withdraw(org, share, Commands.actor(account))}}
+            nil ->
+              doing_so = unfinished_unshare(org.id, node_id, port)
+              {:ok, {org, doing_so || close(org, account, node_id, left)}}
+
+            share ->
+              {:ok, {org, withdraw(org, share, Commands.actor(account))}}
           end
         end
       end)
@@ -161,38 +172,78 @@ defmodule SixnetAccounts.Cli.Shares do
     end
   end
 
-  # Marks it withdrawn here. What was not sent yet is cancelled. If that was all
-  # there was, nothing needs to go; otherwise its removal follows in the lane.
+  # What the control API has on the port, where nothing here says that it has
+  # anything: `nil` where it has nothing, or this service knows of it.
+  defp left_there(org_id, node_id, port) do
+    if live_share(org_id, node_id, port) || unfinished_unshare(org_id, node_id, port) do
+      {:ok, nil}
+    else
+      path = "/networks/#{org_id}/services?node_id=#{node_id}"
+
+      case Client.call(%{method: :get, path: path}, timeout_ms: @read_ms) do
+        {:ok, %Answer{status: 200, body: %{"services" => services}}} when is_list(services) ->
+          if Enum.all?(services, &service?/1),
+            do: {:ok, Enum.find(services, &(&1["port"] == port and &1["state"] != "removed"))},
+            else: {:error, :retry}
+
+        {:ok, %Answer{status: 404, error: "not_found"}} ->
+          {:ok, nil}
+
+        _no_answer ->
+          {:error, :retry}
+      end
+    end
+  end
+
+  # One that cannot be read is not one that is not there.
+  defp service?(%{"port" => port, "kind" => kind, "state" => state}),
+    do: is_integer(port) and is_binary(kind) and is_binary(state)
+
+  defp service?(_other), do: false
+
+  defp close(_org, _account, _node_id, nil), do: nil
+
+  # It has a share here from now, withdrawn, so that its removal is not lost with
+  # its command (`SixnetAccounts.Control.Reconcile`). That does not name the
+  # service: the removal looks for it when it is sent, and may find it gone.
+  defp close(org, account, node_id, %{"port" => port, "kind" => kind}) do
+    share =
+      Repo.insert!(%Share{
+        org_id: org.id,
+        account_id: account.id,
+        node_id: node_id,
+        port: port,
+        kind: kind,
+        removed_at: DateTime.utc_now()
+      })
+
+    Commands.unshare_port(org, share, Commands.actor(account))
+  end
+
+  # Marks it withdrawn here. What is not on its way is cancelled, and its removal
+  # goes in the lane whether it was sent or not: the port may be open by a share
+  # that is not here. The removal looks for the service, and may find none.
   defp withdraw(org, share, actor) do
     now = DateTime.utc_now()
     share |> Ecto.Changeset.change(removed_at: now) |> Repo.update!()
 
-    asked =
+    Repo.update_all(
       from(c in unsent(),
         where: c.lane == ^org.id and c.kind == :share_port,
-        where: fragment("?->>'share_id'", c.body) == ^share.id,
-        select: c.id
-      )
+        where: fragment("?->>'share_id'", c.body) == ^share.id
+      ),
+      set: [state: :cancelled, updated_at: now]
+    )
 
-    {_count, cancelled} =
-      Repo.update_all(asked, set: [state: :cancelled, updated_at: now])
-
-    if cancelled == [] or asked_before?(share, cancelled),
-      do: Commands.unshare_port(org, share, actor)
+    Commands.unshare_port(org, share, actor)
   end
-
-  # Whether there was an earlier command for it, whatever became of that one. It
-  # may have been sent though it does not say so, where this service's database
-  # was restored since.
-  defp asked_before?(share, cancelled),
-    do: Repo.exists?(from(c in share_commands(share), where: c.id not in ^cancelled))
 
   @doc """
   Withdraws every live share of the account's device in an organisation it was
-  just kept out of. Each goes as `unshare/3` has it: one that is on its way is
-  followed by its removal, so that none is open once the device is let back.
+  just kept out of. Each goes as `unshare/3` has it, followed by its removal, so
+  that none is open once the device is let back.
 
-  Returns the lanes to deliver, none where nothing is to be sent.
+  Returns the lanes to deliver, none where nothing was shared.
   """
   @spec withdraw_kept_out(Account.t(), Ecto.UUID.t(), Ecto.UUID.t()) :: [Ecto.UUID.t()]
   def withdraw_kept_out(%Account{id: account_id} = account, org_id, node_id) do
@@ -229,13 +280,13 @@ defmodule SixnetAccounts.Cli.Shares do
   # Nothing is locked where there is nothing to withdraw.
   defp withdraw_live(org_id, shares, actor) do
     if Repo.exists?(shares) do
-      {:ok, sent} =
+      {:ok, removals} =
         Repo.transact(fn ->
           org = Orgs.lock(org_id)
           {:ok, for(share <- Repo.all(shares), do: withdraw(org, share, actor))}
         end)
 
-      if Enum.any?(sent), do: [org_id], else: []
+      if removals == [], do: [], else: [org_id]
     else
       []
     end

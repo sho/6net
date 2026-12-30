@@ -542,7 +542,16 @@ defmodule SixnetAccounts.Control.ReconcileTest do
 
       ends = fn -> Repo.update_all(State, set: [paused_at: nil, paused_reason: nil]) end
 
-      for {meanwhile, why} <- [{begins, "still being made"}, {ends, "resumed meanwhile"}] do
+      # And the service was paused again after it.
+      ends_and_pauses = fn ->
+        Repo.update_all(State, set: [paused_at: DateTime.add(DateTime.utc_now(), 1)])
+      end
+
+      for {meanwhile, why} <- [
+            {begins, "still being made"},
+            {ends, "resumed meanwhile"},
+            {ends_and_pauses, "resumed meanwhile"}
+          ] do
         Repo.update_all(Lane, set: [lease_expires_at: nil])
         pause!()
 

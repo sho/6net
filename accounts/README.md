@@ -782,11 +782,12 @@ pause this service before it and `control/` are running together again**:
    nobody asked for. A share that is live here is kept where its port is open
    there. One still being asked for is asked for, unless its port was closed
    there or is open as another kind. Any other is withdrawn, and `6net share`
-   opens the port again. When **ours** was restored, a port that was unshared
-   since the backup stays closed, unless the backup has it as still being asked
-   for: that one is opened. One that was shared since may be open with no share
-   here: to close it, its person runs `6net share` for it with the same kind and
-   then `6net unshare`.
+   opens the port again as the same kind. The control API keeps the kind that a
+   port was first shared as, and another is still refused as `port_taken`. When
+   **ours** was restored, a port that was unshared since the backup stays closed,
+   unless the backup has it as still being asked for: that one is opened. One
+   that was shared since may be open with no share here. `6net unshare` closes
+   it: where no share is live here it asks the control API what is on the port.
 
 3. Reconcile, naming the tenant id from the report:
 
@@ -798,7 +799,7 @@ pause this service before it and `control/` are running together again**:
    cannot be sure, it says why, changes nothing and stays paused.
 
 4. Tell people that ports they shared may have closed, and that `6net share`
-   opens one again. 6net does not tell them.
+   opens one again as the kind it was. 6net does not tell them.
 
 A stopped lane is freed the same way. Cure what the alarm names, then pause
 and reconcile.

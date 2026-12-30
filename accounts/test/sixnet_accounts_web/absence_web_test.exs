@@ -601,9 +601,9 @@ defmodule SixnetAccountsWeb.AbsenceWebTest do
       assert length(Repo.all(Command)) == 1
     end
 
-    test "is cancelled where it was not sent, and followed where it may have been", ctx do
+    test "is cancelled where it was not sent, and followed by its removal", ctx do
       for {state, lost?, kinds} <- [
-            {:queued, false, [{:share_port, :cancelled}]},
+            {:queued, false, [{:share_port, :cancelled}, {:unshare_port, :queued}]},
             {:unanswered, true, [{:share_port, :unanswered}, {:unshare_port, :queued}]}
           ] do
         Repo.delete_all(Command)
@@ -618,7 +618,7 @@ defmodule SixnetAccountsWeb.AbsenceWebTest do
         lanes =
           SixnetAccounts.Cli.Shares.withdraw_kept_out(ctx.ada, ctx.acme.id, ctx.laptop.node_id)
 
-        assert lanes == if(length(kinds) == 1, do: [], else: [ctx.acme.id])
+        assert lanes == [ctx.acme.id]
         refute live?(share)
         assert Repo.all(from(c in Command, order_by: c.seq, select: {c.kind, c.state})) == kinds
       end
