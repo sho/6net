@@ -1425,7 +1425,9 @@ defmodule Sixnet.Overlay.OrgLinks do
           node_id: Ecto.UUID.t(),
           label: String.t(),
           place: :active | :inactive,
+          path_id: Ecto.UUID.t(),
           basis: atom(),
+          basis_ref: Ecto.UUID.t() | nil,
           expires_at: DateTime.t() | nil,
           service_id: Ecto.UUID.t(),
           kind: String.t(),
@@ -1472,13 +1474,14 @@ defmodule Sixnet.Overlay.OrgLinks do
       where: reach.status == :active,
       where: not is_nil(place.link_id) and is_nil(host.link_id),
       select: %{
-        id: reach.id,
+        path_id: reach.id,
         network: network,
         provider_slug: provider.slug,
         node_id: place.node_id,
         label: place.dns_label,
         place: place.status,
         basis: reach.basis,
+        basis_ref: reach.basis_ref,
         expires_at: reach.expires_at,
         service_id: service.id,
         kind: service.kind,
@@ -1492,7 +1495,8 @@ defmodule Sixnet.Overlay.OrgLinks do
     |> Repo.all()
     # Sorted here and not by the database, whose collation is not this order.
     |> Enum.sort_by(
-      &{&1.network.slug, &1.label, &1.node_id, to_string(&1.basis), &1.host_label, &1.port, &1.id}
+      &{&1.network.slug, &1.label, &1.node_id, to_string(&1.basis), &1.host_label, &1.port,
+       &1.path_id}
     )
     |> Enum.map(fn path ->
       open? =
@@ -1500,7 +1504,7 @@ defmodule Sixnet.Overlay.OrgLinks do
           not lapsed?(path, now)
 
       path
-      |> Map.drop([:id, :status, :host_place])
+      |> Map.drop([:status, :host_place])
       |> Map.put(:kind, to_string(path.kind))
       |> Map.put(:open?, open?)
     end)

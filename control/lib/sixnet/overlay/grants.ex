@@ -1796,6 +1796,13 @@ defmodule Sixnet.Overlay.Grants do
   A guest already ended is `{:ok, grant}` and writes no second `deactivated`;
   the renders are queued all the same.
 
+  This ends the place and nothing else. A device that is there by a link is
+  given no path there, and one it holds from before stays in the ledger and
+  opens nothing (`Sixnet.Overlay.Render`, "A device that is there by a link
+  takes no service"). Such a path is ended by itself, with the service it is
+  to, with the device's node, or when the place becomes the device's own.
+  `Sixnet.Release.link_guest_services_report/0` lists them.
+
   ## `:only`, for a caller that read the guest before this takes the lock
 
   The guest is one row for a node in the consumer, whichever link holds it. A

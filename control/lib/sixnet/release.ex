@@ -934,11 +934,11 @@ defmodule Sixnet.Release do
       Paths held by devices that are there by a link:
       network <id> (<slug>), tenant <id>
         <label> (node <id>), there by a link from <provider slug>, its place there active: 2 paths, 1 drawn today
-          platform_default to gateway 443 on <label> (node <id>, service <id>), no expiry, drawn today
-          explicit to api 8080 on <label> (node <id>, service <id>), until 2026-12-30T10:00:00Z
+          platform_default to gateway 443 on <label> (node <id>, service <id>), no expiry, path <id>, drawn today
+          db_grant to db 5432 on <label> (node <id>, service <id>), until 2026-12-30T10:00:00Z, path <id>, basis_ref <id>
 
-  At most five paths are shown under a service or a device, with how many
-  more there are.
+  At most five paths are shown under a service, with how many more there are.
+  Every path a device holds is shown, since each is ended by its own id.
 
   `drawn today` is a path the releases before this one could draw an edge for:
   the service approved, both places active and the path not lapsed. The report
@@ -962,8 +962,10 @@ defmodule Sixnet.Release do
 
   Nothing here is ended or deleted: the rows stay as they are and render
   nothing. The consumer's network can remove each service by its id and
-  revoke each path. A stored World changes when its node is next rendered, so
-  follow the deploy with `rerender/0`.
+  revoke each path by its own, but for a `platform_default`, which ends with
+  the device's node or when the place becomes the device's own. A stored World
+  changes when its node is next rendered, so follow the deploy with
+  `rerender/0`. `control/README.md` has the steps.
   """
   def link_guest_services_report do
     {services, held} =
@@ -1021,8 +1023,7 @@ defmodule Sixnet.Release do
               for(
                 {device, paths} <- chunk_by(in_network, &guest_device/1),
                 line <-
-                  ["#{device}: #{counted(paths)}"] ++
-                    shown(paths, &[guest_held_line(&1)], "    "),
+                  ["#{device}: #{counted(paths)}" | Enum.map(paths, &guest_held_line/1)],
                 do: line
               ),
           do: line
@@ -1077,7 +1078,10 @@ defmodule Sixnet.Release do
   defp guest_held_line(path) do
     "    #{path.basis} to #{path.kind} #{path.port} on #{path.host_label} " <>
       "(node #{path.host_node_id}, service #{path.service_id}), " <>
-      until(path) <> if(path.open?, do: ", drawn today", else: "")
+      until(path) <>
+      ", path #{path.path_id}" <>
+      if(path.basis_ref, do: ", basis_ref #{path.basis_ref}", else: "") <>
+      if(path.open?, do: ", drawn today", else: "")
   end
 
   defp until(%{expires_at: nil}), do: "no expiry"
