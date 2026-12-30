@@ -2259,8 +2259,13 @@ leases", below).
   each ended, with the same limits: the end of a stream as an end, and a
   break as a reset. A program that hangs up on the proxy has hung up on the
   relay. When the proxy's node stops, each program with a connection open
-  through it is reset, and so is the relay's side: the node stays up until
-  the relay's node has answered it once more, and for a second at most.
+  through it is reset, and so is the relay's side. The node stays up for that,
+  for a second at most: it resets a few connections at a time, the oldest
+  first, and asks the relay's node for an answer before the next few and after
+  the last, and a program that asks for a tunnel meanwhile gets none. What is
+  still open towards the end of that second is reset at once. Those resets may
+  not arrive, and neither may one that is sent while other tunnels fill the
+  way to the relay. The relay then has a client that is gone without a word.
 - **How many tunnels an exit relay carries.** At most 1024 at once for each
   organization the node is an exit for, and at most 256 of them from one
   client address. One more is answered `429 Too Many Requests`, with

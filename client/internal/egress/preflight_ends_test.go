@@ -3,23 +3,27 @@ package egress
 import (
 	"context"
 	"io"
+	"math"
 	"net"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// behind is a preflight proxy in front of an exit, whose connections end with
-// ctx, and what a program dials it by.
-func behind(t *testing.T, ctx context.Context, relay func(context.Context) (net.Conn, error)) (dial func() *net.TCPConn) {
+// behind is a preflight proxy in front of an exit, and what a program dials it
+// by.
+func behind(t *testing.T, relay func(context.Context) (net.Conn, error)) (proxy *Preflight, dial func() *net.TCPConn) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close() })
-	go (&Preflight{DialRelay: relay, Context: ctx}).Serve(ln)
-	return func() *net.TCPConn {
+	proxy = &Preflight{DialRelay: relay}
+	go proxy.Serve(ln)
+	return proxy, func() *net.TCPConn {
 		t.Helper()
 		program, err := net.Dial("tcp", ln.Addr().String())
 		if err != nil {
@@ -30,16 +34,24 @@ func behind(t *testing.T, ctx context.Context, relay func(context.Context) (net.
 	}
 }
 
-// through is a program's tunnel to a host, by the proxy and the exit.
-func through(t *testing.T, ctx context.Context) (program, host *net.TCPConn) {
-	t.Helper()
-	e := newExit(t, 1, 1)
-	program = behind(t, ctx, func(context.Context) (net.Conn, error) { return e.dial(clientAt(0)), nil })()
-	say(t, program, asks)
+// tunnel is a program's to a host, by the proxy and the exit.
+func (e *exit) tunnel(dial func() *net.TCPConn) (program, host *net.TCPConn) {
+	e.t.Helper()
+	program = dial()
+	say(e.t, program, asks)
 	if got := answer(program); !strings.Contains(got, " 200 ") {
-		t.Fatalf("the program was answered %q, want 200", got)
+		e.t.Fatalf("the program was answered %q, want 200", got)
 	}
 	return program, <-e.hosts
+}
+
+// through is one such tunnel, and its proxy.
+func through(t *testing.T) (proxy *Preflight, program, host *net.TCPConn) {
+	t.Helper()
+	e := newExit(t, 1, 1)
+	proxy, dial := behind(t, func(context.Context) (net.Conn, error) { return e.dial(clientAt(0)), nil })
+	program, host = e.tunnel(dial)
+	return proxy, program, host
 }
 
 // takes reads exactly what is said to conn, and leaves how it goes on.
@@ -96,7 +108,8 @@ func TestAProgramThatHangsUpBehindThePreflightGivesItsPlaceBack(t *testing.T) {
 // what it said with its request, before it was answered, comes first.
 func TestAProgramBehindThePreflightCanFinishSendingAndStillBeAnswered(t *testing.T) {
 	e := newExit(t, 1, 1)
-	program := behind(t, nil, func(context.Context) (net.Conn, error) { return e.dial(clientAt(0)), nil })()
+	_, dial := behind(t, func(context.Context) (net.Conn, error) { return e.dial(clientAt(0)), nil })
+	program := dial()
 	say(t, program, asks+"early, ")
 	if got := answer(program); !strings.Contains(got, " 200 ") {
 		t.Fatalf("the program was answered %q, want 200", got)
@@ -118,7 +131,7 @@ func TestAProgramBehindThePreflightCanFinishSendingAndStillBeAnswered(t *testing
 
 // A host that says a part and breaks does not read as one that said it all.
 func TestAProgramBehindThePreflightReadsThatItsHostBroke(t *testing.T) {
-	program, host := through(t, nil)
+	_, program, host := through(t)
 	say(t, host, "part")
 	takes(t, program, "part")
 	_ = host.SetLinger(0)
@@ -130,14 +143,12 @@ func TestAProgramBehindThePreflightReadsThatItsHostBroke(t *testing.T) {
 
 // A proxy that is stopped resets the program and the host of each connection.
 func TestAPreflightThatIsStoppedResetsBothEnds(t *testing.T) {
-	ctx, stop := context.WithCancel(t.Context())
-	defer stop()
-	program, host := through(t, ctx)
+	proxy, program, host := through(t)
 	say(t, host, "part")
 	takes(t, program, "part")
 	say(t, program, "ask")
 	takes(t, host, "ask")
-	stop()
+	proxy.Drain(10 * time.Second)
 	for who, conn := range map[string]net.Conn{"program": program, "host": host} {
 		if got, err := heard(t, conn); err == nil || got != "" {
 			t.Errorf("the %s heard %q and then %v (nil is the end of the stream), want a reset", who, got, err)
@@ -148,63 +159,169 @@ func TestAPreflightThatIsStoppedResetsBothEnds(t *testing.T) {
 // A relay that is gone before it could be asked has given no answer, and the
 // program is not told that one had ended.
 func TestAProgramWhoseRequestNeverReachedTheRelayIsReset(t *testing.T) {
-	program := behind(t, nil, func(context.Context) (net.Conn, error) {
+	_, dial := behind(t, func(context.Context) (net.Conn, error) {
 		gone, _ := net.Pipe()
 		_ = gone.Close()
 		return gone, nil
-	})()
+	})
+	program := dial()
 	say(t, program, asks)
 	if got, err := heard(t, program); err == nil || got != "" {
 		t.Errorf("the program heard %q and then %v (nil is the end of the stream), want a reset", got, err)
 	}
 }
 
-// A proxy that is stopped is drained: its connections are over, and only then
-// is the relay asked for the answer that says it has heard so.
-func TestAStoppedPreflightIsDrainedOnceItsConnectionsAreOver(t *testing.T) {
-	e := newExit(t, 1, 1)
-	ctx, stop := context.WithCancel(t.Context())
-	defer stop()
-	dials := 0
-	proxy := &Preflight{Context: ctx}
-	proxy.DialRelay = func(context.Context) (net.Conn, error) {
+// drained has a proxy with that many tunnels drained within a time, and
+// answers how many of them were open as each dial of the drain began, and
+// whether the drain ended before its time. relay is what each of those dials
+// goes by, the first being 1.
+func drained(t *testing.T, tunnels int, within time.Duration, relay func(ctx context.Context, dial int) error) (open []int, early bool) {
+	t.Helper()
+	e := newExit(t, 0, 0)
+	var is atomic.Pointer[Preflight]
+	proxy, dial := behind(t, func(ctx context.Context) (net.Conn, error) {
+		proxy := is.Load()
 		proxy.mu.Lock()
-		defer proxy.mu.Unlock()
-		if dials++; dials == 2 && proxy.open != 0 {
-			t.Errorf("the relay was asked with %d connections not over", proxy.open)
+		draining, now := proxy.draining, len(proxy.open)
+		proxy.mu.Unlock()
+		if draining {
+			open = append(open, now)
+			if err := relay(ctx, len(open)); err != nil {
+				return nil, err
+			}
 		}
 		return e.dial(clientAt(0)), nil
+	})
+	is.Store(proxy)
+	for range tunnels {
+		e.tunnel(dial)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	began := time.Now()
+	proxy.Drain(within)
+	early = time.Since(began) < within
+	if left := len(proxy.left(math.MaxInt)); left != 0 {
+		t.Errorf("after the drain %d connections are open", left)
 	}
-	defer ln.Close()
-	go proxy.Serve(ln)
-	program, err := net.Dial("tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer program.Close()
-	say(t, program, asks)
-	if got := answer(program); !strings.Contains(got, " 200 ") {
-		t.Fatalf("the program was answered %q, want 200", got)
-	}
+	eventually(t, "the places of a proxy that was stopped", func() bool { all, _ := e.taken(); return all == 0 })
+	return open, early
+}
 
-	stop()
-	bound, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	proxy.Drain(bound)
-	if bound.Err() != nil {
-		t.Error("the drain took all the time it had, with a relay that answers")
+// A drain resets a batch at a time, and the relay is asked before the first,
+// between them, and once more when nothing is open.
+func TestADrainAsksTheRelayBetweenBatchesAndOnceMoreAfterTheLast(t *testing.T) {
+	for _, c := range []struct {
+		tunnels int
+		want    []int
+	}{
+		{1, []int{1, 0}},
+		{batch, []int{batch, 0}},
+		{2*batch + 1, []int{2*batch + 1, batch + 1, 1, 0}},
+	} {
+		open, early := drained(t, c.tunnels, 20*time.Second, func(context.Context, int) error { return nil })
+		if !slices.Equal(open, c.want) {
+			t.Errorf("the relay was asked with %v of %d tunnels open, want %v", open, c.tunnels, c.want)
+		}
+		if !early {
+			t.Error("the drain took all the time it had, with a relay that answers")
+		}
 	}
-	proxy.mu.Lock()
-	open := proxy.open
-	proxy.mu.Unlock()
-	if open != 0 || dials != 2 {
-		t.Errorf("after the drain %d connections are open and the relay was dialled %d times, want none, and twice", open, dials)
+}
+
+// A proxy whose connections were over before it was stopped asks the relay
+// once: what it said last may not have left yet.
+func TestADrainWithNothingOpenAsksTheRelayOnce(t *testing.T) {
+	dials := 0
+	proxy := &Preflight{DialRelay: func(context.Context) (net.Conn, error) {
+		dials++
+		conn, _ := net.Pipe()
+		return conn, nil
+	}}
+	proxy.end(proxy.begin())
+	proxy.Drain(20 * time.Second)
+	if dials != 1 {
+		t.Errorf("the relay was asked %d times, want once", dials)
 	}
-	eventually(t, "the place of a proxy that was stopped", func() bool { all, _ := e.taken(); return all == 0 })
+}
+
+// The answer to a dial says nothing of a connection that ends while it is made,
+// and the relay is asked again.
+func TestADrainAsksAgainWhereAConnectionEndsWhileItAsks(t *testing.T) {
+	var proxy Preflight
+	c, dials := proxy.begin(), 0
+	proxy.DialRelay = func(context.Context) (net.Conn, error) {
+		if dials++; dials == 1 {
+			proxy.end(c)
+		}
+		conn, _ := net.Pipe()
+		return conn, nil
+	}
+	proxy.Drain(20 * time.Second)
+	if dials != 2 {
+		t.Errorf("the relay was asked %d times, want twice", dials)
+	}
+}
+
+// What the batches do not come to is reset before the drain's time is up, and
+// waited for, and the relay is asked once more in what remains.
+func TestWhatADrainHasNoTimeForIsResetBeforeItsEnd(t *testing.T) {
+	const tunnels = 2*batch + 1
+	for name, c := range map[string]struct {
+		silent int
+		want   []int
+	}{
+		"the first dial has no answer": {1, []int{tunnels, 0}},
+		"the second has none":          {2, []int{tunnels, tunnels - batch, 0}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			open, early := drained(t, tunnels, 3*time.Second, func(ctx context.Context, dial int) error {
+				if dial == c.silent {
+					<-ctx.Done()
+				}
+				return ctx.Err()
+			})
+			if !slices.Equal(open, c.want) {
+				t.Errorf("the relay was asked with %v tunnels open, want %v", open, c.want)
+			}
+			if !early {
+				t.Error("the drain took all the time it had, with a relay that answered the last dial")
+			}
+		})
+	}
+}
+
+// Once a drain has begun a program gets no tunnel, whenever it connected, and
+// the relay is not dialled for it.
+func TestAProgramThatAsksOnceADrainHasBegunGetsNoTunnel(t *testing.T) {
+	e := newExit(t, 0, 0)
+	asked, answers := make(chan struct{}), make(chan struct{})
+	var dials atomic.Int32
+	proxy, dial := behind(t, func(context.Context) (net.Conn, error) {
+		if dials.Add(1) == 2 {
+			close(asked)
+			<-answers
+		}
+		return e.dial(clientAt(0)), nil
+	})
+	e.tunnel(dial)
+	early := dial()
+	say(t, early, asks[:len("CONNECT ")])
+
+	over := make(chan struct{})
+	go func() { defer close(over); proxy.Drain(20 * time.Second) }()
+	<-asked
+	say(t, early, asks[len("CONNECT "):])
+	late := dial()
+	say(t, late, asks)
+	for when, program := range map[string]net.Conn{"before": early, "after": late} {
+		if got, err := heard(t, program); err != nil || !strings.HasPrefix(got, "HTTP/1.1 502 ") {
+			t.Errorf("a program that connected %s the drain began was answered %q, %v, want 502", when, got, err)
+		}
+	}
+	if n := dials.Load(); n != 2 {
+		t.Errorf("the relay was dialled %d times while programs asked, want 2: a tunnel's, and the drain's", n)
+	}
+	close(answers)
+	<-over
 }
 
 // A drain ends at its bound, whether it is a connection that is not over or
@@ -214,16 +331,19 @@ func TestADrainEndsAtItsBound(t *testing.T) {
 	const bound = 200 * time.Millisecond
 	for name, open := range map[string]bool{"a connection is not over": true, "the relay does not answer": false} {
 		t.Run(name, func(t *testing.T) {
-			proxy := &Preflight{DialRelay: func(context.Context) (net.Conn, error) { return nil, io.ErrUnexpectedEOF }}
-			proxy.begin()
-			if !open {
-				proxy.end()
+			proxy := &Preflight{DialRelay: func(context.Context) (net.Conn, error) {
+				if !open {
+					return nil, io.ErrUnexpectedEOF
+				}
+				conn, _ := net.Pipe()
+				return conn, nil
+			}}
+			if c := proxy.begin(); !open {
+				proxy.end(c)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), bound)
-			defer cancel()
 			began := time.Now()
 			drained := make(chan struct{})
-			go func() { defer close(drained); proxy.Drain(ctx) }()
+			go func() { defer close(drained); proxy.Drain(bound) }()
 			select {
 			case <-drained:
 			case <-time.After(10 * time.Second):
@@ -249,10 +369,10 @@ func TestAProgramThatAskedForNothingDoesNotHoldUpADrain(t *testing.T) {
 	// It has been read once this returns.
 	say(t, program, "CONNECT ")
 
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	proxy.Drain(ctx)
-	if ctx.Err() != nil {
+	const bound = 10 * time.Second
+	began := time.Now()
+	proxy.Drain(bound)
+	if time.Since(began) >= bound {
 		t.Error("the drain waited for a program that had asked for nothing")
 	}
 	_ = program.Close()

@@ -277,9 +277,10 @@ type ProxyOptions struct {
 	LibraryLog func(format string, args ...any)
 }
 
-// drainWait is the longest that a proxy which is stopped keeps its node up for
-// the relay to hear that the tunnels through it are over (Preflight.Drain). It
-// takes a round trip to the relay, and all of this only where the relay does
+// drainWait is the longest that a proxy which is stopped keeps its node up to
+// end the tunnels through it and for the relay to hear that they are over
+// (Preflight.Drain). It takes a round trip to the relay for every few tunnels
+// and one more, and all of this only where those do not fit, or the relay does
 // not answer.
 const drainWait = time.Second
 
@@ -390,12 +391,10 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 		if proxyLn != nil {
 			_ = proxyLn.Close()
 		}
-		wg.Wait()
 		if proxy != nil {
-			left, done := context.WithTimeout(context.Background(), drainWait)
-			proxy.Drain(left)
-			done()
+			proxy.Drain(drainWait)
 		}
+		wg.Wait()
 	}()
 
 	configs := config.New(base, stored, store, client)
@@ -473,7 +472,6 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 			DialRelay: func(ctx context.Context) (net.Conn, error) {
 				return node.DialInOrg(ctx, via)
 			},
-			Context: runCtx,
 		}
 
 		ln, err := net.Listen("tcp", listenAddr)

@@ -126,6 +126,13 @@ func TestAProxyThatIsStoppedHasResetWhatItCarried(t *testing.T) {
 	if err := <-ended; err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("the proxy ended with %v", err)
 	}
+	// The relay's node was asked once more, which says that it has heard.
+	select {
+	case last := <-carried:
+		_ = last.Close()
+	case <-time.After(5 * time.Second):
+		t.Error("the proxy ended, and had not asked the relay's node once more")
+	}
 	for conn, who := range ends {
 		_ = conn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
 		_, err := conn.Read(make([]byte, 1))
