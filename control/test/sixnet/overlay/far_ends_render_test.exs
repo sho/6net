@@ -1410,6 +1410,36 @@ defmodule Sixnet.Overlay.FarEndsRenderTest do
     end
   end
 
+  # No service moves here, and no place in the other organization: what its
+  # nodes are given of the export is the ports of the tag the node has now.
+  describe "an exported node given another exported tag" do
+    @describetag linked: true
+
+    test "has the other organization's nodes queued, and they are given the tag's ports" do
+      %{link: link, host: host, to: to} = exported!("tcp:5432-5433")
+      export = &~s({ "to": "#{link.acme_org.slug}", "dst": ["#{&1}"], "ip": ["tcp:#{&2}"] })
+
+      call!(link.cred, :put, "/networks/#{link.partner}/policy", 200, %{
+        policy: """
+        {
+          "tagOwners": { "tag:shared-db": ["*"], "tag:replica": ["*"] },
+          "exports": [ #{export.("tag:shared-db", 5432)}, #{export.("tag:replica", 5433)} ]
+        }
+        """
+      })
+
+      run_queue()
+      assert ranges(link.ada_laptop, to) == [[5432, 5432]]
+
+      tags = "/networks/#{link.partner}/nodes/#{host}/tags"
+      call!(link.cred, :put, tags, 200, %{tags: ["tag:replica"]}, acting(link.ops_id))
+      assert link.ada_laptop in queued()
+
+      run_queue()
+      assert ranges(link.ada_laptop, to) == [[5433, 5433]]
+    end
+  end
+
   describe "a node whose place in an organization has ended" do
     @describetag linked: true
 

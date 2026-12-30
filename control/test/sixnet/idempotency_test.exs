@@ -164,6 +164,30 @@ defmodule Sixnet.IdempotencyTest do
       assert {:replayed, {200, "ran"}} = Idempotency.run(tenant, "k", "f", :recorded, never)
     end
 
+    # The delete finds no repository to ask, as it finds no database that is down.
+    test "says what ended it where its key could not be freed", %{tenant: tenant} do
+      repo = Repo.get_dynamic_repo()
+
+      assert_raise RuntimeError, "ended", fn ->
+        try do
+          Idempotency.run(tenant, "k", "f", :recorded, fn _record ->
+            Repo.put_dynamic_repo(:not_there)
+            raise "ended"
+          end)
+        after
+          Repo.put_dynamic_repo(repo)
+        end
+      end
+
+      # In use until its claim is stale, and then run.
+      never = fn _record -> flunk("ran") end
+      assert {:error, :in_progress} = Idempotency.run(tenant, "k", "f", :recorded, never)
+
+      age("k", 301)
+      ran = fn _record -> {:ok, {200, "ran"}} end
+      assert {:ok, {200, "ran"}} = Idempotency.run(tenant, "k", "f", :recorded, ran)
+    end
+
     test "leaves its key to another call that has it by then", %{tenant: tenant} do
       assert_raise RuntimeError, "first", fn ->
         Idempotency.run(tenant, "k", "f", :recorded, fn _record ->

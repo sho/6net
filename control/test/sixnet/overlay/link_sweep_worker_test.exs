@@ -844,6 +844,21 @@ defmodule Sixnet.Overlay.LinkSweepWorkerRefusedTest do
 
       assert status(guest) == :active
     end
+
+    test "raises to the save of a policy, which is saved, and the sweep counts the guest" do
+      ctx = linked!()
+      [guest] = ctx.guests
+      refuse_in_the_database!(guest)
+
+      assert_raise Postgrex.Error, ~r/this guest's end is refused/, fn ->
+        Policies.set(actor(), ctx.partner_org, export_nothing())
+      end
+
+      assert Policies.get(ctx.partner).raw_policy == export_nothing()
+      assert status(guest) == :active
+
+      capture_log(fn -> assert %{ended: 0, refused: 1, failed: 0} = sweep() end)
+    end
   end
 
   # Runs `during` once, in this process, straight after the first statement
