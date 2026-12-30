@@ -245,3 +245,49 @@ func TestAConnectionThatIsOverHadEverything(t *testing.T) {
 		t.Error("said not to have delivered everything")
 	}
 }
+
+// One that is owed something when this side has ended too, whichever ended
+// first, is waited for until it has it: the connection is closing and not over.
+func TestAFarSideIsWaitedForWhileItsConnectionCloses(t *testing.T) {
+	for name, farFirst := range map[string]bool{"the far side ended first": true, "this side ended first": false} {
+		t.Run(name, func(t *testing.T) {
+			far, near := pair(t)
+			wrote := owes(t, far, near)
+			first, second := near, far
+			if farFirst {
+				first, second = far, near
+			}
+			if err := first.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			if farFirst {
+				_ = near.SetReadDeadline(time.Now().Add(10 * time.Second))
+				if _, err := near.Read(make([]byte, 1)); err != io.EOF {
+					t.Fatalf("read %v, want the end of the stream", err)
+				}
+			}
+			if Wait(near, 100*time.Millisecond, time.Time{}, nil) {
+				t.Error("said to have everything with one side ended, and it has read nothing")
+			}
+			if err := second.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+
+			if began := time.Now(); Wait(near, 300*time.Millisecond, time.Time{}, nil) || time.Since(began) < 300*time.Millisecond {
+				t.Errorf("waited %s for a far side that takes nothing, or was told it has everything", time.Since(began))
+			}
+			got := make(chan int64, 1)
+			go func() {
+				_ = far.SetReadDeadline(time.Now().Add(20 * time.Second))
+				n, _ := io.Copy(io.Discard, far)
+				got <- n
+			}()
+			if !Wait(near, 10*time.Second, time.Time{}, nil) {
+				t.Error("a far side that reads was not waited for")
+			}
+			if n := <-got; n != wrote {
+				t.Errorf("the far side read %d of %d bytes", n, wrote)
+			}
+		})
+	}
+}
