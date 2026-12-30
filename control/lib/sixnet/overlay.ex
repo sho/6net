@@ -711,7 +711,7 @@ defmodule Sixnet.Overlay do
   manages that organization. See `Sixnet.Overlay.UserGrants.put_place/4`.
   """
   @spec put_place(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
-          {:ok, NodeGrant.t()} | {:error, term()}
+          {:ok, NodeGrant.t() | :absent} | {:error, term()}
   def put_place(actor, %Node{} = node, %Network{} = organization, enrollment_id) do
     with :ok <- manages(actor, organization),
          do: UserGrants.put_place(actor, node, organization, enrollment_id)
@@ -722,7 +722,7 @@ defmodule Sixnet.Overlay do
   that organization. See `Sixnet.Overlay.UserGrants.end_place/4`.
   """
   @spec end_place(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
-          {:ok, NodeGrant.t()} | {:error, term()}
+          {:ok, NodeGrant.t() | :removed} | {:error, term()}
   def end_place(actor, %Node{} = node, %Network{} = organization, enrollment_id) do
     with :ok <- manages(actor, organization),
          do: UserGrants.end_place(actor, node, organization, enrollment_id)

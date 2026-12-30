@@ -174,23 +174,34 @@ defmodule Sixnet.Api.Nodes do
   Gives a person's device its own place in one of the tenant's networks, or
   brings back the one it had there. `"enrollment_id"` is the enrolment of the
   claim the caller decided about, null for one no enrolment made: any other
-  claim is `{:error, :claim_changed}`. See
+  claim is `{:error, :claim_changed}`. `status` is `active`, or `absent` for a
+  device its person keeps out, which has none until they end that. See
   `Sixnet.Overlay.UserGrants.put_place/4`.
   """
-  @spec put_place(Tenant.t(), Actor.t(), term(), term(), map()) ::
-          {:ok, NodeGrant.t()} | error()
+  @spec put_place(Tenant.t(), Actor.t(), term(), term(), map()) :: {:ok, map()} | error()
   def put_place(tenant, actor, network_id, id, attrs),
-    do: place(tenant, actor, network_id, id, attrs, &Overlay.put_place/4)
+    do: place(tenant, actor, network_id, id, attrs, status_of(&Overlay.put_place/4))
 
   @doc """
   Ends a person's device's own place in one of the tenant's networks, and in no
   other. It stays the tenant's. `"enrollment_id"` is as in `put_place/5`. Ending
   it again answers the same. See `Sixnet.Overlay.UserGrants.end_place/4`.
   """
-  @spec end_place(Tenant.t(), Actor.t(), term(), term(), map()) ::
-          {:ok, NodeGrant.t()} | error()
+  @spec end_place(Tenant.t(), Actor.t(), term(), term(), map()) :: {:ok, map()} | error()
   def end_place(tenant, actor, network_id, id, attrs),
-    do: place(tenant, actor, network_id, id, attrs, &Overlay.end_place/4)
+    do: place(tenant, actor, network_id, id, attrs, status_of(&Overlay.end_place/4))
+
+  # What a decision about a place came to, where there is one and where not.
+  defp status_of(decide) do
+    fn actor, node, network, enrollment_id ->
+      with {:ok, decided} <- decide.(actor, node, network, enrollment_id),
+           do: {:ok, %{network_id: network.id, node_id: node.id, status: status(decided)}}
+    end
+  end
+
+  defp status(%NodeGrant{status: :active}), do: :active
+  defp status(%NodeGrant{}), do: :removed
+  defp status(status) when status in [:absent, :removed], do: status
 
   @doc """
   Keeps a person's device out of one of the tenant's networks, for the person,

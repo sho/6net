@@ -4,12 +4,13 @@ defmodule Sixnet.Overlay.DeviceApproval do
   there only when somebody has decided so.
 
   The decision is `Sixnet.Overlay.UserGrants.put_place/4`, and the place it makes
-  is the whole record of it. Nothing says that a device waits: a device waits
+  is the record of it, or, for a device its person keeps out of the network, the
+  standing it leaves. Nothing says that a device waits: a device waits
   while `waiting/0` finds it, and that one query is what everything asks.
 
     * `Sixnet.Overlay.Grants.ensure/4`, which makes or brings back every place
-      that nobody decided about, makes none for a device that waits
-      (`waiting?/2`).
+      that nobody decided about, makes none for a device that is not approved
+      (`unapproved?/2`).
     * `list/1` is the devices that wait.
     * The links' sweep does not ask for a place on behalf of one that waits
       (`Sixnet.Overlay.OrgLinks.link_places_of_members/0`).
@@ -25,8 +26,10 @@ defmodule Sixnet.Overlay.DeviceApproval do
   waits, as the link's, and accepting the link was the consent to that one.
 
   A device its person keeps out of the network does not wait
-  (`Sixnet.Overlay.PlaceAbsence`): no decision of the network's lets it in. It
-  waits from when its person ends that.
+  (`Sixnet.Overlay.PlaceAbsence`): no decision of the network's lets it in. When
+  its person ends that, it waits if the network has not let it in: if it was not
+  in when it was taken out, or its membership has ended since, and nobody has
+  decided about it meanwhile (`Sixnet.Overlay.PlaceStanding`).
 
   A machine's device, a runtime's and the gateway never wait: no member has them.
   Nor does anything in a closed network, which has no live member.
@@ -40,7 +43,8 @@ defmodule Sixnet.Overlay.DeviceApproval do
 
   When a network stops asking, the devices that waited have their places from the
   next reconcile of each person's, which `put/2` queues in its own transaction,
-  beside any that waits already. A device whose place a decision ended stays out,
+  beside any that waits already. One that is absent has its standing by the same
+  run. A device whose place a decision ended stays out,
   as in any network (`Sixnet.Overlay.UserGrants.ended_by_an_administrator?/1`).
   """
 
@@ -55,6 +59,7 @@ defmodule Sixnet.Overlay.DeviceApproval do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.PlaceAbsence
+  alias Sixnet.Overlay.PlaceStanding
   alias Sixnet.Overlay.UserGrantWorker
   alias Sixnet.Repo
   alias Sixnet.Subjects.Membership
@@ -75,7 +80,11 @@ defmodule Sixnet.Overlay.DeviceApproval do
   each as `:claim`, and the network as `:network`.
   """
   @spec waiting() :: Ecto.Query.t()
-  def waiting do
+  def waiting,
+    do: from([claim: _claim] in unapproved(), where: not exists(PlaceAbsence.here()))
+
+  # Those, and the ones that would wait if their person did not keep them out.
+  defp unapproved do
     own =
       from(place in NodeGrant,
         where: place.node_id == parent_as(:claim).node_id,
@@ -94,16 +103,19 @@ defmodule Sixnet.Overlay.DeviceApproval do
       on: node.id == claim.node_id,
       where: network.device_approval and is_nil(claim.ended_at) and is_nil(membership.ended_at),
       where: node.status == :active and not exists(own),
-      where: not exists(PlaceAbsence.here())
+      where: not exists(PlaceStanding.here(:in))
     )
   end
 
-  @doc "Whether the device waits in the network."
-  @spec waiting?(Ecto.UUID.t(), Ecto.UUID.t()) :: boolean()
-  def waiting?(node_id, network_id) do
-    network_id
-    |> waiting_in()
+  @doc """
+  Whether the network asks for approval and has not let the device in: it waits,
+  or would if its person did not keep it out.
+  """
+  @spec unapproved?(Ecto.UUID.t(), Ecto.UUID.t()) :: boolean()
+  def unapproved?(node_id, network_id) do
+    unapproved()
     |> where([claim: claim], claim.node_id == ^node_id)
+    |> where([network: network], network.id == ^network_id)
     |> Repo.exists?()
   end
 
@@ -117,7 +129,8 @@ defmodule Sixnet.Overlay.DeviceApproval do
   def list(%{id: network_id}) do
     now = ClaimExpiry.clock()
 
-    from([claim: claim] in waiting_in(network_id),
+    from([claim: claim, network: network] in waiting(),
+      where: network.id == ^network_id,
       join: person in Subject,
       on: person.id == claim.user_id,
       order_by: [claim.claimed_at, claim.node_id],
@@ -136,8 +149,6 @@ defmodule Sixnet.Overlay.DeviceApproval do
       }
     end)
   end
-
-  defp waiting_in(network_id), do: where(waiting(), [network: n], n.id == ^network_id)
 
   @doc """
   Has the network ask for approval, or stop asking. One that is so already is
@@ -158,7 +169,7 @@ defmodule Sixnet.Overlay.DeviceApproval do
 
   defp change(%Network{device_approval: asks?} = network, asks?), do: {:ok, network}
 
-  # Whose devices wait is read before the change, after which none do.
+  # Whose devices wait, or would, is read before the change, after which none do.
   defp change(%Network{id: network_id} = network, asks?) do
     waited = if asks?, do: [], else: people(network_id)
 
@@ -171,7 +182,8 @@ defmodule Sixnet.Overlay.DeviceApproval do
 
   defp people(network_id) do
     Repo.all(
-      from([claim: claim] in waiting_in(network_id),
+      from([claim: claim, network: network] in unapproved(),
+        where: network.id == ^network_id,
         distinct: true,
         order_by: claim.user_id,
         select: claim.user_id

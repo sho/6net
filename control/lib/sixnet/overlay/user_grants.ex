@@ -60,8 +60,11 @@ defmodule Sixnet.Overlay.UserGrants do
   A person may keep a device of theirs out of a network they are, or will be, a
   member of (`Sixnet.Overlay.PlaceAbsence`, `keep_out/4`). None of the above, and
   no `put_place/4`, gives it a place there until they end that
-  (`end_absence/4`). The end of the place it had is not an admin's: once the
-  absence is over, the second step brings the place back.
+  (`end_absence/4`). What the network decides about the device meanwhile, or has
+  decided, is kept apart from that (`Sixnet.Overlay.PlaceStanding`): the second
+  step, `put_place/4` and `end_place/4` write down the place it would have, and an
+  end of the membership that it has none any more. Once the absence is over the
+  second step gives the device the place that is written down, if there is one.
 
   ## A place that is a link's
 
@@ -126,6 +129,7 @@ defmodule Sixnet.Overlay.UserGrants do
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.PlaceAbsence
+  alias Sixnet.Overlay.PlaceStanding
   alias Sixnet.Overlay.Platform
   alias Sixnet.Overlay.Prefix
   alias Sixnet.Overlay.NodeSubject
@@ -252,12 +256,13 @@ defmodule Sixnet.Overlay.UserGrants do
   that ends after finds the grant and ends it.
 
   `{:error, :obsolete}` when there is nothing to grant: no live membership, a
-  node no longer active, a grant here that an admin ended, or a device that waits
-  for approval here or that its person keeps out. As in `reconcile/1`, a grant
-  that an admin ended is not brought back.
+  node no longer active, a device that was taken out of here, or one that waits
+  for approval here. As in `reconcile/1`, a grant that an admin ended is not
+  brought back. `{:ok, :absent}` for a device its person keeps out, which would
+  have had one (`Sixnet.Overlay.Grants.ensure/4`).
   """
   @spec ensure_member_grant(Actor.t(), Node.t(), Network.ref(), keyword()) ::
-          {:ok, NodeGrant.t()} | {:error, :obsolete | term()}
+          {:ok, NodeGrant.t() | :absent} | {:error, :obsolete | term()}
   def ensure_member_grant(
         %Actor{} = actor,
         %Node{id: node_id, user_id: user_id} = node,
@@ -288,7 +293,7 @@ defmodule Sixnet.Overlay.UserGrants do
   defp not_ended_by_admin(node_id, org_id) do
     case Repo.get_by(NodeGrant, node_id: node_id, organization_id: org_id) do
       %NodeGrant{status: :active} -> :ok
-      grant -> if ours_to_ensure?(grant), do: :ok, else: {:error, :obsolete}
+      grant -> if taken_out?(node_id, org_id, grant), do: {:error, :obsolete}, else: :ok
     end
   end
 
@@ -299,6 +304,11 @@ defmodule Sixnet.Overlay.UserGrants do
   becomes the device's own. A place it has already is answered as it is. Where
   the network asks for approval, this is it (`Sixnet.Overlay.DeviceApproval`).
 
+  For a device its person keeps out it is the same decision, and stands as the
+  device's (`Sixnet.Overlay.PlaceStanding`): `{:ok, :absent}`, with no place made
+  until the person ends that. Everything that refuses it for any other device
+  refuses it for this one.
+
   `enrollment_id` is the enrollment of the claim the decision was about, nil
   for a claim none made. Everything is read under the locks:
 
@@ -307,7 +317,6 @@ defmodule Sixnet.Overlay.UserGrants do
     * `{:error, :claim_changed}`: it is not the claim that was named;
     * `{:error, :organization_closed}`, `{:error, :not_a_member}`: a person's
       device has a place of its own only where the person is a live member;
-    * `{:error, :absent}`: its person keeps it out (`keep_out/4`);
     * `{:error, :no_gateway}`: a device with a place in a network without one
       is given no new World in any (`Sixnet.Overlay.RenderWorker`).
 
@@ -315,7 +324,7 @@ defmodule Sixnet.Overlay.UserGrants do
   node_id}}`, as `Sixnet.Overlay.Nodes.with_fresh_orgs/1` says.
   """
   @spec put_place(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
-          {:ok, NodeGrant.t()} | {:error, term()}
+          {:ok, NodeGrant.t() | :absent} | {:error, term()}
   def put_place(%Actor{} = actor, %Node{id: node_id}, %Network{id: org_id}, enrollment_id) do
     deciding(node_id, org_id, enrollment_id, fn %NodeClaim{user_id: user_id} ->
       organization = Repo.get!(Network, org_id)
@@ -326,9 +335,6 @@ defmodule Sixnet.Overlay.UserGrants do
 
         is_nil(Subjects.live_membership(org_id, user_id)) ->
           {:error, :not_a_member}
-
-        PlaceAbsence.absent?(node_id, org_id) ->
-          {:error, :absent}
 
         true ->
           with {:ok, _gateway} <- Grants.gateway_endpoint(org_id) do
@@ -346,13 +352,17 @@ defmodule Sixnet.Overlay.UserGrants do
   (`Sixnet.Overlay.Grants.deactivate/3`). It stands: no membership and no link
   brings the place back under this claim, only `put_place/4`.
 
+  A device its person keeps out has no place to end. Where it would have one it is
+  taken out the same, by its standing (`Sixnet.Overlay.PlaceStanding`):
+  `{:ok, :removed}`.
+
   Ending it again answers the same. `{:error, :not_found}` where there is no
   such place to end, and `{:error, :link_place}` where the device is there by a
   link, which ends with the link or the export. The other refusals are
   `put_place/4`'s of the same names. A closed network is no bar.
   """
   @spec end_place(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
-          {:ok, NodeGrant.t()} | {:error, term()}
+          {:ok, NodeGrant.t() | :removed} | {:error, term()}
   def end_place(%Actor{} = actor, %Node{id: node_id}, %Network{id: org_id}, enrollment_id) do
     deciding(node_id, org_id, enrollment_id, fn %NodeClaim{id: claim_id} ->
       case Repo.get_by(NodeGrant, node_id: node_id, organization_id: org_id) do
@@ -362,13 +372,26 @@ defmodule Sixnet.Overlay.UserGrants do
         %NodeGrant{status: :active} ->
           {:error, :link_place}
 
-        %NodeGrant{link_id: nil} = ended ->
-          if ended_by_an_administrator?(ended), do: {:ok, ended}, else: {:error, :not_found}
-
-        _none_or_a_links_that_ended ->
-          {:error, :not_found}
+        none_or_ended ->
+          take_out(actor, node_id, org_id, none_or_ended)
       end
     end)
+  end
+
+  # Of a device with no place there. One that would have one is taken out, and one
+  # that is out by such a decision is answered as it is.
+  defp take_out(actor, node_id, org_id, place) do
+    cond do
+      PlaceStanding.of(node_id, org_id) == :in ->
+        :ok = PlaceStanding.put(node_id, org_id, :removed, actor)
+        {:ok, :removed}
+
+      taken_out?(node_id, org_id, place) ->
+        {:ok, :removed}
+
+      true ->
+        {:error, :not_found}
+    end
   end
 
   @typedoc "Whether a device is absent from a network."
@@ -383,6 +406,9 @@ defmodule Sixnet.Overlay.UserGrants do
   The person need be no member of the network, and the network may be closed. The
   refusals are `put_place/4`'s that are about the claim. Doing it again answers
   the same, and ends a place that the device has all the same.
+
+  It undoes nothing of the network's: a device that is in when its person takes it
+  out is in still by its standing (`Sixnet.Overlay.PlaceStanding`).
   """
   @spec keep_out(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
           {:ok, absence()} | {:error, term()}
@@ -397,18 +423,28 @@ defmodule Sixnet.Overlay.UserGrants do
 
   defp leave(actor, node_id, org_id) do
     case Repo.get_by(NodeGrant, node_id: node_id, organization_id: org_id, status: :active) do
-      nil -> {:ok, nil}
-      %NodeGrant{link_id: nil} = own -> Grants.deactivate(actor, own, @kept_out)
-      %NodeGrant{} = guest -> Grants.deactivate_link_guest(actor, guest, @kept_out)
+      nil ->
+        {:ok, nil}
+
+      %NodeGrant{link_id: nil} = own ->
+        # After the end, which the standing is said of.
+        with {:ok, ended} <- Grants.deactivate(actor, own, @kept_out) do
+          :ok = PlaceStanding.put(node_id, org_id, :in)
+          {:ok, ended}
+        end
+
+      %NodeGrant{} = guest ->
+        Grants.deactivate_link_guest(actor, guest, @kept_out)
     end
   end
 
   @doc """
   Ends what `keep_out/4` set. The device then has the place there that it would
   have had without it: from the person's next reconcile, which this queues in its
-  own transaction, or a link's from the next pass of the links' sweep. In a
-  network that asks for approval it waits, and a place that an admin has ended
-  stays ended. One that is not absent is answered as it is.
+  own transaction, or a link's from the next pass of the links' sweep. What the
+  network decided before the absence and during it holds: one it has taken out
+  stays out, and one it has let in does not wait for approval. One that is not
+  absent is answered as it is.
   """
   @spec end_absence(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
           {:ok, absence()} | {:error, term()}
@@ -626,6 +662,9 @@ defmodule Sixnet.Overlay.UserGrants do
     nodes = Nodes.active_for_user(user.id)
     :ok = lock_nodes_to_revoke(nodes, member_of)
 
+    # With no membership left the claims end below, and their standings with them.
+    :ok = PlaceStanding.leave(user.id, MapSet.to_list(member_of))
+
     with {:ok, outcome} <- reconcile_nodes(user, nodes, by_id, member_of, locked),
          :ok <- leave_to_links(user, outcome.ended),
          do: {:ok, outcome}
@@ -705,7 +744,7 @@ defmodule Sixnet.Overlay.UserGrants do
     to_ensure =
       by_id
       |> Map.keys()
-      |> Enum.filter(&ours_to_ensure?(Map.get(by_org, &1)))
+      |> Enum.filter(&ours_to_ensure?(node.id, &1, Map.get(by_org, &1)))
 
     with {:ok, ensured} <- ensure_each(node, to_ensure, by_id),
          {:ok, ended} <- end_each(grants, member_of) do
@@ -738,11 +777,28 @@ defmodule Sixnet.Overlay.UserGrants do
   #
   # A place that is a link's is to be the person's own, active or ended: this
   # is asked only where they are a member.
-  defp ours_to_ensure?(nil), do: true
-  defp ours_to_ensure?(%NodeGrant{link_id: link_id}) when not is_nil(link_id), do: true
-  defp ours_to_ensure?(%NodeGrant{status: :active}), do: false
+  #
+  # Nor is any brought back, or made, for a device that was taken out while its
+  # person kept it out.
+  defp ours_to_ensure?(_node_id, _org_id, %NodeGrant{status: :active, link_id: nil}), do: false
+  defp ours_to_ensure?(node_id, org_id, place), do: not taken_out?(node_id, org_id, place)
 
-  defp ours_to_ensure?(%NodeGrant{} = ended), do: not ended_by_an_administrator?(ended)
+  @doc """
+  Whether a decision of the network's has taken the device out, and stands: no
+  membership gives it a place and no link does. `place` is the one the device has
+  there, or nil, and is no active one of its own.
+
+  Its standing says so where it has one (`Sixnet.Overlay.PlaceStanding`), whatever
+  was decided before. Where it has none, the end of its own place does
+  (`ended_by_an_administrator?/1`).
+  """
+  @spec taken_out?(Ecto.UUID.t(), Ecto.UUID.t(), NodeGrant.t() | nil) :: boolean()
+  def taken_out?(node_id, org_id, place) do
+    case {PlaceStanding.of(node_id, org_id), place} do
+      {nil, %NodeGrant{status: :inactive, link_id: nil}} -> ended_by_an_administrator?(place)
+      {standing, _place} -> standing == :removed
+    end
+  end
 
   @doc """
   Whether a place of a device's own that has ended was ended by a decision
@@ -758,6 +814,8 @@ defmodule Sixnet.Overlay.UserGrants do
   tenant's letting the device go) stands for as long as the tenant's claim is
   that one. For any other the claim's time is held against the end's, and each
   is the clock of the host that wrote it.
+
+  This asks the place's own events and no standing: `taken_out?/3` asks both.
   """
   @spec ended_by_an_administrator?(NodeGrant.t()) :: boolean()
   def ended_by_an_administrator?(%NodeGrant{
@@ -801,8 +859,7 @@ defmodule Sixnet.Overlay.UserGrants do
   end
 
   # `:obsolete` is a node revoked between the read above and the grant's own
-  # lock, one that waits for approval, or one its person keeps out: nothing to
-  # ensure, and not a failure.
+  # lock, or one that waits for approval: nothing to ensure, and not a failure.
   # `ensure_in_transaction/4` and not `ensure/4`, whose `:obsolete` comes out of a
   # transaction frame of its own and so rolls this whole run back, the places
   # already ensured with it.
@@ -831,6 +888,7 @@ defmodule Sixnet.Overlay.UserGrants do
         )
 
       case ensured do
+        {:ok, :absent} -> {:cont, {:ok, done}}
         {:ok, grant} -> {:cont, {:ok, done ++ [grant]}}
         {:error, :obsolete} -> {:cont, {:ok, done}}
         {:error, reason} -> {:halt, {:error, reason}}

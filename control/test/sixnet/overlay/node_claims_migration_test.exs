@@ -16,6 +16,7 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.PlaceAbsence
+  alias Sixnet.Overlay.PlaceStanding
   alias Sixnet.Overlay.UserGrants
 
   @file_name "20261220000100_create_node_claims.exs"
@@ -26,7 +27,8 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
   @later [
     {"20261228000100_add_claim_expiry.exs", 20_261_228_000_100},
     {"20261229000210_add_claim_stored_revisions.exs", 20_261_229_000_210},
-    {"20261230000200_create_place_absences.exs", 20_261_230_000_200}
+    {"20261230000200_create_place_absences.exs", 20_261_230_000_200},
+    {"20261230000300_create_place_standings.exs", 20_261_230_000_300}
   ]
 
   setup_all do
@@ -196,32 +198,45 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
     claim = Repo.one!(from(c in NodeClaim, where: c.node_id == ^ctx.laptop))
     path = "/networks/#{network}/nodes/#{ctx.laptop}/absence"
     call!(credential, :put, path, 200, %{enrollment_id: claim.enrollment_id}, acting(person))
-    absences = Repo.all(PlaceAbsence)
-    assert [%{claim_id: claim_id}] = absences
+    assert [%{claim_id: claim_id}] = absences = Repo.all(PlaceAbsence)
+    assert [%{claim_id: ^claim_id, standing: :in}] = standings = Repo.all(PlaceStanding)
     assert claim_id == claim.id
+    [absence, standing] = Enum.take(ctx.migration, -2)
 
-    # By its own migration alone, and by every one down to the claims'.
-    both = [[List.last(ctx.migration)], ctx.migration]
-
-    for migrations <- both do
-      assert_raise Postgrex.Error, ~r/cannot roll back place_absences: 1 row/, fn ->
+    refused = fn migrations, table ->
+      assert_raise Postgrex.Error, ~r/cannot roll back #{table}: 1 row/, fn ->
         migrate(migrations, :down)
       end
 
-      assert Repo.all(PlaceAbsence) == absences
       assert claims() == before
       refute place.() == :active
     end
 
-    # With the rows deleted, as the message says, it goes down.
+    # What the network has for it goes first, by its own migration and by every one
+    # down to the claims'. Then what the person chose.
+    for migrations <- [[standing], ctx.migration] do
+      refused.(migrations, "place_standings")
+      assert {Repo.all(PlaceAbsence), Repo.all(PlaceStanding)} == {absences, standings}
+    end
+
+    Repo.delete_all(PlaceStanding)
+
+    for migrations <- [[absence], Enum.drop(ctx.migration, -1)] do
+      refused.(migrations, "place_absences")
+      assert Repo.all(PlaceAbsence) == absences
+      # Written down again by the run that asked for a place.
+      Repo.delete_all(PlaceStanding)
+    end
+
+    # With the rows deleted, as the messages say, they go down.
     Repo.delete_all(PlaceAbsence)
 
-    for migrations <- both do
+    for migrations <- [[standing], [absence, standing], ctx.migration] do
       assert {:ok, _} = migrate(migrations, :down)
-      assert %{rows: [[nil]]} = Repo.query!("SELECT to_regclass('place_absences')")
+      assert %{rows: [[nil]]} = Repo.query!("SELECT to_regclass('place_standings')")
       assert {:ok, _} = migrate(migrations, :up)
       assert claims() == before
-      refute Repo.exists?(PlaceAbsence)
+      refute Repo.exists?(PlaceAbsence) or Repo.exists?(PlaceStanding)
     end
 
     assert place.() == :active

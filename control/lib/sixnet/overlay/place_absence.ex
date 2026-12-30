@@ -21,6 +21,9 @@ defmodule Sixnet.Overlay.PlaceAbsence do
     * `Sixnet.Overlay.DeviceApproval.waiting/0`: a device that is absent does
       not wait for approval, which could not let it in;
     * `Sixnet.Overlay.OrgLinks`, which asks for no place on behalf of one.
+
+  It says nothing of what the network would have for the device, and ends without
+  changing that: `Sixnet.Overlay.PlaceStanding` does.
   """
 
   use Sixnet.Schema

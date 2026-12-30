@@ -167,12 +167,11 @@ defmodule SixnetWeb.Api.PlaceAbsenceTest do
       reconciled!(ctx, [work])
       for verb <- [:put, :delete], do: call!(cred, verb, "/networks/#{work}/closure", 200)
       reconciled!(ctx, [work])
-      assert %{"error" => "absent"} = place(ctx, :put, work, 409)
-      assert %{"error" => "not_found"} = place(ctx, :delete, work, 404)
+      assert %{"status" => "absent"} = place(ctx, :put, work, 200)
 
       actor = Actor.system(:test, network_id: work)
       [node, network] = [Repo.get!(Node, ctx.laptop), Repo.get!(Network, work)]
-      assert Grants.ensure(actor, node, network, approved: true) == {:error, :obsolete}
+      assert Grants.ensure(actor, node, network, approved: true) == {:ok, :absent}
       refute in?(ctx, work)
       assert story(ctx, work) == told
 
@@ -251,7 +250,7 @@ defmodule SixnetWeb.Api.PlaceAbsenceTest do
       member(ctx, :put, bare)
       assert %{"error" => "no_gateway"} = place(ctx, :put, bare, 409)
       keep_out!(ctx, bare)
-      assert %{"error" => "absent"} = place(ctx, :put, bare, 409)
+      assert %{"error" => "no_gateway"} = place(ctx, :put, bare, 409)
     end
 
     test "leaves by the same call again, where it was given a place all the same", ctx do
@@ -288,18 +287,20 @@ defmodule SixnetWeb.Api.PlaceAbsenceTest do
       assert in?(ctx, work)
     end
 
-    test "does not wait for approval while it is kept out, and does after", ctx do
+    test "does not wait for approval while it is kept out, nor after if it was in", ctx do
       %{work: work, laptop: laptop} = ctx
       approval(ctx, :put, work)
       assert in?(ctx, work)
       keep_out!(ctx, work)
       assert waiting(ctx, work) == []
-      assert %{"error" => "absent"} = place(ctx, :put, work, 409)
 
       let_back!(ctx, work)
-      assert waiting(ctx, work) == [laptop]
+      assert waiting(ctx, work) == []
       run_queued()
-      refute in?(ctx, work)
+      assert in?(ctx, work)
+
+      place(ctx, :delete, work, 200)
+      assert waiting(ctx, work) == [laptop]
 
       # Kept out while it waits, it is off the list, and on it again after.
       keep_out!(ctx, work)
@@ -452,6 +453,91 @@ defmodule SixnetWeb.Api.PlaceAbsenceTest do
       assert %NodeGrant{status: :active, link_id: ^link} = row(ctx, acme)
     end
 
+    test "is no link's to bring back once the network has taken it out", ctx do
+      %{acme: acme} = ctx
+      keep_out!(ctx, acme)
+
+      # The link's place that ended is still the only one it has had.
+      member(ctx, :put, acme)
+      reconciled!(ctx, [acme])
+      assert %{"status" => "removed"} = place(ctx, :delete, acme, 200)
+      let_back!(ctx, acme)
+      assert %NodeGrant{status: :inactive, link_id: <<_::binary>>} = row(ctx, acme)
+
+      still_out! = fn ->
+        emptied_queue()
+        sweep()
+        export!(ctx)
+        assert run_queued() == []
+        reconciled!(ctx, [acme])
+        assert %NodeGrant{status: :inactive} = row(ctx, acme)
+      end
+
+      assert OrgLinks.link_places_of_members() == []
+      still_out!.()
+      member(ctx, :delete, acme)
+      still_out!.()
+
+      member(ctx, :put, acme)
+      place(ctx, :put, acme, 200)
+      assert %NodeGrant{status: :active, link_id: nil} = row(ctx, acme)
+    end
+
+    test "is no link's to bring in where it never had a place and was taken out", ctx do
+      %{partner: partner, person: person} = ctx
+      # Another device of the person's, exported once it has been decided about.
+      phone = node!(partner, %{user_id: person})
+      ctx = %{ctx | laptop: phone}
+      keep_out!(ctx, ctx.acme)
+      member(ctx, :put, ctx.acme)
+      reconciled!(ctx, [ctx.acme])
+      assert %{"status" => "removed"} = place(ctx, :delete, ctx.acme, 200)
+      member(ctx, :delete, ctx.acme)
+      let_back!(ctx, ctx.acme)
+      tag!(ctx, phone)
+      sweep()
+      export!(ctx)
+      assert row(ctx, ctx.acme) == nil
+      actor = Actor.system(:test, network_id: ctx.acme)
+      name = {"phone", ctx.partner_org.slug}
+
+      assert {:ok, :already_member} =
+               Grants.ensure_link_guest(actor, phone, ctx.acme_org, ctx.link_id, name)
+
+      assert row(ctx, ctx.acme) == nil
+    end
+
+    test "is the link's again where it was let in meanwhile and its person has left", ctx do
+      %{acme: acme, link_id: link} = ctx
+      member(ctx, :put, acme)
+      reconciled!(ctx, [acme])
+      assert %{"status" => "removed"} = place(ctx, :delete, acme, 200)
+      keep_out!(ctx, acme)
+      assert %{"status" => "absent"} = place(ctx, :put, acme, 200)
+      member(ctx, :delete, acme)
+      let_back!(ctx, acme)
+
+      # The place itself still says that it was taken out. What was decided since
+      # is what counts, for the report and for the sweep.
+      assert [%{node_id: id}] = OrgLinks.hand_overs().to_links
+      assert id == ctx.laptop
+      sweep()
+      assert %NodeGrant{status: :active, link_id: ^link} = row(ctx, acme)
+    end
+
+    test "is not reported as a link's to have once it was taken out meanwhile", ctx do
+      %{acme: acme} = ctx
+      member(ctx, :put, acme)
+      reconciled!(ctx, [acme])
+      keep_out!(ctx, acme)
+      assert %{"status" => "removed"} = place(ctx, :delete, acme, 200)
+      member(ctx, :delete, acme)
+      let_back!(ctx, acme)
+      assert OrgLinks.hand_overs().to_links == []
+      sweep()
+      assert %NodeGrant{status: :inactive, link_id: nil} = row(ctx, acme)
+    end
+
     test "is nobody's to place while its person is a member, nor when they leave", ctx do
       %{acme: acme, link_id: link, person: person} = ctx
       keep_out!(ctx, acme)
@@ -494,6 +580,22 @@ defmodule SixnetWeb.Api.PlaceAbsenceTest do
       reconciled!(ctx, [acme])
       assert %NodeGrant{status: :inactive} = row(ctx, acme)
       assert waiting(ctx, acme) == [phone]
+
+      # The network's calls about it meanwhile, as about any that waits.
+      keep_out!(ctx, acme)
+      assert %{"error" => "not_found"} = place(ctx, :delete, acme, 404)
+      assert %{"status" => "absent"} = place(ctx, :put, acme, 200)
+      assert %{"status" => "removed"} = place(ctx, :delete, acme, 200)
+      let_back!(ctx, acme)
+      reconciled!(ctx, [acme])
+      assert waiting(ctx, acme) == [phone]
+
+      keep_out!(ctx, acme)
+      assert %{"status" => "absent"} = place(ctx, :put, acme, 200)
+      let_back!(ctx, acme)
+      reconciled!(ctx, [acme])
+      assert waiting(ctx, acme) == []
+      assert %NodeGrant{status: :active, link_id: nil} = row(ctx, acme)
     end
 
     test "leaves the consumer when its person keeps it out of the provider", ctx do

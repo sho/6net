@@ -34,8 +34,9 @@ defmodule Sixnet.Overlay.GrantWorker do
   the others, so the node says nothing. Their grant therefore goes through
   `Sixnet.Overlay.UserGrants.ensure_member_grant/4`, which reads the membership
   under the lock its removal takes. No live membership is `:obsolete` too, and so
-  is a device that waits for approval there (`Sixnet.Overlay.DeviceApproval`) and
-  one its person keeps out (`Sixnet.Overlay.PlaceAbsence`).
+  is a device that waits for approval there (`Sixnet.Overlay.DeviceApproval`). One
+  its person keeps out has no place made either (`Sixnet.Overlay.PlaceAbsence`):
+  the job is done, and that it would have had one is written down.
 
   ## Whose node it is, there
 
@@ -227,7 +228,8 @@ defmodule Sixnet.Overlay.GrantWorker do
   closed organization gives no new node a place: `{:cancel, :organization_closed}`, and no
   telemetry. Any other error returns
   `{:error, reason}` so Oban retries. The `#{inspect(@telemetry)}` telemetry
-  event names the outcome: `:granted`, `:obsolete`, or the failing reason.
+  event names the outcome: `:granted`, `:obsolete`, `:absent` for a device its
+  person keeps out, or the failing reason.
   """
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"node_id" => node_id, "organization_id" => org_id} = args}) do
@@ -289,6 +291,7 @@ defmodule Sixnet.Overlay.GrantWorker do
   defp place(%Node{} = node, actor, organization, opts),
     do: UserGrants.ensure_member_grant(actor, node, organization, opts)
 
+  defp outcome({:ok, :absent}), do: :absent
   defp outcome({:ok, _grant}), do: :granted
   defp outcome({:error, :obsolete}), do: :obsolete
   defp outcome({:error, reason}) when is_atom(reason), do: reason

@@ -125,12 +125,12 @@ defmodule SixnetWeb.Api.RosterController do
 
   def put_place(conn, %{"network_id" => network_id, "node_id" => id} = params) do
     %{tenant: tenant, actor: actor} = conn.assigns
-    answer(Nodes.put_place(tenant, actor, network_id, id, params), &place/1)
+    answer(Nodes.put_place(tenant, actor, network_id, id, params), & &1)
   end
 
   def end_place(conn, %{"network_id" => network_id, "node_id" => id} = params) do
     %{tenant: tenant, actor: actor} = conn.assigns
-    answer(Nodes.end_place(tenant, actor, network_id, id, params), &place/1)
+    answer(Nodes.end_place(tenant, actor, network_id, id, params), & &1)
   end
 
   def put_absence(conn, %{"network_id" => network_id, "node_id" => id} = params) do
@@ -158,14 +158,6 @@ defmodule SixnetWeb.Api.RosterController do
   # `replaced` is a list in every answer. `replaces` is a machine's alone.
   defp enrolment(%{enrollment: _material} = done),
     do: Map.merge(%{replaced: []}, Map.take(done, [:enrollment, :replaced, :replaces]))
-
-  defp place(place) do
-    %{
-      network_id: place.organization_id,
-      node_id: place.node_id,
-      status: if(place.status == :active, do: "active", else: "removed")
-    }
-  end
 
   defp node_view(node) do
     %{id: node.id, name: node.name, status: node.status}
