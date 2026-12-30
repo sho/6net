@@ -179,6 +179,15 @@ address counts for both. And a rule that names a stand-in by its label or its
 address is asked of all the test's stand-ins together. A member with no device
 is the same person by handle and by `user:<id>`, in a rule and in a test.
 
+The tests of a policy have 8 seconds to run in, all together, when it is
+validated and again when it is saved. What they take grows with the tests,
+their targets, the rules and the devices in the organisation, and with how busy
+the server is. If they have not finished by then the policy is refused, with
+one diagnostic at `$.tests` that says how many did. That is a limit on time and
+finds no fault in the policy. Fewer tests, or fewer targets in a test, finish
+sooner. The same policy may also be sent again as it is, and may finish. Time a
+save spends waiting for another change to the same policy is not counted.
+
 A device that is there by a link gets no stand-in, however the test names it:
 by `link:<slug>/<name>`, by its address here, by a name in `hosts` for that
 address, or by its own name here. It passes an `accept` only while the link is
@@ -339,6 +348,16 @@ services in the consumer and the paths to and from it end, and are declared
 and allowed again if they are wanted. Tags the consumer set on it as a
 member's device are kept while it is there by a link, when nothing reads
 them, and are its tags again if the person comes back under the same claim.
+
+Two devices never have one name in an organisation. A device whose name another
+device there has is given a new one, with the next free number after its first
+part: `<name>-2`, or `<name>-2.<provider-slug>` by a link. Its address stays, and
+a rule that names it needs the new name.
+
+No part of a name between dots is longer than 63 characters, the number
+included. A longer first part is shortened to make room for the number, and the
+provider's slug never is. A `link:` rule names the device as it is in the
+consumer.
 
 A machine belongs to an organisation and not to a person, so an exported
 server stays there by the link whoever joins or leaves.
@@ -514,9 +533,17 @@ The API takes the policy as a string: `{"policy": "<the HuJSON text>"}`.
   line that is `--if-match`.
 
 A policy that is refused is 422 `invalid_policy`, with `diagnostics`: a list of
-`path` and `message`, such as `$.acls[0].dst[1]` and `invalid port "0"; must
-be 1..65535 or *`. A failed test is reported the same way. Nothing is saved
-unless the whole document is accepted and every test passes.
+`path`, `message` and `code`, such as `$.acls[0].dst[1]`, `invalid port "0";
+must be 1..65535 or *` and `invalid`. A failed test is reported the same way,
+with the code `test_failed`, and so are
+[tests that did not finish in their time](#tests), with `tests_out_of_time`.
+At most 100 are listed, and then one that says how many more there are.
+Nothing is saved unless the whole document is accepted and every test passes.
+
+A policy may hold only so much: 256 KiB, and among other things a number of
+destinations with their ports in `acls` and `grants` together. One that holds
+more has the code `too_large`. The limits, and how each is counted, are in
+[`control/README.md`](../control/README.md#what-a-policy-may-hold).
 
 To ask what the rules allow between two devices as things stand, use
 `GET /api/v1/networks/:id/check?from=&to=&port=&proto=`. `proto` is `tcp` if

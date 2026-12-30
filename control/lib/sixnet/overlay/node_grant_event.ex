@@ -3,9 +3,9 @@ defmodule Sixnet.Overlay.NodeGrantEvent do
   Everything that has happened to one node grant, append-only.
 
   Writes every column of `node_grants` and nothing else — one aggregate, one
-  stream (design §3). Three kinds, `granted`, `deactivated` and `reactivated`
-  (the same grant back, when a membership that ended returns), and the whole
-  of an organization's view of a node is between them.
+  stream (design §3). `granted`, `deactivated`, `reactivated` (the same grant
+  back, when a membership that ended returns), `relabeled` (a new name) and
+  `tags_set`, and the whole of an organization's view of a node is between them.
 
   This is where a node's tenancy is sequenced. `node_events` has no
   organization column, because a node belongs to none; this ledger has both an
@@ -42,7 +42,7 @@ defmodule Sixnet.Overlay.NodeGrantEvent do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantReducer
 
-  @kinds ~w(granted deactivated reactivated tags_set)
+  @kinds ~w(granted deactivated reactivated relabeled tags_set)
 
   @doc "Every valid event kind — master plan §2.6, exact."
   def kinds, do: @kinds

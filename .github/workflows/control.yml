@@ -6,11 +6,15 @@ on:
   pull_request:
     paths:
       - 'control/**'
+      # A test holds the time a policy's tests have to how long this waits.
+      - 'accounts/lib/sixnet_accounts/orgs/policies.ex'
       - '.github/workflows/control.yml'
   push:
     branches: [main]
     paths:
       - 'control/**'
+      # A test holds the time a policy's tests have to how long this waits.
+      - 'accounts/lib/sixnet_accounts/orgs/policies.ex'
       - '.github/workflows/control.yml'
 
 permissions:

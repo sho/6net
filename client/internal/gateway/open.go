@@ -266,13 +266,13 @@ func (l *Lease) left(keeper Keeper, now time.Time) []*carried {
 // The far end first because its close goes through the node, and at a stop
 // the node is the next thing to go. The caller is closed with a reset, so that
 // an answer that was cut does not read as a whole one, unless its answer had
-// ended already (callersEnd). Closing it also ends the copy that was reading
-// it.
+// ended already (release). Closing it also ends the copy that was reading it.
 //
 // What is queued for the service is delivered to one that reads it, and kept
-// no longer than Silence for one that does not. The lease gives its slot back
-// without waiting for that: no other lease is made to a service while it is
-// withdrawn.
+// no longer than Silence for one that does not. The lease does not hold its
+// slot for that: no other lease is made to a service while it is withdrawn.
+// It does hold it for a caller that is still to have the rest of an answer
+// that ended (release).
 func (l *Lease) sever(c *carried) (closed, connected bool) {
 	l.mu.Lock()
 	if _, held := l.leases[c]; !held || c.closed {
@@ -292,9 +292,45 @@ func (l *Lease) sever(c *carried) (closed, connected bool) {
 	if upstream != nil {
 		_ = upstream.Close()
 	}
-	reset(client)
+	l.release(client)
 
 	return true, true
+}
+
+// release closes a lease towards its caller. A caller whose answer had not
+// ended is reset at once. One whose answer had is closed once it has all of
+// it, and has Silence for that: it is what every end of a lease has to take
+// something in before it counts as one that is not reading, and what a caller
+// has to end its side in where its service hung up first (pipe.go). The lease
+// holds its slot until then.
+func (l *Lease) release(client net.Conn) {
+	end, ok := client.(*callersEnd)
+	if !ok {
+		reset(client)
+		return
+	}
+	l.mu.Lock()
+	l.releasing++
+	l.mu.Unlock()
+	end.Release(l.Silence, func() {
+		l.mu.Lock()
+		l.releasing--
+		l.mu.Unlock()
+	})
+}
+
+// Released waits until every caller the gateway is releasing has been, and
+// for limit at most. It is for the gateway's stop, after Stop: a caller still
+// being released when the process ends can lose what is left of its answer.
+func (l *Lease) Released(limit time.Duration) {
+	for until := time.Now().Add(limit); time.Now().Before(until); time.Sleep(5 * time.Millisecond) {
+		l.mu.Lock()
+		left := l.releasing
+		l.mu.Unlock()
+		if left == 0 {
+			return
+		}
+	}
 }
 
 // abandon closes a lease that is going nowhere (pipe.go), at both ends, and
@@ -303,7 +339,7 @@ func (l *Lease) sever(c *carried) (closed, connected bool) {
 // Each end is closed with a reset where its connection can send one, and not
 // as the end of the stream: what was on its way to it has been cut short, and
 // an answer or a request cut short must not read as a whole one. A caller
-// whose answer had ended is closed the ordinary way (callersEnd). The copy
+// whose answer had ended is closed the ordinary way (release). The copy
 // says nothing to either end from when the lease is given up (piped.over), so
 // the reset is what the give-up tells each. Nothing that was queued for either
 // end is kept.
@@ -321,7 +357,7 @@ func (l *Lease) abandon(c *carried, why stall) {
 	client, upstream := c.client, c.upstream
 	l.mu.Unlock()
 
-	reset(client)
+	l.release(client)
 	if upstream != nil {
 		reset(upstream)
 	}

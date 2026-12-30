@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/pbkdf2"
@@ -10,15 +11,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -177,15 +181,22 @@ func TestDrainKeepsTheNodeUpForTheLingerWhenALeaseWasOpen(t *testing.T) {
 	}
 }
 
-// What the gateway runs as it leaves is drain over its own leases: a lease
-// that is open is closed at both ends, a lease asked for afterwards is
-// refused, and the stop takes the linger and no more than the door's bound.
-func TestLeaveClosesTheGatewaysOwnLeases(t *testing.T) {
+// aLease is a door with a lease open through it: its two ends, what asks the
+// door for another, and what the gateway said.
+type aLease struct {
+	leases      *gateway.Lease
+	caller, far net.Conn
+	ask         func() *http.Response
+	said        func() string
+}
+
+func openALease(t *testing.T) aLease {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	t.Cleanup(func() { listener.Close() })
 	accepted := make(chan net.Conn, 1)
 	go func() {
 		conn, err := listener.Accept()
@@ -205,13 +216,20 @@ func TestLeaveClosesTheGatewaysOwnLeases(t *testing.T) {
 		{ID: service, Kind: "api", Org: "acme", Port: 4444, State: "approved", Address: "fd06:6e7:0:1::9"},
 	}}, grants)
 
-	var said []string
+	var (
+		mu   sync.Mutex
+		said []string
+	)
 	cfg := gateway.Config{Secret: secret}
 	leases := leaseDoor(cfg, directory, func(ctx context.Context, _ netip.Addr, _ netip.AddrPort) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
-	}, func(format string, args ...any) { said = append(said, fmt.Sprintf(format, args...)) })
+	}, func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		said = append(said, fmt.Sprintf(format, args...))
+	})
 	api := httptest.NewServer(leases)
-	defer api.Close()
+	t.Cleanup(api.Close)
 
 	ask := func() *http.Response {
 		t.Helper()
@@ -249,15 +267,28 @@ func TestLeaveClosesTheGatewaysOwnLeases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer caller.Close()
+	t.Cleanup(func() { caller.Close() })
 	far := <-accepted
-	defer far.Close()
+	t.Cleanup(func() { far.Close() })
+
+	return aLease{leases: leases, caller: caller, far: far, ask: ask, said: func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Join(said, "\n")
+	}}
+}
+
+// What the gateway runs as it leaves is drain over its own leases: a lease
+// that is open is closed at both ends, a lease asked for afterwards is
+// refused, and the stop takes the linger and no more than the door's bound.
+func TestLeaveClosesTheGatewaysOwnLeases(t *testing.T) {
+	l := openALease(t)
 
 	listening := make(chan struct{})
 	close(listening)
 	stopped := false
 	began := time.Now()
-	leave(func() { stopped = true }, leases, listening, func(string, ...any) {})
+	leave(func() { stopped = true }, l.leases, listening, func(string, ...any) {})
 	took := time.Since(began)
 
 	if !stopped {
@@ -267,19 +298,87 @@ func TestLeaveClosesTheGatewaysOwnLeases(t *testing.T) {
 		t.Errorf("leaving with a lease open took %s, want the linger of %s and no more than the door's bound of %s",
 			took.Round(time.Millisecond), gateway.LeaseLinger, gateway.InboundGrace+time.Second)
 	}
-	for name, end := range map[string]net.Conn{"the caller's": caller, "the service's": far} {
+	for name, end := range map[string]net.Conn{"the caller's": l.caller, "the service's": l.far} {
 		_ = end.SetReadDeadline(time.Now().Add(5 * time.Second))
 		if _, err := end.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
 			t.Errorf("%s end of the lease was still open after the gateway left: %v", name, err)
 		}
 	}
-	if again := ask(); again.StatusCode != http.StatusServiceUnavailable {
+	if again := l.ask(); again.StatusCode != http.StatusServiceUnavailable {
 		t.Errorf("a lease asked for after the gateway left was answered %d, want 503", again.StatusCode)
 	}
-	if len(said) == 0 || !strings.Contains(strings.Join(said, "\n"), "1 lease(s) were open when this gateway began to stop") {
+	if said := l.said(); !strings.Contains(said, "1 lease(s) were open when this gateway began to stop") {
 		t.Errorf("the gateway did not say that it closed its lease: %q", said)
 	}
 }
+
+// A stop waits, inside its bound, for a caller whose answer had ended and that
+// has not taken all of it, though it is still sending. It waits no longer than
+// the bound for one that never does.
+func TestLeaveWaitsForACallerToHaveAnAnswerThatEnded(t *testing.T) {
+	const bound = gateway.InboundGrace + time.Second
+	for name, reads := range map[string]bool{"one that takes it": true, "one that never does": false} {
+		t.Run(name, func(t *testing.T) {
+			l := openALease(t)
+			_ = l.caller.(*net.TCPConn).SetReadBuffer(32 << 10)
+			// macOS keeps a window of some hundreds of kilobytes whatever read
+			// buffer it is asked for.
+			long := 256 << 10
+			if runtime.GOOS == "darwin" {
+				long = 640 << 10
+			}
+			answer := bytes.Repeat([]byte("answer. "), long/8)
+			if _, err := l.far.Write(answer); err != nil {
+				t.Fatal(err)
+			}
+			_ = l.far.(*net.TCPConn).CloseWrite()
+			time.Sleep(200 * time.Millisecond) // the gateway has taken all of it
+			go func() { _, _ = io.Copy(l.caller, neverEnds{}) }()
+
+			listening := make(chan struct{})
+			close(listening)
+			const later = 700 * time.Millisecond
+			got := make(chan []byte, 1)
+			if reads {
+				time.AfterFunc(later, func() {
+					_ = l.caller.SetReadDeadline(time.Now().Add(10 * time.Second))
+					all, err := io.ReadAll(l.caller)
+					// The caller is still sending, so it is reset once its
+					// system has all of the answer and its end. macOS may tell
+					// a read that comes after that of the reset.
+					if runtime.GOOS == "darwin" && errors.Is(err, syscall.ECONNRESET) {
+						t.Logf("the caller read %d bytes of %d and then a reset", len(all), len(answer))
+						err = nil
+					}
+					if err != nil {
+						t.Errorf("the caller's reading ended with %v, want the end of the stream", err)
+					}
+					got <- all
+				})
+			}
+			began := time.Now()
+			leave(func() {}, l.leases, listening, func(string, ...any) {})
+			took := time.Since(began)
+
+			if !reads {
+				if took < bound*9/10 || took > bound+500*time.Millisecond {
+					t.Errorf("leaving took %s with a caller that takes nothing, want the bound of %s", took.Round(time.Millisecond), bound)
+				}
+				return
+			}
+			if took < later || took > bound {
+				t.Errorf("leaving took %s, want until the caller had its answer, which it began to read after %s", took.Round(time.Millisecond), later)
+			}
+			if all := <-got; !bytes.Equal(all, answer) {
+				t.Errorf("the caller read %d bytes, want all %d", len(all), len(answer))
+			}
+		})
+	}
+}
+
+type neverEnds struct{}
+
+func (neverEnds) Read(b []byte) (int, error) { return len(b), nil }
 
 // The linger the gateway uses is inside what the stop already allows the
 // inbound door, so a stop with leases open is no longer than one whose door

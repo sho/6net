@@ -352,7 +352,7 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
         for %{function: {Compiler, :compile_from, 3}, returned: edges} <- calls, do: edges
 
       passes =
-        for %{function: {Enum, :filter, 2}, caller: {Tester, :run_one, 3}, returned: kept} <-
+        for %{function: {Enum, :filter, 2}, caller: {Tester, :failures, 4}, returned: kept} <-
               calls,
             do: kept
 

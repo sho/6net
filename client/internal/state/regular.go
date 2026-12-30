@@ -40,7 +40,8 @@ func (s *Store) readRegular(name string, max int) ([]byte, error) {
 	const flags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK
 	var fd int
 	var err error
-	if dir, ok := s.at(); ok {
+	dir, held := s.at()
+	if held {
 		fd, err = openat(dir, name, flags)
 	} else {
 		fd, err = openat(unix.AT_FDCWD, path, flags)
@@ -49,8 +50,10 @@ func (s *Store) readRegular(name string, max int) ([]byte, error) {
 	case err == unix.ELOOP || err == unix.EMLINK:
 		// What an open that follows no link answers for a link, and what any
 		// open answers for a directory whose own path is a loop of links.
-		// Looking at the name without opening it fails only for the second.
-		if _, looked := os.Lstat(path); errors.Is(looked, unix.ELOOP) {
+		// Looking at the name without opening it fails only for the second,
+		// which a store that is held is not asked: its directory was opened
+		// already, and the file is looked for in that.
+		if _, looked := os.Lstat(path); !held && errors.Is(looked, unix.ELOOP) {
 			return nil, fmt.Errorf("the state directory %s cannot be opened: its own path is a loop of symbolic links, or goes through too many of them: %w", s.Dir, err)
 		}
 		return nil, &notRegularError{path: path, kind: "a symbolic link"}

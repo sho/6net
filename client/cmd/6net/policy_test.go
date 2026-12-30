@@ -42,7 +42,7 @@ func TestPolicyCLIWorkflow(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"error": "invalid_policy",
 					"diagnostics": []map[string]string{
-						{"path": "$.bad", "message": "unsupported field \"bad\""},
+						{"path": "$.bad", "message": "unsupported field \"bad\"", "code": "invalid"},
 					},
 				})
 				return
@@ -117,7 +117,7 @@ func TestPolicyCLIWorkflow(t *testing.T) {
 	if code == 0 {
 		t.Fatalf("expected invalid policy validate to fail")
 	}
-	if !strings.Contains(errBuf.String(), `$.bad: unsupported field "bad"`) {
+	if !strings.Contains(errBuf.String(), "policy validation failed:\n  $.bad: unsupported field \"bad\"\n") {
 		t.Fatalf("expected diagnostic in stderr, got: %q", errBuf.String())
 	}
 

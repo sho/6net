@@ -27,7 +27,14 @@ defmodule Sixnet.Overlay.Policy.HuJSON do
   end
 
   def parse(raw) when byte_size(raw) > @max_bytes do
-    {:error, [%{path: "$", message: "policy exceeds maximum size of #{@max_bytes} bytes"}]}
+    {:error,
+     [
+       %{
+         path: "$",
+         message: "policy exceeds maximum size of #{@max_bytes} bytes",
+         code: "too_large"
+       }
+     ]}
   end
 
   def parse(raw) do

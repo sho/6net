@@ -1051,6 +1051,27 @@ did. When the rest fails as well, both are said. What the cleanup does not
 report, it does not report here either: it restores what it can and says
 nothing of a resolver command that failed, as at the daemon's start.
 
+`uninstall`, `leave` and `logout` can be called off, by Ctrl-C or a
+SIGTERM, until they begin to remove the service. Called off by then, nothing
+is stopped and nothing is removed from the machine. From there the removal
+goes to its end: the service is stopped, its unit removed, systemd told, and
+the cleanup above run. What the command then does, called off before the
+removal began or during it:
+
+| Command | Before | During |
+| --- | --- | --- |
+| `uninstall` | Says so and ends with status 1. The service runs on. | The service is removed, and it ends as it would have. |
+| `leave` | Says so and ends with status 1. The service runs on, the device is on 6net and its key is kept. | The service is removed, and the device is not withdrawn. It says that and ends with status 1. `leave` run again finishes. |
+| `logout` | The account has removed the device by then. Says both and ends with status 1. The service runs on, and the key and the login are kept. `logout` run again finishes. | The service is removed, and the key and the login are deleted: it ends as it would have. |
+
+Once the removal has begun, Ctrl-C does not cut it short: it finishes, and a
+command that hangs is given up two minutes after the Ctrl-C, or after its own
+start when that was later. The `systemctl`, `launchctl` and cleanup it runs
+are in a session of their own, where a Ctrl-C in the terminal does not reach
+them. Nor does a terminal that closes end the removal, or a program its output
+was piped to that is gone, as with `6net update`: `leave` and `logout` then go
+on to do the rest as well.
+
 A unit of the service's name anywhere but `/etc/systemd/system`, in `/run`
 or `/usr/lib` or written by a generator, is not one `6net install` wrote. It
 is a refusal that names the file, whether or not there is a unit in
@@ -2228,7 +2249,13 @@ a device removed.
   tell this close from the service's connection breaking. The reason is in the gateway's log,
   one line for each lease: `gateway: closed the lease to [address]:port
   from address in org (node service id): the service was withdrawn, and has
-  been out of this gateway's directory for 3s`. This does not wait for the
+  been out of this gateway's directory for 3s`. A caller whose answer had
+  ended may not have all of it yet, and may still be sending. The gateway
+  throws away what it sends, and closes its connection once the caller's
+  system has the whole answer. The lease keeps its slot until then, for ten
+  minutes at most (`OVERLAY_LEASE_SILENCE`, below). A caller that has not
+  taken its answer by then can lose what is left of it, and its next read or
+  write gets an error. None of this waits for the
   head: on the stack a lease was closed 3.1 seconds
   after its service was removed with the head stopped, where the gateway's
   node, which learns its rules from the head, closed it 33 seconds after,
@@ -2237,12 +2264,13 @@ a device removed.
   and an entry whose address cannot be read all leave every lease open. A
   lease the gateway's node closes by its own rules is closed towards its
   caller at once too, and gives up its slot, whether or not the caller hangs
-  up.
-- **A lease one of whose ends breaks.** Each end of a lease reads the end of
-  the stream only where the other end ended its side. Where the other end's
-  connection broke instead (it was reset, or it stopped answering), the end
-  reads what had arrived and then a reset, and the lease is over. So neither a
-  request nor an answer that was cut reads as a whole one. A program that
+  up. One whose answer had ended already keeps its slot until the caller ends
+  its side or, if the caller goes on sending, for the ten minutes below.
+- **A lease one of whose ends breaks.** The gateway tells an end of a lease
+  that the stream has ended only where its connection to the other end said
+  so. Where that connection broke instead (it was reset, or it stopped
+  answering), the end reads what had arrived and then a reset, and the lease
+  is over: the gateway does not pass on as whole what it saw cut. A program that
   reads and writes at once has to heed the error of either, as below. What an
   end had sent before it ended its side is whole, whatever becomes of its
   connection afterwards. A service may answer without reading all of its
@@ -2305,9 +2333,10 @@ a device removed.
   caller sent`, and what was held is dropped. If it reads again, it reads what
   had reached it and then an error. The gateway looks at this limit when it
   next asks the service for room, so it can be up to two minutes late. A lease
-  closed for a withdrawal gives its slot back at once: what is held for its
-  service is delivered if the service reads it, and dropped by the same limit
-  if it does not.
+  closed for a withdrawal does not keep its slot for its service: what is held
+  for the service is delivered if it reads it, and dropped by the same limit
+  if it does not. It keeps its slot only for a caller that is still to have
+  the rest of an answer that ended, as above.
 
   `OVERLAY_LEASE_SILENCE` sets another time, of a minute or more.
 
@@ -2635,12 +2664,18 @@ devices hold to it before it closes its node. A request in flight has a second
 to finish. After that its connection is closed, so the device is told the
 gateway has gone and asks again, and does not wait for its own request to run
 out. The stop takes about a second while a device is connected and two at
-most, and a second signal changes nothing. A stop timeout of ten seconds,
+most, a lease's caller that is still taking its answer included, and a second signal changes nothing. A stop timeout of ten seconds,
 which is Docker's default, is enough.
 
 The leases that are open are closed first, as the stop begins, at both ends:
-the service at the far end is told its connection has ended, and so is the
-caller. Before, the caller's end closed when the process ended and the service
+the service at the far end is told its connection has ended, and the caller is
+reset, so that an answer that was cut does not read as a whole one. A caller
+whose answer had ended is not reset. It has until the end of the stop, two
+seconds after the stop began, to take what is left of the answer, though it is
+still sending, and the gateway stays up for it that long and no longer. If its
+system does not have all of the answer by then, it can lose the rest, and its
+next read or write gets an error. Before, the caller's end closed when the
+process ended and the service
 was told nothing; on the stack it had heard nothing 55 seconds later. A lease
 asked for from then on is answered 503, and a lease whose caller has not
 connected yet has no listener any more. Where a lease was open the node stays
@@ -2648,8 +2683,9 @@ up at least 300 milliseconds for those closes to leave, inside the time the
 stop already takes; on the stack the far end heard within 3 milliseconds of the
 caller, directly and through the relay. A service that is behind is given what
 it takes in that time, and the rest goes with the gateway. A stop with no
-lease open is as long as it was. `OVERLAY_LEAVE_WITHDRAWN_OPEN` does not
-change this: a gateway that stops takes its leases with it either way.
+lease open, or none whose caller is still taking its answer, is as long as it
+was. `OVERLAY_LEAVE_WITHDRAWN_OPEN` does not change this: a gateway that
+stops takes its leases with it either way.
 
 ## Embed the client
 
@@ -2816,13 +2852,15 @@ directory held:
 4. It takes the state directory's lock. A stop that returned says less: the
    lock is the proof that the daemon, and anything else that runs the
    device, has let go. A name that is a link by then is refused.
-5. It reads the identity and its record again, now that no daemon is
-   changing them, and refuses an enrollment the daemon has used, may have
-   used, or has begun to join with since step 1, and, without
-   `ReplaceIdentity`, any other over an identity earned since then. Then it
-   looks at the enrollment again, for the time the stop took, and wants a
-   minute of life left. A name that does not lead to the directory it holds is
-   refused last, before anything there is changed.
+5. It reads the identity, its record and what is staged again, now that no
+   daemon is changing them. From here it reads what it decides on in the
+   directory it holds, and not by the name: on the identity that is there,
+   and where there is none, on none. It refuses an enrollment the
+   daemon has used, may have used, or has begun to join with since step 1,
+   and, without `ReplaceIdentity`, any other over an identity earned since
+   then. Then it looks at the enrollment again, for the time the stop took,
+   and wants a minute of life left. A name that does not lead to the
+   directory it holds is refused last, before anything there is changed.
 6. It discards the identity, when it was told to.
 7. It stages the enrollment in the directory it holds, by what it opened and
    not by the name, and gives it to the account the daemon runs as.

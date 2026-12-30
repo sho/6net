@@ -55,6 +55,8 @@ type Runner interface {
 // and root's PATH may be one somebody else arranged.
 type Exec struct {
 	Stderr io.Writer
+	// apart runs each command in a session of its own (Apart).
+	apart bool
 }
 
 func (e Exec) Run(ctx context.Context, name string, args ...string) error {
@@ -65,6 +67,9 @@ func (e Exec) Run(ctx context.Context, name string, args ...string) error {
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Env = toolEnv()
 	cmd.Stdout, cmd.Stderr = e.Stderr, e.Stderr
+	if e.apart {
+		cmd.SysProcAttr = Apart()
+	}
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("%s: %w", strings.Join(append([]string{name}, args...), " "), err)
 	}
@@ -915,7 +920,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	sameDir := false
 	if staged != nil {
 		defer staged.offer.close()
-		if err := staged.joinBegun(opts); err != nil {
+		if err := staged.joinBegun(opts, &state.Store{Dir: opts.StateDir}); err != nil {
 			return fmt.Errorf("%w. Nothing was written, and nothing was stopped. %s", err, awaitTheJoin)
 		}
 		if err := staged.inTime(opts); err != nil {
@@ -2008,12 +2013,25 @@ func (e *StopError) Error() string {
 //
 // A stop the supervisor refused is a *StopError, returned last; any other
 // error ends Uninstall where it happened.
+//
+// The caller's context calls it off until it begins, and not after. One that
+// has ended by then is that context's error, with nothing stopped and nothing
+// removed. An uninstall that has begun goes to its end, on contexts of its
+// own (Finishing): a unit removed from a service that was not stopped, or a
+// supervisor that was not told of it, is no place to stop at.
 func Uninstall(ctx context.Context, opts Options, runner Runner) error {
 	opts = opts.withDefaults()
 
 	p, err := platformFor(opts)
 	if err != nil {
 		return err
+	}
+
+	if err := ctx.Err(); err != nil {
+		if cause := context.Cause(ctx); !errors.Is(cause, err) {
+			err = fmt.Errorf("%w (%w)", cause, err)
+		}
+		return fmt.Errorf("supervise: the uninstall was called off before anything was stopped or removed: %w", err)
 	}
 
 	if len(p.loaded) > 0 {
@@ -2029,7 +2047,7 @@ func Uninstall(ctx context.Context, opts Options, runner Runner) error {
 
 	var refused []error
 	for _, argv := range p.deactivate {
-		if err := runner.Run(ctx, argv[0], argv[1:]...); err != nil {
+		if err := runToItsEnd(ctx, runner, argv); err != nil {
 			// A supervisor asked to stop something it is not running says so
 			// and exits non-zero. That is the answer to a second uninstall,
 			// not a failure of this one — say it and carry on removing. Which
@@ -2056,7 +2074,7 @@ func Uninstall(ctx context.Context, opts Options, runner Runner) error {
 	// holds is then this program's own leftover, which the next command
 	// knows for what it is (NoUnitElsewhere).
 	for _, argv := range p.forget {
-		if err := runner.Run(ctx, argv[0], argv[1:]...); err != nil {
+		if err := runToItsEnd(ctx, runner, argv); err != nil {
 			fmt.Fprintf(opts.Out, "note: %v\n", err)
 			continue
 		}
@@ -2102,7 +2120,7 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 	var refused []error
 	if installed && booted {
 		for _, argv := range p.deactivate {
-			if err := runner.Run(ctx, argv[0], argv[1:]...); err != nil {
+			if err := runToItsEnd(ctx, runner, argv); err != nil {
 				// Said and carried on from: the unit is removed all the
 				// same, and what it means is the caller's to judge
 				// (StopError).
@@ -2146,7 +2164,7 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 		// What systemd still holds is then this program's own leftover,
 		// which the next command knows for what it is (NoUnitElsewhere).
 		for _, argv := range p.forget {
-			if err := runner.Run(ctx, argv[0], argv[1:]...); err != nil {
+			if err := runToItsEnd(ctx, runner, argv); err != nil {
 				fmt.Fprintf(opts.Out, "note: %v\n", err)
 				continue
 			}
@@ -2157,7 +2175,7 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 		// answer the question for a unit they do not hold with an error.
 		if active, _, err := opts.running(filepath.Base(p.unitPath)); err == nil && active == "failed" {
 			argv := []string{"systemctl", "reset-failed", name}
-			if err := runner.Run(ctx, argv[0], argv[1:]...); err != nil {
+			if err := runToItsEnd(ctx, runner, argv); err != nil {
 				fmt.Fprintf(opts.Out, "note: %v\n", err)
 			} else {
 				fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
@@ -2176,6 +2194,49 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 		return &StopError{Failures: refused}
 	}
 	return nil
+}
+
+// Finishing is the context for one step of something that has begun and goes
+// to its end whatever becomes of its caller. It does not end with ctx. It
+// ends finishTime after ctx has, or after the step began when ctx had ended
+// before it, so that a step that hangs does not hold a caller who gave up.
+// For a caller who has not, it has no limit. The function lets go of it, and
+// is called when the step is over.
+func Finishing(ctx context.Context) (context.Context, context.CancelFunc) {
+	own, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, func() {
+		limit := time.NewTimer(finishTime)
+		defer limit.Stop()
+		select {
+		case <-limit.C:
+			cancel()
+		case <-own.Done():
+		}
+	})
+	return own, func() { stop(); cancel() }
+}
+
+// Apart starts a command in a session of its own, and so in a process group of
+// its own. A Ctrl-C goes to every process of the group in the foreground of a
+// terminal, which a command is in with the program that ran it unless it is
+// started so. The terminal is not that session's either, so it does not stop
+// the command for writing to it (`stty tostop`), as it does stop one that is
+// only in another group.
+func Apart() *syscall.SysProcAttr { return &syscall.SysProcAttr{Setsid: true} }
+
+// runToItsEnd runs one command of an uninstall that has begun (Finishing).
+// Each has the time for itself: one that took all of it leaves the next, the
+// supervisor being told that the unit is gone, its own. And each runs apart
+// from the terminal (Apart): a Ctrl-C there is for the caller, and does not
+// end what goes to its end.
+func runToItsEnd(ctx context.Context, runner Runner, argv []string) error {
+	own, done := Finishing(ctx)
+	defer done()
+	if e, ok := runner.(Exec); ok {
+		e.apart = true
+		runner = e
+	}
+	return runner.Run(own, argv[0], argv[1:]...)
 }
 
 // unloadedByNobody is Uninstall on launchd when there is no plist.
@@ -2411,9 +2472,10 @@ func (o offer) outdated(opts Options, nodeID string) error {
 
 // usedFor is the refusal of an offer that the daemon's record says was used,
 // or may have been, for node, the identity in the state directory, and nil
-// for any other (UsedEnrollmentError).
-func (o offer) usedFor(opts Options, node state.Node) *UsedEnrollmentError {
-	claim, used := (&state.Store{Dir: opts.StateDir}).ClaimedWith(node.NodeID, o.enrollment.EnrollmentID)
+// for any other (UsedEnrollmentError). The record is read from daemon, the
+// store node was read from.
+func (o offer) usedFor(opts Options, daemon *state.Store, node state.Node) *UsedEnrollmentError {
+	claim, used := daemon.ClaimedWith(node.NodeID, o.enrollment.EnrollmentID)
 	if !used {
 		return nil
 	}
@@ -2974,7 +3036,7 @@ func settleReplace(opts Options, node state.Node, fromEnv *offer) (*staging, err
 	// Before either answer: an enrollment that was used already for the
 	// identity that is here is no offer to replace it with, and no reason
 	// to tell anybody to replace it either (UsedEnrollmentError).
-	if used := offered.usedFor(opts, node); used != nil {
+	if used := offered.usedFor(opts, &state.Store{Dir: opts.StateDir}, node); used != nil {
 		offered.close()
 		return nil, used
 	}

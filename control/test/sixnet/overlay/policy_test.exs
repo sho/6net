@@ -179,6 +179,23 @@ defmodule Sixnet.Overlay.PolicyTest do
 
       assert msg =~ "undefined group"
 
+      # A group and a tag that are themselves wrong are not there for a rule
+      wrong = %{
+        "groups" => %{"group:g" => ["alice", 7]},
+        "tagOwners" => %{"tag:t" => []},
+        "acls" => [%{"action" => "accept", "src" => ["group:g"], "dst" => ["tag:t:22"]}]
+      }
+
+      assert {:error, diagnostics} = Validator.validate(wrong, org.overlay_prefix)
+
+      assert Enum.map(diagnostics, & &1.path) ==
+               [
+                 "$.groups.group:g[1]",
+                 "$.tagOwners.tag:t",
+                 "$.acls[0].src[0]",
+                 "$.acls[0].dst[0]"
+               ]
+
       # autogroup:self in src targeting non-self dst
       assert {:error, [%{message: msg}]} =
                Validator.validate(
