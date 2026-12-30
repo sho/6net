@@ -472,12 +472,32 @@ release runs:
 It writes nothing. A name the sweep changes in step 2 is not listed beforehand:
 the sweep changes it, and the command lists what is still wrong afterwards.
 Where its one line says `0 places` there is nothing to do. Where it lists one,
-have each written again from its events, and its renders queued:
+have each put right, and its renders queued:
 
     bin/sixnet eval 'Sixnet.Release.misnamed_places(rewrite: true)'
 
-A place whose name another device has is listed as `REFUSED` and is left as it
-is. Each run asks again for every place it lists.
+A place whose name no other device has is written again from its events. One
+whose name another device has, which the list says, is given a new name: the
+next number that is free after it, as in `phone-2`, or `phone-2.partner` for a
+place by a link. It keeps its address, and its timeline has a `relabeled`. Each
+is told in a line, and a rule written for the name it had needs the new one:
+
+    RENAMED: node <id> in network <id>: phone.partner is now phone-2
+    rewrote 0, renamed 1, refused 0
+
+The command holds a network's grant lock while it renames that network's places,
+so other writes to that network wait for it.
+
+Run it again: it says `0 places`. A write to such a place puts its name right in
+the same way, so a place may be right before the command comes to it.
+
+**`REFUSED`** is a network where a write itself failed, with the kind of error.
+All of its places are left as they were. Each run asks again for every place it
+lists. A place's name being another device's is not refused.
+
+Run the command only once this release alone serves. After a `relabeled` has been
+written, by the command or by a write to such a place, do not roll back past this
+release: an earlier one does not read the new name.
 
 ### A reopen gives each machine and runtime its place, at the deploy that first has that rule
 
@@ -2063,6 +2083,28 @@ key is written for a device with no expiry on any claim. A tenant reading
 the device's documents (`GET …/nodes/:node_id/world`) is shown only its own
 networks in `lapsed`, and no `lapsed` at all where none of them is in it:
 that another tenant's claim lapsed, and when, is that tenant's to know.
+
+### What a policy may hold
+
+A policy past one of these is 422 `invalid_policy`. They are the same for
+every tenant and are not settings.
+
+- The document: 256 KiB.
+- `acls`, `grants` and `hosts`: 1,000 of each.
+- `groups`, `tagOwners`, `exports` and `tests`: 256 of each.
+- **The time its tests take: 8 seconds**, all together, at a check and at a
+  save (`Sixnet.Overlay.Policy.Tester.budget_ms/0`). A save holds the network's
+  policy lock while they run. Waiting for that lock is not counted. The one
+  diagnostic, at `$.tests`, says how many tests finished. How long they take
+  depends on how busy the server is, so the same policy may pass when it is
+  sent again; one with fewer tests, or fewer targets in a test, finishes
+  sooner.
+
+A client has to wait longer than that to hear the answer. 6net's sign-in
+service gives a policy call 10 seconds (`@read_ms` in
+`accounts/lib/sixnet_accounts/orgs/policies.ex`). The time for the tests stays
+at least 2 seconds under it, for the rest of the call, and a test in `control/`
+fails if either is changed so that it does not.
 
 ### Sending a call again
 
