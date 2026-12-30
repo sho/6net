@@ -16,14 +16,19 @@ defmodule Sixnet.Idempotency do
 
   Some calls cannot run inside a transaction. An enrolment asks the head for a
   key part way through; a node's revocation lets go of its locks and starts
-  again when the networks it must lock have changed. They commit a claim on the
+  again when the networks it must lock have changed; a policy's tests may take
+  seconds, and are run with no transaction open. They commit a claim on the
   key first, run, and then write the answer. If the process dies in between,
   whether the call took effect is not known, so a retry is `:in_progress` until
   the claim is five minutes old, and then runs again.
 
   Use it only where running twice is safe, whether the first run died or was
   refused: an enrolment nobody received expires unused and one that failed ends
-  what it began, and a revoked node is answered as it is.
+  what it began, a revoked node is answered as it is, and a policy that is
+  written again is the same policy as its network's next revision. A policy's
+  second run is refused instead where its caller named the revision it was to
+  replace (`If-Match`), whether another save replaced that one or its own first
+  run did.
 
   Keys are kept for seven days (`Sixnet.Idempotency.PruneWorker`).
   """

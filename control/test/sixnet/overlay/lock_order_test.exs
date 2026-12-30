@@ -372,8 +372,8 @@ defmodule Sixnet.Overlay.LockOrderTest do
   end
 
   # What makes last a safe place for the policy's ledger. Everything that takes
-  # the organization's locks together ends with it, and a policy write holds it
-  # from its first statement.
+  # the organization's locks together ends with it, and a policy write takes it
+  # first in the transaction it writes in.
   #
   # The network exports to another, so the write has guests to see to. That
   # takes the grants' lock, which is first in the order, and does it in

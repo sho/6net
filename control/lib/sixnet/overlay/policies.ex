@@ -4,10 +4,11 @@ defmodule Sixnet.Overlay.Policies do
 
   Manages an organization's Tailscale-style HuJSON access control policy via the
   append-only `Sixnet.Overlay.NetworkPolicyEvent` ledger. Every write parses
-  HuJSON, validates against the network's `/80` prefix, executes inline `tests`,
-  checks optimistic concurrency (`If-Match` / `:expected_etag`) under the
-  organization's ledger lock, appends the event, enqueues renders for every node
-  in the organization, and announces the change on the tenant events feed.
+  HuJSON, validates against the network's `/80` prefix, and executes inline
+  `tests`, and then takes the organization's ledger lock, checks optimistic
+  concurrency (`If-Match` / `:expected_etag`) under it, appends the event,
+  enqueues renders for every node in the organization, and announces the change
+  on the tenant events feed.
   """
 
   import Ecto.Query
@@ -30,6 +31,7 @@ defmodule Sixnet.Overlay.Policies do
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Overlay.ResourceChanges
   alias Sixnet.Repo
+  alias Sixnet.Snapshot
   alias Sixnet.Subjects.Membership
   alias Sixnet.Subjects.Subject
 
@@ -390,8 +392,8 @@ defmodule Sixnet.Overlay.Policies do
   def validate(%Network{overlay_prefix: nil}, _raw_policy, _opts), do: {:error, :no_prefix}
 
   def validate(%Network{} = network, raw_policy, opts) do
-    with {:ok, checked, eval_opts} <- check(network, raw_policy, opts) do
-      {:ok, Map.put(checked, :compiled_rules, Compiler.count(checked.parsed, eval_opts))}
+    with {:ok, checked, read} <- check(network, raw_policy, opts) do
+      {:ok, Map.put(checked, :compiled_rules, Compiler.count(checked.parsed, read))}
     end
   end
 
@@ -400,22 +402,32 @@ defmodule Sixnet.Overlay.Policies do
   # and no count of its edges: `validate/3` counts them, for whoever asks
   # without saving. Neither builds one.
   #
-  # The tests' time starts here, before the document is read.
+  # The tests' time starts here, before the document is read. The network is
+  # read once, and the transaction it is read in is over before the tests
+  # start, so what follows holds no connection and no lock, however long it
+  # takes. What it finds is of that moment.
   defp check(%Network{} = network, raw_policy, opts) do
     clock = Keyword.get(opts, :clock, &Tester.clock/0)
     started_at = clock.()
 
     with {:ok, decoded} <- wrap_diagnostics(HuJSON.parse(raw_policy)),
          {:ok, parsed} <- wrap_diagnostics(Validator.validate(decoded, network.overlay_prefix)),
-         eval_opts = load_eval_opts(network),
-         test_opts =
-           eval_opts
-           |> Map.put(:link_places, link_places(network, parsed))
-           |> Map.merge(%{clock: clock, started_at: started_at}),
+         read = read(network, parsed),
+         test_opts = Map.merge(read, %{clock: clock, started_at: started_at}),
          {:ok, tests_passed} <- wrap_diagnostics(Tester.run(parsed, network, test_opts)) do
-      warnings = Warnings.check(parsed, eval_opts)
-      {:ok, %{parsed: parsed, tests_passed: tests_passed, warnings: warnings}, eval_opts}
+      warnings = Warnings.check(parsed, read)
+      {:ok, %{parsed: parsed, tests_passed: tests_passed, warnings: warnings}, read}
     end
+  end
+
+  # What a policy is checked against, all of one moment.
+  defp read(network, parsed) do
+    {:ok, read} =
+      Snapshot.transact(fn ->
+        {:ok, Map.put(load_eval_opts(network), :link_places, link_places(network, parsed))}
+      end)
+
+    read
   end
 
   @doc """
@@ -423,21 +435,35 @@ defmodule Sixnet.Overlay.Policies do
 
   Options:
     * `:expected_etag` — optional ETag string (from `If-Match`). If provided and
-      it does not match the current policy's `etag` under the org lock, returns
-      `{:error, :etag_mismatch}`.
+      it does not match the current policy's `etag`, returns
+      `{:error, :etag_mismatch}`. It is looked at first, so that nothing is
+      checked for a save that is already too late, and again under the
+      organization's lock, which is what decides.
     * `:clock` — what the tests' time is told by, as
       `Sixnet.Overlay.Policy.Tester` takes it.
 
-  The policy's tests run with the organization's policy lock held, for no more
-  than the tester gives them. Their time starts once the lock is, so a save is
-  never told its tests took too long for having waited its turn. One that
-  waited so long that its transaction ended first is no refusal of the policy.
+  The policy is checked, its tests run and its warnings found before the
+  organization's policy lock is taken, and outside any transaction. So nobody
+  who needs that lock, a revocation of a device among them, waits for a
+  policy's tests. Call it in no transaction: it would be held open for them.
+
+  What the tests and the warnings say is of the organization as it was read
+  before they ran, and they are not run again under the lock. A device that
+  joins, leaves or changes its tags in between, a link or a gateway that does,
+  changes nothing about the save: the policy is written, and rendered of the
+  organization as it is then. What makes a document a policy does not change
+  in between, for it hangs on the document and the network's prefix alone.
+  Three things are looked at again under the lock: that the organization is
+  there, that it is still open, and `:expected_etag`. Without the last, two
+  saves that overlap are both written, and the one that takes the lock last is
+  the policy in force.
   """
   @spec set(term(), Network.t(), String.t(), keyword()) ::
           {:ok, NetworkPolicy.t(), %{tests_passed: non_neg_integer()}}
           | {:error,
              :organization_closed
              | :no_prefix
+             | :not_found
              | :etag_mismatch
              | {:invalid_policy, [diagnostic()]}
              | term()}
@@ -452,12 +478,25 @@ defmodule Sixnet.Overlay.Policies do
   def set(actor, %Network{id: org_id} = network, raw_policy, opts) do
     expected_etag = Keyword.get(opts, :expected_etag)
 
+    with :ok <- still_expected(org_id, expected_etag),
+         {:ok, checked, _read} <- check(network, raw_policy, opts),
+         {:ok, policy} <- write(actor, org_id, raw_policy, checked.parsed, expected_etag) do
+      OrgLinks.sync_provider(actor, org_id)
+      {:ok, policy, Map.take(checked, [:tests_passed, :warnings])}
+    end
+  end
+
+  # The policy that is there now, and nothing kept from changing.
+  defp still_expected(_org_id, nil), do: :ok
+  defp still_expected(org_id, expected), do: org_id |> get() |> check_etag(expected)
+
+  # All a save does with the organization's lock.
+  defp write(actor, org_id, raw_policy, parsed, expected_etag) do
     AfterCommit.transact(fn ->
       with :ok <- lock_org(org_id),
+           :ok <- still_open(org_id),
            current = get(org_id),
            :ok <- check_etag(current, expected_etag),
-           {:ok, %{parsed: parsed, tests_passed: tests_passed, warnings: warnings}, _eval_opts} <-
-             check(network, raw_policy, opts),
            etag = compute_etag(raw_policy),
            next_rev = current.revision + 1,
            event = %{
@@ -480,16 +519,17 @@ defmodule Sixnet.Overlay.Policies do
              ),
            {:ok, _renders} <- RenderWorker.enqueue_organization(org_id) do
         ResourceChanges.announce(org_id, "network_policies", nil)
-        {:ok, {policy, tests_passed, warnings}}
+        {:ok, policy}
       end
     end)
-    |> case do
-      {:ok, {policy, tests_passed, warnings}} ->
-        OrgLinks.sync_provider(actor, org_id)
-        {:ok, policy, %{tests_passed: tests_passed, warnings: warnings}}
+  end
 
-      {:error, reason} ->
-        {:error, reason}
+  # It was open when it was asked for, and its tests may have taken seconds.
+  defp still_open(org_id) do
+    case Repo.get(Network, org_id) do
+      %Network{closed_at: nil} -> :ok
+      %Network{} -> {:error, :organization_closed}
+      nil -> {:error, :not_found}
     end
   end
 
@@ -721,10 +761,6 @@ defmodule Sixnet.Overlay.Policies do
   # Every place a link has made in the organization, one that has ended among
   # them: its address and its name stay its device's, and a policy's tests ask
   # whose they are. Nothing else does, so a policy with no tests reads none.
-  # The active ones are read here too. A place that ends or comes back between
-  # this and the read of the active places is then in one of the two. One that
-  # changes hands between them is answered as it was or as it is now: a save
-  # holds the lock that a hand-over takes, so only a validation can meet one.
   defp link_places(_network, %{"tests" => []}), do: []
 
   defp link_places(%Network{id: org_id}, _policy) do

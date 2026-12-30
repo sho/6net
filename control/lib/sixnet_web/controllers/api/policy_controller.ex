@@ -4,7 +4,7 @@ defmodule SixnetWeb.Api.PolicyController do
   services, reach, refusals and the exit.
   """
 
-  use SixnetWeb.Api.Reply, unkeyed: [:validate_policy]
+  use SixnetWeb.Api.Reply, claimed: [:put_policy], unkeyed: [:validate_policy]
 
   alias Sixnet.Api.Policy
 

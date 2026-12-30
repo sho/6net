@@ -47,10 +47,10 @@ defmodule Sixnet.Overlay.Policy.Tester do
   ## The time a run has
 
   A run has eight seconds (`budget_ms/0`). What it costs grows with the tests,
-  their targets, the rules and the devices, and a save runs it with the
-  organization's policy lock held and inside a transaction that ends at
-  fifteen. The time is counted from when the policy starts to be read
-  (`:started_at`), so none of it is spent waiting for that lock.
+  their targets, the rules and the devices. The time is counted from when the
+  policy starts to be read (`:started_at`). A save runs it before it takes the
+  organization's policy lock (`Sixnet.Overlay.Policies.set/4`), so nobody waits
+  for it but whoever asked, and none of it is spent waiting for that lock.
 
   Whoever sent the policy has to be there still when the answer comes. 6net's
   sign-in service waits ten seconds for it, so eight leaves two for the rest of

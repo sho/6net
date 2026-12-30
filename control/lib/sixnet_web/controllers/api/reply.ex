@@ -11,8 +11,9 @@ defmodule SixnetWeb.Api.Reply do
       use SixnetWeb.Api.Reply
 
   `claimed:` names the actions that cannot share a transaction with their key:
-  an enrolment calls the head part way through, and a revocation starts again
-  when the networks it must lock have changed.
+  an enrolment calls the head part way through, a revocation starts again when
+  the networks it must lock have changed, and a policy's tests may take seconds
+  that no transaction should be open for.
 
   `unkeyed:` names the actions that change nothing though they are not a `GET`.
   Their key is ignored and nothing is stored for it, not even a hash of what
