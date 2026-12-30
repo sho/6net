@@ -186,6 +186,32 @@ defmodule Sixnet.Overlay.NodeClaims do
     )
   end
 
+  @doc "The claim an enrollment made, while it is live, or nil."
+  @spec live_by(Ecto.UUID.t()) :: NodeClaim.t() | nil
+  def live_by(enrollment_id) do
+    Repo.one(
+      from(claim in NodeClaim,
+        where: claim.enrollment_id == ^enrollment_id and is_nil(claim.ended_at)
+      )
+    )
+  end
+
+  @doc "The live nodes a machine had before this claim of its, the oldest first."
+  @spec older(NodeClaim.t()) :: [Ecto.UUID.t()]
+  def older(%NodeClaim{id: id, machine_id: machine_id, claimed_at: at})
+      when is_binary(machine_id) do
+    Repo.all(
+      from(claim in NodeClaim,
+        join: node in Node,
+        on: node.id == claim.node_id and node.status == :active,
+        where: claim.machine_id == ^machine_id and is_nil(claim.ended_at),
+        where: claim.claimed_at < ^at or (claim.claimed_at == ^at and claim.id < ^id),
+        order_by: [asc: claim.claimed_at, asc: claim.id],
+        select: claim.node_id
+      )
+    )
+  end
+
   @doc "The tenant's live claim on a node, or nil."
   @spec live_for(Ecto.UUID.t(), tenant_id()) :: NodeClaim.t() | nil
   def live_for(node_id, tenant_id),

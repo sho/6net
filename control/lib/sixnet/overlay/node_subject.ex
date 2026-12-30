@@ -51,8 +51,14 @@ defmodule Sixnet.Overlay.NodeSubject do
 
   def lock(%Actor{}, _attrs), do: :ok
 
-  @doc "Locks the complete organization set before machine deletion or admission takes subject locks."
-  def lock_machine_organizations(org_ids) do
+  @doc """
+  Locks the complete organization set before machine deletion or admission takes subject locks.
+
+  `beside` are organizations whose enrollments the caller neither reads nor
+  writes, but whose places it may end. Their grants' ledgers are locked in the
+  one sorted pass with the rest.
+  """
+  def lock_machine_organizations(org_ids, beside \\ []) do
     result =
       org_ids
       |> Enum.uniq()
@@ -65,7 +71,7 @@ defmodule Sixnet.Overlay.NodeSubject do
       end)
 
     with :ok <- result do
-      Grants.lock_organizations(org_ids)
+      Grants.lock_organizations(org_ids ++ beside)
     end
   end
 

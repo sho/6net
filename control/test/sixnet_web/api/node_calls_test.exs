@@ -81,7 +81,7 @@ defmodule SixnetWeb.Api.NodeCallsTest do
       assert is_binary(key) and is_binary(nonce)
     end
 
-    test "a machine with a live node is refused unless it is replaced", ctx do
+    test "a machine with a live node is refused unless it is to be replaced", ctx do
       scope = Sixnet.Actor.system(:test, network_id: ctx.network)
       {node, _grant} = granted_node_fixture(scope, %{machine_id: ctx.machine})
       path = "/networks/#{ctx.network}/subjects/#{ctx.machine}/enrollments"
@@ -90,8 +90,10 @@ defmodule SixnetWeb.Api.NodeCallsTest do
       assert refused == %{"error" => "machine_has_live_node", "node_ids" => [node.id]}
 
       body = ctx.conn |> call(ctx.credential, :post, path, %{replace: true}) |> json_response(201)
-      assert body["replaced"] == [node.id]
-      assert Repo.get!(Node, node.id).status == :revoked
+      assert %{"replaced" => [], "replaces" => replaces} = body
+      assert replaces == [node.id]
+      # Not by the call: `SixnetWeb.Api.ReplaceNodeTest` has when.
+      assert Repo.get!(Node, node.id).status == :active
     end
 
     test "a member's device is enrolled, and a person who is not a member is not", ctx do
