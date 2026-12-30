@@ -14,8 +14,10 @@ enrolling a device, the device list with "Remove device" on the home page, and
 a device's sign-in, which lapses after 180 days without `6net login`.
 Sharing a port (`6net share`) is here too, and so is an organisation's access
 policy with its tags and links, written in a subset of Tailscale's policy
-syntax: see [`docs/policy.md`](../docs/policy.md). As of 2026-12-28 the
-service is deployed, and answers at <https://login.6net.io>.
+syntax: see [`docs/policy.md`](../docs/policy.md). Three pages of an
+organisation only read: any member can ask whether one device may reach
+another, and an owner can see the refused connections and the activity. As of
+2026-12-28 the service is deployed, and answers at <https://login.6net.io>.
 
 It is an application of its own. It shares no code and no database with
 `control/`, and reaches it only over `/api/v1`, as one tenant. The one

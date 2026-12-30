@@ -22,6 +22,7 @@ defmodule SixnetAccounts.ControlContractTest do
   alias SixnetAccounts.Control.Lanes
   alias SixnetAccounts.Control.Reconcile
   alias SixnetAccounts.Control.State
+  alias SixnetAccounts.Orgs.Inspection
   alias SixnetAccounts.Orgs.Org
 
   @moduletag :contract
@@ -86,6 +87,25 @@ defmodule SixnetAccounts.ControlContractTest do
     call = %{method: :put, path: "/networks/#{org.id}", body: %{"name" => "Other"}, key: key}
     assert {:ok, %{status: 422, error: "idempotency_key_reused"}} = Client.call(call)
     assert account
+  end
+
+  test "a network says what was refused, what was done and what may be reached", %{
+    account: account,
+    org: org
+  } do
+    assert Lanes.deliver(org.id) == :done
+    slug = Repo.reload!(org).slug
+
+    assert {:ok, _org, []} = Inspection.refusals(account, slug)
+    assert {:ok, _org, %{events: events, older: nil}} = Inspection.activity(account, slug)
+    assert is_list(events)
+    before = DateTime.to_iso8601(DateTime.utc_now())
+    assert {:ok, _org, %{events: _}} = Inspection.activity(account, slug, before)
+
+    question = %{from: UUIDv7.generate(), to: UUIDv7.generate(), port: 22, proto: "tcp"}
+
+    assert Inspection.check(account, slug, question) ==
+             {:ok, %{allowed: false, why: :not_in_network}}
   end
 
   test "a slug that is taken is replaced", %{org: org} do

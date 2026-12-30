@@ -1,0 +1,38 @@
+<nav class="crumbs" aria-label="Breadcrumb">
+  <a href="<%= ~p"/orgs/#{@org.slug}" %>"><%= icon(:back) %>Back to <%= @org.name %></a>
+</nav>
+<header class="page-head">
+  <div class="page-title">
+    <h1>Activity</h1>
+  </div>
+</header>
+
+<p class="measure dim">What was changed in this organisation's network, and by whom. The newest is first.</p>
+
+<%= if @events == [] do %>
+<div class="box">
+  <p class="empty"><%= if @first?, do: "Nothing has happened here yet.", else: "There is nothing older." %></p>
+</div>
+<% else %>
+<ul class="box rows">
+<%= for event <- @events do %>
+  <li>
+    <div class="row-main">
+      <span class="break"><%= happened(event) %></span>
+      <span class="dim small break"><%= at(event.at) %> · <%= event.by || "6net" %></span>
+    </div>
+  </li>
+<% end %>
+</ul>
+<% end %>
+
+<%= if @older || not @first? do %>
+<nav class="page-actions pages" aria-label="Pages">
+<%= if not @first? do %>
+  <a class="btn secondary sm" href="<%= ~p"/orgs/#{@org.slug}/activity" %>">Newest</a>
+<% end %>
+<%= if @older do %>
+  <a class="btn secondary sm" href="<%= ~p"/orgs/#{@org.slug}/activity?#{[before: @older]}" %>">Older</a>
+<% end %>
+</nav>
+<% end %>

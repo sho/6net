@@ -149,6 +149,15 @@ defmodule SixnetAccounts.ControlStub do
       {"PUT", ["networks", id, "nodes", node_id, "tags"]} ->
         {200, %{node_id: node_id, network_id: id, tags: call.body["tags"]}}
 
+      {"GET", ["networks", _id, "check"]} ->
+        {200, %{allowed: false, reason: "no_grant"}}
+
+      {"GET", ["networks", _id, "refusals"]} ->
+        {200, %{refusals: []}}
+
+      {"GET", ["networks", _id, "timeline"]} ->
+        {200, %{events: []}}
+
       {"GET", ["networks", _id, "links"]} ->
         {200, %{outgoing: [], incoming: []}}
 
