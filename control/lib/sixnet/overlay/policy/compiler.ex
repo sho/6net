@@ -858,7 +858,9 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     %{
       node_id: grant.node_id,
       dns_label: grant.dns_label,
-      addr_tuple: addr_tuple,
+      # Every prefix a policy names is asked of every device, so the address
+      # is read as a number here, once.
+      address: Validator.address_number(addr_tuple),
       cidr: "#{addr_str}/128",
       user_id: if(is_nil(grant.link_id), do: Map.get(claim, :user_id), else: nil),
       handle: if(is_nil(grant.link_id), do: normalize_handle(Map.get(claim, :handle)), else: nil),
@@ -1127,13 +1129,12 @@ defmodule Sixnet.Overlay.Policy.Compiler do
 
     cond do
       Map.has_key?(ctx.hosts, selector) ->
-        {net_addr, mask} = Map.fetch!(ctx.hosts, selector)
-        Enum.filter(local, &Validator.cidr_contains?(net_addr, mask, &1.addr_tuple))
+        inside(local, Map.fetch!(ctx.hosts, selector))
 
       String.contains?(selector, ":") ->
         case Validator.parse_ipv6_cidr(selector) do
           {:ok, net_addr, mask} ->
-            Enum.filter(local, &Validator.cidr_contains?(net_addr, mask, &1.addr_tuple))
+            inside(local, Validator.cidr_range(net_addr, mask))
 
           {:error, _} ->
             []
@@ -1151,10 +1152,14 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     end
   end
 
+  defp inside(endpoints, {first, last}),
+    do: Enum.filter(endpoints, &(&1.address >= first and &1.address <= last))
+
+  # Each `hosts` alias as the range of addresses it names.
   defp parse_hosts(hosts) do
     Enum.reduce(hosts, %{}, fn {name, cidr}, acc ->
       case Validator.parse_ipv6_cidr(cidr) do
-        {:ok, addr, mask} -> Map.put(acc, name, {addr, mask})
+        {:ok, addr, mask} -> Map.put(acc, name, Validator.cidr_range(addr, mask))
         {:error, _} -> acc
       end
     end)
