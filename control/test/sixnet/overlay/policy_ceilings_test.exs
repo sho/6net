@@ -3,6 +3,10 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
   What a link lets through: of the ports a policy opens at a device that is
   there by a link, those the device's own organization exports.
 
+  That holds however a rule comes to name the device. Only a `link:` selector
+  names one, and it may stand in a group of a stored policy as well as in a
+  rule: the validator takes none as a member, and nothing here leans on that.
+
   The comparison is the long way: every opening of the rules met with every
   entry of what is exported. On random policies the renderer's rules are the
   long way's, entry for entry and in the same order; the count is how many
@@ -31,7 +35,10 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
   @network %Network{id: UUIDv7.generate(), slug: "acme", name: "a", overlay_prefix: @prefix}
   @link UUIDv7.generate()
 
+  # The devices of the organization's own, and those there by the link. They
+  # are in the same prefixes, and some of either carry the same tag.
   @indices [1, 2, 7, 8, 255, 256, 0x10000]
+  @guests [500, 501, 502]
 
   defp device(index, link_id \\ nil) do
     %NodeGrant{
@@ -41,7 +48,7 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
       organization: @network,
       host_index: index,
       dns_label: if(link_id, do: "d#{index}.prov", else: "d#{index}"),
-      tags: [],
+      tags: if(link_id || index in [2, 256], do: ["tag:t"], else: []),
       link_id: link_id,
       status: :active
     }
@@ -85,12 +92,18 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
     }
   end
 
+  # The policy as the validator makes it, with members in its group that the
+  # validator does not take.
+  defp stored(policy, members), do: update_in(policy["groups"]["group:g"], &(&1 ++ members))
+
   # ── The long way ──────────────────────────────────────────────────────────
 
-  # Every edge, as often as the rules and the exports give it.
+  # Every edge, as often as the rules and the exports give it. A guest is no
+  # source, by whatever name.
   defp the_long_way(policy, devices, ceilings) do
     for rule <- policy["acls"] ++ policy["grants"],
         src <- rule["src"] |> Enum.flat_map(&named(&1, policy, devices)) |> Enum.uniq(),
+        is_nil(src.link_id),
         {target, caps} <- openings(rule),
         dst <- target |> named(policy, devices) |> Enum.uniq(),
         src != dst,
@@ -137,6 +150,9 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
   defp named("group:" <> _ = group, policy, devices),
     do: Enum.flat_map(policy["groups"][group], &named(&1, policy, devices))
 
+  defp named("tag:" <> _ = tag, _policy, devices),
+    do: Enum.filter(devices, &(is_nil(&1.link_id) and tag in &1.tags))
+
   defp named(prefix, policy, devices) do
     {:ok, network, mask} = Validator.parse_ipv6_cidr(policy["hosts"][prefix] || prefix)
     Enum.filter(devices, &(is_nil(&1.link_id) and covers?(network, mask, tuple(&1))))
@@ -168,16 +184,24 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
   # ── Random policies ───────────────────────────────────────────────────────
 
   defp prefix do
-    address = :inet.ntoa(tuple(%{host_index: Enum.random(@indices)}))
+    address = :inet.ntoa(tuple(%{host_index: Enum.random(@indices ++ @guests)}))
     Enum.random(["#{address}", "#{address}/#{Enum.random(108..128)}"])
   end
 
-  defp source, do: Enum.random(["*", "group:g", "h1", "h2", prefix(), prefix()])
+  defp source, do: Enum.random(["*", "group:g", "h1", "h2", "tag:t", prefix(), prefix()])
 
   # Every guest or one of them, so that two entries of a rule name different
   # ones.
   defp target,
-    do: Enum.random(["link:prov/*", "link:prov/d500", "link:prov/d501", source()])
+    do:
+      Enum.random([
+        "link:prov/*",
+        "link:prov/d500",
+        "link:prov/d501",
+        "group:g",
+        source(),
+        source()
+      ])
 
   # Ports close together, so that ranges overlap, touch and repeat.
   defp ports do
@@ -217,6 +241,7 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
       # A group's members are kept as they are written, bits past the mask too.
       "groups" => %{"group:g" => some(1..3, &prefix/0)},
       "hosts" => %{"h1" => prefix(), "h2" => prefix()},
+      "tagOwners" => %{"tag:t" => ["*"]},
       "acls" => some(1..3, acl),
       "grants" => some(1..3, grant)
     }
@@ -238,18 +263,30 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
     caps
   end
 
+  # What a stored group may have among its members, of every kind that names a
+  # device, or nothing.
+  defp members do
+    Enum.random([
+      [],
+      ["tag:t"],
+      ["link:prov/*"],
+      ["link:prov/d500", "link:prov/d502"],
+      ["*", "link:prov/d501"]
+    ])
+  end
+
   # A policy, the organization's own devices, and three guests: two with
   # something exported and one with nothing.
   defp random do
     own = Enum.map(@indices, &device/1)
-    guests = [one, two, _unexported] = Enum.map([500, 501, 502], &device(&1, @link))
+    guests = [one, two, _unexported] = Enum.map(@guests, &device(&1, @link))
 
     ceilings = %{
       {@link, one.node_id} => exported!(one),
       {@link, two.node_id} => exported!(two)
     }
 
-    {document(), own, guests, ceilings}
+    {document() |> parsed!() |> stored(members()), own, guests, ceilings}
   end
 
   for seed <- 1..4 do
@@ -258,8 +295,7 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
 
       seen =
         for _ <- 1..150 do
-          {document, own, guests, ceilings} = random()
-          policy = parsed!(document)
+          {policy, own, guests, ceilings} = random()
           devices = own ++ guests
           edges = the_long_way(policy, devices, ceilings)
 
@@ -272,15 +308,26 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
             rules = rendered(policy, devices, ceilings, node)
             assert rules == rules(edges, node), inspect(policy)
             {is_nil(node.link_id), rules != []}
-          end
+          end ++ [{:by_a_group, by_a_group?(policy, devices, ceilings, edges)}]
         end
 
-      # Not an empty agreement, at either kind of device.
-      for own? <- [true, false] do
-        some = seen |> List.flatten() |> Enum.count(&(&1 == {own?, true}))
-        assert some > 50
+      # Not an empty agreement, at either kind of device, nor for want of
+      # rules that a guest has by a group alone.
+      for {kind, least} <- [{true, 50}, {false, 50}, {:by_a_group, 15}] do
+        some = seen |> List.flatten() |> Enum.count(&(&1 == {kind, true}))
+        assert some > least, "#{kind}: #{some}"
       end
     end
+  end
+
+  # Whether the rules are others without the `link:` members of the group.
+  defp by_a_group?(policy, devices, ceilings, edges) do
+    without =
+      update_in(policy["groups"]["group:g"], fn members ->
+        Enum.reject(members, &String.starts_with?(&1, "link:"))
+      end)
+
+    rules(edges, nil) != rules(the_long_way(without, devices, ceilings), nil)
   end
 
   test "a test of a policy is answered as the long way answers it" do
@@ -288,7 +335,7 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
 
     answers =
       for _ <- 1..600 do
-        {document, own, guests, ceilings} = random()
+        {policy, own, guests, ceilings} = random()
         devices = own ++ guests
         src = Enum.random(own)
         guest = Enum.random(guests)
@@ -300,7 +347,8 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
           %{"src" => cidr(src), "proto" => name, "accept" => ["link:prov/#{label}:#{port}"]}
         ]
 
-        policy = document |> Map.put("tests", tests) |> parsed!()
+        %{"tests" => tests} = parsed!(%{"tests" => tests})
+        policy = %{policy | "tests" => tests}
 
         open? =
           policy
@@ -318,6 +366,80 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
 
     assert Enum.count(answers, & &1) > 50
     assert Enum.count(answers, &(not &1)) > 50
+  end
+
+  # Every other selector passes over a guest, though its address is in the
+  # prefix, the `hosts` entry holds it and it carries the tag. A `link:` in a
+  # group names it, as a destination, and is held to the exports as one in a
+  # rule is.
+  test "a guest is held to its exports by whatever name a rule has it" do
+    [source, guest] = devices = [device(1), device(500, @link)]
+    rule = %{"src" => cidr(source), "dst" => cidr(guest)}
+    open = Map.merge(rule, %{"port_ranges" => [[5432, 5432]], "protos" => [6]})
+    near = "#{:inet.ntoa(tuple(guest))}/124"
+
+    base = %{
+      "groups" => %{"group:g" => ["nobody"], "group:none" => []},
+      "hosts" => %{"h1" => cidr(guest)},
+      "tagOwners" => %{"tag:t" => ["*"]},
+      "tests" => [
+        %{"src" => cidr(source), "accept" => ["link:prov/d500:5432"]},
+        %{"src" => cidr(source), "deny" => ["link:prov/d500:22", "link:prov/d500:5433"]}
+      ]
+    }
+
+    names = [
+      {"link:prov/*", true},
+      {"link:prov/d500", true},
+      {"group:g", true},
+      {"group:none", false},
+      {"*", false},
+      {"autogroup:member", false},
+      {"tag:t", false},
+      {"h1", false},
+      {cidr(guest), false},
+      {near, false},
+      {"d500.prov", false},
+      {"d500", false},
+      {"user:#{UUIDv7.generate()}", false}
+    ]
+
+    for {name, names?} <- names,
+        rules <- [
+          %{"grants" => [%{"src" => ["*"], "dst" => [name], "ip" => ["*"]}]},
+          %{
+            "acls" => [
+              %{
+                "action" => "accept",
+                "src" => ["*"],
+                "dst" => [if(ipv6?(name), do: "[#{name}]:*", else: "#{name}:*")]
+              }
+            ]
+          }
+        ],
+        {exported, opened} <- [
+          {[{6, {5432, 5432}}], if(names?, do: [open], else: [])},
+          {[], []}
+        ] do
+      policy = base |> Map.merge(rules) |> parsed!() |> stored(["link:prov/*"])
+      ceilings = %{{@link, guest.node_id} => exported}
+      opts = opts(devices, ceilings)
+      about = "#{name}, #{inspect(rules)}, exported #{inspect(exported)}"
+
+      for node <- [source, guest, nil] do
+        to_guests =
+          policy |> rendered(devices, ceilings, node) |> Enum.filter(&(&1["dst"] == cidr(guest)))
+
+        assert to_guests == opened, about
+      end
+
+      assert Compiler.count(policy, opts) == length(opened), about
+
+      [accept, deny] = policy["tests"]
+      passes? = &match?({:ok, 1}, Tester.run(%{policy | "tests" => [&1]}, @network, opts))
+      assert passes?.(accept) == (opened != []), about
+      assert passes?.(deny), about
+    end
   end
 
   # TCP comes through three ways here: as TCP of every protocol exported, as

@@ -350,7 +350,8 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     for {one, _count, _by_node} = alike <- alike,
         others = beside(alike, destination),
         others > 0,
-        given = effective_caps(one, destination, caps, ctx),
+        given =
+          if(guest(destination), do: caps, else: effective_caps(one, destination, caps, ctx)),
         given != [],
         do: {others, given}
   end
@@ -564,7 +565,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
 
       true ->
         sources
-        |> emit_pairs(gateways, whole(written(entry), caps, :one), ctx)
+        |> emit_pairs(gateways, caps, Map.put(ctx, :entry, :one))
         |> within_ceilings(ctx)
     end
   end
@@ -923,7 +924,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     |> Enum.with_index()
     |> Enum.flat_map(fn {%{"target" => target, "port_ranges" => raw_ranges}, nth} ->
       caps = Enum.map(raw_ranges, fn [a, b] -> {proto, {a, b}} end)
-      compile_target(src_endpoints, srcs, target, whole(target, caps, {:acls, at, nth}), ctx)
+      compile_target(src_endpoints, srcs, target, caps, Map.put(ctx, :entry, {:acls, at, nth}))
     end)
   end
 
@@ -940,7 +941,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     dsts
     |> Enum.with_index()
     |> Enum.flat_map(fn {target, nth} ->
-      compile_target(src_endpoints, srcs, target, whole(target, caps, {:grants, at, nth}), ctx)
+      compile_target(src_endpoints, srcs, target, caps, Map.put(ctx, :entry, {:grants, at, nth}))
     end)
   end
 
@@ -1038,11 +1039,15 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     end
   end
 
-  # A link guest is given what the entry asks for, and its provider's ceiling
-  # is met after the rules are read. For local destinations, strip gateway-only
-  # ports for non-gateway sources, and from the gateway the ports of services
-  # nobody reaches.
-  defp effective_caps(_src, %{link_id: link_id}, caps, _ctx) when not is_nil(link_id), do: caps
+  # What is opened at a link guest is no edge until it has met what the guest's
+  # provider exports (`within_ceilings/2`), however the entry came to name the
+  # guest: the entry's caps are given as one, under the entry's name, which is
+  # where it is in the policy. A pair is then built once for an entry, whatever
+  # the number of its caps, and pairs that the same entries open are told by
+  # the names. For local destinations, strip gateway-only ports for non-gateway
+  # sources, and from the gateway the ports of services nobody reaches.
+  defp effective_caps(_src, %{link_id: link_id}, caps, ctx) when not is_nil(link_id),
+    do: [{:entry, {ctx.entry, caps}}]
 
   defp effective_caps(%{gateway_source?: true}, %{node_id: dst_node_id}, caps, ctx),
     do: without_ports(caps, Map.get(ctx.closed_ports, dst_node_id, MapSet.new()))
@@ -1066,13 +1071,6 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   # organization's own.
   defp guest(%{link_id: nil}), do: nil
   defp guest(%{link_id: link_id, node_id: node_id}), do: {link_id, node_id}
-
-  # What an entry opens at link guests, whom only a `link:` selector names: its
-  # caps as one, with the entry's name, which is where it is in the policy. A
-  # pair is then built once for an entry, whatever the number of its caps, and
-  # pairs that the same entries open are told by the names.
-  defp whole("link:" <> _, caps, name), do: [{:entry, {name, caps}}]
-  defp whole(_target, caps, _name), do: caps
 
   # The edges, with what the entries open at link guests held to what the
   # guests' providers export. What a pair is opened by all its entries is one

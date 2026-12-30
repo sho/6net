@@ -48,11 +48,13 @@ defmodule Sixnet.Overlay.PolicyWithoutEdgesTest do
 
           # Its rules to a group alone, which an `acls` rule names with ports.
           to_groups = to_groups(policy)
-          grouped = length(Compiler.compile(to_groups, opts))
+          grouped = CountedRules.count(to_groups, opts)
           assert Compiler.count(to_groups, opts) == grouped, "seed #{seed}, to groups"
 
-          own = length(Compiler.compile(policy, %{opts | link_ceilings: %{}}))
-          {length(edges), length(Enum.uniq(edges)), grouped, counted - own}
+          own = &length(Compiler.compile(&1, %{opts | link_ceilings: %{}}))
+
+          to_guests = {counted - own.(policy), grouped - own.(to_groups)}
+          {length(edges), length(Enum.uniq(edges)), grouped, to_guests}
         end
 
       # Not an empty agreement: many have edges, and in many of those the same
@@ -60,7 +62,8 @@ defmodule Sixnet.Overlay.PolicyWithoutEdgesTest do
       assert Enum.count(seen, fn {edges, _, _, _} -> edges > 0 end) > 1_500
       assert Enum.count(seen, fn {edges, unlike, _, _} -> unlike < edges end) > 500
       assert Enum.count(seen, fn {_, _, grouped, _} -> grouped > 0 end) > 200
-      assert Enum.count(seen, fn {_, _, _, to_guests} -> to_guests > 0 end) > 200
+      assert Enum.count(seen, fn {_, _, _, {to_guests, _}} -> to_guests > 0 end) > 200
+      assert Enum.count(seen, fn {_, _, _, {_, by_group}} -> by_group > 0 end) > 60
       assert Compiler.count(nil, %{}) == 0
     end
 

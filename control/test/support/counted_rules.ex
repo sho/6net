@@ -7,9 +7,10 @@ defmodule Sixnet.CountedRules do
 
   To the organization's own devices they are the edges
   `Sixnet.Overlay.Policy.Compiler.compile/2` builds. It merges a link guest's,
-  so of those it is asked only which devices a rule pairs, one range of one
-  destination entry at a time and with every port exported. What each pair is
-  then given is counted here.
+  so of those it is asked only which devices a rule pairs, one destination
+  entry at a time and with every port exported. What each pair is then given
+  is counted here. Every entry is asked about, and not those written `link:`
+  alone: a guest is one by its place, whatever an entry names it by.
   """
 
   alias Sixnet.Overlay.Policy.Compiler
@@ -32,9 +33,11 @@ defmodule Sixnet.CountedRules do
     own = Compiler.compile(policy, Map.put(opts, :link_ceilings, %{}))
 
     to_guests =
-      for {alone, cap} <- one_at_a_time(policy),
+      for {alone, caps} <- one_at_a_time(policy),
           {_src, dst, nil, {0, 65_535}} <-
             Compiler.compile(alone, Map.put(opts, :link_ceilings, every_port)),
+          is_map_key(guests, dst),
+          cap <- caps,
           theirs <- Map.fetch!(guests, dst),
           in_common?(cap, theirs),
           do: {dst, cap, theirs}
@@ -42,27 +45,30 @@ defmodule Sixnet.CountedRules do
     length(own) + length(to_guests)
   end
 
-  # The policy with one destination entry and one of its ranges, opened on
-  # every port, for each there is to a link.
+  # The policy with one destination entry, opened on every port, and what the
+  # entry asks for, for each there is.
   defp one_at_a_time(policy) do
     acls =
       for %{"action" => "accept"} = rule <- policy["acls"],
-          %{"target" => "link:" <> _ = target, "port_ranges" => ranges} <- rule["dst"],
-          range <- ranges,
-          do: {rule, target, rule["proto"], range}
+          %{"target" => target, "port_ranges" => ranges} <- rule["dst"],
+          do: {rule, target, for([first, last] <- ranges, do: {rule["proto"], {first, last}})}
 
     grants =
       for rule <- policy["grants"],
-          "link:" <> _ = target <- rule["dst"],
-          %{"proto" => proto, "port_ranges" => ranges} <- rule["ip"],
-          range <- ranges,
-          do: {rule, target, proto, range}
+          target <- rule["dst"] do
+        caps =
+          for %{"proto" => proto, "port_ranges" => ranges} <- rule["ip"],
+              [first, last] <- ranges,
+              do: {proto, {first, last}}
 
-    for {rule, target, proto, [first, last]} <- acls ++ grants do
+        {rule, target, caps}
+      end
+
+    for {rule, target, caps} <- acls ++ grants do
       every = [%{"proto" => nil, "port_ranges" => [[0, 65_535]]}]
       alone = %{"src" => rule["src"], "dst" => [target], "ip" => every}
 
-      {%{policy | "acls" => [], "grants" => [alone]}, {proto, {first, last}}}
+      {%{policy | "acls" => [], "grants" => [alone]}, caps}
     end
   end
 
