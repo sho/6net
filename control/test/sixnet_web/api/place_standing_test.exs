@@ -18,6 +18,7 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Actor
+  alias Sixnet.Ledger
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.GrantWorker
   alias Sixnet.Overlay.Network
@@ -494,6 +495,71 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
     assert [%{"kind" => "system"}, ^owner] = told.(club, "reactivated")
   end
 
+  test "the run that the end of an absence queues is enough to give the place back", ctx do
+    club = club!(ctx)
+    members(ctx, :put, club)
+    settle(ctx, [club])
+    assert "removed" = decide(ctx, ctx.kept, :delete, club)
+    absence(ctx, :put, club)
+    assert "absent" = decide(ctx, ctx.kept, :put, club)
+    Repo.delete_all(Oban.Job)
+    absence(ctx, :delete, club)
+
+    # The place itself still says that it was taken out, and no other job asks.
+    assert queued() == [ctx.kept.person]
+    assert :ok = perform_job(UserGrantWorker, %{user_id: ctx.kept.person})
+    assert active?(row(ctx.kept.node, club))
+  end
+
+  test "a run while the gateway is away leaves a member's standing as it is", ctx do
+    club = club!(ctx)
+    members(ctx, :put, club)
+    settle(ctx, [club])
+    asks(ctx, :put, club)
+    absence(ctx, :put, club)
+
+    gateway =
+      from(g in NodeGrant,
+        join: s in NodeService,
+        on: s.node_id == g.node_id and s.organization_id == g.organization_id,
+        where: g.organization_id == ^club and s.kind == :gateway,
+        select: g.id
+      )
+
+    gateway = from(g in NodeGrant, where: g.id == ^Repo.one!(gateway))
+    {1, _} = Repo.update_all(gateway, set: [status: :inactive])
+    assert :ok = perform_job(UserGrantWorker, %{user_id: ctx.kept.person})
+    assert PlaceStanding.of(ctx.kept.node, club) == :in
+
+    {1, _} = Repo.update_all(gateway, set: [status: :active])
+    absence(ctx, :delete, club)
+    settle(ctx, [club])
+    assert same!(ctx, club) == :in
+  end
+
+  test "a new name for the place does not end what the network has for the device", ctx do
+    club = club!(ctx)
+    members(ctx, :put, club)
+    settle(ctx, [club])
+    absence(ctx, :put, club)
+    assert "removed" = decide(ctx, ctx.kept, :delete, club)
+
+    {:ok, _events, _place} =
+      Ledger.append_now_projected(
+        Repo,
+        NodeGrantEvent.ledger_spec(),
+        row(ctx.kept.node, club).id,
+        Actor.system(:test),
+        [%{kind: "relabeled", payload: %{"dns_label" => "renamed", "link_id" => nil}}],
+        organization_id: club
+      )
+
+    assert PlaceStanding.of(ctx.kept.node, club) == :removed
+    absence(ctx, :delete, club)
+    settle(ctx, [club])
+    assert has(ctx, ctx.kept, club) == :out
+  end
+
   describe "a standing that a place has come and gone beside" do
     # As by an instance that knows of no standings: the place changes and the row
     # stays.
@@ -511,6 +577,33 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
       settle(ctx, [club])
       absence(ctx, :put, club)
       Map.put(ctx, :club, club)
+    end
+
+    test "is written anew where it says the same", %{club: club} = ctx do
+      # The place came and went, and the standing of before is there still.
+      beside(fn ->
+        absence(ctx, :delete, club)
+        settle(ctx, [club])
+        absence(ctx, :put, club)
+      end)
+
+      assert PlaceStanding.of(ctx.kept.node, club) == nil
+      settle(ctx, [club])
+      assert PlaceStanding.of(ctx.kept.node, club) == :in
+    end
+
+    test "does not keep a device off the list of those that wait", %{club: club} = ctx do
+      absence(ctx, :delete, club)
+
+      beside(fn ->
+        settle(ctx, [club])
+        assert "removed" = decide(ctx, ctx.kept, :delete, club)
+      end)
+
+      decide(ctx, ctx.twin, :delete, club)
+      asks(ctx, :put, club)
+      assert [%{standing: :in}] = Repo.all(PlaceStanding)
+      assert same!(ctx, club) == :waits
     end
 
     test "does not undo a removal", %{club: club} = ctx do

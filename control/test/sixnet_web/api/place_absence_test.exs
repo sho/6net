@@ -507,6 +507,37 @@ defmodule SixnetWeb.Api.PlaceAbsenceTest do
       assert row(ctx, ctx.acme) == nil
     end
 
+    test "is the link's again where it was let in meanwhile and its person has left", ctx do
+      %{acme: acme, link_id: link} = ctx
+      member(ctx, :put, acme)
+      reconciled!(ctx, [acme])
+      assert %{"status" => "removed"} = place(ctx, :delete, acme, 200)
+      keep_out!(ctx, acme)
+      assert %{"status" => "absent"} = place(ctx, :put, acme, 200)
+      member(ctx, :delete, acme)
+      let_back!(ctx, acme)
+
+      # The place itself still says that it was taken out. What was decided since
+      # is what counts, for the report and for the sweep.
+      assert [%{node_id: id}] = OrgLinks.hand_overs().to_links
+      assert id == ctx.laptop
+      sweep()
+      assert %NodeGrant{status: :active, link_id: ^link} = row(ctx, acme)
+    end
+
+    test "is not reported as a link's to have once it was taken out meanwhile", ctx do
+      %{acme: acme} = ctx
+      member(ctx, :put, acme)
+      reconciled!(ctx, [acme])
+      keep_out!(ctx, acme)
+      assert %{"status" => "removed"} = place(ctx, :delete, acme, 200)
+      member(ctx, :delete, acme)
+      let_back!(ctx, acme)
+      assert OrgLinks.hand_overs().to_links == []
+      sweep()
+      assert %NodeGrant{status: :inactive, link_id: nil} = row(ctx, acme)
+    end
+
     test "is nobody's to place while its person is a member, nor when they leave", ctx do
       %{acme: acme, link_id: link, person: person} = ctx
       keep_out!(ctx, acme)

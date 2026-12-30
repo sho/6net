@@ -1783,7 +1783,7 @@ know who is asking on whose behalf: send it only for that person.
   | Its person is a member, and | When the absence ends |
   |---|---|
   | it was in, or their membership would have it in | It is in |
-  | the last call about it was a `PUT` | It is in |
+  | the last call about it was a `PUT`, and they have not left since | It is in |
   | the last call about it was a `DELETE`, before the absence or during it | It is out, and waits where the network asks for approval |
   | the network asks for approval and has not let it in, or they have left since and come back | It waits |
 
@@ -1826,7 +1826,9 @@ that such an instance is running. So:
   out before or asks for approval;
 - leave both migrations where they are. The absences hold again for whatever asks
   for a place when this release is back, and so does what the network decided, but
-  for a device that had a place meanwhile. Taking either down is refused while its
+  for a device that had a place meanwhile, or whose person left the network and
+  came back: one that was in is in again without approval. Take such a device out
+  with `DELETE` of its place. Taking either migration down is refused while its
   table has a row, since nothing would be left to say what a person or a network
   had chosen. To do it all the same, delete the rows first.
 
