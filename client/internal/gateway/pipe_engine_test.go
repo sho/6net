@@ -12,6 +12,7 @@ import (
 
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
+	"github.com/sho/6net/client/internal/undelivered"
 )
 
 // The same rules over a real node. A lease's onward connection is the
@@ -446,6 +447,46 @@ func TestOverARealNodeALeaseIsNotHeldOpenByAnEndThatHasStopped(t *testing.T) {
 		_ = far.SetReadDeadline(time.Now().Add(20 * time.Second))
 		if got, err := io.CopyN(io.Discard, far, request); err != nil {
 			t.Errorf("the service read %d of the %d bytes of a request that had ended, and then %v", got, request, err)
+		}
+		back(t)
+	})
+
+	// What an end sent before it broke is delivered: at the caller, where it is
+	// queued on the kernel's connection, and at the service, on the node's.
+	t.Run("a service that breaks with its answer still queued", func(t *testing.T) {
+		o.lease.Silence = time.Minute
+		defer func() { o.lease.Silence = engineSilence }()
+		caller, far, _ := open(t)
+		_ = caller.(*net.TCPConn).SetReadBuffer(32 << 10)
+		_ = c.held().Conn.(*net.TCPConn).SetWriteBuffer(1 << 20)
+		answer := tooLong()
+		_ = far.SetWriteDeadline(time.Now().Add(20 * time.Second))
+		sends(t, far, answer)
+		// What its own system has not passed on is lost with it.
+		if !undelivered.Wait(far, 20*time.Second, time.Time{}, nil) {
+			t.Fatal("the answer never left the service")
+		}
+		reset(far)
+		time.Sleep(engineSilence / 4)
+
+		readsCut(t, "caller", caller, answer, false)
+		back(t)
+	})
+
+	t.Run("a caller that breaks with its request still queued", func(t *testing.T) {
+		o.lease.Silence = time.Minute
+		defer func() { o.lease.Silence = engineSilence }()
+		caller, far, _ := open(t)
+		leaves(t, caller)
+		if !undelivered.Wait(caller, 10*time.Second, time.Time{}, nil) {
+			t.Fatal("the gateway's system did not take the request")
+		}
+		breaks(t, caller)
+		time.Sleep(engineSilence / 4)
+
+		_ = far.SetReadDeadline(time.Now().Add(20 * time.Second))
+		if got, err := io.Copy(io.Discard, far); got != request || err == nil || timedOut(err) {
+			t.Errorf("the service read %d of %d bytes and then %v (nil is the end of the stream), want all of them and a reset", got, request, err)
 		}
 		back(t)
 	})

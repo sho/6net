@@ -1,0 +1,389 @@
+package gateway
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/undelivered"
+)
+
+// What an end of a lease sent before its connection broke is delivered to the
+// other, which is then reset (pipe.go).
+
+// heedful is an onward connection that says when a read of it has found it
+// over. As a node's does, it answers for itself how much of what was written is
+// undelivered.
+type heedful struct {
+	*net.TCPConn
+	once sync.Once
+	over chan struct{}
+}
+
+func (h *heedful) Read(b []byte) (int, error) {
+	n, err := h.TCPConn.Read(b)
+	if err != nil {
+		h.once.Do(func() { close(h.over) })
+	}
+	return n, err
+}
+
+func (h *heedful) Queued() (int64, bool) { return undelivered.Bytes(h.TCPConn) }
+
+// owing is a gateway with one lease open, both ends of it, and the gateway's
+// connection to each.
+type owing struct {
+	*carrying
+	caller, service *net.TCPConn
+	toCaller        *net.TCPConn
+	toService       *heedful
+}
+
+func owes(t *testing.T) *owing {
+	t.Helper()
+	o := &owing{carrying: carries(t, approvedService())}
+	o.lease.Silence = time.Minute
+	dialled := make(chan *heedful, 1)
+	o.lease.dial = func(context.Context, netip.Addr, netip.AddrPort) (net.Conn, error) {
+		near, far := pair(t)
+		o.mu.Lock()
+		o.far = append(o.far, far)
+		o.mu.Unlock()
+		conn := &heedful{TCPConn: near.(*net.TCPConn), over: make(chan struct{})}
+		dialled <- conn
+		return conn, nil
+	}
+	caller, service := o.opened()
+	o.caller, o.service = caller.(*net.TCPConn), service.(*net.TCPConn)
+	o.toCaller, o.toService = o.held().Conn.(*net.TCPConn), <-dialled
+	return o
+}
+
+// says has from send more than to's system takes unread, by way of the
+// gateway's connection to it, and then break. It answers what was sent, once
+// the gateway's system has all of it and a part is still queued there.
+func (o *owing) says(from, to, gateways *net.TCPConn) string {
+	o.t.Helper()
+	_ = to.SetReadBuffer(32 << 10)
+	_ = gateways.SetWriteBuffer(1 << 20)
+	said := tooLong()
+	sends(o.t, from, said)
+	// What its own system has not passed on is lost with it.
+	if !undelivered.Wait(from, 10*time.Second, time.Time{}, nil) {
+		o.t.Fatal("the gateway's system did not take what was sent")
+	}
+	breaks(o.t, from)
+	return said
+}
+
+// tooLong is more than a system takes unread that was asked for a read buffer
+// of 32 KiB.
+func tooLong() string {
+	// macOS keeps a window of some hundreds of kilobytes whatever read buffer
+	// it is asked for.
+	long := 200 << 10
+	if runtime.GOOS == "darwin" {
+		long = 1 << 20
+	}
+	return strings.Repeat("what was said. ", long/15)
+}
+
+// readsCut reads conn to its end and fails the test unless that is an error and
+// what came before it is all of want, or, where part is set, less.
+func readsCut(t *testing.T, who string, conn net.Conn, want string, part bool) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+	got, err := io.ReadAll(conn)
+	if err == nil || timedOut(err) {
+		t.Errorf("the %s's reading ended with %v (nil is the end of the stream), want a reset", who, err)
+	}
+	if !strings.HasPrefix(want, string(got)) || (len(got) < len(want)) != part {
+		t.Errorf("the %s read %d bytes of the %d sent, or not the same ones; want only a part: %t", who, len(got), len(want), part)
+	}
+}
+
+// heardTheBreak waits until the gateway has read all that came from the service
+// and that its connection is over.
+func (o *owing) heardTheBreak() {
+	o.t.Helper()
+	select {
+	case <-o.toService.over:
+	case <-time.After(10 * time.Second):
+		o.t.Fatal("the gateway has not read that the service broke")
+	}
+}
+
+func (o *owing) slotBack() {
+	o.t.Helper()
+	settled(o.t, "the lease gives its slot back", func() bool { return o.lease.slotsTaken() == 0 })
+}
+
+// The other end of a lease one of whose ends broke has all that the broken one
+// sent, though it is slow to begin, and then reads a reset. The lease keeps its
+// slot until then, and the gateway has nothing to say of it.
+func TestWhatABrokenEndHadSentIsDeliveredBeforeTheOtherIsReset(t *testing.T) {
+	t.Run("the service breaks", func(t *testing.T) {
+		o := owes(t)
+		answer := o.says(o.service, o.caller, o.toCaller)
+		o.heardTheBreak()
+		time.Sleep(50 * time.Millisecond)
+		if n, known := undelivered.Bytes(o.toCaller); n == 0 || !known {
+			t.Fatalf("%d bytes are queued for the caller, %t: this does not show that they are delivered", n, known)
+		}
+		if n := o.lease.slotsTaken(); n != 1 {
+			t.Errorf("%d slot(s) are taken while the caller is owed its answer, want 1", n)
+		}
+
+		readsCut(t, "caller", o.caller, answer, false)
+		o.slotBack()
+		if said := o.log.String(); strings.Contains(said, "gateway: closed") {
+			t.Errorf("the gateway said that it closed a lease whose end broke:\n%s", said)
+		}
+	})
+
+	t.Run("the caller breaks", func(t *testing.T) {
+		o := owes(t)
+		request := o.says(o.caller, o.service, o.toService.TCPConn)
+		time.Sleep(50 * time.Millisecond)
+
+		readsCut(t, "service", o.service, request, false)
+		o.slotBack()
+	})
+}
+
+// A lease the gateway closes while it is delivering is closed at once: the
+// caller has what had reached it and a reset, and the slot comes back.
+func TestALeaseTheGatewayClosesDeliversNothingMore(t *testing.T) {
+	for name, closes := range map[string]func(*owing){
+		"its service left the directory": func(o *owing) { o.say([]config.Service{}) },
+		"the gateway stops": func(o *owing) {
+			if open := o.lease.Stop(); open != 1 {
+				o.t.Errorf("the stop closed %d leases, want the one that was delivering", open)
+			}
+			began := time.Now()
+			o.lease.Released(10 * time.Second)
+			if took := time.Since(began); took > 5*time.Second {
+				o.t.Errorf("the stop waited %s for a caller whose answer had not ended", took.Round(time.Millisecond))
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := owes(t)
+			answer := o.says(o.service, o.caller, o.toCaller)
+			o.heardTheBreak()
+			closes(o)
+			o.slotBack()
+			readsCut(t, "caller", o.caller, answer, true)
+		})
+	}
+}
+
+// staged is an end of a lease that does what a test says. It takes all it is
+// sent, or refuses it with refuses.
+type staged struct {
+	net.Conn
+	reads   func([]byte) (int, error)
+	refuses error
+	queued  func() int64
+
+	once   sync.Once
+	closed chan struct{}
+	how    atomic.Value
+}
+
+func (s *staged) Read(b []byte) (int, error) { return s.reads(b) }
+func (s *staged) Write(b []byte) (int, error) {
+	if s.refuses != nil {
+		return 0, &net.OpError{Op: "write", Net: "tcp", Err: s.refuses}
+	}
+	return len(b), nil
+}
+func (s *staged) Queued() (int64, bool)            { return s.queued(), true }
+func (s *staged) CloseWrite() error                { return nil }
+func (s *staged) SetReadDeadline(time.Time) error  { return nil }
+func (s *staged) SetWriteDeadline(time.Time) error { return nil }
+func (s *staged) Close() error                     { s.is("closed"); return nil }
+func (s *staged) Reset() error                     { s.is("reset"); return nil }
+func (s *staged) is(how string) {
+	s.once.Do(func() { s.how.Store(how); close(s.closed) })
+}
+
+// stage is a staged end that says nothing until it is closed.
+func stage() *staged {
+	s := &staged{closed: make(chan struct{}), queued: func() int64 { return 0 }}
+	s.reads = func([]byte) (int, error) { <-s.closed; return 0, net.ErrClosed }
+	return s
+}
+
+// copies runs p's copy and answers when it is over.
+func copies(t *testing.T, caller, service net.Conn, quiet, owed time.Duration) <-chan struct{} {
+	p := &piped{caller: callers(caller), service: service, quiet: quiet, owed: owed,
+		giveUp: func(why stall) { t.Errorf("the lease was given up: %d", why) }}
+	over := make(chan struct{})
+	go func() { defer close(over); p.copy() }()
+	return over
+}
+
+func isOver(t *testing.T, over <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-over:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the lease goes on")
+	}
+}
+
+// What an end is owed is kept while it takes some of it, and for no longer than
+// Silence; for one that takes nothing, for no longer than the time there is for
+// that; and not at all for one that is gone, or whose other end was withdrawn or
+// closed by the gateway and did not break.
+func TestWhatAnEndIsOwedIsNotKeptForEver(t *testing.T) {
+	const short = 300 * time.Millisecond
+	never := func() int64 { return 1000 }
+	reset := error(&net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET})
+	for name, c := range map[string]struct {
+		breaks      error
+		trickles    bool
+		quiet, owed time.Duration
+		gone        bool
+		least       time.Duration
+	}{
+		"it takes nothing":                      {breaks: reset, quiet: time.Minute, owed: short, least: short},
+		"it takes a little at a time":           {breaks: reset, trickles: true, quiet: short, owed: time.Minute, least: short},
+		"it takes nothing, and Silence is less": {breaks: reset, quiet: short, owed: time.Minute, least: short},
+		"it is gone":                            {breaks: reset, quiet: time.Minute, owed: time.Minute, gone: true},
+	} {
+		for _, first := range []string{"the service", "the caller"} {
+			t.Run(name+", and "+first+" broke", func(t *testing.T) {
+				broke, other := stage(), stage()
+				broke.reads = func([]byte) (int, error) { return 0, c.breaks }
+				other.queued = never
+				if c.trickles {
+					var left atomic.Int64
+					left.Store(1 << 40)
+					other.queued = func() int64 { return left.Add(-1) }
+				}
+				goes := make(chan struct{})
+				if c.gone {
+					other.reads = func([]byte) (int, error) { <-goes; return 0, reset }
+				}
+				caller, service := broke, other
+				if first == "the service" {
+					caller, service = other, broke
+				}
+				began := time.Now()
+				over := copies(t, caller, service, c.quiet, c.owed)
+				if c.gone {
+					select {
+					case <-over:
+						t.Fatal("what was owed was not waited for")
+					case <-time.After(100 * time.Millisecond):
+					}
+					close(goes)
+				}
+				isOver(t, over)
+				if took := time.Since(began); took < c.least {
+					t.Errorf("it was given %s, want %s", took, c.least)
+				}
+				if how := other.how.Load(); how != "reset" {
+					t.Errorf("it was %v, want it reset", how)
+				}
+			})
+		}
+	}
+
+	for name, why := range map[string]error{
+		"withdrawn by the node": fmt.Errorf("%w (a flow)", tsnode.ErrWithdrawn),
+		"closed by the gateway": &net.OpError{Op: "read", Net: "tcp", Err: net.ErrClosed},
+	} {
+		t.Run("the service was "+name, func(t *testing.T) {
+			caller, service := stage(), stage()
+			caller.queued = never
+			service.reads = func([]byte) (int, error) { return 0, why }
+			isOver(t, copies(t, caller, service, time.Minute, time.Minute))
+			if how := caller.how.Load(); how != "reset" {
+				t.Errorf("the caller was %v, want it reset", how)
+			}
+		})
+	}
+}
+
+// A service can have to say all it has before it reads. What it says once its
+// caller has broken is read, so that it comes to what it is owed.
+func TestAServiceIsReadWhileItIsOwedARequest(t *testing.T) {
+	reset := &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
+	caller, service := stage(), stage()
+	caller.refuses = syscall.ECONNRESET
+	answered := make(chan struct{})
+	var once sync.Once
+	caller.reads = func([]byte) (int, error) { <-answered; return 0, reset }
+
+	var said atomic.Int64
+	service.reads = func(b []byte) (int, error) {
+		select {
+		case <-service.closed:
+			return 0, net.ErrClosed
+		case <-time.After(time.Millisecond):
+		}
+		if said.Add(1) == 1 {
+			once.Do(func() { close(answered) })
+		}
+		return len(b), nil
+	}
+	service.queued = func() int64 { return max(0, 20-said.Load()) }
+
+	isOver(t, copies(t, caller, service, time.Minute, time.Minute))
+	if n := said.Load(); n < 20 {
+		t.Errorf("the service was reset after it had said %d things, want it heard to where it reads", n)
+	}
+	if how := service.how.Load(); how != "reset" {
+		t.Errorf("the service was %v, want it reset", how)
+	}
+}
+
+// A caller that breaks while the copy that would read of it is waiting to write
+// does not leave the lease to a service that takes nothing: that has as long as
+// for the rest of what it is owed.
+func TestACallerThatBreaksDoesNotLeaveItsLeaseToAServiceThatTakesNothing(t *testing.T) {
+	// There is always more to read of the caller, and a write to it is told that
+	// it broke. (Not every system's write is told so, and one that is told only
+	// that nothing takes it leaves it open whether the request had ended.)
+	caller := stage()
+	caller.refuses = syscall.ECONNRESET
+	caller.reads = func(b []byte) (int, error) {
+		select {
+		case <-caller.closed:
+			return 0, net.ErrClosed
+		default:
+			return len(b), nil
+		}
+	}
+	near, service := pair(t)
+	const owed = 300 * time.Millisecond
+	began := time.Now()
+	over := copies(t, caller, &heedful{TCPConn: near.(*net.TCPConn), over: make(chan struct{})}, time.Minute, owed)
+	// The service says something all the time and reads nothing. Its writer is
+	// the only one that is told how its connection ended.
+	_, told := floodsUntil(service)
+
+	isOver(t, over)
+	if took := time.Since(began); took < owed {
+		t.Errorf("the service was given %s, want %s", took, owed)
+	}
+	select {
+	case <-told:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the service was not told that its caller is gone")
+	}
+}
