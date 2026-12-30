@@ -1037,11 +1037,35 @@ defmodule Sixnet.Overlay.Nodes do
     # `{:error, changeset}` by design. A node with nothing said about it is not
     # a node with default columns.
     node = repo.get(Node, node_id) || %Node{id: node_id}
+    changeset = Node.changeset(node, attrs)
 
-    node
-    |> Node.changeset(attrs)
-    |> repo.insert_or_update()
+    if head_node_id_on_record?(repo, node_id, changeset) do
+      {:error, Node.head_node_id_on_record(changeset)}
+    else
+      repo.insert_or_update(changeset)
+    end
   end
+
+  # A head node id is one node's: the unique index says so. One that another
+  # node has is answered before this node's row is written, so a node that is
+  # to move to it does not wait for the node that has it, whatever is being
+  # written about that one. The answer is what was committed when it was read:
+  # an id the other node is just moving away from is still that node's. Two
+  # nodes that ask at one moment for an id nobody has meet at the index, where
+  # the second waits for the first.
+  #
+  # Read only where the id changes. A row that keeps its id has it already.
+  defp head_node_id_on_record?(repo, node_id, %Ecto.Changeset{
+         valid?: true,
+         changes: %{head_node_id: head_node_id}
+       })
+       when is_binary(head_node_id) do
+    repo.exists?(
+      from(node in Node, where: node.head_node_id == ^head_node_id and node.id != ^node_id)
+    )
+  end
+
+  defp head_node_id_on_record?(_repo, _node_id, _changeset), do: false
 
   # Rewritten wholesale rather than diffed: the stream is the truth, the rows
   # are the cache, and deleting a cache is not a mutation of a fact. The
