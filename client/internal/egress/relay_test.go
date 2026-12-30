@@ -567,18 +567,20 @@ func readsAReset(t *testing.T, conn net.Conn) {
 	}
 }
 
-// A connection that is accepted once the relay is shut is reset.
+// A connection that is accepted once the relay is shut is reset. The relay
+// accepts nothing until the dial has returned: a reset that came first is what
+// the dial would fail with.
 func TestAConnectionToARelayThatIsShutIsReset(t *testing.T) {
 	relay, _, ln := newTestRelay(t, "")
 	if err := relay.Shutdown(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	go relay.Serve(ln)
 	conn, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+	go relay.Serve(ln)
 	readsAReset(t, conn)
 }
 
