@@ -192,7 +192,7 @@ defmodule Sixnet.Overlay do
     * `grant_address/3` and `deactivate_address/3` — a node's place in one
       tenant. `grant_address/3` is checked against the organization NAMED, not
       the actor's own, because that is whose address is being spent.
-    * `create_enrollment_for_machine/2` — putting a machine on the network,
+    * `create_enrollment_for_machine/3` — putting a machine on the network,
       checked against the machine's own organization.
     * `place_gateway/3` — the one decision here that is not the tenant's at
       all. See its own doc and `Sixnet.Overlay.Platform`.
@@ -243,7 +243,7 @@ defmodule Sixnet.Overlay do
   `rename_node/3`, `rotate_node_key/4`, `issue_node_credential/3`,
   `declare_service/3` and the rest of the enrollment family — are S3's, where
   the caller is a node presenting a credential rather than a person holding a
-  role. `create_enrollment_for_machine/2` is the exception and says why.
+  role. `create_enrollment_for_machine/3` is the exception and says why.
   `record_presence/2` and `declare_advertised_services/2` are authenticated by
   the credential the node presented — the second is the presence surface
   turning the node's own advertisement into declarations, authorized by the
@@ -2063,10 +2063,11 @@ defmodule Sixnet.Overlay do
   only a platform admin can mint the gateway's enrollment; for a customer's
   own server it is theirs.
   """
-  @spec create_enrollment_for_machine(Actor.t(), Subject.t()) ::
+  @spec create_enrollment_for_machine(Actor.t(), Subject.t(), keyword()) ::
           {:ok, EnrollmentFlow.minted()} | {:error, term()}
-  def create_enrollment_for_machine(actor, %Subject{kind: "machine"} = machine) do
-    with :ok <- manages(actor, machine), do: EnrollmentFlow.create_for_machine(actor, machine)
+  def create_enrollment_for_machine(actor, %Subject{kind: "machine"} = machine, opts \\ []) do
+    with :ok <- manages(actor, machine),
+         do: EnrollmentFlow.create_for_machine(actor, machine, opts)
   end
 
   @doc """
@@ -2080,7 +2081,7 @@ defmodule Sixnet.Overlay do
   `:overlay_manage` on the chosen organization before the machine existed, and
   the poll that lands here is `SixnetWeb.MCPAuthController` redeeming that
   approval as `Principal.system(source: :overlay_head)` — an unattended
-  principal that holds no tenant role and would fail `create_enrollment_for_machine/2`'s
+  principal that holds no tenant role and would fail `create_enrollment_for_machine/3`'s
   check by construction, having no person behind it to hold one.
 
   Tenancy is still checked, inside: `Sixnet.Overlay.NodeSubject` refuses a
@@ -2170,19 +2171,25 @@ defmodule Sixnet.Overlay do
     4. Its live nodes. Without `replace: true`, a machine still holding one is
        `{:error, {:machine_has_live_node, %{node_ids: ids}}}`: two live nodes
        for one machine is a mistake, not a feature. With it, each must be one
-       this organization may revoke.
-    5. The mint, through `create_enrollment_for_machine/2` — gated again, on
+       this organization may revoke, and `replaces` names them.
+    5. The mint, through `create_enrollment_for_machine/3` — gated again, on
        the machine's own organization.
-    6. With `replace: true`, the live nodes are revoked, all or none. Only now:
-       the head can refuse a mint, and a machine whose node went first would be
-       off the network with nothing to rejoin with. If this fails the new
-       enrollment is ended and its key withdrawn.
 
-  So a refusal changes nothing the machine is using and leaves no enrollment
-  open, and the call can be made again.
+  Nothing is revoked here, so `replaced` is always `[]`. The nodes go when the
+  new one has joined (`Sixnet.Overlay.ReplacementWorker`), with any other that
+  the machine has by then: an enrollment nobody uses leaves the machine as it
+  was. So this is no way to cut a machine off. That is `revoke_node/4`.
+
+  A refusal leaves no enrollment open, and the call can be made again.
   """
   @spec enroll_machine(Actor.t(), enrolment_subject(), keyword()) ::
-          {:ok, %{machine: Subject.t(), enrollment: map(), replaced: [Ecto.UUID.t()]}}
+          {:ok,
+           %{
+             machine: Subject.t(),
+             enrollment: map(),
+             replaced: [],
+             replaces: [Ecto.UUID.t()]
+           }}
           | {:error, term()}
   def enroll_machine(%Actor{} = actor, subject, opts \\ []) do
     replace? = Keyword.get(opts, :replace, false)
@@ -2193,14 +2200,11 @@ defmodule Sixnet.Overlay do
          :ok <- open(organization),
          {:ok, gateway} <- gateway_endpoint(organization.id),
          {:ok, machine} <- enrolment_machine(actor, subject),
-         :ok <- replaceable(machine, organization, replace?),
-         {:ok, minted} <- create_enrollment_for_machine(actor, machine),
-         {:ok, replaced} <-
-           replace_or_abandon(actor, minted, "its replacement failed", fn ->
-             replace_live_nodes(actor, machine, organization, replace?, reason)
-           end) do
+         {:ok, replaces} <- replaceable(machine, organization, replace?),
+         {:ok, minted} <-
+           create_enrollment_for_machine(actor, machine, replace: replace?, reason: reason) do
       material = join_material(minted, gateway)
-      {:ok, %{machine: machine, enrollment: material, replaced: replaced}}
+      {:ok, %{machine: machine, enrollment: material, replaced: [], replaces: replaces}}
     end
   end
 
@@ -2219,7 +2223,7 @@ defmodule Sixnet.Overlay do
   committed meanwhile) is `:subject_not_in_organization`, and an enrollment
   minted before that unshare is ended by it.
 
-  Otherwise like `enroll_machine/3` with `replace: true`, in another order: an
+  Unlike `enroll_machine/3` with `replace: true`, it revokes at the mint: an
   open organization or `{:error, :organization_closed}`, a gateway or
   `{:error, :no_gateway}`, then the mint, and only once it has succeeded are
   the nodes that were active before it revoked. A second run of the installer
@@ -2518,14 +2522,14 @@ defmodule Sixnet.Overlay do
 
   defp replaceable(%Subject{kind: "machine", id: machine_id}, organization, replace?) do
     case {Nodes.active_for_machine(machine_id), replace?} do
-      {[], _replace?} -> :ok
+      {[], _replace?} -> {:ok, []}
       {nodes, true} -> revocable(nodes, organization)
       {nodes, false} -> {:error, {:machine_has_live_node, %{node_ids: Enum.map(nodes, & &1.id)}}}
     end
   end
 
   defp revocable(nodes, organization) do
-    Enum.find_value(nodes, :ok, fn node ->
+    Enum.find_value(nodes, {:ok, Enum.map(nodes, & &1.id)}, fn node ->
       with :ok <- Nodes.revocable_in(node, organization), do: nil
     end)
   end
@@ -2559,20 +2563,6 @@ defmodule Sixnet.Overlay do
         "overlay enrollment left open by a failed replacement - " <>
           "enrollment_id: #{enrollment.id}, #{Exception.format_banner(kind, reason)}"
       )
-  end
-
-  # Read again, after the mint: nobody holds the new key yet, so every node
-  # the machine has now is one it replaces.
-  defp replace_live_nodes(_actor, _machine, _organization, false, _reason), do: {:ok, []}
-
-  defp replace_live_nodes(actor, %Subject{id: machine_id}, organization, true, reason) do
-    nodes = Nodes.active_for_machine(machine_id)
-
-    with :ok <- revocable(nodes, organization),
-         {:ok, revoked} <-
-           Nodes.release_together(actor, nodes, organization.tenant_id, reason) do
-      {:ok, Enum.map(revoked, & &1.id)}
-    end
   end
 
   @doc """

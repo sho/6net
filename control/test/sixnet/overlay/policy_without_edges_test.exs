@@ -63,7 +63,7 @@ defmodule Sixnet.Overlay.PolicyWithoutEdgesTest do
       assert Enum.count(seen, fn {edges, unlike, _, _} -> unlike < edges end) > 500
       assert Enum.count(seen, fn {_, _, grouped, _} -> grouped > 0 end) > 200
       assert Enum.count(seen, fn {_, _, _, {to_guests, _}} -> to_guests > 0 end) > 200
-      assert Enum.count(seen, fn {_, _, _, {_, by_group}} -> by_group > 0 end) > 60
+      assert Enum.count(seen, fn {_, _, _, {_, by_group}} -> by_group > 0 end) == 0
       assert Compiler.count(nil, %{}) == 0
     end
 

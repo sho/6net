@@ -4,8 +4,8 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
   there by a link, those the device's own organization exports.
 
   That holds however a rule comes to name the device. Only a `link:` selector
-  names one, and it may stand in a group of a stored policy as well as in a
-  rule: the validator takes none as a member, and nothing here leans on that.
+  in a rule names one. A stored policy may have one in a group too, where it
+  names nobody.
 
   The comparison is the long way: every opening of the rules met with every
   entry of what is exported. On random policies the renderer's rules are the
@@ -148,7 +148,10 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
     do: Enum.filter(devices, &(&1.dns_label == "#{label}.prov"))
 
   defp named("group:" <> _ = group, policy, devices),
-    do: Enum.flat_map(policy["groups"][group], &named(&1, policy, devices))
+    do:
+      policy["groups"][group]
+      |> Enum.reject(&String.starts_with?(&1, ["group:", "autogroup:", "tag:", "link:"]))
+      |> Enum.flat_map(&named(&1, policy, devices))
 
   defp named("tag:" <> _ = tag, _policy, devices),
     do: Enum.filter(devices, &(is_nil(&1.link_id) and tag in &1.tags))
@@ -308,11 +311,11 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
             rules = rendered(policy, devices, ceilings, node)
             assert rules == rules(edges, node), inspect(policy)
             {is_nil(node.link_id), rules != []}
-          end ++ [{:by_a_group, by_a_group?(policy, devices, ceilings, edges)}]
+          end ++ [{:by_a_group, to_a_link_in_a_group?(policy)}]
         end
 
       # Not an empty agreement, at either kind of device, nor for want of
-      # rules that a guest has by a group alone.
+      # rules to a group that has a `link:` in it.
       for {kind, least} <- [{true, 50}, {false, 50}, {:by_a_group, 15}] do
         some = seen |> List.flatten() |> Enum.count(&(&1 == {kind, true}))
         assert some > least, "#{kind}: #{some}"
@@ -320,14 +323,13 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
     end
   end
 
-  # Whether the rules are others without the `link:` members of the group.
-  defp by_a_group?(policy, devices, ceilings, edges) do
-    without =
-      update_in(policy["groups"]["group:g"], fn members ->
-        Enum.reject(members, &String.starts_with?(&1, "link:"))
-      end)
+  # Whether a rule opens something to a group that has a `link:` among its
+  # members.
+  defp to_a_link_in_a_group?(policy) do
+    targets = for rule <- policy["acls"] ++ policy["grants"], {to, _} <- openings(rule), do: to
 
-    rules(edges, nil) != rules(the_long_way(without, devices, ceilings), nil)
+    "group:g" in targets and
+      Enum.any?(policy["groups"]["group:g"], &String.starts_with?(&1, "link:"))
   end
 
   test "a test of a policy is answered as the long way answers it" do
@@ -369,9 +371,8 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
   end
 
   # Every other selector passes over a guest, though its address is in the
-  # prefix, the `hosts` entry holds it and it carries the tag. A `link:` in a
-  # group names it, as a destination, and is held to the exports as one in a
-  # rule is.
+  # prefix, the `hosts` entry holds it, it carries the tag and the group has a
+  # `link:` for a member.
   test "a guest is held to its exports by whatever name a rule has it" do
     [source, guest] = devices = [device(1), device(500, @link)]
     rule = %{"src" => cidr(source), "dst" => cidr(guest)}
@@ -391,7 +392,7 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
     names = [
       {"link:prov/*", true},
       {"link:prov/d500", true},
-      {"group:g", true},
+      {"group:g", false},
       {"group:none", false},
       {"*", false},
       {"autogroup:member", false},

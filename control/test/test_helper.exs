@@ -10,3 +10,7 @@ Sixnet.Repo.insert!(
 )
 
 Ecto.Adapters.SQL.Sandbox.mode(Sixnet.Repo, :manual)
+
+# A row that a test commits and does not delete fails the run, which names its
+# table.
+Sixnet.CommittedRows.guard_suite()

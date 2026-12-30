@@ -155,22 +155,7 @@ defmodule Sixnet.Overlay.Policy.Validator do
     do: {%{}, [%{path: "$.groups", message: "groups must be a JSON object"}]}
 
   defp validate_group_members(members, path) when is_list(members) do
-    each(members, path, fn member, _path ->
-      cond do
-        not is_binary(member) or String.trim(member) == "" ->
-          {:error, "group member must be a non-empty string"}
-
-        String.starts_with?(member, "group:") ->
-          {:error, "nested groups are not supported"}
-
-        String.starts_with?(member, "autogroup:") or String.starts_with?(member, "tag:") or
-            String.starts_with?(member, "link:") ->
-          {:error, "group members must be user identifiers"}
-
-        true ->
-          {:ok, String.trim(member)}
-      end
-    end)
+    each(members, path, fn member, _path -> group_member(member) end)
   end
 
   defp validate_group_members(_other, path),
@@ -547,6 +532,8 @@ defmodule Sixnet.Overlay.Policy.Validator do
   end
 
   defp validate_test_src(src, ctx) do
+    src = String.trim(src)
+
     cond do
       src == "*" or String.starts_with?(src, "group:") or String.starts_with?(src, "autogroup:") or
           String.starts_with?(src, "link:") ->
@@ -824,6 +811,31 @@ defmodule Sixnet.Overlay.Policy.Validator do
   defp looks_like_ipv6?(str) do
     length(:binary.matches(str, ":")) >= 2
   end
+
+  @doc """
+  A member of a group as it is stored, with no space around it, or why a group
+  cannot hold it.
+  """
+  @spec group_member(term()) :: {:ok, String.t()} | {:error, String.t()}
+  def group_member(member) when is_binary(member) do
+    member = String.trim(member)
+
+    cond do
+      member == "" ->
+        {:error, "group member must be a non-empty string"}
+
+      String.starts_with?(member, "group:") ->
+        {:error, "nested groups are not supported"}
+
+      String.starts_with?(member, ["autogroup:", "tag:", "link:"]) ->
+        {:error, "group members must be user identifiers"}
+
+      true ->
+        {:ok, member}
+    end
+  end
+
+  def group_member(_other), do: {:error, "group member must be a non-empty string"}
 
   @doc """
   Parses an IPv6 literal or CIDR and checks that it falls strictly inside

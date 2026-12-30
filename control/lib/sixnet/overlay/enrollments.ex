@@ -48,6 +48,8 @@ defmodule Sixnet.Overlay.Enrollments do
   doors build their own subject maps. A person's may carry
   `:claim_expires_in`, the seconds its claim on the device is given
   (`Sixnet.Overlay.ClaimExpiry`); it is written only where one is passed.
+  A machine's may carry `replace: true` and a `:reason`, which `replacement/1`
+  reads once the enrollment is spent.
 
   The organization is the scope's. An enrollment is org-scoped even though the
   node it will bind to is not: the grant it leads to belongs to one tenant —
@@ -72,7 +74,9 @@ defmodule Sixnet.Overlay.Enrollments do
             :case_runtime_id,
             :machine_label,
             :computer_id,
-            :claim_expires_in
+            :claim_expires_in,
+            :replace,
+            :reason
           ])
           |> Map.new(fn {key, value} -> {to_string(key), value} end)
           |> Map.put("organization_id", org_id)
@@ -219,6 +223,40 @@ defmodule Sixnet.Overlay.Enrollments do
   def get_by_preauth_key_id(%Actor{network_id: org_id}, preauth_key_id)
       when is_binary(preauth_key_id) do
     Repo.get_by(Enrollment, preauth_key_id: preauth_key_id, organization_id: org_id)
+  end
+
+  @doc """
+  What a machine's enrollment says of the nodes it replaces: why, and who asked,
+  as an actor to revoke them by. `nil` for one that replaces nothing.
+
+  Read from its `minting` event, where alone it is kept.
+  """
+  @spec replacement(Enrollment.t()) :: %{actor: Actor.t(), reason: String.t()} | nil
+  def replacement(%Enrollment{id: id, organization_id: org_id}) do
+    minting =
+      Repo.one(
+        from(event in EnrollmentEvent,
+          where: event.enrollment_id == ^id and event.kind == "minting"
+        )
+      )
+
+    case minting do
+      %EnrollmentEvent{payload: %{"replace" => true, "reason" => reason}} ->
+        %{actor: asked_by(minting, org_id), reason: reason}
+
+      _replaces_nothing ->
+        nil
+    end
+  end
+
+  defp asked_by(%EnrollmentEvent{actor_principal: principal} = event, org_id) do
+    Actor.new(principal["kind"],
+      id: principal["id"],
+      display: principal["display"],
+      detail: principal["detail"] || %{},
+      network_id: org_id,
+      correlation_id: event.correlation_id
+    )
   end
 
   @doc """

@@ -27,8 +27,10 @@ defmodule Sixnet.Overlay.LockOrderTest do
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.OwnerReach
+  alias Sixnet.Overlay.EnrollmentFlow
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Services
+  alias Sixnet.Subjects.Subject
 
   @order ~w[node_grant_events node_service_events reach_grant_events org_egress_events network_policy_events]
 
@@ -341,6 +343,32 @@ defmodule Sixnet.Overlay.LockOrderTest do
     # cascaded nowhere would satisfy the order for free. No enrollment: a
     # revocation is a decision about a node, not about how it got here.
     assert tables == @order ++ ["node_events", "overlay"]
+  end
+
+  # The attach ends the claim the node has, and its places with it, so it holds
+  # every organization the node is in before the node.
+  test "an attach that renews a machine's claim orders every organization's locks", ctx do
+    elsewhere = bound_to(ctx.scope, organization_fixture())
+    {:ok, _grant} = Overlay.grant_address(elsewhere, ctx.server, network_of(elsewhere))
+    machine = Repo.get!(Subject, ctx.server.machine_id)
+    SixnetWeb.ApiHelpers.platform_head!()
+
+    {:ok, %{enrollment: %{id: id}, nonce: nonce}} =
+      EnrollmentFlow.create_for_machine(ctx.scope, machine, replace: true, reason: "replaced")
+
+    keys =
+      capture_lock_keys(fn ->
+        assert {:ok, _attached} =
+                 EnrollmentFlow.attach(ctx.server, %{enrollment_id: id, nonce: nonce})
+      end)
+
+    ids = Enum.sort([ctx.scope.network_id, elsewhere.network_id])
+    in_order = for id <- ids, table <- @order, do: "#{table}:org:#{id}"
+    enrollment = ["enrollment_events:org:#{ctx.scope.network_id}"]
+
+    {before, [_node | later]} = Enum.split_while(keys, &(&1 != "node_events:#{ctx.server.id}"))
+    assert Enum.filter(before, &(&1 =~ ":org:")) == enrollment ++ in_order
+    assert Enum.filter(later, &(&1 =~ ":org:")) == []
   end
 
   # What makes last a safe place for the policy's ledger. Everything that takes

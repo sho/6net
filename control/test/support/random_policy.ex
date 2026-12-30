@@ -16,8 +16,7 @@ defmodule Sixnet.RandomPolicy do
   Ports are few, so that rules meet. The policy is what the validator makes of
   a document, and `document` is that document. In some, the groups have a
   `link:` selector put among their members after that. The validator takes none
-  there, and what reads a policy is held to the same whatever a stored one has
-  in it.
+  there, and in a stored policy it names nobody.
   """
 
   alias Sixnet.Overlay.Network

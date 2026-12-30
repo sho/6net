@@ -1,12 +1,12 @@
 defmodule Sixnet.Overlay.LinkCeilingStoredTest do
   @moduledoc """
-  A stored policy with a `link:` selector among a group's members, read by all
-  that read one: the two devices' Worlds, the network's map and a check each
-  open at the link's device what its own organization exports, and nothing
-  where that is nothing.
+  What a stored policy opens on every port at a link's device, read by all that
+  read one: the two devices' Worlds, the network's map and a check each open
+  what the device's own organization exports, and nothing where that is
+  nothing, or where the rule names a group with the `link:` among its members.
 
   The validator takes no such member, so the row is written past it.
-  `Sixnet.Overlay.PolicyCeilingsTest` is of the same rule without a database.
+  `Sixnet.Overlay.PolicyCeilingsTest` is of the same rules without a database.
   """
 
   use Sixnet.DataCase, async: true
@@ -18,64 +18,63 @@ defmodule Sixnet.Overlay.LinkCeilingStoredTest do
 
   setup do
     ctx = linked!()
-
-    parsed = %{
-      Repo.get_by!(NetworkPolicy, organization_id: ctx.acme).parsed_policy
-      | "groups" => %{"group:g" => ["link:#{ctx.partner_org.slug}/*"]},
-        "grants" => [
-          %{
-            "src" => ["ada@acme.test"],
-            "dst" => ["group:g"],
-            "ip" => [%{"proto" => nil, "port_ranges" => [[0, 65_535]]}]
-          }
-        ]
-    }
-
-    {1, _} =
-      NetworkPolicy
-      |> where([policy], policy.organization_id == ^ctx.acme)
-      |> Repo.update_all(set: [parsed_policy: parsed])
-
-    ctx
+    Map.put(ctx, :selector, "link:#{ctx.partner_org.slug}/*")
   end
 
   test "opens what is exported and no more", ctx do
-    [host] = ctx.hosts
-    [guest] = ctx.guests
+    store!(ctx.acme, opening(ctx, ctx.selector))
 
-    for node <- [ctx.ada_laptop, host] do
-      render(node)
-
-      assert [%{"port_ranges" => [[5432, 5432]], "protos" => [6]}] =
-               admits(node, guest_address(guest))
-    end
-
-    assert [%{port_ranges: [[5432, 5432]], protos: [6]}] = connections_to(ctx, host)
-    assert {:allowed, _} = check(ctx, guest, 5432)
-    assert {:denied, _} = check(ctx, guest, 22)
+    assert %{worlds: [[rule], [rule]], map: [path], checks: [true, false]} = read(ctx)
+    assert %{"port_ranges" => [[5432, 5432]], "protos" => [6]} = rule
+    assert %{port_ranges: [[5432, 5432]], protos: [6]} = path
   end
 
   test "opens nothing where nothing is exported", ctx do
-    [host] = ctx.hosts
-    [guest] = ctx.guests
-
-    {1, _} =
-      NetworkPolicy
-      |> where([policy], policy.organization_id == ^ctx.partner)
-      |> Repo.update_all(set: [parsed_policy: %{"exports" => []}])
-
-    for node <- [ctx.ada_laptop, host] do
-      render(node)
-      assert admits(node, guest_address(guest)) == []
-    end
-
-    assert connections_to(ctx, host) == []
-    assert {:denied, _} = check(ctx, guest, 5432)
+    store!(ctx.acme, opening(ctx, ctx.selector))
+    store!(ctx.partner, %{"exports" => []})
+    assert read(ctx) == %{worlds: [[], []], map: [], checks: [false, false]}
   end
 
-  defp connections_to(ctx, host),
-    do: for(%{target: ^host} = path <- Inspection.network(ctx.acme_org).connections, do: path)
+  test "opens nothing to a group with the link in it", ctx do
+    store!(ctx.acme, opening(ctx, "group:g"))
+    assert read(ctx) == %{worlds: [[], []], map: [], checks: [false, false]}
+  end
 
-  defp check(ctx, guest, port),
-    do: Inspection.check(ctx.acme_org, ctx.ada_laptop, guest_address(guest), port)
+  defp opening(ctx, destination) do
+    %{
+      "groups" => %{"group:g" => [ctx.selector]},
+      "grants" => [
+        %{
+          "src" => ["ada@acme.test"],
+          "dst" => [destination],
+          "ip" => [%{"proto" => nil, "port_ranges" => [[0, 65_535]]}]
+        }
+      ]
+    }
+  end
+
+  defp store!(organization_id, policy) do
+    {1, _} =
+      NetworkPolicy
+      |> where([policy], policy.organization_id == ^organization_id)
+      |> Repo.update_all(set: [parsed_policy: policy])
+  end
+
+  # What is opened at the link's device, by each that says so.
+  defp read(%{hosts: [host], guests: [guest]} = ctx) do
+    address = guest_address(guest)
+
+    %{
+      worlds:
+        for node <- [ctx.ada_laptop, host] do
+          render(node)
+          admits(node, address)
+        end,
+      map: for(%{target: ^host} = path <- Inspection.network(ctx.acme_org).connections, do: path),
+      checks:
+        for port <- [5432, 22] do
+          match?({:allowed, _}, Inspection.check(ctx.acme_org, ctx.ada_laptop, address, port))
+        end
+    }
+  end
 end

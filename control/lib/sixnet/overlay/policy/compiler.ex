@@ -1244,8 +1244,14 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     )
   end
 
+  # A stored policy's groups are read by the rule a new one's are checked by:
+  # a member that a group cannot hold, another group among them, names nobody.
   defp resolve_selector("group:" <> _ = group_name, ctx, mode) do
-    members = Map.get(ctx.groups, group_name, [])
+    members =
+      for member <- Map.get(ctx.groups, group_name, []),
+          {:ok, member} <- [Validator.group_member(member)],
+          do: member
+
     resolve_selectors(members, ctx, mode)
   end
 

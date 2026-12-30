@@ -7,7 +7,9 @@ defmodule SixnetWeb.Api.IdempotencyTest do
 
   alias Sixnet.Idempotency.Key
   alias Sixnet.Overlay.Enrollment
+  alias Sixnet.Overlay.EnrollmentFlow
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.ReplacementWorker
   alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.ReachGrantEvent
   alias Sixnet.Repo
@@ -173,8 +175,9 @@ defmodule SixnetWeb.Api.IdempotencyTest do
 
       platform_head!()
       first = send.()
-      assert %{"replaced" => [^node], "enrollment" => material} = json_response(first, 201)
-      assert Repo.get!(Node, node).status == :revoked
+      body = json_response(first, 201)
+      assert %{"replaced" => [], "replaces" => [^node], "enrollment" => material} = body
+      assert Repo.get!(Node, node).status == :active
       assert states(machine) == [:expired, :expired, :issued]
       assert Repo.get!(Enrollment, material["enrollment_id"]).state == :issued
 
@@ -201,8 +204,8 @@ defmodule SixnetWeb.Api.IdempotencyTest do
   end
 
   # The second node appears while the head is minting, and this network may not
-  # revoke it. Neither node goes, and the key nobody was given does.
-  test "a replacement that cannot revoke every node revokes none and takes its key back", ctx do
+  # revoke it. Neither node goes when the new one joins, and the job is retried.
+  test "a replacement that cannot revoke every node revokes none", ctx do
     machine = machine!(ctx.credential, ctx.network)
     node = node!(ctx.network, %{machine_id: machine})
     path = "#{ctx.base}/subjects/#{machine}/enrollments"
@@ -210,25 +213,31 @@ defmodule SixnetWeb.Api.IdempotencyTest do
 
     Req.Test.stub(Sixnet.Overlay.Head.Client, fn
       %{method: "POST", request_path: "/api/v1/preauthkey"} = conn ->
-        {:ok, _unplaced} =
+        {:ok, unplaced} =
           Sixnet.Overlay.enroll_node(Sixnet.Actor.system(:test, network_id: ctx.network), %{
             name: "unplaced",
             head_node_id: "hn-unplaced",
             machine_id: machine
           })
 
-        Req.Test.json(conn, %{"preAuthKey" => %{"id" => "pak-lost", "key" => "hskey-auth-lost"}})
+        send(test, {:unplaced, unplaced.id})
+        Req.Test.json(conn, %{"preAuthKey" => %{"id" => "pak-new", "key" => "hskey-auth-new"}})
 
       conn ->
-        send(test, {conn.method, conn.query_string})
         send_resp(conn, 200, "{}")
     end)
 
-    assert call(ctx.credential, :post, path, %{replace: true}, key("replace")).status == 503
-    assert Repo.get!(Node, node).status == :active
-    assert states(machine) == [:expired]
-    assert_received {"DELETE", "id=pak-lost"}
-    refute Repo.get_by(Key, key: "replace")
+    body = call!(ctx.credential, :post, path, 201, %{replace: true}, key("replace"))
+    assert %{"replaced" => [], "replaces" => [^node], "enrollment" => material} = body
+    assert_received {:unplaced, unplaced}
+
+    new = register!(material).id
+    trade = %{enrollment_id: material["enrollment_id"], nonce: material["nonce"]}
+    assert {:ok, _exchanged} = EnrollmentFlow.exchange(Repo.get!(Node, new), trade)
+
+    job = %Oban.Job{args: %{"enrollment_id" => material["enrollment_id"]}}
+    assert ReplacementWorker.perform(job) == {:error, :node_not_in_organization}
+    for id <- [node, unplaced, new], do: assert(Repo.get!(Node, id).status == :active)
   end
 
   test "two tenants may use the same key", ctx do

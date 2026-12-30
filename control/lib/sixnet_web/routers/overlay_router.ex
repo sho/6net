@@ -548,7 +548,12 @@ defmodule SixnetWeb.OverlayRouter do
   # The claim waited five seconds for the render lock and did not have it
   # (`Sixnet.Overlay.Nodes.claim/3`). Nothing was written and the enrolment
   # is unspent: the same attach is good again.
-  defp attached(conn, {:error, :render_busy}) do
+  defp attached(conn, {:error, :render_busy}), do: attach_again(conn)
+
+  # The device was joining another network meanwhile. The same.
+  defp attached(conn, {:error, {:revocation_orgs_changed, _node_id}}), do: attach_again(conn)
+
+  defp attach_again(conn) do
     conn
     |> put_resp_header("retry-after", "1")
     |> json(503, %{error: :retry})
