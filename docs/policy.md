@@ -215,6 +215,7 @@ either where a test names it by its name or its address. It keeps both, and
 until the claim is renewed no rule opens anything at it or from it: an `accept`
 fails and a `deny` passes. A tag or a person is answered by the other devices
 that have it, or, where there are none, by a stand-in, as if no device had it.
+So is a prefix, whose stand-in is never at the lapsed device's address.
 
 A test that passed can stop passing when a device it names
 [changes hands](#links-between-organisations), or when its claim lapses: the

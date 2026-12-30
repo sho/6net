@@ -17,7 +17,10 @@ defmodule SixnetWeb.Api.PolicyLapsedDeviceTest do
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Actor
+  alias Sixnet.Overlay
+  alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.OrgLinks
@@ -371,6 +374,52 @@ defmodule SixnetWeb.Api.PolicyLapsedDeviceTest do
     assert answer.() == {2, [unmatched]}
     renew!(ctx, ctx.box)
     assert answer.() == {3, []}
+  end
+
+  # An entry that names one of the platform's machines and nothing it opens
+  # anything at or from opens nothing. Each tag here names such a machine and
+  # the box.
+  test "an entry whose one other device has lapsed is warned of as the platform's", ctx do
+    gateway = Grants.gateway_service(ctx.acme).node_id
+    machine = Grants.gateway_service(ctx.partner).node_id
+    system = Actor.system(:test, network_id: ctx.acme)
+    {:ok, _place} = Grants.grant(system, Repo.get!(Node, machine), ctx.acme_org)
+    tags!(ctx, ctx.server, [])
+
+    for {node, tag} <- [{gateway, "tag:db"}, {machine, "tag:pair"}],
+        do: {:ok, _place} = Overlay.set_node_tags(system, ctx.acme_org, node, [tag])
+
+    policy =
+      Map.put(ctx.policy, "acls", [
+        opens("tag:db:41000", "ada@acme.test"),
+        opens("tag:pair:41001", "ada@acme.test"),
+        opens("ada@acme.test:41010", "tag:pair")
+      ])
+
+    save!(ctx, policy, 200)
+
+    answer = fn ->
+      render!(ctx)
+      {:ok, checked} = validate(ctx, policy)
+      open = drawn(ctx, ctx.laptop, ctx.box) ++ drawn(ctx, ctx.box, ctx.laptop)
+      assert checked.compiled_rules == length(open)
+      {open, for(w <- checked.warnings, do: {w.code, w.path})}
+    end
+
+    with_the_box = {[41_000, 41_001, 41_010], []}
+    assert answer.() == with_the_box
+    lapse!(ctx, ctx.box)
+
+    assert answer.() ==
+             {[],
+              [
+                {"gateway_destination", "$.acls[0].dst[0]"},
+                {"platform_machine_destination", "$.acls[1].dst[0]"},
+                {"platform_machine_source", "$.acls[2].src[0]"}
+              ]}
+
+    renew!(ctx, ctx.box)
+    assert answer.() == with_the_box
   end
 
   # The claim lapses once the policy's tests have started.
