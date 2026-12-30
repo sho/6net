@@ -125,7 +125,7 @@ func New(srv *tsnet.Server) (*Node, error) {
 			if err != nil {
 				return nil, err
 			}
-			return newResettable(conn, under), nil
+			return newDialled(conn, under, src, dst), nil
 		},
 		whois: func(ctx context.Context, remoteAddr string) (*apitype.WhoIsResponse, error) {
 			client, err := srv.LocalClient()
@@ -271,7 +271,7 @@ func (n *Node) ListenAll(addresses []netip.Addr, port uint16) (map[netip.Addr]ne
 
 	opened := make(map[netip.Addr]net.Listener, len(bind))
 	for _, a := range bind {
-		ln, err := n.listen("tcp", netip.AddrPortFrom(a, port).String())
+		ln, err := n.bind(netip.AddrPortFrom(a, port))
 		if err != nil {
 			return opened, fmt.Errorf("tsnode: listen on [%s]:%d: %w", a, port, err)
 		}
@@ -307,19 +307,30 @@ func (n *Node) Listen(addr netip.Addr, port uint16) (net.Listener, error) {
 				"multi-address node answers on only one of them", addr,
 		)
 	}
-	ln, err := n.listen("tcp", netip.AddrPortFrom(addr, port).String())
+	ln, err := n.bind(netip.AddrPortFrom(addr, port))
 	if err != nil {
 		return nil, err
 	}
-	if n.under != nil {
-		under, err := n.under()
-		if err != nil {
-			_ = ln.Close()
-			return nil, err
-		}
-		ln = resettables{Listener: ln, stack: under}
-	}
 	return n.heldListener(ln), nil
+}
+
+// bind is the one place the node's listeners come from. In userspace mode the
+// connections of each are resettable, which is also what gives them addresses
+// that they keep.
+func (n *Node) bind(at netip.AddrPort) (net.Listener, error) {
+	ln, err := n.listen("tcp", at.String())
+	if err != nil {
+		return nil, err
+	}
+	if n.under == nil {
+		return ln, nil
+	}
+	under, err := n.under()
+	if err != nil {
+		_ = ln.Close()
+		return nil, err
+	}
+	return resettables{Listener: ln, stack: under}, nil
 }
 
 // heldListener is ln with every connection it accepts held to the node's

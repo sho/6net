@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/http/httptest"
+	"net/netip"
 	"reflect"
 	"strings"
 	"sync"
@@ -225,7 +226,7 @@ func (m *inMemory) dial() (near *resettable, far net.Conn) {
 	if err != nil {
 		m.t.Fatal(err)
 	}
-	return newResettable(conn, m.stack), far
+	return newResettable(conn, m.stack, conn.LocalAddr(), conn.RemoteAddr()), far
 }
 
 // open fails the test unless a byte goes each way.
@@ -393,5 +394,24 @@ func TestAHeldConnectionIsResetInTheWayItCanBe(t *testing.T) {
 				t.Errorf("a connection that was reset is still in the record")
 			}
 		})
+	}
+}
+
+// A connection that is over as its dial returns is the one that was asked for,
+// from and to the addresses that were dialled.
+func TestAConnectionThatIsOverAsItsDialReturnsHasTheAddressesDialled(t *testing.T) {
+	m := newInMemory(t)
+	near, far := m.dial()
+	defer far.Close()
+	from, to := near.LocalAddr().String(), near.RemoteAddr().String()
+	_ = near.Reset()
+	if at := near.TCPConn.RemoteAddr(); at != nil {
+		t.Fatalf("the netstack still gives a connection that is over the far address %v", at)
+	}
+
+	dst := netip.MustParseAddrPort(to)
+	conn := newDialled(near.TCPConn, m.stack, netip.MustParseAddrPort(from).Addr(), dst)
+	if local, remote := conn.LocalAddr(), conn.RemoteAddr(); local.String() != from || remote.String() != to {
+		t.Errorf("it says it is from %v to %v, want %s and %s", local, remote, from, to)
 	}
 }

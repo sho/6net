@@ -93,9 +93,9 @@ type overlayPeers struct {
 }
 
 func (o overlayPeers) WhoIs(ctx context.Context, remote net.Addr) (netip.Addr, error) {
-	ap, err := netip.ParseAddrPort(remote.String())
+	ap, err := tsnode.AddrPort(remote)
 	if err != nil {
-		return netip.Addr{}, fmt.Errorf("egress: peer address %q is not an overlay address and port: %w", remote, err)
+		return netip.Addr{}, fmt.Errorf("egress: peer address %q is not an overlay address and port: %w", fmt.Sprint(remote), err)
 	}
 	return o.attribute(ctx, ap, o.local)
 }

@@ -256,35 +256,35 @@ func (s *Shares) carry(ctx context.Context, b *binding, peer net.Conn) {
 	}
 	defer s.open.Add(-1)
 	if s.open.Add(1) > most {
-		s.connf("share: closed %s on port %d: %d connections are open already, which is the most at once",
+		s.connf("share: closed %v on port %d: %d connections are open already, which is the most at once",
 			peer.RemoteAddr(), b.target.port, most)
 		return
 	}
 
-	remote, err := netip.ParseAddrPort(peer.RemoteAddr().String())
+	remote, err := tsnode.AddrPort(peer.RemoteAddr())
 	if err != nil {
-		s.connf("share: closed %s on port %d: the peer %q is not an overlay address and port", peer.RemoteAddr(), b.target.port, peer.RemoteAddr())
+		s.connf("share: closed %v on port %d: the peer %q is not an overlay address and port", peer.RemoteAddr(), b.target.port, fmt.Sprint(peer.RemoteAddr()))
 		return
 	}
-	local, err := netip.ParseAddrPort(peer.LocalAddr().String())
+	local, err := tsnode.AddrPort(peer.LocalAddr())
 	if err != nil {
-		s.connf("share: closed %s on port %d: the listener %q is not an overlay address and port", peer.RemoteAddr(), b.target.port, peer.LocalAddr())
+		s.connf("share: closed %v on port %d: the listener %q is not an overlay address and port", peer.RemoteAddr(), b.target.port, fmt.Sprint(peer.LocalAddr()))
 		return
 	}
 	if !s.take(remote.Addr()) {
-		s.connf("share: closed %s on port %d: that address has %d connections open already, which is the most one peer has at once",
+		s.connf("share: closed %v on port %d: that address has %d connections open already, which is the most one peer has at once",
 			peer.RemoteAddr(), b.target.port, s.most())
 		return
 	}
 	defer s.give(remote.Addr())
 
 	if err := s.admit(ctx, remote, local.Addr()); err != nil {
-		s.connf("share: closed %s on port %d: %v", peer.RemoteAddr(), b.target.port, err)
+		s.connf("share: closed %v on port %d: %v", peer.RemoteAddr(), b.target.port, err)
 		return
 	}
 	program, err := s.dial(ctx, b.target.port)
 	if err != nil {
-		s.connf("share: closed %s: nothing on this machine answered on port %d: %v", peer.RemoteAddr(), b.target.port, err)
+		s.connf("share: closed %v: nothing on this machine answered on port %d: %v", peer.RemoteAddr(), b.target.port, err)
 		return
 	}
 	b.both(ctx, program, peer, lingerOr(s.linger))
