@@ -18,14 +18,14 @@ import (
 )
 
 // MaxShareConnections is how many connections a node carries to this machine
-// at once, over every port it shares. One more is closed as it arrives. There
+// at once, over every port it shares. One more is reset as it arrives. There
 // is no limit on how long one may be quiet while the program on this machine
 // keeps it: an ssh session that nobody types in is still a session. Once the
 // program has finished, the peer has Linger.
 const MaxShareConnections = 1024
 
 // MaxSharePeerConnections is how many of those one peer address may have. One
-// more from that address is closed as it arrives.
+// more from that address is reset as it arrives.
 //
 // A quarter of the whole, so that no peer alone, and no three together, can
 // take every place. It is not smaller because one peer is not always one
@@ -248,7 +248,7 @@ func (s *Shares) wait(t target, reason string) {
 // carry lets in a peer the head attributes, and then copies. Every check
 // passes before the port is dialled and before a byte is read from the peer.
 func (s *Shares) carry(ctx context.Context, b *binding, peer net.Conn) {
-	defer b.done(ctx, peer)
+	defer b.done(peer)
 
 	most := s.max
 	if most == 0 {

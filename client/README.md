@@ -1659,11 +1659,11 @@ neither is a connection from this device to itself.
   Where one side breaks instead (its connection is reset, or it stops
   answering, or the node's rules withdraw it), the other is reset: it reads
   what it had been given and then an error. When the share ends, or the client
-  stops, both sides are reset at once, and so is a peer whose connection was
-  accepted and had not reached the program yet. A side whose stream had ended before
-  then is closed the ordinary way. A program that is killed with nothing
-  unread is closed by its system as one that finished, and its peer reads an
-  end.
+  stops, both sides are reset at once. A peer whose connection never reached
+  the program is reset too, whether it was turned away, nothing listens on the
+  port, or the share ended first. A side whose stream had ended before then is
+  closed the ordinary way. A program that is killed with nothing unread is
+  closed by its system as one that finished, and its peer reads an end.
 - **What a side said is delivered before the other is reset.** A program can
   refuse a request without reading all of it, answer, and hang up: the peer
   reads all of the answer that reached this client, and what the peer goes on
@@ -1674,7 +1674,7 @@ neither is a connection from this device to itself.
   the program hung up is lost there.
 - At most 1024 connections are carried at once, over every shared port
   together, and at most 256 of them from one peer address. One more is
-  closed as it arrives. 6net's gateway is one peer, so an `api` share has at
+  reset as it arrives. 6net's gateway is one peer, so an `api` share has at
   most 256 connections through it at once. A quiet connection is never
   closed for being quiet while neither side has ended its stream.
 - At most 256 ports are carried. A device that shares more has the first 256
@@ -1702,7 +1702,7 @@ Unix socket on this machine.
 - The kind is the word the control plane has for it. Nothing is bound until
   the control plane lists one approved service of that kind on this device,
   in the organisation the forward is for; the log says why while it waits.
-- Only that organisation's gateway is let in. Any other peer is closed before
+- Only that organisation's gateway is let in. Any other peer is reset before
   the socket is opened, whatever the organisation's policy allows.
 - The two sides end as a share's do, above, with one difference: a Unix socket
   has no reset to send, so a program whose gateway breaks, or whose forward
@@ -2154,6 +2154,12 @@ past its expiry, a share or a service removed, a policy rule taken away, a
 person leaving an organization, an organization closed, a claim that lapsed,
 a device removed.
 
+**A connection closed for a withdrawal is closed with a reset, unless the
+program that holds it had ended its side already: then what it said is whole,
+and it is delivered, with its end, within the limits below.** The node keeps
+that rule for the connections it holds, and a gateway for the service's end of
+a lease.
+
 - **How soon.** Within ten seconds of the control plane recording the
   withdrawal, at each end that runs this client. On the stack it took between
   3.6 and 6.1 seconds. A claim's lapse is recorded at its time by a job of
@@ -2170,13 +2176,12 @@ a device removed.
   `tsnode: the connection was closed: access to it was withdrawn (from A to B
   port P)`, which is `sixnet.ErrWithdrawn` (`embedded.ErrWithdrawn`) to
   `errors.Is`. The far end, while the two nodes are still peers, reads what had
-  reached it and then a reset, so that it does not take a part for the whole,
-  and what was queued for it is dropped. If the program at the end that closes
-  had ended its side before then, what it said is whole: the far end is given
-  all of it and the end of the stream (EOF), unless it is still sending, which
-  can cut that short with an error. The far end's own node closes its end by
-  the same rule within the same time. The node says one line for each
-  connection it closes.
+  reached it and then the reset, so that it does not take a part for the whole,
+  and what was queued for it is dropped. Where it is given a whole stream
+  instead, it reads all of it and the end of the stream (EOF), unless it is
+  still sending, which can cut that short with an error. The far end's own node
+  closes its end by the same rule within the same time. The node says one line
+  for each connection it closes.
 - **Through a gateway lease.** Three things close a lease whose service is
   withdrawn: the device's node and the gateway's node, each by its own rules,
   and the gateway itself, by its directory ("A gateway's leases", below). Any

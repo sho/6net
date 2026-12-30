@@ -3,7 +3,6 @@ package forward
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -84,17 +83,66 @@ func TestAPeerThatIsNotCarriedYetIsResetWhenItsBindingEnds(t *testing.T) {
 	}
 }
 
-// A peer that is turned away while its share goes on is closed the ordinary
-// way.
-func TestAPeerThatIsTurnedAwayReadsAnEnd(t *testing.T) {
-	h := newShared(t)
-	h.refuse = errors.New("the head does not know this peer")
-	h.apply(document(share("api", 8080, "approved")))
-
-	peer := h.connect(nodeAddress, 8080)
-	_ = peer.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if n, err := peer.Read(make([]byte, 1)); n != 0 || err != io.EOF {
-		t.Fatalf("it read %d bytes and %v, want the end of the stream", n, err)
+// A peer that is turned away while the share or the forward goes on is reset,
+// whatever it is turned away for: an end would read as an empty answer.
+func TestAPeerThatIsTurnedAwayIsReset(t *testing.T) {
+	refused := errors.New("the head does not know this peer")
+	for name, turnedAway := range map[string]func(t *testing.T) net.Conn{
+		"a share, the head does not know it": func(t *testing.T) net.Conn {
+			h := newShared(t)
+			h.refuse = refused
+			h.apply(document(share("api", 8080, "approved")))
+			return h.connect(nodeAddress, 8080)
+		},
+		"a share, it is this node itself": func(t *testing.T) net.Conn {
+			h := newShared(t)
+			h.own = []string{otherAddress}
+			h.apply(document(share("api", 8080, "approved")))
+			return h.connect(nodeAddress, 8080)
+		},
+		"a share, every place is taken": func(t *testing.T) net.Conn {
+			h := newShared(t)
+			h.shares.max = 1
+			h.apply(document(share("api", 8080, "approved")))
+			h.carriedBy(nodeAddress, 8080)
+			return h.connect(nodeAddress, 8080)
+		},
+		"a share, its address has every place it may": func(t *testing.T) net.Conn {
+			h := newShared(t)
+			h.shares.each = 1
+			h.apply(document(share("api", 8080, "approved")))
+			h.carriedBy(nodeAddress, 8080)
+			return h.connect(nodeAddress, 8080)
+		},
+		"a share, nothing listens on this machine": func(t *testing.T) net.Conn {
+			h := newShared(t)
+			h.down = true
+			h.apply(document(share("api", 8080, "approved")))
+			return h.connect(nodeAddress, 8080)
+		},
+		"a forward, it is not the gateway": func(t *testing.T) net.Conn {
+			h := newHarness(t)
+			h.echo()
+			h.peer.Store(netip.MustParseAddr(otherAddress))
+			h.apply(document(vmrunner("approved", true)))
+			return h.connect()
+		},
+		"a forward, the head does not know it": func(t *testing.T) net.Conn {
+			h := newHarness(t)
+			h.echo()
+			h.forwarder.Attribute = func(context.Context, netip.AddrPort, netip.Addr) (netip.Addr, error) {
+				return netip.Addr{}, refused
+			}
+			h.apply(document(vmrunner("approved", true)))
+			return h.connect()
+		},
+		"a forward, its socket is missing": func(t *testing.T) net.Conn {
+			h := newHarness(t)
+			h.apply(document(vmrunner("approved", true)))
+			return h.connect()
+		},
+	} {
+		t.Run(name, func(t *testing.T) { wasReset(t, turnedAway(t)) })
 	}
 }
 
@@ -107,28 +155,21 @@ type closes struct {
 func (c *closes) Close() error { c.closed++; return nil }
 func (c *closes) Reset() error { c.reset++; return nil }
 
-// How a peer's connection is closed when its turn is over: not at all where it
-// was carried, because what carried it has closed it and may still have the end
-// of an answer on its way.
+// A peer that was carried is not closed again when its turn is over: what
+// carried it has closed it, and may still have the end of an answer on its way,
+// which a reset would drop. One that was not carried is reset.
 func TestHowAPeersConnectionIsClosed(t *testing.T) {
 	for name, c := range map[string]struct {
-		carried, over bool
-		want          closes
+		carried bool
+		want    closes
 	}{
-		"carried":                              {carried: true},
-		"carried, and the binding is over":     {carried: true, over: true},
-		"turned away":                          {want: closes{closed: 1}},
-		"not carried, and the binding is over": {over: true, want: closes{reset: 1}},
+		"carried":     {carried: true},
+		"not carried": {want: closes{reset: 1}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			if c.over {
-				cancel()
-			}
 			peer := &closes{}
 			b := &binding{conns: map[net.Conn]bool{peer: c.carried}}
-			b.done(ctx, peer)
+			b.done(peer)
 			if peer.closed != c.want.closed || peer.reset != c.want.reset {
 				t.Errorf("closed %d time(s) and reset %d, want %d and %d", peer.closed, peer.reset, c.want.closed, c.want.reset)
 			}

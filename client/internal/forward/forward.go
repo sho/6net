@@ -607,7 +607,7 @@ func serve(ctx context.Context, t target, ln net.Listener, carries func(context.
 // carry lets the gateway in, and nobody else, and then copies. Both checks
 // pass before the socket is dialled and before a byte is read from the peer.
 func (f *Forwarder) carry(ctx context.Context, b *binding, peer net.Conn) {
-	defer b.done(ctx, peer)
+	defer b.done(peer)
 
 	if err := f.admit(ctx, b.target.gateway, peer); err != nil {
 		f.logf("forward %s: closed %s: %v", f.Spec, peer.RemoteAddr(), err)
@@ -695,20 +695,16 @@ func (b *binding) untrack(conn net.Conn) {
 }
 
 // done is the end of a peer's connection. One that was carried is closed
-// already. One that was not is closed the ordinary way where it was turned
-// away, and reset where the binding is over: it was let in as far as it had
-// come, and nobody has said that there is no more.
-func (b *binding) done(ctx context.Context, peer net.Conn) {
+// already, by what carried it. One that was not is reset, whether it was turned
+// away or the binding is over: nobody said anything to it, and the end of a
+// stream would read as an answer that is empty and whole.
+func (b *binding) done(peer net.Conn) {
 	b.mu.Lock()
 	carried := b.conns[peer]
 	delete(b.conns, peer)
 	b.mu.Unlock()
-	switch {
-	case carried:
-	case ctx.Err() != nil:
+	if !carried {
 		carry.Reset(peer)
-	default:
-		_ = peer.Close()
 	}
 }
 
