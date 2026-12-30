@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -158,6 +160,75 @@ func TestWhatASideSaidBeforeItBrokeIsDelivered(t *testing.T) {
 				}
 				soon(t, done)
 			})
+	}
+}
+
+// ending is a side that says when it is told that its stream has ended.
+type ending struct {
+	*scripted
+	once sync.Once
+	told chan struct{}
+}
+
+func (e *ending) CloseWrite() error { e.once.Do(func() { close(e.told) }); return nil }
+
+// A side that has ended its stream is not read any more. When the other breaks
+// it is given what that had said if it is there, however slow it is to begin, and
+// is not waited for if it is gone.
+func TestASideThatEndedItsStreamIsOwedOnlyWhileItIsThere(t *testing.T) {
+	what := said[:200<<10]
+	if runtime.GOOS == "darwin" {
+		// It keeps a window of some hundreds of kilobytes whatever read buffer
+		// it is asked for.
+		what = said[:1<<20]
+	}
+	for _, who := range []string{"the program", "the peer"} {
+		for _, gone := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s ended, and is gone: %t", who, gone), func(t *testing.T) {
+				far, near := pair(t)
+				_ = far.SetReadBuffer(32 << 10)
+				_ = near.SetWriteBuffer(1 << 20)
+				// The other says it all, and breaks when it is let.
+				other := &ending{scripted: saysAndBreaks(what), told: make(chan struct{})}
+				says, all, breaks := other.read, make(chan struct{}), make(chan struct{})
+				var once sync.Once
+				left := len(what)
+				other.read = func(b []byte) (int, error) {
+					if left == 0 {
+						once.Do(func() { close(all) })
+						<-breaks
+					}
+					n, err := says(b)
+					left -= n
+					return n, err
+				}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					if who == "the program" {
+						both(t.Context(), near, other, nil, patient)
+					} else {
+						both(t.Context(), other, near, nil, patient)
+					}
+				}()
+
+				finishes(t, far)
+				soon(t, other.told)
+				soon(t, all)
+				if gone {
+					_ = far.SetLinger(0)
+					_ = far.Close()
+				}
+				close(breaks)
+				if !gone {
+					time.Sleep(100 * time.Millisecond)
+					if got, err := rest(t, far); err == nil || got != string(what) {
+						t.Errorf("read %d bytes and then %v (nil is the end of the stream), want all %d and an error", len(got), err, len(what))
+					}
+				}
+				soon(t, done)
+			})
+		}
 	}
 }
 

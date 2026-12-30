@@ -29,10 +29,15 @@ type heedful struct {
 	*net.TCPConn
 	once sync.Once
 	over chan struct{}
+	// got is how much has been read of it, and passed how much of that its reader
+	// is done with: it has come back for more.
+	got, passed atomic.Int64
 }
 
 func (h *heedful) Read(b []byte) (int, error) {
+	h.passed.Store(h.got.Load())
 	n, err := h.TCPConn.Read(b)
+	h.got.Add(int64(n))
 	if err != nil {
 		h.once.Do(func() { close(h.over) })
 	}
@@ -565,5 +570,150 @@ func TestAServiceWithNothingToSayDoesNotKeepALeaseWhoseCallerIsGone(t *testing.T
 	_ = service.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if got, err := io.ReadAll(service); len(got) > 0 || err != nil {
 		t.Errorf("the service read %q and %v, want the end of the request", got, err)
+	}
+}
+
+// answersOneThatEnded has the caller end its side and the service answer it at
+// such length that a part of the answer stays queued for the caller at the
+// gateway. It returns once nobody reads the caller any more and nobody writes to
+// it, so that only the caller's connection can say what becomes of the caller.
+func (o *owing) answersOneThatEnded() string {
+	o.t.Helper()
+	_ = o.caller.SetReadBuffer(32 << 10)
+	_ = o.toCaller.SetWriteBuffer(1 << 20)
+	if err := o.caller.CloseWrite(); err != nil {
+		o.t.Fatal(err)
+	}
+	_ = o.service.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if got, err := io.ReadAll(o.service); len(got) > 0 || err != nil {
+		o.t.Fatalf("the service read %q and %v, want the end of the request", got, err)
+	}
+	answer := tooLong()
+	before := o.toService.got.Load()
+	sends(o.t, o.service, answer)
+	settled(o.t, "the gateway has written all of the answer", func() bool {
+		return o.toService.passed.Load() == before+int64(len(answer))
+	})
+	return answer
+}
+
+// A caller that ended its side and is then gone is owed nothing, though nobody
+// reads it any more and so nobody is told: when its service breaks the lease is
+// over, and its slot comes back.
+func TestACallerThatEndedItsSideAndIsGoneIsOwedNothing(t *testing.T) {
+	for name, goes := range map[string]func(*testing.T, *net.TCPConn){
+		"it breaks":                    func(t *testing.T, caller *net.TCPConn) { breaks(t, caller) },
+		"it hangs up with some unread": func(_ *testing.T, caller *net.TCPConn) { _ = caller.Close() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := owes(t)
+			o.answersOneThatEnded()
+			goes(t, o.caller)
+			if n := o.lease.slotsTaken(); n != 1 {
+				t.Fatalf("%d slot(s) are taken while the service has not ended its answer, want 1", n)
+			}
+			breaks(t, o.service)
+			// Well within the thirty seconds of one that takes nothing.
+			o.slotBack()
+		})
+	}
+}
+
+// One that ended its side and is there is owed its answer as any other is.
+func TestACallerThatEndedItsSideAndIsThereHasItsAnswer(t *testing.T) {
+	o := owes(t)
+	answer := o.answersOneThatEnded()
+	breaks(t, o.service)
+	o.heardTheBreak()
+	time.Sleep(50 * time.Millisecond)
+	if n := o.lease.slotsTaken(); n != 1 {
+		t.Errorf("%d slot(s) are taken while the caller is owed its answer, want 1", n)
+	}
+	readsCut(t, "caller", o.caller, answer, false)
+	o.slotBack()
+}
+
+// The same with nothing arranged: the caller ends its side, reads some of its
+// answer and hangs up, while the service answers and breaks. Whichever is first,
+// the lease is over.
+func TestALeaseBothOfWhoseEndsGoIsOver(t *testing.T) {
+	for range 20 {
+		o := owes(t)
+		_ = o.caller.SetReadBuffer(32 << 10)
+		_ = o.toCaller.SetWriteBuffer(1 << 20)
+		var gone sync.WaitGroup
+		gone.Go(func() {
+			_ = o.caller.CloseWrite()
+			_ = o.caller.SetReadDeadline(time.Now().Add(10 * time.Second))
+			_, _ = io.ReadFull(o.caller, make([]byte, 1<<10))
+			_ = o.caller.Close()
+		})
+		gone.Go(func() {
+			_ = o.service.SetDeadline(time.Now().Add(10 * time.Second))
+			_, _ = io.Copy(io.Discard, o.service)
+			_, _ = io.WriteString(o.service, tooLong())
+			_ = o.service.SetLinger(0)
+			_ = o.service.Close()
+		})
+		gone.Wait()
+		o.slotBack()
+	}
+}
+
+// A caller that ended its side, is there and takes nothing has the whole of the
+// time there is for that, and one that takes a little at a time the whole of
+// Silence, by what its system says of its connection.
+func TestACallerThatIsThereHasTheTimeThereIs(t *testing.T) {
+	const short = 500 * time.Millisecond
+	for name, c := range map[string]struct {
+		quiet, owed time.Duration
+		reads       bool
+	}{
+		"it takes nothing":            {quiet: time.Minute, owed: short},
+		"it takes a little at a time": {quiet: short, owed: time.Minute, reads: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			near, far := pair(t)
+			_ = far.(*net.TCPConn).SetReadBuffer(32 << 10)
+			_ = near.(*net.TCPConn).SetWriteBuffer(1 << 20)
+			if err := far.(*net.TCPConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			answer := tooLong()
+			left, broke := []byte(answer), make(chan time.Time, 1)
+			service := stage()
+			service.reads = func(b []byte) (int, error) {
+				if len(left) == 0 {
+					broke <- time.Now()
+					return brokenRead(b)
+				}
+				n := copy(b, left)
+				left = left[n:]
+				return n, nil
+			}
+			over := copies(t, near, service, c.quiet, c.owed)
+			began := <-broke
+
+			got := int64(0)
+			for going := c.reads; going; {
+				n, err := io.CopyN(io.Discard, far, 256)
+				got += n
+				select {
+				case <-over:
+					going = false
+				case <-time.After(10 * time.Millisecond):
+					going = err == nil
+				}
+			}
+			isOver(t, over)
+			if took := time.Since(began); took < short {
+				t.Errorf("it was given %s, want %s", took, short)
+			}
+			_ = far.SetReadDeadline(time.Now().Add(10 * time.Second))
+			rest, _ := io.Copy(io.Discard, far)
+			if got += rest; got >= int64(len(answer)) {
+				t.Errorf("the caller read all %d bytes: this does not show one that was still owed some", got)
+			}
+		})
 	}
 }

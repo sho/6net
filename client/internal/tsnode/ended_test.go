@@ -192,3 +192,28 @@ func TestAReadOfAConnectionClosedHereSaysNoEnd(t *testing.T) {
 		})
 	}
 }
+
+// A connection that is over holds nothing for its far end, however it ended:
+// whoever waits for what is queued on it does not wait for one that is gone.
+func TestAConnectionThatIsOverHoldsNothing(t *testing.T) {
+	for name, ended := range map[string]bool{"the far end broke": false, "the far end ended its side and then broke": true} {
+		t.Run(name, func(t *testing.T) {
+			near, far := newInMemory(t).dial()
+			fills(t, near)
+			if n, known := near.Queued(); n == 0 || !known {
+				t.Fatalf("%d bytes are queued, %t: the far end is not behind", n, known)
+			}
+			state := tcp.StateError
+			if ended {
+				finishes(t, far)
+				reaches(t, near, tcp.StateCloseWait)
+				state = tcp.StateClose
+			}
+			hangsUp(t, far)
+			reaches(t, near, state)
+			if n, known := near.Queued(); n != 0 || !known {
+				t.Errorf("%d bytes are queued, %t, want none", n, known)
+			}
+		})
+	}
+}

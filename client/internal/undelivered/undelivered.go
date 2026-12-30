@@ -5,6 +5,8 @@
 // the ordinary way leaves that system to deliver them; a reset drops them. So
 // whoever has to reset a far side, and owes it what was said before, waits here
 // first.
+//
+// A far side whose connection is over gets nothing more, and is not waited for.
 package undelivered
 
 import (
@@ -20,6 +22,12 @@ const look = 100 * time.Millisecond
 // answers for itself (Queued). For a kernel's TCP connection it is what the far
 // side's system has not acknowledged. A Unix socket has no such count, and
 // needs none: what was written to it is at the far side already.
+//
+// A kernel goes on counting what a connection that broke had not delivered, for
+// as long as the connection is open here. Nobody will have it, so that is
+// answered as for a connection closed here: nothing, and false. One that
+// had delivered everything before it was over has nothing left, and that is
+// told.
 func Bytes(conn net.Conn) (n int64, known bool) {
 	switch c := conn.(type) {
 	case interface{ Queued() (int64, bool) }:
@@ -30,8 +38,13 @@ func Bytes(conn net.Conn) (n int64, known bool) {
 			return 0, false
 		}
 		var held int
+		var gone bool
 		var failed error
-		if err := raw.Control(func(fd uintptr) { held, failed = unacknowledged(int(fd)) }); err != nil || failed != nil {
+		if err := raw.Control(func(fd uintptr) {
+			// In this order: the count of a connection that is over is its last.
+			gone = isOver(int(fd))
+			held, failed = unacknowledged(int(fd))
+		}); err != nil || failed != nil || gone && held > 0 {
 			return 0, false
 		}
 		return int64(held), true
@@ -41,9 +54,11 @@ func Bytes(conn net.Conn) (n int64, known bool) {
 
 // Wait returns once conn's far side has everything, or has taken nothing for
 // quiet, or it is until, or over is closed. A zero until is no such time. It
-// returns at once where what is held cannot be told.
+// returns at once where what is held cannot be told, and where the connection
+// is over.
 //
-// It answers whether the far side has everything.
+// It answers whether the far side has everything. A connection of the node's own
+// netstack holds nothing once it is over, and answers so however it ended.
 func Wait(conn net.Conn, quiet time.Duration, until time.Time, over <-chan struct{}) bool {
 	held, known := Bytes(conn)
 	took := time.Now()
