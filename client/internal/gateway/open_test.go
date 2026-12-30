@@ -323,7 +323,7 @@ func moved(service config.Service, change func(*config.Service)) config.Service 
 
 // A lease is closed, at both ends, when the directory would no longer make
 // it: after the grace and not before, and the gateway says which service. Its
-// caller reads a reset.
+// caller and its service each read a reset.
 func TestALeaseIsClosedAtBothEndsWhenItsServiceLeavesTheDirectory(t *testing.T) {
 	another := moved(approvedService(), func(s *config.Service) { s.ID = "0198f3c1-0000-0000-0000-00000000000a"; s.Port = 4445 })
 
@@ -375,9 +375,7 @@ func TestALeaseIsClosedAtBothEndsWhenItsServiceLeavesTheDirectory(t *testing.T) 
 			if took, did := ends(service, testGrace/2); did {
 				t.Fatalf("the lease was closed %s after its service left, inside a grace of %s", took.Round(time.Millisecond), testGrace)
 			}
-			if _, did := ends(service, 5*time.Second); !did {
-				t.Error("the lease was not closed at its service's end")
-			}
+			readsPart(t, "service", service, "")
 			readsPart(t, "caller", caller, "")
 			if took := time.Since(left); took < testGrace {
 				t.Errorf("the lease was closed %s after its service left, before the grace of %s was over", took.Round(time.Millisecond), testGrace)
@@ -1388,7 +1386,7 @@ func TestALeaseThatIsOverIsNotClosedOrSaidAgain(t *testing.T) {
 	}
 	lease.drop(held)
 
-	if closed, _ := lease.sever(held); closed {
+	if closed, _ := lease.sever(held, cut); closed {
 		t.Error("the gateway closed a lease that was already over")
 	}
 	if open := lease.Stop(); open != 0 {
@@ -1584,9 +1582,16 @@ func TestTheDirectoryAndTheNodesRuleKeepAndCloseTheSameLeases(t *testing.T) {
 			}
 		}
 
-		took, did := ends(far, tsnode.Grace+4*time.Second)
-		_ = took
-		return did, time.Since(decisive)
+		_ = far.SetReadDeadline(time.Now().Add(tsnode.Grace + 4*time.Second))
+		_, err = io.Copy(io.Discard, far)
+		closed, after := !timedOut(err), time.Since(decisive)
+		if closed && err == nil {
+			t.Errorf("the service read the end of the stream (the directory closed the lease: %t), want a reset", byDirectory)
+		}
+		if closed {
+			readsPart(t, "caller", caller, "")
+		}
+		return closed, after
 	}
 
 	for name, sequence := range sequences {

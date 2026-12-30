@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -255,15 +257,19 @@ func TestSharedPortsAreCarriedOnlyWithForwardShares(t *testing.T) {
 		t.Fatalf("the node was asked whether it holds %v, want the peer's address %s", held, from)
 	}
 
-	// A connection the node says is from itself is not carried.
+	// A connection the node says is from itself is not carried, and is reset.
+	// The node is not asked until the dial has returned: a reset that came
+	// first is what the dial would fail with.
+	node.mu.Lock()
 	itself, err := net.Dial("tcp", ln.Addr().String())
+	node.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer itself.Close()
 	_ = itself.SetDeadline(time.Now().Add(5 * time.Second))
-	if said, err := io.ReadAll(itself); err != nil || len(said) != 0 {
-		t.Fatalf("a connection from the node's own address was answered %q, %v", said, err)
+	if said, err := io.ReadAll(itself); err == nil || errors.Is(err, os.ErrDeadlineExceeded) || len(said) != 0 {
+		t.Fatalf("a connection from the node's own address read %q and then %v (nil is the end of the stream), want a reset", said, err)
 	}
 	if asked := node.whoWasAsked(); asked != 1 {
 		t.Fatalf("the head was asked about the node itself")

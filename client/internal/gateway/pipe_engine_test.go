@@ -59,7 +59,8 @@ func TestOverARealNodeALeaseIsNotHeldOpenByAnEndThatHasStopped(t *testing.T) {
 	node := tsnodetest.GatewayNode(t, ctx, []string{gatewaysAddress, servicesAddress}, nil)
 	defer node.Close()
 	source, service := netip.MustParseAddr(gatewaysAddress), netip.MustParseAddr(servicesAddress)
-	node.SetGrants([]tsnode.Grant{{Org: leasedOrg, Address: source}, {Org: leasedOrg, Address: service}})
+	grants := []tsnode.Grant{{Org: leasedOrg, Address: source}, {Org: leasedOrg, Address: service}}
+	node.SetGrants(grants)
 
 	listener, err := node.Listen(service, leasedPort)
 	if err != nil {
@@ -81,8 +82,14 @@ func TestOverARealNodeALeaseIsNotHeldOpenByAnEndThatHasStopped(t *testing.T) {
 		}
 	}()
 
+	// The onward connections are in a record, as those of a gateway's node are:
+	// the record knows whether the gateway had ended a connection's side.
+	recorded := tsnode.Seamed(node.DialBound, nil, tsnode.Options{})
+	defer recorded.Close()
+	recorded.SetGrants(grants)
+
 	directory := stubDirectory{target: Target{Org: leasedOrg, Source: source, Dest: netip.AddrPortFrom(service, leasedPort)}}
-	o.lease = NewLease([][]byte{testSecret}, directory, node.DialBound, o.log.logf)
+	o.lease = NewLease([][]byte{testSecret}, directory, recorded.DialBound, o.log.logf)
 	o.lease.Silence = engineSilence
 	o.api = leaseAPI(t, o.lease).URL
 	c := &carrying{t: t, lease: o.lease, log: o.log, api: o.api}
@@ -314,11 +321,11 @@ func TestOverARealNodeALeaseIsNotHeldOpenByAnEndThatHasStopped(t *testing.T) {
 		back(t)
 	})
 
-	// Where its caller ended its side, or access was withdrawn, the service
-	// reads the end of the stream.
+	// Where its caller ended its side, or the gateway stops, the service reads
+	// the end of the stream.
 	for name, ends := range map[string]func(caller net.Conn, held *carried){
 		"its caller ended its side": func(caller net.Conn, _ *carried) { _ = caller.(*net.TCPConn).CloseWrite() },
-		"its service was withdrawn": func(_ net.Conn, held *carried) { o.lease.sever(held) },
+		"the gateway stops":         func(_ net.Conn, held *carried) { o.lease.sever(held, net.Conn.Close) },
 	} {
 		t.Run("a service reads the end of the stream: "+name, func(t *testing.T) {
 			caller, far, _ := open(t)
@@ -329,7 +336,7 @@ func TestOverARealNodeALeaseIsNotHeldOpenByAnEndThatHasStopped(t *testing.T) {
 			if got, err := io.Copy(io.Discard, far); got != 0 || err != nil {
 				t.Errorf("the service read %d bytes and then %v, want the end of the stream", got, err)
 			}
-			if strings.Contains(name, "withdrawn") {
+			if strings.Contains(name, "stops") {
 				readsPart(t, "caller", caller, "")
 			}
 			_ = far.Close()
@@ -373,8 +380,8 @@ func TestOverARealNodeALeaseIsNotHeldOpenByAnEndThatHasStopped(t *testing.T) {
 			t.Errorf("the service read %d of %d bytes and then %v, want all of them and the end of the stream", got, request, err)
 		}
 	}
-	// cut fails the test unless the service reads part of it and an error.
-	cut := func(t *testing.T, far net.Conn) {
+	// parted fails the test unless the service reads part of it and an error.
+	parted := func(t *testing.T, far net.Conn) {
 		t.Helper()
 		_ = far.SetReadDeadline(time.Now().Add(20 * time.Second))
 		if got, err := io.Copy(io.Discard, far); err == nil || timedOut(err) || got >= request {
@@ -427,7 +434,7 @@ func TestOverARealNodeALeaseIsNotHeldOpenByAnEndThatHasStopped(t *testing.T) {
 				t.Errorf("the gateway said, of a service that read the rest (%t):\n%s", reads, said)
 			}
 			if !reads {
-				cut(t, far)
+				parted(t, far)
 			}
 		})
 	}
@@ -511,20 +518,64 @@ func TestOverARealNodeALeaseIsNotHeldOpenByAnEndThatHasStopped(t *testing.T) {
 		back(t)
 	})
 
-	// A withdrawal does not wait for its service, and what is queued for one
-	// that does not read is not kept past the limit.
-	t.Run("a lease that is withdrawn with something queued", func(t *testing.T) {
+	// A service that is withdrawn is reset where its caller had not ended its
+	// side, and nothing that was queued for it is kept. Its caller is reset
+	// too.
+	t.Run("a lease that is withdrawn partway through its request", func(t *testing.T) {
+		caller, far, _ := open(t)
+		queued := leaves(t, caller)
+		held, _ := upstream(t)
+		o.lease.sever(held, cut)
+		if left := queued(); left != 0 {
+			t.Errorf("%d bytes are queued for a service that was withdrawn", left)
+		}
+		parted(t, far)
+		readsPart(t, "caller", caller, "")
+		back(t)
+	})
+
+	// A gateway that stops keeps what is queued for a service that reads, and
+	// the end of the stream comes after it.
+	t.Run("a lease that is closed at a stop partway through its request", func(t *testing.T) {
+		caller, far, _ := open(t)
+		queued := leaves(t, caller)
+		held, _ := upstream(t)
+		left := queued()
+		o.lease.sever(held, net.Conn.Close)
+		_ = far.SetReadDeadline(time.Now().Add(20 * time.Second))
+		if got, err := io.Copy(io.Discard, far); got < int64(left) || err != nil {
+			t.Errorf("the service read %d bytes and then %v, want the %d that were queued for it at least and the end of the stream", got, err, left)
+		}
+		readsPart(t, "caller", caller, "")
+		back(t)
+	})
+
+	// The request of a caller that had ended its side is whole, and its
+	// service is given it though it is withdrawn. A withdrawal does not wait
+	// for its service, and what is queued for one that does not read is not
+	// kept past the limit.
+	t.Run("a lease that is withdrawn after its request", func(t *testing.T) {
+		caller, far, _ := open(t)
+		leaves(t, caller)
+		callerEnds(t, caller)
+		held, _ := upstream(t)
+		o.lease.sever(held, cut)
+		whole(t, far)
+		back(t)
+	})
+
+	t.Run("a lease that is withdrawn after its request, its service not reading", func(t *testing.T) {
 		caller, far, _ := open(t)
 		queued := leaves(t, caller)
 		callerEnds(t, caller)
 		held, _ := upstream(t)
-		o.lease.sever(held)
+		o.lease.sever(held, cut)
 		settled(t, "the slot of a lease that was withdrawn comes back", func() bool { return o.lease.slotsTaken() == 0 })
 		if queued() == 0 {
 			t.Error("nothing was queued when the slot came back, so this did not show that it is not waited for")
 		}
 		settled(t, "nothing is queued for a service that does not read", func() bool { return queued() == 0 })
-		cut(t, far)
+		parted(t, far)
 	})
 
 	t.Run("a lease that is idle with its caller there", func(t *testing.T) {

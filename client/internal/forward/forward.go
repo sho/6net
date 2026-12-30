@@ -570,8 +570,8 @@ type binding struct {
 }
 
 // serve accepts on ln until ctx ends or the binding is stopped, and hands each
-// connection to carry.
-func serve(ctx context.Context, t target, ln net.Listener, carry func(context.Context, *binding, net.Conn)) *binding {
+// connection to carries.
+func serve(ctx context.Context, t target, ln net.Listener, carries func(context.Context, *binding, net.Conn)) *binding {
 	ctx, cancel := context.WithCancel(ctx)
 	b := &binding{target: t, cancel: cancel, ln: ln, conns: map[net.Conn]bool{}}
 
@@ -591,13 +591,13 @@ func serve(ctx context.Context, t target, ln net.Listener, carry func(context.Co
 				return
 			}
 			if !b.track(peer) {
-				_ = peer.Close()
+				carry.Reset(peer)
 				return
 			}
 			b.wg.Add(1)
 			go func() {
 				defer b.wg.Done()
-				carry(ctx, b, peer)
+				carries(ctx, b, peer)
 			}()
 		}
 	}()
@@ -607,8 +607,7 @@ func serve(ctx context.Context, t target, ln net.Listener, carry func(context.Co
 // carry lets the gateway in, and nobody else, and then copies. Both checks
 // pass before the socket is dialled and before a byte is read from the peer.
 func (f *Forwarder) carry(ctx context.Context, b *binding, peer net.Conn) {
-	defer b.untrack(peer)
-	defer peer.Close()
+	defer b.done(peer)
 
 	if err := f.admit(ctx, b.target.gateway, peer); err != nil {
 		f.logf("forward %s: closed %s: %v", f.Spec, peer.RemoteAddr(), err)
@@ -638,12 +637,14 @@ func lingerOr(d time.Duration) time.Duration {
 }
 
 // both carries between a program on this machine and its peer until it is over,
-// or ctx, which is the binding's, ends (carry.Both). Then it closes both.
+// or ctx, which is the binding's, ends (carry.Both), which closes both. A
+// binding that is over by now carries nothing: the program is reset here, and
+// the peer by what closes the binding.
 func (b *binding) both(ctx context.Context, local, peer net.Conn, linger time.Duration) {
-	defer local.Close()
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
+		carry.Reset(local)
 		return
 	}
 	b.conns[local], b.conns[peer] = true, true
@@ -693,7 +694,22 @@ func (b *binding) untrack(conn net.Conn) {
 	delete(b.conns, conn)
 }
 
-// closeAll closes the listener and every connection that is not carried yet.
+// done is the end of a peer's connection. One that was carried is closed
+// already, by what carried it. One that was not is reset, whether it was turned
+// away or the binding is over: nobody said anything to it, and the end of a
+// stream would read as an answer that is empty and whole.
+func (b *binding) done(peer net.Conn) {
+	b.mu.Lock()
+	carried := b.conns[peer]
+	delete(b.conns, peer)
+	b.mu.Unlock()
+	if !carried {
+		carry.Reset(peer)
+	}
+}
+
+// closeAll closes the listener and resets every connection that is not carried
+// yet.
 func (b *binding) closeAll() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -701,7 +717,7 @@ func (b *binding) closeAll() {
 	_ = b.ln.Close()
 	for conn, carried := range b.conns {
 		if !carried {
-			_ = conn.Close()
+			carry.Reset(conn)
 		}
 	}
 }

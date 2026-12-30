@@ -58,6 +58,13 @@ import (
 // no connection is closed until then. A map that cannot be read changes
 // nothing.
 //
+// **It is closed with a reset**, so that the far end does not take what it has
+// for the whole of what it was to be told, unless the program that holds it
+// had ended its side already: then the far end is owed the whole, and it is
+// closed the ordinary way (held.Cut). A reset keeps nothing that was queued.
+// It reaches the far end for as long as the two nodes are peers; after that
+// each node closes its own end, by its own rules.
+//
 // The rules are the node's own: the packet filter of the map the head last
 // gave it, which names every rule the node is either end of. They are asked
 // with the engine's own matching (wgengine/filter), so a range, a prefix or
@@ -75,8 +82,9 @@ import (
 // the rules are the last ones given, and every connection they admit stays.
 //
 // And it reaches only connections this process holds. In interface mode the
-// overlay is a kernel interface, and another program's socket on it is that
-// program's: nothing here can close it.
+// overlay is a kernel interface: the node resets the connections it holds
+// there, and a connection another program holds through the interface is not
+// the node's to close.
 //
 // One kind of connection is not in the record at either end: a node's own
 // channel to its gateway (DialGateway), and at the gateway the listener that
@@ -177,6 +185,11 @@ type held struct {
 	// withdrawn is set before the connection is closed for that reason, so
 	// that what its holder is then told says why.
 	withdrawn atomic.Bool
+
+	// ending is held through whatever ends this end's side, and ended says
+	// that its holder has: it closed the connection, or its sending half.
+	ending sync.Mutex
+	ended  bool
 }
 
 // halfHeld is held over a connection that can end one direction and keep the
@@ -190,8 +203,14 @@ type halfHeld struct {
 	}
 }
 
-func (c halfHeld) CloseWrite() error { return c.half.CloseWrite() }
-func (c halfHeld) CloseRead() error  { return c.half.CloseRead() }
+func (c halfHeld) CloseWrite() error {
+	c.ending.Lock()
+	defer c.ending.Unlock()
+	c.ended = true
+	return c.half.CloseWrite()
+}
+
+func (c halfHeld) CloseRead() error { return c.half.CloseRead() }
 
 func (c *held) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
@@ -213,6 +232,9 @@ func (c *held) why(err error) error {
 
 func (c *held) Close() error {
 	c.set.forget(c)
+	c.ending.Lock()
+	defer c.ending.Unlock()
+	c.ended = true
 	return c.Conn.Close()
 }
 
@@ -604,7 +626,7 @@ func (s *standing) swept(read bool) {
 	for _, c := range closing {
 		// The reason first: whoever the close wakes is told why.
 		c.withdrawn.Store(true)
-		_ = c.Conn.Close()
+		_ = c.Cut()
 		if say != nil {
 			say("closed the connection %s: access to it was withdrawn", c.flow)
 		}

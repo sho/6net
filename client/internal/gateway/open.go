@@ -194,15 +194,14 @@ func (l *Lease) settle() {
 	}
 
 	for _, c := range l.left(keeper, time.Now()) {
-		closed, connected := l.sever(c)
+		closed, connected := l.sever(c, cut)
 		if !closed {
 			continue
 		}
 		// Which lease, and why: this line is the only place the reason is
-		// said. The caller of a lease the gateway closes reads a reset and its
-		// service the end of the stream, and nothing more, and a caller that
-		// comes for a lease closed before it connected finds nothing
-		// listening.
+		// said. The caller and the service of a lease the gateway closes each
+		// read a reset, and nothing more, and a caller that comes for a lease
+		// closed before it connected finds nothing listening.
 		which := "the lease"
 		if !connected {
 			which = "a lease nobody had connected to yet,"
@@ -268,12 +267,13 @@ func (l *Lease) left(keeper Keeper, now time.Time) []*carried {
 // an answer that was cut does not read as a whole one, unless its answer had
 // ended already (release). Closing it also ends the copy that was reading it.
 //
-// What is queued for the service is delivered to one that reads it, and kept
-// no longer than Silence for one that does not. The lease does not hold its
-// slot for that: no other lease is made to a service while it is withdrawn.
-// It does hold it for a caller that is still to have the rest of an answer
-// that ended (release).
-func (l *Lease) sever(c *carried) (closed, connected bool) {
+// How the service's end is closed is towards's to say: cut for a lease whose
+// service was withdrawn, and net.Conn's Close at a stop. A connection that is
+// closed the ordinary way delivers what is queued for a service that reads it,
+// and keeps it no longer than Silence for one that does not. The lease does not
+// hold its slot for that. It does hold it for a caller that is still to have
+// the rest of an answer that ended (release).
+func (l *Lease) sever(c *carried, towards func(net.Conn) error) (closed, connected bool) {
 	l.mu.Lock()
 	if _, held := l.leases[c]; !held || c.closed {
 		l.mu.Unlock()
@@ -290,11 +290,25 @@ func (l *Lease) sever(c *carried) (closed, connected bool) {
 
 	stop()
 	if upstream != nil {
-		_ = upstream.Close()
+		_ = towards(upstream)
 	}
 	l.release(client)
 
 	return true, true
+}
+
+// cut closes the onward connection of a lease whose service was withdrawn, as
+// the gateway's node closes one that its rules stop admitting: with a reset,
+// and nothing that was queued is kept, unless the service had been told that
+// its caller's side had ended. Its request is whole then, and it is given all
+// of it and the end of the stream. A connection of the node's says which it is
+// itself (tsnode, Cut).
+func cut(upstream net.Conn) error {
+	if c, ok := upstream.(interface{ Cut() error }); ok {
+		return c.Cut()
+	}
+	reset(upstream)
+	return nil
 }
 
 // release closes a lease towards its caller. A caller whose answer had not
@@ -344,8 +358,8 @@ func (l *Lease) Released(limit time.Duration) {
 // the reset is what the give-up tells each. Nothing that was queued for either
 // end is kept.
 //
-// A lease closed because its service was withdrawn is closed towards its
-// caller in the same way (sever); the two are told apart by the gateway's log.
+// A lease closed because its service was withdrawn is closed at both ends in
+// much the same way (sever); the two are told apart by the gateway's log.
 func (l *Lease) abandon(c *carried, why stall) {
 	l.mu.Lock()
 	if _, held := l.leases[c]; !held || c.closed {
@@ -395,7 +409,7 @@ func (l *Lease) Stop() int {
 
 	open := 0
 	for _, c := range held {
-		if closed, connected := l.sever(c); closed && connected {
+		if closed, connected := l.sever(c, net.Conn.Close); closed && connected {
 			open++
 		}
 	}

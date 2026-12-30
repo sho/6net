@@ -191,12 +191,12 @@ func TestALeaseTheGatewayGaveUpIsNotClosedOrSaidAgain(t *testing.T) {
 	gaveUp := carried()
 	lease.abandon(gaveUp, serviceSilent)
 	lease.abandon(gaveUp, callerTookNothing)
-	if closed, _ := lease.sever(gaveUp); closed {
+	if closed, _ := lease.sever(gaveUp, cut); closed {
 		t.Error("a lease the gateway had given up was closed again")
 	}
 
 	withdrawn := carried()
-	if closed, _ := lease.sever(withdrawn); !closed {
+	if closed, _ := lease.sever(withdrawn, cut); !closed {
 		t.Fatal("the lease was not closed")
 	}
 	lease.abandon(withdrawn, serviceSilent)

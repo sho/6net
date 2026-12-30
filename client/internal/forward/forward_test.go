@@ -69,6 +69,9 @@ type harness struct {
 	peer      atomic.Value // netip.Addr the next connection is attributed to
 	dials     atomic.Int32
 
+	// dialling is held while a connection is being made.
+	dialling sync.Mutex
+
 	mu    sync.Mutex
 	asked []netip.AddrPort
 	bound net.Listener
@@ -99,7 +102,7 @@ func newHarness(t *testing.T) *harness {
 			h.asked = append(h.asked, netip.AddrPortFrom(addr, port))
 			h.bound = ln
 			h.mu.Unlock()
-			return ln, nil
+			return afterTheDial{ln, &h.dialling}, nil
 		},
 		Attribute: func(ctx context.Context, remote netip.AddrPort, local netip.Addr) (netip.Addr, error) {
 			return h.peer.Load().(netip.Addr), nil
@@ -174,12 +177,29 @@ func (h *harness) connect() net.Conn {
 	if ln == nil {
 		h.t.Fatal("nothing is bound")
 	}
+	h.dialling.Lock()
+	defer h.dialling.Unlock()
 	conn, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		h.t.Fatal(err)
 	}
 	h.t.Cleanup(func() { conn.Close() })
 	return conn
+}
+
+// afterTheDial is a listener that hands a connection on once the dial that made
+// it has returned. A peer that is turned away is reset, and a reset that comes
+// first is what the dial fails with.
+type afterTheDial struct {
+	net.Listener
+	dialling *sync.Mutex
+}
+
+func (l afterTheDial) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	l.dialling.Lock()
+	defer l.dialling.Unlock()
+	return conn, err
 }
 
 // roundTrip writes a line and answers what comes back, or the error.

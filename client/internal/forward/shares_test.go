@@ -559,7 +559,8 @@ func TestOnlySoManyConnectionsAreCarriedAtOnce(t *testing.T) {
 }
 
 // A share can end while the port on this machine is still being dialled. The
-// connection that the dial then gives is closed, and carries nothing.
+// connection that the dial then gives is reset, and carries nothing, and the
+// peer is reset without waiting for the dial.
 func TestAShareThatEndsWhileItsPortIsDialledLeavesNothingOpen(t *testing.T) {
 	h := newShared(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -572,10 +573,24 @@ func TestAShareThatEndsWhileItsPortIsDialledLeavesNothingOpen(t *testing.T) {
 	// after this, and that waits for the dial.
 	release := sync.OnceFunc(func() { close(finish) })
 	t.Cleanup(release)
+	// The program has accepted before the share is given the connection: it is
+	// reset at once then, and a system need not hand over one that was reset
+	// first.
+	programs := make(chan net.Conn, 1)
 	h.program = func(uint16) (net.Conn, error) {
 		close(dialling)
 		<-finish
-		return net.Dial("tcp", ln.Addr().String())
+		conn, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		program, err := ln.Accept()
+		if err != nil {
+			conn.Close()
+			return nil, err
+		}
+		programs <- program
+		return conn, nil
 	}
 	h.apply(document(share("api", 8080, "approved")))
 
@@ -584,18 +599,15 @@ func TestAShareThatEndsWhileItsPortIsDialledLeavesNothingOpen(t *testing.T) {
 	// Ending a share waits for what it was carrying, the dial among it.
 	withdrawn := make(chan struct{})
 	go func() { h.apply(document()); close(withdrawn) }()
-	if !closed(peer) {
-		t.Fatal("the peer's connection was left open after the share ended")
-	}
+	wasReset(t, peer)
 	release()
 
-	program, err := ln.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer program.Close()
-	if !closed(program) {
-		t.Fatal("the connection to this machine was left open after the share ended")
+	select {
+	case program := <-programs:
+		defer program.Close()
+		wasReset(t, program)
+	case <-time.After(5 * time.Second):
+		t.Fatal("this machine was never dialled")
 	}
 	select {
 	case <-withdrawn:

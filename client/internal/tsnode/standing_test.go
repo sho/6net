@@ -523,8 +523,8 @@ func pair(t *testing.T) (near, far net.Conn) {
 
 // What each end's program sees. The end that closes is told why, by an error
 // that is ErrWithdrawn and names the flow, on a read that was waiting and on
-// every read and write after. The far end, while packets still reach it, sees
-// the connection end. And a connection closed for a withdrawal does not come
+// every read and write after. The far end, while packets still reach it, reads
+// a reset, and not the end of a stream that nobody ended. And a connection closed for a withdrawal does not come
 // back when the rule does: what was written to it after is not delivered.
 func TestWhatEachEndSeesAndThatAClosedConnectionDoesNotResume(t *testing.T) {
 	s, clock := record()
@@ -559,8 +559,9 @@ func TestWhatEachEndSeesAndThatAClosedConnectionDoesNotResume(t *testing.T) {
 	}
 
 	_ = far.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if _, err := far.Read(make([]byte, 16)); !errors.Is(err, io.EOF) {
-		t.Fatalf("the far end read %v, and it is to see the connection end", err)
+	var timeout net.Error
+	if _, err := far.Read(make([]byte, 16)); err == nil || errors.Is(err, io.EOF) || errors.As(err, &timeout) && timeout.Timeout() {
+		t.Fatalf("the far end read %v, and it is to read a reset", err)
 	}
 
 	// The rule comes back. The connection is not in the record, is still
