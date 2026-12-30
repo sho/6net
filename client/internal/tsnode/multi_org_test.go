@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http/httptest"
 	"net/netip"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -280,11 +279,11 @@ func netstackOf(t *testing.T, srv *tsnet.Server) *stack.Stack {
 	if err != nil {
 		t.Fatal(err)
 	}
-	field := reflect.ValueOf(impl).Elem().FieldByName("ipstack")
-	if !field.IsValid() || field.Kind() != reflect.Pointer {
-		t.Fatal("netstack.Impl has no ipstack pointer: the pinned library has moved")
+	under, err := gvisorStack(impl)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return (*stack.Stack)(field.UnsafePointer())
+	return under
 }
 
 // Keep the test's relay local; no public DERP or external credentials.

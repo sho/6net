@@ -372,6 +372,29 @@ defmodule Sixnet.Overlay.RenderWorkerTest do
       assert Enum.map(config["services"], & &1["kind"]) == ["gateway"]
     end
 
+    test "a path the gateway holds to a service on its own node leases nothing, and one on " <>
+           "another node is still leased",
+         ctx do
+      relay = relay(ctx)
+      own = relay(%{ctx | server: ctx.gateway.node}, 9443)
+
+      {:ok, path} =
+        Overlay.grant_reach(ctx.scope, %{
+          grantee_node_id: ctx.gateway.node.id,
+          service_id: own.id,
+          basis: :explicit,
+          expires_at: @expires_at
+        })
+
+      assert path.status == :active
+      assert :ok = render(ctx.gateway.node)
+      assert [%NodeConfigRevision{rendered: config}] = configs(ctx.gateway.node)
+
+      # It hosts both, and leases neither of them.
+      assert Enum.map(config["services"], & &1["port"]) == [443, 9443]
+      assert Enum.map(config["leasable"], & &1["id"]) == [relay.id]
+    end
+
     test "a revoked node renders nothing", ctx do
       {:ok, _node} =
         Overlay.revoke_node(ctx.scope, ctx.laptop, network_of(ctx.scope), "seized")
@@ -946,6 +969,50 @@ defmodule Sixnet.Overlay.RenderWorkerTest do
                "this lookup does not read the index:\n#{query}\n#{Enum.join(plan, "\n")}"
       end
     end
+
+    # Which waiting jobs are free is read by a subquery that locks them, inside
+    # the statement that writes them. A plan may run a subquery again for every
+    # row beside it, and with thousands of renders waiting that is past the
+    # 15 s a statement has.
+    test "is read once by a join from outside a transaction, whatever its plan" do
+      Repo.delete_all(Oban.Job)
+      [first | _] = node_ids = for _ <- 1..50, do: Ecto.UUID.generate()
+      {:ok, [_queued]} = RenderWorker.enqueue([first])
+
+      # The statement the worker sends, and not a copy of it.
+      assert [{query, [[^first]]}] = lookups(fn -> RenderWorker.enqueue([first]) end)
+
+      # The plan is made while the table holds one job, and every way to join
+      # that reads each side once is off: the plan a connection can be left
+      # holding when the table was last counted nearly empty.
+      Repo.query!("ANALYZE oban_jobs")
+      Repo.query!("SET LOCAL plan_cache_mode = force_generic_plan")
+
+      for off <- ~w(hashjoin mergejoin indexscan indexonlyscan bitmapscan material) do
+        Repo.query!("SET LOCAL enable_#{off} = off")
+      end
+
+      Repo.query!("PREPARE render_join AS " <> query)
+      Repo.query!("EXPLAIN EXECUTE render_join(#{literal([first])})")
+
+      {:ok, _jobs} = RenderWorker.enqueue(node_ids)
+
+      %{rows: [[[%{"Plan" => plan}]]]} =
+        Repo.query!("EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE render_join(#{literal(node_ids)})")
+
+      Repo.query!("DEALLOCATE render_join")
+
+      # The counts `ANALYZE` writes outlive the test's rollback, and "one job"
+      # is not a count to leave to the tests that follow.
+      Repo.query!("ANALYZE oban_jobs")
+
+      assert [locked] = plan |> steps() |> Enum.filter(&(&1["Node Type"] == "LockRows"))
+      assert locked["Actual Loops"] == 1
+      assert locked["Actual Rows"] == 50
+      assert plan["Actual Rows"] == 50
+    end
+
+    defp steps(plan), do: [plan | Enum.flat_map(plan["Plans"] || [], &steps/1)]
 
     # A value as SQL text. Only node ids and transaction ids pass through here.
     defp literal(values) when is_list(values),

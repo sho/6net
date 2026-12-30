@@ -587,13 +587,18 @@ defmodule Sixnet.Overlay.RenderWorker do
   end
 
   # These jobs, less any that is held, each written again as it is.
+  #
+  # Which of them are free is an array and not a join, so that it is read
+  # once whatever plan the statement gets. A plan may run a joined subquery
+  # again for every job in the table, and one a connection made while the table
+  # was nearly empty can do so: with thousands of renders waiting that is past
+  # the 15 s a statement has.
   defp touched(repo, waiting) do
-    free = waiting |> select([job], %{id: job.id}) |> lock("FOR UPDATE SKIP LOCKED")
+    free = waiting |> select([job], job.id) |> lock("FOR UPDATE SKIP LOCKED")
 
     {_count, jobs} =
       from(job in Oban.Job,
-        join: free in subquery(free),
-        on: free.id == job.id,
+        where: fragment("? = ANY(ARRAY(?))", job.id, subquery(free)),
         update: [set: [priority: job.priority]],
         select: job
       )
@@ -712,6 +717,8 @@ defmodule Sixnet.Overlay.RenderWorker do
 
   Call it in a transaction. It mints the CA's root where there is none, as any
   render does, so a caller that must not write makes the transaction read-only.
+  Its reads are of one moment only if the caller's transaction reads one, or if
+  nothing else is writing.
   """
   @spec preview(Ecto.UUID.t()) ::
           {:ok, %{world: map(), config: map()}} | {:closed, map()} | {:skip, atom()}

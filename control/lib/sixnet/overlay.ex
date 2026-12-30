@@ -42,7 +42,8 @@ defmodule Sixnet.Overlay do
   So every writer in this context takes the org locks it needs in this order,
   and no other:
 
-      node_grant_events → node_service_events → reach_grant_events → org_egress_events
+      node_grant_events → node_service_events → reach_grant_events →
+      org_egress_events → network_policy_events
 
   It is the order the cascade already runs in, which is what makes it free to
   obey: a grant is upstream of the services it carries, a service is upstream
@@ -52,19 +53,18 @@ defmodule Sixnet.Overlay do
   BETWEEN them. `node_events` is absent because it has no org lock at all
   (`org_seq: false`), and a node is not org-scoped.
 
-  `enrollment_events` sits **in front of** all four.
+  `network_policy_events` is last. No cascade writes a policy, and a policy
+  write (`Sixnet.Overlay.Policies`) takes that ledger's lock and, in the same
+  transaction, none of the others after it: the guests its exports give other
+  organizations are made and ended once it has committed. A caller that takes every ledger's lock up front
+  (`Sixnet.Overlay.Grants.lock_organizations/1`) takes this one too.
+
+  `enrollment_events` sits **in front of** all five.
   `Sixnet.Overlay.EnrollmentFlow.register/1` holds the enrollment's lock
   across a decision that then enrols a node and grants it an address, so the
   enrollment is upstream of the grant exactly as the grant is upstream of the
   services it carries. In front rather than behind because nothing in the
   cascade ever reaches back to an enrollment.
-
-  So does `relation_events`, which is not this context's ledger at all:
-  `Sixnet.Relations.grant/3` holds its org lock while
-  `Sixnet.Overlay.OperatorReach` takes `node_service_events` and
-  `reach_grant_events` to derive an operator's paths. The overlay reads
-  relations and never writes one, so nothing here reaches back to that
-  stream either.
 
   Two consequences worth naming. `Sixnet.Overlay.Nodes.revoke/3` deactivates
   a node's grants rather than reaching past them to the services and paths
@@ -81,7 +81,8 @@ defmodule Sixnet.Overlay do
   after the organization locks:
 
       user_grants (person) → enrollment_events → node_grant_events →
-      node_service_events → reach_grant_events → org_egress_events → node_events (subject)
+      node_service_events → reach_grant_events → org_egress_events →
+      network_policy_events → node_events (subject)
 
   Membership changes and personal enrollment take the person's `user_grants`
   lock first. Revocation then takes `overlay:render`, under which the removal
@@ -95,11 +96,10 @@ defmodule Sixnet.Overlay do
   not hold rolls back and starts again
   (`Sixnet.Overlay.Nodes.with_fresh_orgs/1`).
 
-  Desk service changes then take `desk_machine_node:<node_id>` before
-  `desk_machine:<install_id>`, to serialize sibling install links across
-  organizations. A Desk declaration takes the reach and egress org locks up
-  front too: approval or withdrawal may need them later in the transaction.
-  Other service kinds do not take these Desk locks.
+  A Desk door's declaration takes the reach and egress org locks up front too:
+  approval or withdrawal may need them later in the transaction
+  (`Sixnet.Overlay.Services.lock_door_organizations/1`). Other kinds of service
+  do not.
 
   A node is the thing every one of those decisions is about, and it is reached
   from all of them: an enrollment binds one, a grant places one, a service is
@@ -147,6 +147,11 @@ defmodule Sixnet.Overlay do
   `Sixnet.Overlay.LockOrderTest` reads the advisory locks a call actually
   issues and asserts the sequence — the org locks per organization, and the
   subject locks in the whole order above.
+
+  It does not read try-locks, and there is one out of this order:
+  `Sixnet.Overlay.UserGrants.member_under_lock?/2` asks for the person's
+  `user_grants` lock while it holds the organizations'. It never waits for it,
+  so it cannot be half of a cycle.
 
   ## What a reducer does with a word it does not know
 

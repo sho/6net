@@ -213,7 +213,8 @@ defmodule Sixnet.Overlay.GrantsEnsureTest do
         {:ok, _grant} = Grants.ensure(ctx.scope, node, network_of(ctx.scope))
       end)
 
-    # ensure touches three of the six ledgers, in the moduledoc's order.
+    # ensure takes every organization ledger's lock and then the node's, in the
+    # moduledoc's order. These are the ones the derivation needs.
     assert "node_grant_events" in tables
     assert "reach_grant_events" in tables
     assert "node_events" in tables

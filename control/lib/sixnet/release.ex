@@ -9,6 +9,7 @@ defmodule Sixnet.Release do
   alias Sixnet.Overlay.GatewayBootstrap
   alias Sixnet.Overlay.GatewayMove
   alias Sixnet.Overlay.Grants
+  alias Sixnet.Overlay.GrantWorker
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.Policies
@@ -1259,6 +1260,77 @@ defmodule Sixnet.Release do
           do: line
   end
 
+  @doc """
+  Lists the places whose name is not the one their events give them, and with
+  `rewrite: true` writes each again from its events:
+
+      bin/sixnet eval 'Sixnet.Release.misnamed_places()'
+      bin/sixnet eval 'Sixnet.Release.misnamed_places(rewrite: true)'
+
+  Run it once only this release runs. An instance of the release before the
+  rule that a place's name says whose it is
+  (`Sixnet.Overlay.Grants`, "The label is minted once") writes a place it
+  touches without reading the name in its later events.
+
+  Without `rewrite: true` it writes nothing. It starts no listener, so it is
+  safe beside the release that is serving, which does the renders. It prints,
+  for each network:
+
+      network <id> (<slug>), tenant <id>
+        phone.partner (node <id>): phone by its events
+      1 places have another name than their events give them, in 1 networks
+
+  and with `rewrite: true` a last line that says how many it rewrote and how
+  many were refused, with a `REFUSED` line for each of those: its node, its
+  network and the kind of error. A place whose name another device has is
+  refused and is left as it is. Each run asks again for every place it lists.
+  Rewriting appends no event, and queues a render of each node whose documents
+  have the name.
+  """
+  def misnamed_places(opts \\ []) do
+    {places, rewritten} =
+      with_services(fn ->
+        places = Grants.misnamed()
+        rewrite? = Keyword.get(opts, :rewrite, false)
+        {places, if(rewrite?, do: Enum.map(places, &{&1, Grants.rewrite_from_events(&1)}))}
+      end)
+
+    IO.puts(Enum.join(misnamed_lines(places) ++ rewritten_lines(rewritten), "\n"))
+  end
+
+  defp misnamed_lines(places) do
+    networks = chunk_by(places, & &1.network)
+
+    lines =
+      for {network, in_network} <- networks,
+          line <- [
+            network_line(network)
+            | Enum.map(
+                in_network,
+                &"  #{&1.label} (node #{&1.node_id}): #{&1.named} by its events"
+              )
+          ],
+          do: line
+
+    lines ++
+      [
+        "#{length(places)} places have another name than their events give them, " <>
+          "in #{length(networks)} networks"
+      ]
+  end
+
+  defp rewritten_lines(nil), do: []
+
+  defp rewritten_lines(rewritten) do
+    refused =
+      for {place, {:error, reason}} <- rewritten do
+        "REFUSED: node #{place.node_id} in network #{place.network.id}: " <>
+          Grants.refusal_kind(reason)
+      end
+
+    refused ++ ["rewrote #{length(rewritten) - length(refused)}, refused #{length(refused)}"]
+  end
+
   defp to_owner_lines(%{edges: :unread} = place) do
     [
       "  #{place.label} (node #{place.node_id}), by a link from #{place.from}: " <>
@@ -1275,6 +1347,50 @@ defmodule Sixnet.Release do
 
     ["  #{place.label} (node #{place.node_id}), by a link from #{place.from}: #{stops}"] ++
       shown(edges, &["    " <> edge(&1)], "    ")
+  end
+
+  @doc """
+  Lists the machines and runtimes that are registered in an open network and
+  have no place there, and with `queue: true` queues a grant for each:
+
+      bin/sixnet eval 'Sixnet.Release.machines_without_a_place()'
+      bin/sixnet eval 'Sixnet.Release.machines_without_a_place(queue: true)'
+
+  Without `queue: true` it writes nothing. It starts no listener, so it is safe
+  beside the release that is serving, which does the grants. It prints, for
+  each network:
+
+      network <id> (<slug>), tenant <id>
+        <name> (node <id>)
+      1 without a place, in 1 networks
+
+  and with `queue: true` a last line that says how many grants it queued. A
+  machine that registered a moment ago is listed until its own grant has run. A
+  closed network is not listed: its reopening queues the grants. It is safe to
+  run again: a machine that has its place by then is given nothing more.
+  """
+  def machines_without_a_place(opts \\ []) do
+    {owed, queued} =
+      with_services(fn ->
+        owed = Enum.sort_by(GrantWorker.owed(), &{&1.network.slug, &1.name, &1.node_id})
+
+        if Keyword.get(opts, :queue, false) do
+          {:ok, jobs} = GrantWorker.enqueue_owed(owed)
+          {owed, ["queued #{length(jobs)} grants"]}
+        else
+          {owed, []}
+        end
+      end)
+
+    networks = chunk_by(owed, & &1.network)
+
+    lines =
+      for {network, nodes} <- networks,
+          line <- [network_line(network) | Enum.map(nodes, &"  #{&1.name} (node #{&1.node_id})")],
+          do: line
+
+    totals = "#{length(owed)} without a place, in #{length(networks)} networks"
+    IO.puts(Enum.join(lines ++ [totals] ++ queued, "\n"))
   end
 
   @doc """

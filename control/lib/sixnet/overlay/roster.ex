@@ -43,9 +43,12 @@ defmodule Sixnet.Overlay.Roster do
   membership ends at the instant of the close, and every node with an
   address there is rendered again without it. No node is revoked and no
   address withdrawn, so `reopen_network/1` restores the memberships the
-  close ended and the network is as it was. A node whose every network of its
-  own is closed is refused on the control channel until one reopens; one it
-  is in by a link is not its own.
+  close ended and the network is as it was. A reopen gives each machine and
+  runtime registered there its place, if it has none
+  (`Sixnet.Overlay.GrantWorker`, "At a reopen"). A node whose every network
+  of its own is closed is refused on the control channel until one reopens;
+  one it is in by a link is not its own. The platform's own network is never
+  closed: that is `{:error, :platform_network}`.
 
   Both take the network's row, then each member's lock in ascending id, then
   the network locks of every network those members are in: the order a join
@@ -70,6 +73,7 @@ defmodule Sixnet.Overlay.Roster do
   alias Sixnet.Ledger
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Enrollment
+  alias Sixnet.Overlay.GrantWorker
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeEvent
@@ -82,6 +86,7 @@ defmodule Sixnet.Overlay.Roster do
 
   require Logger
 
+  @platform_id Network.platform_id()
   @open_states [:minting, :issued, :registered, :exchanged]
 
   @spec remove_machine(Actor.t(), Subject.t()) ::
@@ -128,7 +133,10 @@ defmodule Sixnet.Overlay.Roster do
     end)
   end
 
-  @spec close_network(Network.t()) :: {:ok, Network.t()} | {:error, :already_closed | term()}
+  @spec close_network(Network.t()) ::
+          {:ok, Network.t()} | {:error, :already_closed | :platform_network | term()}
+  def close_network(%Network{id: @platform_id}), do: {:error, :platform_network}
+
   def close_network(%Network{id: network_id}) do
     transact(fn ->
       with :ok <- lock_network(network_id),
@@ -152,6 +160,7 @@ defmodule Sixnet.Overlay.Roster do
            {:ok, locked} <- lock_members(ended_by_close_ids(network_id, closed_at), network_id),
            {:ok, reopened} <- mark_reopened(network_id),
            :ok <- restore_ended_by_close(network_id, closed_at, locked),
+           {:ok, _jobs} <- network_id |> GrantWorker.owed() |> GrantWorker.enqueue_owed(),
            {:ok, _jobs} <- Overlay.enqueue_network_render(network_id),
            {:ok, _jobs} <- OrgLinks.enqueue_consumers(network_id) do
         {:ok, reopened}

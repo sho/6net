@@ -488,7 +488,7 @@ defmodule Sixnet.Overlay.Nodes do
   append takes the node's subject lock. That is `Sixnet.Overlay`'s moduledoc
   rule — the node subject lock comes after every org lock — and this is the one
   call that would otherwise break it: taking `node_events:<id>` first and
-  reaching the four org ledgers afterwards puts a node lock underneath four org
+  reaching the org ledgers afterwards puts a node lock underneath their org
   locks in a context where every other writer holds the org lock first.
 
   The org set it locks — `S` — is **the orgs of the node's existing grants
@@ -1037,16 +1037,76 @@ defmodule Sixnet.Overlay.Nodes do
     # `{:error, changeset}` by design. A node with nothing said about it is not
     # a node with default columns.
     node = repo.get(Node, node_id) || %Node{id: node_id}
+    changeset = Node.changeset(node, attrs)
 
-    node
-    |> Node.changeset(attrs)
-    |> repo.insert_or_update()
+    if head_node_id_on_record?(repo, node_id, changeset) do
+      {:error, Node.head_node_id_on_record(changeset)}
+    else
+      repo.insert_or_update(changeset)
+    end
   end
+
+  # A head node id is one node's: the unique index says so. One that another
+  # node has is answered before this node's row is written, so a node that is
+  # to move to it does not wait for the node that has it, whatever is being
+  # written about that one. The answer is what was committed when it was read:
+  # an id the other node is just moving away from is still that node's. Two
+  # nodes that ask at one moment for an id nobody has meet at the index, where
+  # the second waits for the first.
+  #
+  # Read only where the id changes. A row that keeps its id has it already.
+  defp head_node_id_on_record?(repo, node_id, %Ecto.Changeset{
+         valid?: true,
+         changes: %{head_node_id: head_node_id}
+       })
+       when is_binary(head_node_id) do
+    repo.exists?(
+      from(node in Node, where: node.head_node_id == ^head_node_id and node.id != ^node_id)
+    )
+  end
+
+  defp head_node_id_on_record?(_repo, _node_id, _changeset), do: false
 
   # Rewritten wholesale rather than diffed: the stream is the truth, the rows
   # are the cache, and deleting a cache is not a mutation of a fact. The
   # EXCLUDE constraint is not deferrable, so the delete must precede the insert.
+  #
+  # A node key is one node's, once: the unique index says so. A key that is on
+  # record already is answered before anything here is written, so a node that
+  # asks for a key another node has does not wait for that node, whatever is
+  # being written about it. Only two nodes that ask at one moment for a key
+  # nobody has had meet at the index, where the second waits for the first.
+  #
+  # That holds beside a transaction of any kind that writes a node's keys. It
+  # took that node's stream lock first, so every key it writes again was
+  # committed before it wrote, and is found here.
   defp replace_keys(repo, node_id, intervals) do
+    case on_record(repo, node_id, intervals) do
+      nil -> rewrite_keys(repo, node_id, intervals)
+      interval -> {:error, NodeKey.on_record(Map.put(interval, :node_id, node_id))}
+    end
+  end
+
+  # The interval whose key is on record already, another node's or an earlier
+  # one of this node's own. Both are answered here, after the one read, so that
+  # neither the answer nor the queries made for it say whose the key is.
+  defp on_record(repo, node_id, intervals) do
+    keys = Enum.map(intervals, & &1.node_key)
+
+    others =
+      repo.all(
+        from(key in NodeKey,
+          where: key.node_key in ^keys and key.node_id != ^node_id,
+          select: key.node_key
+        )
+      )
+
+    taken = others ++ (keys -- Enum.uniq(keys))
+
+    Enum.find(intervals, &(&1.node_key in taken))
+  end
+
+  defp rewrite_keys(repo, node_id, intervals) do
     repo.delete_all(from(key in NodeKey, where: key.node_id == ^node_id))
 
     Enum.reduce_while(intervals, :ok, fn interval, :ok ->

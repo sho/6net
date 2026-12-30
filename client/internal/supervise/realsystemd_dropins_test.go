@@ -249,3 +249,46 @@ func TestRealSystemdInstallGoesOnWhereADropInIsGone(t *testing.T) {
 	}
 	m.recorded(t, "start [] "+identity, "stop [] "+identityRunOn, "start [] "+enrolmentAlone)
 }
+
+// A drop-in with a heading that does not end, of the unit's own or for a
+// shorter name, with systemd having read its units since. systemd 252 and 257
+// go on saying the unit has changed on disk, and reading the state directory
+// from the unit is then refused with the file and the line named. systemd 239
+// does not, and the unit reads. With the heading ended, as the refusal says,
+// it reads on every one.
+func TestRealSystemdSaysWhichHeadingToEnd(t *testing.T) {
+	for name, dir := range map[string]string{"the unit's own": realUnit + ".d", "for a shorter name": "6net-.service.d"} {
+		t.Run(name, func(t *testing.T) {
+			m := machine(t).served(t, false)
+			dropIn := "/etc/systemd/system/" + dir + "/sixnet-test.conf"
+			if _, err := os.Lstat(filepath.Dir(dropIn)); err == nil {
+				t.Fatalf("%s is there already", filepath.Dir(dropIn))
+			}
+			t.Cleanup(func() { os.RemoveAll(filepath.Dir(dropIn)) })
+			const text = "[Service]\nEnvironment=A=b\n"
+			write(t, dropIn, text+"[Unit\n")
+			reload(t)
+			reload(t)
+			out, err := exec.Command("systemctl", "show", "-p", "NeedDaemonReload", realUnit).Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stale := strings.TrimSpace(string(out)) != "NeedDaemonReload=no"
+			t.Logf("read again twice, systemd says %s", strings.TrimSpace(string(out)))
+
+			got, err := UnitStateDir(m.opts)
+			if stale {
+				says(t, err, "its drop-in "+dropIn+" has a section heading that does not end, on line 3", "End the heading with `]`, or remove the drop-in, run `systemctl daemon-reload` as root, and try again")
+				t.Logf("refused: %v", err)
+			} else if err != nil || got != m.dir {
+				t.Fatalf("UnitStateDir = %q, %v, and systemd says nothing has changed", got, err)
+			}
+
+			write(t, dropIn, text+"[Unit]\n")
+			reload(t)
+			if got, err := UnitStateDir(m.opts); err != nil || got != m.dir {
+				t.Fatalf("with the heading ended, UnitStateDir = %q, %v (%s)", got, err, systemdSays(t))
+			}
+		})
+	}
+}

@@ -1123,7 +1123,8 @@ defmodule SixnetWeb.Api.LinkGuestTakesNoServiceTest do
 
             send(
               test,
-              {handler, Grants.ensure_link_guest(actor, late, consumer, ctx.link, "late")}
+              {handler,
+               Grants.ensure_link_guest(actor, late, consumer, ctx.link, {"late", "partner"})}
             )
           end
         end,

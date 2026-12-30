@@ -1,11 +1,14 @@
 package state
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -23,9 +26,10 @@ import (
 // identity and what is withdrawn and emptied is another. A held store's
 // reads (LoadNode and the rest), its questions (Unexchanged, HoldsMachine,
 // Has) and its deletions (ClearIdentity, ClearEnrollment) are all of the
-// directory that was opened, whatever its name leads to. It writes nothing:
-// everything that would write, by the directory's name, is refused
-// (ErrHeldWrites).
+// directory that was opened, whatever its name leads to. Everything that
+// writes by the directory's name is refused (ErrHeldWrites), and the one
+// thing that is written through what was opened is an enrollment, by an
+// install (StageEnrollment).
 //
 // Nothing is locked until Lock, and whether the name still leads to the
 // directory is Held's to say. Close lets the directory go, and its lock.
@@ -43,17 +47,18 @@ func Hold(dir string) (*Store, error) {
 // asked. It is for an install, which as root reads an enrollment out of a
 // person's directory and clears it from there a good while later, after a
 // daemon has been stopped: cleared by the directory's name, it would be
-// cleared from wherever that name led by then. The store writes nothing
-// (ErrHeldWrites), and closing it closes the directory.
+// cleared from wherever that name led by then. It writes as Hold's does, and
+// closing it closes the directory.
 func Opened(d *os.File, dir string) *Store {
 	return &Store{Dir: dir, held: d, through: true}
 }
 
-// ErrHeldWrites is a write asked of a store that Hold made. Such a store is
-// for reading an identity and deleting it, through the directory that was
-// opened. A write goes by the directory's name, which may lead to another
-// directory by then, so there is none.
-var ErrHeldWrites = errors.New("a held state directory is read and emptied, and nothing is written in it")
+// ErrHeldWrites is a write by the directory's name asked of a store that Hold
+// or Opened made. Such a store is for reading an identity and deleting it,
+// through the directory that was opened, and the name may lead to another
+// directory by then. StageEnrollment is the write that goes through what was
+// opened.
+var ErrHeldWrites = errors.New("a held state directory is read and emptied, and nothing is written in it by its name")
 
 // writes is ErrHeldWrites for a held store, with what was asked of it.
 func (s *Store) writes(what string) error {
@@ -61,6 +66,79 @@ func (s *Store) writes(what string) error {
 		return fmt.Errorf("%s: %w", what, ErrHeldWrites)
 	}
 	return nil
+}
+
+// StageEnrollment writes the enrollment material, owner-readable only, in the
+// directory the store holds open. Nothing is looked up by the directory's
+// name: the file is made in what was opened, takes its name there, and is
+// there or nowhere, whatever the name has come to lead to. Like every write
+// of the store's it leaves the directory with the mode a state directory has,
+// and the file whole or as it was.
+//
+// It is for an install, which puts an enrollment in the daemon's directory
+// once it holds that directory (OccupyNamed). A store that holds none is
+// SaveEnrollment's to write.
+func (s *Store) StageEnrollment(e Enrollment) error {
+	if s.held == nil {
+		return errors.New("the state directory is not held")
+	}
+	data, err := json.Marshal(e)
+	if err != nil {
+		return fmt.Errorf("encoding %s: %w", enrollmentFile, err)
+	}
+	if err := s.held.Chmod(dirPerm); err != nil {
+		return fmt.Errorf("securing %s: %w", s.Dir, err)
+	}
+	dir := int(s.held.Fd())
+	tmp, name, err := createIn(dir, s.Dir, "."+enrollmentFile+".")
+	if err != nil {
+		return fmt.Errorf("creating a temp file in %s: %w", s.Dir, err)
+	}
+	if err := fill(tmp, data); err != nil {
+		unix.Unlinkat(dir, name, 0)
+		return err
+	}
+	if err := unix.Renameat(dir, name, dir, enrollmentFile); err != nil {
+		unix.Unlinkat(dir, name, 0)
+		return fmt.Errorf("installing %s: %w", enrollmentFile, err)
+	}
+	return nil
+}
+
+// fill writes a new file whole, with the mode of the store's files, and
+// closes it.
+func fill(f *os.File, data []byte) error {
+	// The mode it was made with is less whatever the umask took.
+	if err := f.Chmod(filePerm); err != nil {
+		f.Close()
+		return fmt.Errorf("securing %s: %w", f.Name(), err)
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return fmt.Errorf("writing %s: %w", f.Name(), err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("closing %s: %w", f.Name(), err)
+	}
+	return nil
+}
+
+// createIn makes a file in the open directory dir, by a name that begins with
+// prefix and that nothing there had, and answers the name. path is what the
+// directory is called, for an error to say.
+func createIn(dir int, path, prefix string) (f *os.File, name string, err error) {
+	for range 100 {
+		name = prefix + strconv.FormatUint(uint64(rand.Uint32()), 10)
+		fd, err := unix.Openat(dir, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(filePerm))
+		switch err {
+		case nil:
+			return os.NewFile(uintptr(fd), filepath.Join(path, name)), name, nil
+		case unix.EINTR, unix.EEXIST:
+			continue
+		}
+		return nil, "", &os.PathError{Op: "open", Path: filepath.Join(path, name), Err: err}
+	}
+	return nil, "", &os.PathError{Op: "open", Path: filepath.Join(path, prefix+"*"), Err: os.ErrExist}
 }
 
 // Info is the directory a store holds open, as the system knows it: its

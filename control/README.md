@@ -41,8 +41,15 @@ Migration `20261222000100` turns each organization's `/64` into the first
   recovers when its binary is replaced; it does not enrol again.
 
 The database is PostgreSQL 18. The migrations create the `btree_gist`
-extension, so the role that migrates must be allowed to. A pool of 5
-connections is the default (`POOL_SIZE`).
+extension, so the role that migrates must be allowed to.
+
+Each instance keeps a pool of `POOL_SIZE` connections to it, 10 unless set,
+and about two more outside the pool. The default used to be 5, so an instance
+that does not set `POOL_SIZE` now opens up to five more: before you deploy,
+check the server's `max_connections` against the number of instances. Where
+`POOL_SIZE` is set, nothing changes. The job queues can hold 6 connections at
+once between them. With a pool no larger than that, jobs that wait for one
+another can hold all of it, and `GET /healthz` and the API wait with them.
 
 Two listeners:
 
@@ -439,20 +446,66 @@ could not read apart:
 - **`UNREAD`** is a link or a policy the report could not read. Read it by hand
   before the deploy, and report it.
 
-**2. Deploy.** There is no migration, and nothing to run after it. The links'
-sweep runs once a minute. It makes the places of the second list the link's,
-and queues a reconcile of each owner in the other two, 500 people a pass. A
-device that becomes its owner's own while instances of the release before this
-one still serve may be named with a number after its name. There is nothing to
-do about it: that is its name from then on. A place that such an instance
-writes to after it has changed hands may show the name it had before, until
-this release next writes to it. There is nothing to run for that either.
+**2. Deploy.** There is no migration. The links' sweep runs once a minute. It
+makes the places of the second list the link's, and queues a reconcile of each
+owner in the other two, 500 people a pass. A device that becomes its owner's
+own while instances of the release before this one still serve may be named with
+a number after its name. There is nothing to do about it: that is its name from
+then on. A place that such an instance writes to after it has changed hands may
+show the name it had before: step 4 lists those. The sweep also gives a
+place by a link the name of its link's provider, `<name>.<provider-slug>`, where
+it has another provider's, or has the slug written otherwise than the provider
+has it. Its timeline has a `reactivated` for that, and a rule written for the
+other name needs the new one.
 
 **3. Run the report again** when only this release runs, two minutes after the
 deploy and a minute more for each further 500 people in the first and third
 lists. It says `nothing changes hands`. A device it still lists has a write
 that is refused each time, which holds no other device back: the log has an
 error line with its link or its owner's job.
+
+**4. List the places whose name is not what their events say**, when only this
+release runs:
+
+    bin/sixnet eval 'Sixnet.Release.misnamed_places()'
+
+It writes nothing. A name the sweep changes in step 2 is not listed beforehand:
+the sweep changes it, and the command lists what is still wrong afterwards.
+Where its one line says `0 places` there is nothing to do. Where it lists one,
+have each written again from its events, and its renders queued:
+
+    bin/sixnet eval 'Sixnet.Release.misnamed_places(rewrite: true)'
+
+A place whose name another device has is listed as `REFUSED` and is left as it
+is. Each run asks again for every place it lists.
+
+### A reopen gives each machine and runtime its place, at the deploy that first has that rule
+
+When a network is reopened, each machine and runtime registered there is given
+its place, if it has none. A place that somebody ended is not given again. A
+command does the same for the networks that are open. Once only this release
+runs, list them:
+
+    bin/sixnet eval 'Sixnet.Release.machines_without_a_place()'
+
+It writes nothing. It prints each machine under its network, and a line of
+totals:
+
+    network <id> (<slug>), tenant <id>
+      <name> (node <id>)
+    1 without a place, in 1 networks
+
+- **`0 without a place`**: there is nothing to do.
+- **A machine is listed**: run it again in a minute, since one that registered a
+  moment ago is listed until its grant has run. If it is still there, queue the
+  grants, which the running service then does:
+
+      bin/sixnet eval 'Sixnet.Release.machines_without_a_place(queue: true)'
+
+  A machine listed once more after that has a grant that is refused each time:
+  its `Sixnet.Overlay.GrantWorker` row in `oban_jobs` has the reason.
+
+There is no migration.
 
 ### Rolling back to this release from a later one
 
@@ -1345,7 +1398,7 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 | `PUT /api/v1/networks/:id` | Creates the network with a `name` and `slug`, or renames it. The slug is fixed once made. 422 `invalid` with `fields.slug`: a new slug is not one (lower-case letters, digits and hyphens, 63 at most, begun and ended by a letter or a digit), or has the form of an id (32 hexadecimal digits in groups of 8, 4, 4, 4 and 12), which a device reads as an id; only a new slug is asked. 409 `network_limit`: the tenant has made all the networks it may, closed ones included. 503 `prefix_space_exhausted`: no prefix is left for any tenant, and sending it again will not help. Neither makes a network, and renaming still works |
 | `GET /api/v1/networks/:id` | Reads it, with its address prefix and its `gateway` (`address` and `port`), null until one is placed there |
 | `PUT /api/v1/networks/:id/closure` | Closes it: memberships end, nodes keep their credentials and addresses, and the network carries nothing. Safe to send again |
-| `DELETE /api/v1/networks/:id/closure` | Reopens it and restores the memberships the close ended |
+| `DELETE /api/v1/networks/:id/closure` | Reopens it and restores the memberships the close ended. Each machine and runtime registered there is given its place, if it has none |
 | `PUT /api/v1/people/:id` | Creates a person, or changes their `label` |
 | `DELETE /api/v1/people/:id` | Ends their memberships and removes them. No network that was closed meanwhile brings them back when it reopens |
 | `PUT /api/v1/networks/:id/members/:person_id` | Adds the person to the network |
@@ -1735,11 +1788,12 @@ the same body and the same credential. The answer is 200 with:
 
 It uses nothing and records nothing but a log line for each answer. It
 answers only for an enrolment the attach could still take: issued, not
-expired, used by no device, and not a runtime's, a computer's or the
-platform's. A used or expired enrolment's string says nothing about its
-person. It is 401 as above, 403 `refused` for a wrong nonce, no such
-enrolment, or one that can no longer be presented, all three alike, and 422
-`invalid_request`. Like the exchange and the attach, it is not rate limited.
+expired, used by no device, not a runtime's, a computer's or the platform's,
+and for a network that is open. A used or expired enrolment's string says
+nothing about its person. It is 401 as above, 403 `refused` for a wrong nonce,
+no such enrolment, or one that can no longer be presented, all three alike, 409
+`organization_closed` while the network is closed, and 422 `invalid_request`.
+Like the exchange and the attach, it is not rate limited.
 
 Each tenant sees the device as its own, with its own owner and name for it, and
 nothing that says another has it. That covers every call above, `world`

@@ -377,10 +377,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
     link_info = grant.link_id && Map.get(links_by_id, grant.link_id)
     provider_slug = link_info && link_info.provider_slug
 
-    source_label =
-      if provider_slug,
-        do: String.trim_trailing(grant.dns_label, "." <> provider_slug),
-        else: nil
+    source_label = provider_slug && NodeGrant.source_label(grant, provider_slug)
 
     %{
       dns_label: grant.dns_label,

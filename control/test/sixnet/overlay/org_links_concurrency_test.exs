@@ -3,7 +3,7 @@ defmodule Sixnet.Overlay.OrgLinksConcurrencyTest do
   A link's revocation, and the close of its provider, across real
   transactions, on connections of their own.
 
-  Three things a sandboxed test cannot show, because it has one connection
+  Four things a sandboxed test cannot show, because it has one connection
   and one transaction:
 
     * that a revoke is all or nothing. Stopped before its commit it has
@@ -17,6 +17,8 @@ defmodule Sixnet.Overlay.OrgLinksConcurrencyTest do
       the transaction that closes it: none when the close does not commit,
       and all of them by its commit, with no moment between at which the
       network is closed and they are owed nothing.
+    * that a place's name is written again from its events once whoever
+      holds the network's grant lock is done, and is not refused for it.
 
   So this runs unsandboxed and deletes what it committed.
   """
@@ -33,6 +35,7 @@ defmodule Sixnet.Overlay.OrgLinksConcurrencyTest do
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.OrgLink
   alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.Policies
@@ -202,7 +205,7 @@ defmodule Sixnet.Overlay.OrgLinksConcurrencyTest do
             ctx.late.id,
             ctx.consumer,
             ctx.link.id,
-            "late.provider"
+            {"late", "provider"}
           )
         end)
 
@@ -239,7 +242,7 @@ defmodule Sixnet.Overlay.OrgLinksConcurrencyTest do
               ctx.late.id,
               ctx.consumer,
               ctx.link.id,
-              "late.provider"
+              {"late", "provider"}
             )
           end)
         end)
@@ -250,6 +253,29 @@ defmodule Sixnet.Overlay.OrgLinksConcurrencyTest do
       assert {:error, :link_not_active} = Task.await(making, 20_000)
 
       assert guests(ctx) == %{ctx.db.id => :inactive, ctx.cache.id => :inactive}
+    end
+  end
+
+  describe "a place's name written again from its events" do
+    test "waits for a writer that holds the network's grant lock, and is then written", ctx do
+      place = unboxed(fn -> Repo.get_by!(NodeGrant, node_id: ctx.db.id, link_id: ctx.link.id) end)
+      row = from(g in NodeGrant, where: g.id == ^place.id)
+      unboxed(fn -> Repo.update_all(row, set: [dns_label: "another"]) end)
+      assert [misnamed] = Enum.filter(unboxed(&Grants.misnamed/0), &(&1.id == place.id))
+
+      # Another writer of the network's places, with its lock and nothing else.
+      holding =
+        paused_after(&(&1.query =~ "pg_advisory_xact_lock"), fn ->
+          Repo.transaction(fn -> Grants.lock_org(NodeGrantEvent, ctx.consumer.id) end)
+        end)
+
+      writing = Task.async(fn -> unboxed(fn -> Grants.rewrite_from_events(misnamed) end) end)
+      assert eventually(fn -> waiting_for_advisory_lock() == 1 end)
+
+      assert {:ok, :ok} = resume(holding)
+      assert {:ok, %NodeGrant{dns_label: name}} = Task.await(writing, 20_000)
+      assert name == place.dns_label
+      assert unboxed(fn -> Repo.one!(row) end).dns_label == place.dns_label
     end
   end
 

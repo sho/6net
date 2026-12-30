@@ -11,6 +11,7 @@ defmodule Sixnet.Api.Inspection do
   alias Sixnet.Api.Params
   alias Sixnet.Overlay
   alias Sixnet.Overlay.TenantView
+  alias Sixnet.Snapshot
   alias Sixnet.Tenants.Tenant
 
   @type error :: {:error, atom() | {atom(), map()}}
@@ -27,16 +28,23 @@ defmodule Sixnet.Api.Inspection do
   Where the device is another tenant's too, only what is in this tenant's
   networks, with the gateway and egress those networks give it and numbered
   as this tenant has seen it change (`Sixnet.Overlay.TenantView`).
+
+  The answer is of one moment (`Sixnet.Snapshot`): whose the device is, which
+  networks the tenant has, what is stored and its number. The gateway and egress
+  of a device another tenant has too are those of that moment, whichever
+  revision is asked for.
   """
   @spec world(Tenant.t(), term(), term(), String.t() | nil) :: {:ok, map()} | error()
   def world(tenant, network_id, node_id, revision) do
-    with {:ok, network} <- Lookup.network(tenant, network_id),
-         {:ok, node} <- Lookup.node(tenant, network, node_id),
-         {:ok, revision} <- revision(revision) do
-      if TenantView.shared?(node.id, tenant.id),
-        do: shared_world(tenant, node, revision),
-        else: own_world(tenant, network, node, revision)
-    end
+    Snapshot.transact(fn ->
+      with {:ok, network} <- Lookup.network(tenant, network_id),
+           {:ok, node} <- Lookup.node(tenant, network, node_id),
+           {:ok, revision} <- revision(revision) do
+        if TenantView.shared?(node.id, tenant.id),
+          do: shared_world(tenant, node, revision),
+          else: own_world(tenant, network, node, revision)
+      end
+    end)
   end
 
   defp own_world(tenant, network, node, revision) do
