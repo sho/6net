@@ -1,0 +1,75 @@
+<nav class="crumbs" aria-label="Breadcrumb">
+  <a href="<%= ~p"/orgs/#{@org.slug}" %>"><%= icon(:back) %>Back to <%= @org.name %></a>
+</nav>
+<header class="page-head">
+  <div class="page-title">
+    <h1>Device approval</h1>
+  </div>
+</header>
+
+<%= if @asks == :unknown do %>
+<div class="box">
+  <p class="empty">6net could not show this right now. Please try again.</p>
+</div>
+<% else %>
+<section class="section" aria-labelledby="setting-title">
+  <div class="section-head">
+    <h2 id="setting-title">New devices</h2>
+  </div>
+  <div class="box">
+    <div class="box-body split">
+<%= if @asks do %>
+      <p>A member's new device waits until an owner lets it in.<%= if @role == :owner do %> If you turn this off, every device that is waiting comes in.<% end %></p>
+<% else %>
+      <p>A member's new device comes in by itself.<%= if @role == :owner do %> If you turn approval on, the devices that are in stay in, and each new one waits until an owner lets it in, your own among them.<% end %></p>
+<% end %>
+<%= if @role == :owner do %>
+      <form method="post" action="<%= ~p"/orgs/#{@org.slug}/devices/approval" %>">
+        <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+        <input type="hidden" name="approval" value="<%= if @asks, do: "off", else: "on" %>">
+        <button type="submit" class="secondary"><%= if @asks, do: "Turn approval off", else: "Turn approval on" %></button>
+      </form>
+<% end %>
+    </div>
+  </div>
+</section>
+
+<%= if @asks do %>
+<section class="section" aria-labelledby="waiting-title">
+  <div class="section-head">
+    <h2 id="waiting-title"><%= if @role == :owner, do: "Waiting", else: "Your devices that are waiting" %></h2>
+<%= if is_list(@waiting) and @waiting != [] do %>
+    <span class="count"><%= length(@waiting) %></span>
+<% end %>
+  </div>
+<%= cond do %>
+<% @waiting == :unknown -> %>
+  <div class="box">
+    <p class="empty">6net could not show the devices that are waiting right now. Please try again.</p>
+  </div>
+<% @waiting == [] -> %>
+  <div class="box">
+    <p class="empty"><%= if @role == :owner, do: "No device is waiting.", else: "None of your devices is waiting." %></p>
+  </div>
+<% true -> %>
+  <ul class="box rows">
+<%= for device <- @waiting do %>
+    <li>
+      <div class="row-main">
+        <strong class="break"><%= device.name || "A device" %></strong>
+        <span class="dim small break"><%= if @role == :owner, do: device.owner, else: "Waiting for an owner to let it in" %></span>
+      </div>
+<%= if @role == :owner do %>
+      <form class="row-action" method="post" action="<%= ~p"/orgs/#{@org.slug}/devices/#{device.node_id}/let-in" %>">
+        <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+        <input type="hidden" name="enrollment_id" value="<%= device.enrollment_id %>">
+        <button type="submit" class="secondary sm">Let in</button>
+      </form>
+<% end %>
+    </li>
+<% end %>
+  </ul>
+<% end %>
+</section>
+<% end %>
+<% end %>

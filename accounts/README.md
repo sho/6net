@@ -20,7 +20,9 @@ another or be reached by it, and an owner can ask that of any two and see the
 refused connections and the activity. Where the other device is somebody
 else's, a member is told that it is allowed, that the organisation's network is
 closed, or that nothing lets the one reach the other, and only an owner is told
-why. As of 2026-12-28 the service is deployed, and answers at
+why. An organisation can also have
+[new devices wait](#devices-that-wait-for-approval) until an owner lets them
+in. As of 2026-12-28 the service is deployed, and answers at
 <https://login.6net.io>.
 
 It is an application of its own. It shares no code and no database with
@@ -562,6 +564,44 @@ expiries in the control API as they were: devices then lapse there with
 nothing here to say so or to renew them. Before rolling back, clear them with
 `PUT /api/v1/nodes/<id>/claim-expiry {"expires_at": null}` for each device,
 or roll `control/` back too.
+
+## Devices that wait for approval
+
+A shared organisation takes in each device of a member's by itself, or, where
+an owner has turned approval on, only when an owner lets it in. The page is
+`/orgs/<slug>/devices`. An owner turns the setting there, sees every device
+that waits and whose it is, and lets one in. A member sees whether the
+organisation asks and which of their own devices wait. Owners' own devices wait
+too. A personal organisation has no such setting.
+
+The control API keeps the setting and the list
+([`control/README.md`](../control/README.md#devices-that-wait-for-approval)).
+Nothing of either is kept here, so:
+
+- a page that could not be told says so, and answers 503. It never shows an
+  empty list, or a setting that is off, for want of an answer;
+- each press is one call, sent once more with the same key where there was no
+  answer. It is no command in a lane, and nothing sends it again later;
+- `Reconcile` does not bring a setting back. After the control plane's
+  database is restored to an earlier time, an organisation asks or not as it
+  did at that time, and its owners should look;
+- who turned the setting is recorded nowhere. That a device was let in, and by
+  whom, is in the organisation's activity.
+
+### Deploying the approval page
+
+Deploy every instance of `control/` first, at a release that has
+`PUT /networks/:id/device-approval`, `GET /networks/:id/waiting` and
+`PUT /networks/:id/nodes/:node_id/place`. There is no migration here. Before an
+older `control/` the page says that it could not show this, and offers nothing.
+
+**Before going back to a release of this service without the page**, turn
+approval off in every organisation that asks. Otherwise its new devices go on
+waiting and no owner has a page to let them in on. Which ones ask is in the
+control plane's database: `SELECT id, slug FROM networks WHERE
+device_approval`. Turning it off lets in every device that waits there, so tell
+the owners first. Once the page is gone the same is done with this service's
+credential, `DELETE /api/v1/networks/<id>/device-approval`.
 
 ## Disabling an account
 

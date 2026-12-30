@@ -22,6 +22,8 @@ defmodule SixnetAccounts.ControlContractTest do
   alias SixnetAccounts.Control.Lanes
   alias SixnetAccounts.Control.Reconcile
   alias SixnetAccounts.Control.State
+  alias SixnetAccounts.Orgs
+  alias SixnetAccounts.Orgs.Approval
   alias SixnetAccounts.Orgs.Inspection
   alias SixnetAccounts.Orgs.Org
   alias SixnetAccounts.Orgs.Policies
@@ -114,6 +116,26 @@ defmodule SixnetAccounts.ControlContractTest do
 
     assert Inspection.check(account, slug, question) ==
              {:ok, %{allowed: false, why: :not_in_network}}
+  end
+
+  test "a network asks for approval, and stops asking", %{account: bob, org: personal} do
+    assert Lanes.deliver(personal.id) == :done
+    {:ok, org} = Orgs.create(bob, "Gate")
+    assert Lanes.deliver(org.id) == :done
+    slug = Repo.reload!(org).slug
+
+    assert {:ok, _org, :owner, %{asks: false, waiting: []}} = Approval.read(bob, slug)
+
+    # Asked for twice, it is as it was.
+    for asks? <- [true, true, false, false] do
+      assert {:ok, _org} = Approval.put(bob, slug, asks?)
+      assert {:ok, _org, :owner, %{asks: ^asks?, waiting: []}} = Approval.read(bob, slug)
+    end
+
+    # A device that the control API has never had.
+    unknown = device!(bob).node_id
+    assert Approval.let_in(bob, slug, unknown, "") == {:error, :refused}
+    refute State.paused?()
   end
 
   test "a slug that is taken is replaced", %{org: org} do

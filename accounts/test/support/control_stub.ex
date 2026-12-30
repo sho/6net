@@ -82,7 +82,8 @@ defmodule SixnetAccounts.ControlStub do
         kind: header(conn, "x-sixnet-actor-kind"),
         id: header(conn, "x-sixnet-actor-id"),
         display: header(conn, "x-sixnet-actor-display")
-      }
+      },
+      role: header(conn, "x-sixnet-actor-role")
     }
   end
 
@@ -99,7 +100,19 @@ defmodule SixnetAccounts.ControlStub do
         {201, %{id: id, name: call.body["name"], slug: call.body["slug"], prefix: prefix(id)}}
 
       {"GET", ["networks", id]} ->
-        {200, %{id: id, prefix: prefix(id)}}
+        {200, %{id: id, prefix: prefix(id), device_approval: false}}
+
+      {"PUT", ["networks", id, "device-approval"]} ->
+        {200, %{id: id, prefix: prefix(id), device_approval: true}}
+
+      {"DELETE", ["networks", id, "device-approval"]} ->
+        {200, %{id: id, prefix: prefix(id), device_approval: false}}
+
+      {"GET", ["networks", _id, "waiting"]} ->
+        {200, %{waiting: []}}
+
+      {"PUT", ["networks", id, "nodes", node, "place"]} ->
+        {200, %{network_id: id, node_id: node, status: "active"}}
 
       {"PUT", ["networks", id, "closure"]} ->
         {200, %{id: id, closed_at: DateTime.utc_now()}}
