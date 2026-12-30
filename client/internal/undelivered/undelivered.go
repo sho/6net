@@ -10,9 +10,28 @@
 package undelivered
 
 import (
+	"context"
 	"net"
 	"time"
 )
+
+// Listen is net.Listen for connections that Bytes and Wait are asked about:
+// each it accepts is one TCP connection and not several, whatever its far side
+// offers.
+//
+// A Multipath TCP connection is made of several, which come and go while it
+// lasts. A system describes the first of them where it is asked about the whole,
+// so a far side that is there could be taken for gone. One that offers it is
+// answered as by a system that has none, and the two go on with plain TCP.
+func Listen(network, address string) (net.Listener, error) {
+	config := onePath()
+	return config.Listen(context.Background(), network, address)
+}
+
+func onePath() (config net.ListenConfig) {
+	config.SetMultipathTCP(false)
+	return config
+}
 
 // look is how often, at the most, Wait looks.
 const look = 100 * time.Millisecond

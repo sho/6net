@@ -19,6 +19,7 @@ import (
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
+	"github.com/sho/6net/client/internal/undelivered/undeliveredtest"
 )
 
 // A proxy that is stopped resets each connection it carried, at both ends.
@@ -104,6 +105,7 @@ func TestAProxyThatIsStoppedHasResetWhatItCarried(t *testing.T) {
 	case err := <-ended:
 		t.Fatalf("the proxy ended with %v before it listened", err)
 	}
+	undeliveredtest.OnePath(t, address)
 
 	ends := map[net.Conn]string{}
 	for range tunnels {
