@@ -2,26 +2,23 @@ defmodule Sixnet.Overlay.PlaceDecision do
   @moduledoc """
   A decision somebody made about people's devices in a network, and who made it.
 
-    * `let_in`: a person's device is to have a place of its own there
+    * `let_in`: a person's device was given a place of its own there
       (`Sixnet.Overlay.UserGrants.put_place/4`);
-    * `taken_out`: it is to have none (`Sixnet.Overlay.UserGrants.end_place/4`);
+    * `taken_out`: that place was ended (`Sixnet.Overlay.UserGrants.end_place/4`);
     * `approval_on`, `approval_off`: the network asks for approval from then, or no
       longer does (`Sixnet.Overlay.DeviceApproval.put/3`). These name no device. The
       ones that waited are let in by the second, and none has a `let_in` for it.
 
-  Only what changed something is written: a call that finds it so already is no
-  decision. A row is written in the transaction of what was decided, and is never
-  changed.
+  A decision about a device is written where it gave or ended a place, and one about
+  the setting where it changed that. A row is written in the transaction of what was
+  decided, and is never changed.
 
   ## Why the place's own events do not say it
 
-  `Sixnet.Overlay.NodeGrantEvent` has what happened to a place, by whoever did it. A
-  decision about a device that has no place there ends none and makes none, and the
-  setting is of no device. Where a decision does make or end a place, there is a
+  `Sixnet.Overlay.NodeGrantEvent` has what happened to a place, by whoever did it, a
+  membership or a job among them. It does not say that somebody decided about this
+  device, and the setting is of no device. For each decision about a device there is a
   row here and an event there, the row's time the earlier.
-
-  It is the network's own, and says nothing of whether the device was absent
-  (`Sixnet.Overlay.PlaceAbsence`).
 
   ## What reads it
 

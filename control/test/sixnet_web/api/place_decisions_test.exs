@@ -2,7 +2,8 @@ defmodule SixnetWeb.Api.PlaceDecisionsTest do
   @moduledoc """
   What a network's timeline tells of the decisions made about people's devices
   there: who let one in, who took one out, and who had the network ask for
-  approval or stop. Of each that changed something, once.
+  approval or stop. Of each that gave or ended a place, or changed the setting,
+  once.
   """
 
   use SixnetWeb.ConnCase, async: true
@@ -164,40 +165,92 @@ defmodule SixnetWeb.Api.PlaceDecisionsTest do
   end
 
   describe "a device its person keeps out" do
-    test "has what the network decides told as of any other", ctx do
+    test "has the timeline and the feed that it would have had with nothing decided", ctx do
+      # One that was in, one that was taken out meanwhile, and one that has never
+      # had a place there.
+      club = network!(ctx.cred)
+      place_gateway!(ctx.cred, club)
+      call!(ctx.cred, :put, "/networks/#{club}/members/#{ctx.person}", 200)
+
+      for network <- [ctx.work, club] do
+        ctx = %{ctx | work: network}
+        absence(ctx, :put)
+        before = told(ctx)
+
+        # Each decision, and each again.
+        for {verb, answer} <- [put: "absent", delete: "removed", put: "absent"], _twice <- 1..2 do
+          assert place(ctx, verb) == answer
+          assert told(ctx) == before
+        end
+      end
+
+      assert row(%{ctx | work: club}) == nil
+      refute Repo.exists?(PlaceDecision)
+    end
+
+    test "has who let it in told once its person lets it back", ctx do
       absence(ctx, :put)
       before = story(ctx)
       assert before == ~w(granted deactivated)
-
-      # It is in, and nobody decided so. Nor does this call.
-      assert place(ctx, :put) == "absent"
-      assert story(ctx) == before
-
-      assert place(ctx, :delete) == "removed"
-      assert place(ctx, :delete) == "removed"
-      assert place(ctx, :put) == "absent"
-      assert place(ctx, :put) == "absent"
-      assert story(ctx) == before ++ ~w(taken_out let_in)
-
-      # The place that comes of it later is an event of the place's alone.
-      absence(ctx, :delete)
-      placed!(ctx)
-      assert story(ctx) == before ++ ~w(taken_out let_in reactivated)
-    end
-
-    # What the timeline has for the two is one, but for the place.
-    test "has nothing told of its being kept out", ctx do
-      absence(ctx, :put)
       place(ctx, :delete)
       place(ctx, :put)
+      absence(ctx, :delete)
+      placed!(ctx)
+      assert story(ctx) == before ++ ["reactivated"]
+      assert by_the_owner?(ctx)
 
-      for %{"ledger" => "place_decisions"} = event <- timeline(ctx, ctx.work) do
-        assert Map.keys(event) |> Enum.sort() ==
-                 ~w(actor at causation_id correlation_id event_id ledger subject type)
-
-        assert event["actor"] == %{"kind" => "user", "display" => "Owner"}
-      end
+      # The first place it is given in a network is told in the same way.
+      club = network!(ctx.cred)
+      place_gateway!(ctx.cred, club)
+      ctx = %{ctx | work: club}
+      call!(ctx.cred, :put, "/networks/#{club}/members/#{ctx.person}", 200)
+      absence(ctx, :put)
+      assert place(ctx, :put) == "absent"
+      absence(ctx, :delete)
+      placed!(ctx)
+      assert story(ctx) == ["granted"]
+      assert by_the_owner?(ctx)
     end
+
+    test "is out once its person lets it back, where it was taken out", ctx do
+      absence(ctx, :put)
+      before = story(ctx)
+      place(ctx, :delete)
+      absence(ctx, :delete)
+      placed!(ctx)
+      assert story(ctx) == before
+      assert %NodeGrant{status: :inactive} = row(ctx)
+
+      # It has no place to end. Let in, it is given one.
+      assert place(ctx, :delete) == "removed"
+      assert story(ctx) == before
+      assert place(ctx, :put) == "active"
+      assert story(ctx) == before ++ ~w(let_in reactivated)
+    end
+  end
+
+  # What the network's owner can read of what happened, whole and of the device
+  # alone, as one who may change something and as one who only reads.
+  defp told(ctx) do
+    timelines =
+      for role <- ["manage", "read"], filter <- ["", "&node_id=#{ctx.laptop}"] do
+        path = "/networks/#{ctx.work}/timeline?limit=200" <> filter
+        call(ctx.cred, :get, path, %{}, Map.put(as_owner(ctx), "x-sixnet-actor-role", role))
+      end
+
+    assert [{200, _whole}, {status, _of_it}, {200, _}, {status, _}] =
+             Enum.map(timelines, &answered/1)
+
+    {Enum.map(timelines, &answered/1), call!(ctx.cred, :get, "/events?after=0&limit=500", 200)}
+  end
+
+  defp answered(conn), do: {conn.status, Jason.decode!(conn.resp_body)}
+
+  # The last place it was given, in the name of whoever let it in.
+  defp by_the_owner?(ctx) do
+    events = timeline(ctx, ctx.work, "&node_id=#{ctx.laptop}")
+    given = Enum.find(events, &(&1["ledger"] == "node_grant_events"))
+    given["actor"] == %{"kind" => "user", "display" => "Owner"}
   end
 
   describe "a network that asks for approval" do
@@ -236,16 +289,17 @@ defmodule SixnetWeb.Api.PlaceDecisionsTest do
       assert decided(ctx, ctx.work) == ["approval_on", "approval_off"]
     end
 
-    test "names a device that has never had a place there", ctx do
+    test "names a device that is given its first place there", ctx do
       club = network!(ctx.cred)
       place_gateway!(ctx.cred, club)
       ctx = %{ctx | work: club}
+      asks(ctx, :put, %{})
       call!(ctx.cred, :put, "/networks/#{club}/members/#{ctx.person}", 200)
-      absence(ctx, :put)
-      assert place(ctx, :put) == "absent"
+      placed!(ctx)
       assert row(ctx) == nil
+      assert place(ctx, :put) == "active"
 
-      assert [%{"type" => "let_in", "subject" => %{"name" => "laptop.person"}}] =
+      assert [%{"type" => "let_in", "subject" => %{"name" => "laptop.person"}}, _asks] =
                Enum.filter(timeline(ctx, club), &(&1["ledger"] == "place_decisions"))
     end
   end
@@ -257,8 +311,10 @@ defmodule SixnetWeb.Api.PlaceDecisionsTest do
       call!(ctx.cred, :get, "/events?after=#{cursor}&limit=500", 200)["events"]
     end
 
-    absence(ctx, :put)
-    assert fed.(fn -> for verb <- [:delete, :put], do: place(ctx, verb) end) == []
+    # Of a place it has the end and the return, and of the setting nothing.
+    fed_of_places = fed.(fn -> for verb <- [:delete, :put], do: place(ctx, verb) end)
+    resources = Enum.uniq(for event <- fed_of_places, do: event["resource"])
+    assert Enum.sort(resources) == ["nodes", "reach"]
     assert fed.(fn -> for verb <- [:put, :delete], do: asks(ctx, verb, %{}) end) == []
     assert length(decided(ctx, ctx.work)) == 4
   end
@@ -287,5 +343,26 @@ defmodule SixnetWeb.Api.PlaceDecisionsTest do
     # It goes with the device and the network it is of.
     Repo.delete_all(from(n in Node, where: n.id == ^ctx.laptop))
     refute Repo.exists?(PlaceDecision)
+  end
+
+  test "are told by the page, the later first, also of one instant", ctx do
+    for verb <- [:delete, :put, :delete], do: place(ctx, verb)
+    whole = timeline(ctx, ctx.work)
+    of_theirs = &(&1["ledger"] == "place_decisions")
+    assert ["taken_out", "let_in", "taken_out"] = for(e <- whole, of_theirs.(e), do: e["type"])
+
+    for filter <- ["", "&node_id=#{ctx.laptop}"], size <- 1..length(whole) do
+      path = "/networks/#{ctx.work}/timeline?limit=#{size}" <> filter
+      page = call!(ctx.cred, :get, path, 200)["events"]
+      assert page == Enum.take(timeline(ctx, ctx.work, filter), size)
+    end
+
+    # The two are told in the order they were written in, whatever their clock.
+    now = DateTime.utc_now()
+    Repo.query!("SET LOCAL session_replication_role = replica")
+    {3, _rows} = Repo.update_all(PlaceDecision, set: [occurred_at: now])
+    Repo.query!("SET LOCAL session_replication_role = origin")
+    written = Repo.all(from(d in PlaceDecision, order_by: [desc: d.id], select: d.id))
+    assert written == for(e <- timeline(ctx, ctx.work), of_theirs.(e), do: e["event_id"])
   end
 end

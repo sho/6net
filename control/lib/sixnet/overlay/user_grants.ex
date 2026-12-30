@@ -324,8 +324,8 @@ defmodule Sixnet.Overlay.UserGrants do
   In a caller's transaction it may answer `{:error, {:revocation_orgs_changed,
   node_id}}`, as `Sixnet.Overlay.Nodes.with_fresh_orgs/1` says.
 
-  Who let the device in is written down beside it, where it was not in already
-  (`Sixnet.Overlay.PlaceDecision`).
+  Who let the device in is written down beside it, where that gave it a place of
+  its own (`Sixnet.Overlay.PlaceDecision`).
   """
   @spec put_place(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
           {:ok, NodeGrant.t() | :absent} | {:error, term()}
@@ -351,27 +351,22 @@ defmodule Sixnet.Overlay.UserGrants do
 
   defp let_in(actor, %NodeClaim{node_id: node_id, user_id: user_id} = claim, organization) do
     at = DateTime.utc_now()
-    before = has(node_id, organization.id)
+    had_one? = own_place?(node_id, organization.id)
     opts = [owner_id: user_id, approved: true]
 
     with {:ok, given} <-
            Grants.ensure_in_transaction(actor, Repo.get!(Node, node_id), organization, opts) do
-      now = if given == :absent, do: :in, else: :place
-
-      if now != before,
+      if given != :absent and not had_one?,
         do: :ok = PlaceDecision.about_device(actor, :let_in, claim, organization.id, at)
 
       {:ok, given}
     end
   end
 
-  # What the network has for the device: a place of its own, or, with none, what
-  # its standing says.
-  defp has(node_id, org_id) do
-    case Repo.get_by(NodeGrant, node_id: node_id, organization_id: org_id, status: :active) do
-      %NodeGrant{link_id: nil} -> :place
-      _none_or_a_links -> PlaceStanding.of(node_id, org_id)
-    end
+  # A link's place is not the device's own.
+  defp own_place?(node_id, org_id) do
+    place = Repo.get_by(NodeGrant, node_id: node_id, organization_id: org_id, status: :active)
+    match?(%NodeGrant{link_id: nil}, place)
   end
 
   @doc """
@@ -389,17 +384,17 @@ defmodule Sixnet.Overlay.UserGrants do
   link, which ends with the link or the export. The other refusals are
   `put_place/4`'s of the same names. A closed network is no bar.
 
-  Who took the device out is written down beside it, where it was in
+  Who took the device out is written down beside it, where that ended its place
   (`Sixnet.Overlay.PlaceDecision`).
   """
   @spec end_place(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
           {:ok, NodeGrant.t() | :removed} | {:error, term()}
   def end_place(%Actor{} = actor, %Node{id: node_id}, %Network{id: org_id}, enrollment_id) do
     deciding(:the_network, node_id, org_id, enrollment_id, fn %NodeClaim{id: claim_id} = claim ->
-      at = DateTime.utc_now()
-
       case Repo.get_by(NodeGrant, node_id: node_id, organization_id: org_id) do
         %NodeGrant{status: :active, link_id: nil} = place ->
+          at = DateTime.utc_now()
+
           with {:ok, ended} <- Grants.deactivate(actor, place, @removed, claim_id: claim_id) do
             :ok = PlaceDecision.about_device(actor, :taken_out, claim, org_id, at)
             {:ok, ended}
@@ -409,18 +404,17 @@ defmodule Sixnet.Overlay.UserGrants do
           {:error, :link_place}
 
         none_or_ended ->
-          take_out(actor, claim, org_id, none_or_ended, at)
+          take_out(actor, claim, org_id, none_or_ended)
       end
     end)
   end
 
   # Of a device with no place there. One that would have one is taken out, and one
   # that is out by such a decision is answered as it is.
-  defp take_out(actor, %NodeClaim{node_id: node_id} = claim, org_id, place, at) do
+  defp take_out(actor, %NodeClaim{node_id: node_id}, org_id, place) do
     cond do
       PlaceStanding.of(node_id, org_id) == :in ->
         :ok = PlaceStanding.put(node_id, org_id, :removed, actor)
-        :ok = PlaceDecision.about_device(actor, :taken_out, claim, org_id, at)
         {:ok, :removed}
 
       taken_out?(node_id, org_id, place) ->

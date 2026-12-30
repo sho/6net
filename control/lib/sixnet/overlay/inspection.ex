@@ -891,7 +891,7 @@ defmodule Sixnet.Overlay.Inspection do
       had a place here.
 
   What other ledgers say of the device is the organization's, and told whole. So
-  is what it decided about the device, whether or not that had a place there.
+  is what it decided about the device, where that gave or ended a place there.
 
   What a person's keeping their device out ended is told as the end of a
   membership is, and not by them (`Sixnet.Overlay.PlaceAbsence`, "What is told of
@@ -1132,7 +1132,7 @@ defmodule Sixnet.Overlay.Inspection do
     |> maybe_before(q_opts.before)
     |> order_by([event], desc: event.occurred_at, desc: event.id)
     |> limit(^q_opts.limit)
-    |> then(&Repo.uncompiled(fn -> Repo.all(&1) end))
+    |> Repo.all()
     |> Enum.map(&entry(:place_decisions, &1, decided_about(&1, org)))
   end
 

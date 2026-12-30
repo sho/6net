@@ -587,10 +587,10 @@ Nothing of either is kept here, so:
 - a device that was taken out is on the list like any other that waits, and
   the page says so. When approval is turned off, it stays out;
 - who turned the setting, and who let a device in, is in the organisation's
-  activity, which the control API keeps. It is told when it is decided, whether or
-  not the device is given an address then, and an address has an entry of its
-  own. Turning the setting is also a line in this service's log, with the
-  organisation's id and the account's.
+  activity, which the control API keeps. Letting a device in is told where that
+  gave it its address, and the address has an entry of its own. Turning the
+  setting is also a line in this service's log, with the organisation's id and the
+  account's.
 
 ### After the control plane's database is restored
 

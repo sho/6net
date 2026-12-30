@@ -8,7 +8,7 @@ defmodule Sixnet.Repo.Migrations.CreatePlaceDecisions do
   for the three keys.
 
   Going down is refused while there is a row: with the table gone, nothing says
-  who let a device in or took it out while its person kept it out, or who had the
+  that a device was let in or taken out by a decision about it, or who had the
   network stop asking for approval. It goes down before the migration that made
   `node_claims` does.
   """
