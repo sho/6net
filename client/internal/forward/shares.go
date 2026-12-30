@@ -172,7 +172,7 @@ func (s *Shares) Apply(ctx context.Context, document *config.Document) {
 		if s.bound == nil {
 			s.bound = map[target]*binding{}
 		}
-		s.bound[t] = serve(ctx, t, ln, s.carry)
+		s.bound[t] = serve(ctx, t, fmt.Sprintf("share: [%s]:%d ", t.address, t.port), ln, s.logf, s.carry)
 		delete(s.said, t)
 		s.logf("share: carrying [%s]:%d to port %d on this machine", t.address, t.port, t.port)
 	}

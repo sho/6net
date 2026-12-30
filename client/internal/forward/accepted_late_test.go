@@ -32,7 +32,7 @@ func TestAPeerThatIsAcceptedAsItsBindingEndsIsReset(t *testing.T) {
 	ln.late <- peer
 	close(ln.late)
 
-	b := serve(context.Background(), target{}, ln, func(context.Context, *binding, net.Conn) {
+	b := serve(context.Background(), target{}, "", ln, nil, func(context.Context, *binding, net.Conn) {
 		t.Error("it was let in")
 	})
 	b.stop()

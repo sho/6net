@@ -45,7 +45,7 @@ type exit struct {
 	closes atomic.Int32
 }
 
-func newExit(t *testing.T, most, each int) *exit {
+func newExit(t *testing.T, most, each int, also ...func(*Relay)) *exit {
 	t.Helper()
 	host, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -73,6 +73,9 @@ func newExit(t *testing.T, most, each int) *exit {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", host.Addr().String())
 	}
 	relay.max, relay.each = most, each
+	for _, set := range also {
+		set(relay)
+	}
 
 	go func() {
 		for {

@@ -40,6 +40,7 @@ import (
 
 	"github.com/sho/6net/client/internal/carry"
 	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/listening"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/undelivered"
 )
@@ -169,6 +170,9 @@ const dialTimeout = 5 * time.Second
 type limits struct {
 	most              int
 	handshake, linger time.Duration
+	// alive is how peers are asked whether they are there, and zero is
+	// carry.Alive.
+	alive carry.Asking
 }
 
 // Proxy is a proxy that is listening.
@@ -190,7 +194,11 @@ type Proxy struct {
 	life context.Context
 	end  context.CancelFunc
 	done chan struct{}
-	each sync.WaitGroup
+	// accepting ends as Close begins, so that it does not wait for a pause of
+	// the loop that accepts.
+	accepting context.Context
+	accepted  context.CancelFunc
+	each      sync.WaitGroup
 }
 
 // connection is one client of the proxy. life ends when it is given up.
@@ -262,6 +270,7 @@ func serve(spec Spec, dial Dial, logf func(format string, args ...any), has limi
 		p.wants = &login{name: fieldOf(Username), password: fieldOf(spec.Password)}
 	}
 	p.life, p.end = context.WithCancel(context.Background())
+	p.accepting, p.accepted = context.WithCancel(p.life)
 	go p.accept()
 	return p, nil
 }
@@ -270,8 +279,9 @@ func serve(spec Spec, dial Dial, logf func(format string, args ...any), has limi
 func (p *Proxy) accept() {
 	defer close(p.done)
 	defer p.ln.Close()
+	arrivals := listening.Loop{Listener: p.ln, Done: p.accepting.Done(), Log: p.logf}
 	for {
-		conn, err := p.ln.Accept()
+		conn, err := arrivals.Accept()
 		if err != nil {
 			return
 		}
@@ -403,6 +413,7 @@ func (p *Proxy) serve(c *connection) {
 		p.logf("client connection failed: %v", err)
 		return
 	}
+	p.alive.Ask(peer)
 	from, _ := tsnode.AddrPort(peer.LocalAddr())
 	reply(client, succeeded, from)
 	if !p.connected(c, target) || !unwatched() {
@@ -457,6 +468,7 @@ const closing = 2 * time.Second
 // of MaxConnections, and closing: under three seconds.
 func (p *Proxy) Close() {
 	_ = p.ln.Close()
+	p.accepted()
 	<-p.done
 
 	var carried []*connection
