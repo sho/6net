@@ -2255,6 +2255,21 @@ leases", below).
   is asked for, and not again. A node below the control plane's version floor
   binds and closes no listener. The daemon and `egress.RunRelay` keep all of
   this alike: they run one set of relays.
+- **How many tunnels an exit relay carries.** At most 1024 at once for each
+  organization the node is an exit for, and at most 256 of them from one
+  client address. One more is answered `429 Too Many Requests`, with
+  `X-Egress-Reason` saying which of the two it met, and then the end of the
+  stream. The control plane is not asked about it and records nothing of it.
+  The node's log says `egress: <organization> [<address>]:<port>: refused
+  <client>: <reason>`, five times and then once every ten seconds. A request
+  has its place from when the relay knows which address it came from, so one
+  that is still being decided counts, and gives it back when it is refused or
+  when its tunnel is over. A request that cannot be read, or whose sender the
+  relay cannot name, takes none. A tunnel is not closed for being quiet while
+  neither end has finished, so a client can keep all 256 of its places for as
+  long as it likes, and an address that has none left is refused while others
+  are not. 6net's gateway is one client address, for everything it sends
+  through an exit.
 - **What the dialling end does not close.** A connection a node dialled is
   held to its rules from the first time they admit it, asked as the dial
   begins and as it returns: until then the far end's rules let it in, and

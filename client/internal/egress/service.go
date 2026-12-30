@@ -60,6 +60,9 @@ type Config struct {
 	// LiteralAllow is the org's allowlist entries that are IP literals; a bare
 	// IP-literal CONNECT target is refused unless it is one of these.
 	LiteralAllow []string
+
+	// Log is the relay's Log. Nil is silence.
+	Log func(format string, args ...any)
 }
 
 // ListenerFactory binds a listener on one explicit overlay address and port.
@@ -155,6 +158,7 @@ func StartService(cfg Config, factory ListenerFactory, org string, port int) (*S
 		Dial:         cfg.Dial,
 		Lookup:       cfg.Lookup,
 		LiteralAllow: cfg.LiteralAllow,
+		Log:          cfg.Log,
 	}
 	if cfg.Peers != nil {
 		relay.Peers = cfg.Peers(addr)

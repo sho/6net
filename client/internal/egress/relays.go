@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"fmt"
 	"slices"
 	"sync"
 
@@ -27,7 +28,9 @@ type Relays struct {
 	// is built from. NewRelays gives both as the node's own.
 	Listen ListenerFactory
 	Wire   func(*config.Document) Config
-	// Log says what was bound, what was closed and what could not be bound.
+	// Log says what was bound, what was closed and what could not be bound,
+	// and which clients a relay had no place for. A relay says that while it
+	// serves, so Log is called from more than one place at once.
 	Log func(format string, args ...any)
 
 	running map[listener]*Serving
@@ -128,6 +131,9 @@ func (r *Relays) StopAll() {
 // that waits does not log once a poll.
 func (r *Relays) bind(cfg Config, listeners []listener, said map[listener]string) {
 	for _, l := range listeners {
+		cfg.Log = func(format string, args ...any) {
+			r.Log("egress: %s: %s", l, fmt.Sprintf(format, args...))
+		}
 		serving, err := StartService(cfg, r.Listen, l.org, l.port)
 		if err != nil {
 			reason := err.Error()

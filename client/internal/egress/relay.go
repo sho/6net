@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/carry"
+	"github.com/sho/6net/client/internal/tsnode"
 )
 
 // PeerResolver attributes an inbound overlay connection to the address that
@@ -74,8 +75,20 @@ type Relay struct {
 	// finished; zero means carry.Linger. A test's knob, as HeaderDeadline is.
 	Linger time.Duration
 
+	// Log is where the relay says that it turned a client away for having no
+	// place for it. Nil is silence. It is said as often as clients ask, so it
+	// is limited: five lines of a kind, then one every ten seconds.
+	Log     func(format string, args ...any)
+	limit   sync.Once
+	limited func(format string, args ...any)
+
+	// max is how many places there are, and each how many of them one client
+	// address may have: MaxTunnels and MaxClientTunnels, when zero. Tests'
+	// knobs, as HeaderDeadline is.
+	max, each int
+
 	// mu guards the connection set, the in-flight counter, the shutdown flag,
-	// the relay's context, and LiteralAllow once the relay serves.
+	// the relay's context, the places, and LiteralAllow once the relay serves.
 	//
 	// accepted holds every connection the accept loop has handed to handle,
 	// from the moment it is accepted until it is a tunnel, which ctx ends, or
@@ -89,6 +102,11 @@ type Relay struct {
 	active   int
 	accepted map[net.Conn]struct{}
 	shutdown bool
+
+	// places is how many are taken, and from how many of them each client
+	// address has.
+	places int
+	from   map[netip.Addr]int
 
 	// ctx is what the relay's onward work for a request runs on: who the
 	// peer is, the question to 6net, the lookup, the dial and the tunnel.
@@ -113,6 +131,21 @@ const defaultHeaderDeadline = 10 * time.Second
 // name resolved to has its own ten seconds, so an address that says nothing
 // does not spend the time of the next.
 const defaultDialTimeout = 10 * time.Second
+
+// MaxTunnels is how many tunnels a relay carries at once. A relay is one
+// organization's exit on this node, so each organization has its own.
+//
+// There is no limit on how long a tunnel may be quiet while neither end has
+// finished, so nothing but this bounds how many there are.
+const MaxTunnels = 1024
+
+// MaxClientTunnels is how many of those one client address may have.
+//
+// A quarter of the whole, as a share gives one peer, so that no client alone,
+// and no three together, can take every place. It is not smaller because one
+// client is not always one program: 6net's gateway is a client of an exit, and
+// stands for everything 6net itself sends through it.
+const MaxClientTunnels = 256
 
 // WaitIdle blocks until every in-flight tunnel has reported its close. It drains
 // reports; it does not interrupt them. An open-but-idle tunnel never ends on its
@@ -233,6 +266,52 @@ func (r *Relay) refuse(c net.Conn, code int, reason string) {
 	}
 }
 
+// take gives client a place, or says why there is none for it. It looks and
+// takes under one lock, so requests that arrive together cannot pass the limit
+// between them.
+func (r *Relay) take(client netip.Addr) (full string) {
+	most, each := r.max, r.each
+	if most == 0 {
+		most = MaxTunnels
+	}
+	if each == 0 {
+		each = MaxClientTunnels
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.from[client] >= each {
+		return fmt.Sprintf("this address has %d tunnels already, which is the most one has at once", each)
+	}
+	if r.places >= most {
+		return fmt.Sprintf("this exit has %d tunnels already, which is the most at once", most)
+	}
+	if r.from == nil {
+		r.from = make(map[netip.Addr]int)
+	}
+	r.from[client]++
+	r.places++
+	return ""
+}
+
+func (r *Relay) give(client netip.Addr) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.places--
+	if r.from[client]--; r.from[client] == 0 {
+		delete(r.from, client)
+	}
+}
+
+// logf says something about one request, within the limit.
+func (r *Relay) logf(format string, args ...any) {
+	if r.Log == nil {
+		return
+	}
+	r.limit.Do(func() { r.limited = tsnode.RateLimit(r.Log, 10*time.Second, 5, 4) })
+	r.limited(format, args...)
+}
+
 func (r *Relay) unaccept(c net.Conn) {
 	r.mu.Lock()
 	delete(r.accepted, c)
@@ -319,14 +398,30 @@ func (r *Relay) handle(client net.Conn) {
 		return
 	}
 
+	// The place is taken before 6net is asked, so a request there is no room
+	// for costs no question and leaves no record of an admission that carried
+	// nothing. It is given back before a refusal is written: a client that has
+	// read its refusal can ask again at once.
+	if full := r.take(src); full != "" {
+		r.logf("refused %s: %s", src, full)
+		r.refuse(client, http.StatusTooManyRequests, full)
+		return
+	}
+	give := sync.OnceFunc(func() { r.give(src) })
+	defer give()
+	refuse := func(code int, reason string) {
+		give()
+		r.refuse(client, code, reason)
+	}
+
 	// Authoritative, every time, with no cached answer to fall back on.
 	decision, err := r.Admit.Admit(ctx, src, host, port)
 	if err != nil {
-		r.refuse(client, http.StatusBadGateway, "admit unavailable")
+		refuse(http.StatusBadGateway, "admit unavailable")
 		return
 	}
 	if !decision.Admitted {
-		r.refuse(client, http.StatusForbidden, "refused: "+decision.Reason)
+		refuse(http.StatusForbidden, "refused: "+decision.Reason)
 		return
 	}
 
@@ -334,7 +429,7 @@ func (r *Relay) handle(client net.Conn) {
 	// there is no second lookup for the transport to disagree with.
 	addrs, err := r.Lookup(ctx, host)
 	if err != nil {
-		r.refuse(client, http.StatusBadGateway, "resolution failed")
+		refuse(http.StatusBadGateway, "resolution failed")
 		return
 	}
 	hygiene := r.Hygiene
@@ -342,14 +437,14 @@ func (r *Relay) handle(client net.Conn) {
 		hygiene = CheckResolved
 	}
 	if err := hygiene(addrs); err != nil {
-		r.refuse(client, http.StatusForbidden, err.Error())
+		refuse(http.StatusForbidden, err.Error())
 		_ = r.Admit.Close(reported, decision.FactID, 0, 0, "hygiene_refused")
 		return
 	}
 
 	upstream, err := r.dialPinned(ctx, addrs, port)
 	if err != nil {
-		r.refuse(client, http.StatusBadGateway, "upstream unreachable")
+		refuse(http.StatusBadGateway, "upstream unreachable")
 		_ = r.Admit.Close(reported, decision.FactID, 0, 0, "upstream_unreachable")
 		return
 	}
@@ -370,6 +465,10 @@ func (r *Relay) handle(client net.Conn) {
 		linger = carry.Linger
 	}
 	toHost, fromHost := carry.Both(ctx, upstream, client, early, linger)
+
+	// The tunnel is over. Its report has its own time limit, and holds nobody
+	// else's place.
+	give()
 
 	_ = r.Admit.Close(reported, decision.FactID, toHost, fromHost, "eof")
 }
