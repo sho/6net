@@ -861,6 +861,25 @@ defmodule SixnetWeb.Api.PlaceAbsenceTest do
       assert [[_ | _] = rows, []] = unshared
       assert Enum.all?(rows, &(&1["actor"] == by_them))
 
+      path = "/networks/#{partner}/nodes/#{phone}/place"
+
+      taken_out =
+        added(ctx, fn -> call!(cred, :delete, path, 200, %{enrollment_id: nil}, as_priya) end)
+
+      assert [[_ | _] = there, [_ | _] = by_the_link] = taken_out
+      assert Enum.all?(there ++ by_the_link, &(&1["actor"] == by_them))
+
+      let_in =
+        added(ctx, fn ->
+          call!(cred, :put, path, 200, %{enrollment_id: nil}, as_priya)
+          sweep()
+        end)
+
+      # What a job of another name does is told by that name.
+      assert [[_ | _] = there, [by_the_sweep]] = let_in
+      assert Enum.all?(there, &(&1["actor"] == by_them))
+      assert by_the_sweep["actor"] == %{"kind" => "system", "display" => "link_sweep"}
+
       removed =
         added(ctx, fn -> call!(cred, :delete, "/nodes/#{phone}", 200, %{}, as_priya) end)
 
