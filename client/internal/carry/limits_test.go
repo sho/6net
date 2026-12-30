@@ -127,9 +127,9 @@ func beside(t *testing.T, most limits, first func() *scripted, test func(t *test
 			go func() {
 				defer close(done)
 				if who == "the program" {
-					both(ctx, first(), near, nil, most)
+					both(ctx, first(), near, nil, most, func() {})
 				} else {
-					both(ctx, near, first(), nil, most)
+					both(ctx, near, first(), nil, most, func() {})
 				}
 			}()
 			test(t, far, stop, done)
@@ -206,9 +206,9 @@ func TestASideThatEndedItsStreamIsOwedOnlyWhileItIsThere(t *testing.T) {
 				go func() {
 					defer close(done)
 					if who == "the program" {
-						both(t.Context(), near, other, nil, patient)
+						both(t.Context(), near, other, nil, patient, func() {})
 					} else {
-						both(t.Context(), other, near, nil, patient)
+						both(t.Context(), other, near, nil, patient, func() {})
 					}
 				}()
 
@@ -276,7 +276,7 @@ func TestWhatIsOwedIsNotKeptForEver(t *testing.T) {
 			defer stop()
 			done := make(chan struct{})
 			began := time.Now()
-			go func() { defer close(done); both(ctx, saysAndBreaks([]byte("part")), there, nil, c.most) }()
+			go func() { defer close(done); both(ctx, saysAndBreaks([]byte("part")), there, nil, c.most, func() {}) }()
 			if c.stop || c.gone {
 				select {
 				case <-done:
@@ -390,7 +390,7 @@ func TestTheOtherSideOfABreakIsClosedNoOtherWay(t *testing.T) {
 			}
 		}
 		there.write = func(b []byte) (int, error) { return len(b), nil }
-		both(t.Context(), here, there, nil, patient)
+		both(t.Context(), here, there, nil, patient, func() {})
 		if there.first != "reset" {
 			t.Fatalf("the peer of a program that broke was %s first, want it reset", there.first)
 		}
@@ -420,7 +420,7 @@ func TestAWriteThatIsToldOfABreakAsItIsAskedDidNotRunOutOfTime(t *testing.T) {
 	}
 	here.read = func([]byte) (int, error) { <-writing; return 0, io.EOF }
 	done := make(chan struct{})
-	go func() { defer close(done); both(t.Context(), here, there, nil, patient) }()
+	go func() { defer close(done); both(t.Context(), here, there, nil, patient, func() {}) }()
 	says(t, peer, "a request")
 	if _, err := rest(t, peer); err == nil {
 		t.Error("the peer read the end of a stream that broke")
@@ -442,7 +442,7 @@ func TestAnEndIsBelievedWhereTheWritesErrorIsNotTheSystems(t *testing.T) {
 	}
 	here.read = func([]byte) (int, error) { <-refused; time.Sleep(20 * time.Millisecond); return 0, io.EOF }
 	done := make(chan struct{})
-	go func() { defer close(done); both(t.Context(), here, there, nil, patient) }()
+	go func() { defer close(done); both(t.Context(), here, there, nil, patient, func() {}) }()
 	says(t, peer, "a request")
 	isEnded(t, "peer", peer, "")
 	_ = peer.Close()
@@ -510,7 +510,7 @@ func TestASideThatBrokeIsNotKeptForWhatItSaid(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
 	done := make(chan struct{})
-	go func() { defer close(done); both(ctx, here, there, nil, patient) }()
+	go func() { defer close(done); both(ctx, here, there, nil, patient, func() {}) }()
 	select {
 	case <-here.closed:
 	case <-time.After(10 * time.Second):
@@ -532,7 +532,7 @@ func TestAProgramThatRefusedIsResetWhenItsPeerBreaks(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		both(t.Context(), here, saysAndBreaks([]byte("a request")), nil, patient)
+		both(t.Context(), here, saysAndBreaks([]byte("a request")), nil, patient, func() {})
 	}()
 	soon(t, done)
 	if here.first != "reset" {
@@ -552,7 +552,7 @@ func TestAProgramThatRefusesAndSaysNothingIsGivenUp(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		both(t.Context(), refusing{here}, there, nil, limits{linger: long, silence: 300 * time.Millisecond})
+		both(t.Context(), refusing{here}, there, nil, limits{linger: long, silence: 300 * time.Millisecond}, func() {})
 	}()
 	says(t, peer, "a request")
 	soon(t, done)
@@ -608,7 +608,7 @@ func TestAProgramThatStoppedReadingAloneIsHeardToItsEnd(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		both(t.Context(), here, there, nil, limits{linger: long, silence: 200 * time.Millisecond})
+		both(t.Context(), here, there, nil, limits{linger: long, silence: 200 * time.Millisecond}, func() {})
 	}()
 	<-refused
 	answer := bytes.Repeat([]byte("0123456789"), 6)
@@ -649,7 +649,7 @@ func TestAProgramThatBreaksIsOwedNothing(t *testing.T) {
 		return 0, system(syscall.ECONNRESET)
 	}
 	done := make(chan struct{})
-	go func() { defer close(done); both(t.Context(), here, there, nil, patient) }()
+	go func() { defer close(done); both(t.Context(), here, there, nil, patient, func() {}) }()
 	<-there.closed
 	select {
 	case <-done:
@@ -679,7 +679,7 @@ func TestWhatAPeerIsOwedAtTheLingerIsDelivered(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		both(t.Context(), here, there, nil, limits{linger: 50 * time.Millisecond, silence: long})
+		both(t.Context(), here, there, nil, limits{linger: 50 * time.Millisecond, silence: long}, func() {})
 	}()
 	soon(t, done)
 	if left != 0 {

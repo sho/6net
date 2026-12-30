@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sho/6net/client/internal/carry"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/tsnode"
 )
@@ -72,7 +73,7 @@ func TestPortZeroIsRefusedBeforeTheNodeIsAsked(t *testing.T) {
 func small(t *testing.T, limit int, handshake time.Duration) (string, *overlay, *lines) {
 	t.Helper()
 	node, log := &overlay{}, &lines{}
-	proxy, err := serve(Spec{Network: "tcp", Address: "127.0.0.1:0"}, node.dial, log.logf, limit, handshake)
+	proxy, err := serve(Spec{Network: "tcp", Address: "127.0.0.1:0"}, node.dial, log.logf, limits{most: limit, handshake: handshake, linger: carry.Linger})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,8 +156,8 @@ func TestTheLimitIsTwoHundredAndFiftySixAndTenSeconds(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer proxy.Close()
-	if g := proxy.ln.(*guard); g.limit != MaxConnections || g.handshake != HandshakeTimeout {
-		t.Fatalf("a started proxy holds %d clients and gives each %s to ask", g.limit, g.handshake)
+	if proxy.most != MaxConnections || proxy.handshake != HandshakeTimeout {
+		t.Fatalf("a started proxy holds %d clients and gives each %s to ask", proxy.most, proxy.handshake)
 	}
 }
 
@@ -212,7 +213,8 @@ func TestARequestOneByteShortIsClosedWhenItsTimeIsUp(t *testing.T) {
 		"a name after a sign-in":          {"example.com:443", secret},
 	} {
 		node, log := &overlay{}, &lines{}
-		proxy, err := serve(Spec{Network: "tcp", Address: "127.0.0.1:0", Password: c.password}, node.dial, log.logf, 8, 300*time.Millisecond)
+		proxy, err := serve(Spec{Network: "tcp", Address: "127.0.0.1:0", Password: c.password}, node.dial, log.logf,
+			limits{most: 8, handshake: 300 * time.Millisecond, linger: carry.Linger})
 		if err != nil {
 			t.Fatal(err)
 		}

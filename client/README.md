@@ -1593,35 +1593,48 @@ curl --proxy socks5://127.0.0.1:1080 'http://[fd06:6e7:0:a::9]:8080/'
   `(umask 077; openssl rand -hex 32 > PATH)`. One shorter than 16 bytes is
   refused. Wrong passwords are not counted, slowed down or logged, so its
   length is all that stands between a program on this machine and the proxy.
-- The proxy has at most 256 clients at once, and closes one more as it
-  connects. A client has 10 seconds from connecting to say where it wants to
+- The proxy has at most 256 clients at once. A client holds its place until
+  both sides are over. When the proxy is full, the connection whose program
+  finished sending longest ago gives way to a new client: that program is
+  reset, and the log says where it was connected to. Where no program has
+  finished, the new client is closed as it connects. A client has 10 seconds from connecting to say where it wants to
   go. A connection that is carrying something is never closed for being
-  quiet. So whoever can connect can keep others out: a program that connects
-  again every 10 seconds and asks for nothing holds a place each time,
-  password or not, and one that has signed in and opened a connection holds
-  its place for as long as it likes. On a loopback port that is any program
-  on the machine. A unix socket is the answer to that too: only the user the
-  client runs as can connect at all.
-- Access that ends does not end a connection that is already open, here or
-  on a device with an interface. A connection ends when either side closes
-  it, or when the device stops.
+  quiet while neither side has finished sending. So whoever can connect can
+  keep others out: a program that connects again every 10 seconds and asks for
+  nothing holds a place each time, password or not, and one that has signed in
+  and opened a connection holds its place for as long as it likes. On a
+  loopback port that is any program on the machine. A unix socket is the
+  answer to that too: only the user the client runs as can connect at all.
+- **A side reads the end of the stream only where the other side ended it.**
+  Each direction ends by itself: a program that has no more to send can say so
+  and still be answered, as `nc -N` does. Where one side breaks instead, the
+  other is reset once its system has what it was told before that. A unix
+  socket has no reset to send, so a program behind one reads the end of the
+  stream there. A program that is killed with nothing unread is closed by its
+  system as one that finished, and its peer reads an end.
+- Once one side has finished sending, the other has a limit. A peer that says
+  nothing for ten minutes after the program has finished is given up, and the
+  program is reset: an answer that takes longer to begin, or stops for longer,
+  is cut. A program may go on sending for 30 seconds after its peer has
+  finished. A program that hangs up reads as one that has finished, until its
+  system says otherwise: on a unix socket within seconds, and on a loopback port
+  about a minute after it hung up, on Linux and macOS as they come. Then its
+  connection is over and its place free.
+- Access that ends also ends a connection that is open already ("When access
+  to an open connection is withdrawn", below).
+- When the client stops, every connection open through the proxy ends: both
+  sides are reset, except a side whose stream had ended, which is closed the
+  ordinary way. So is a program that is still saying where it wants to go, or
+  whose peer is still being reached. The peers are told sixteen at a time,
+  which takes up to a second with 256 open, and never holds up the stop for
+  more than three. On a relayed path most of them hear it, and not always all: a
+  reset is sent once.
 - Each refusal is one line in the log, and a client decides how many there
   are. So after five lines of a kind the log says `[RATELIMIT]` and writes no
   more of that kind for twenty seconds. The next one after that is written,
   below a line that says how many were not (`(35 dropped)`). Every refusal
   the proxy itself makes is of one kind, so a client that is refused often
   hides which of its refusals were which: they are counted, and not recorded.
-
-Two limits come from the engine's SOCKS5 server, and stay until the engine is
-updated:
-
-- The password is not compared in constant time. A program on this machine
-  that can time its attempts closely may learn it faster than by guessing.
-  Where that matters, use a unix socket, which other users cannot open at all.
-- A connection through the proxy is closed as soon as either side has no more
-  to send. A program that sends everything, ends its sending half and then
-  waits for the answer (`nc -N`, or `ssh host command < file`) can lose the
-  answer. `--forward-shares` does not have this limit.
 
 **In: `--forward-shares`.** Each port this device shares
 (`6net share PORT --org ORG --kind KIND`, or an `api`, `ssh` or `desk`

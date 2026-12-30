@@ -13,6 +13,10 @@
 // a unix socket only its owner can open. A loopback port is open to every
 // user and process on the machine; a password file narrows that to the ones
 // that can read the file.
+//
+// The proxy speaks as much of SOCKS5 as that takes (handshake.go), and then
+// carries between the program and its peer as a share does (internal/carry):
+// each is told how the other ended.
 package socks
 
 import (
@@ -26,6 +30,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +38,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/sho/6net/client/internal/carry"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/undelivered"
@@ -46,11 +52,9 @@ const Username = "6net"
 const maxPassword = 255
 
 // MinPassword is the shortest password taken. Nothing counts the wrong ones a
-// client tries or slows it down, and nothing can log them: the server answers
-// a wrong password and a right one from the same place, and says nothing of
-// either. What stands between a program on this machine and the proxy is how
-// long the password is, so it is one made by a generator
-// (`openssl rand -hex 32`), not one a person chose.
+// client tries, slows it down or logs them. What stands between a program on
+// this machine and the proxy is how long the password is, so it is one made by
+// a generator (`openssl rand -hex 32`), not one a person chose.
 const MinPassword = 16
 
 // Spec is where the proxy listens and what a client must present. The zero
@@ -147,10 +151,56 @@ func readPassword(path string) (string, error) {
 // or meeting the head's rules.
 type Dial func(ctx context.Context, dst netip.AddrPort) (net.Conn, error)
 
+// MaxConnections is how many clients the proxy has at once, counting the ones
+// that have not yet said anything. One more is closed as it is accepted.
+const MaxConnections = 256
+
+// HandshakeTimeout is how long a client has, from connecting, to finish its
+// first request: the greeting, the password where one is asked for, and where
+// it wants to go. A connection that is carrying something has no deadline.
+const HandshakeTimeout = 10 * time.Second
+
+// dialTimeout is how long the node has to reach where a client wants to go.
+const dialTimeout = 5 * time.Second
+
+// limits is what a proxy has: how many clients, how long each has for its first
+// request, and how long a program may go on sending once its peer has finished.
+type limits struct {
+	most              int
+	handshake, linger time.Duration
+}
+
 // Proxy is a proxy that is listening.
 type Proxy struct {
 	ln   net.Listener
+	dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// wants is what a client has to sign in with, or nil.
+	wants *login
+	limits
+	logf func(format string, args ...any)
+
+	// open is the clients there are, the oldest first. mu guards it, and what
+	// is said of each in it.
+	mu   sync.Mutex
+	open []*connection
+
+	// life ends when the proxy is closed, and done is closed when it accepts
+	// no more. each counts the clients.
+	life context.Context
+	end  context.CancelFunc
 	done chan struct{}
+	each sync.WaitGroup
+}
+
+// connection is one client of the proxy. life ends when it is given up.
+type connection struct {
+	net.Conn
+	life context.Context
+	end  context.CancelFunc
+	// peer is where it has been connected to, and empty until it has.
+	peer string
+	// finished is when the program ended its stream, and zero until it has.
+	finished time.Time
 }
 
 // Start binds where spec says and serves until Close. It says where it
@@ -158,17 +208,20 @@ type Proxy struct {
 // process on the machine can use it. It says so to logf and nowhere else:
 // with a nil logf nothing says it.
 func Start(spec Spec, dial Dial, logf func(format string, args ...any)) (*Proxy, error) {
-	return serve(spec, dial, logf, MaxConnections, HandshakeTimeout)
+	return serve(spec, dial, logf, limits{most: MaxConnections, handshake: HandshakeTimeout, linger: carry.Linger})
 }
 
-// serve is Start with its two limits named, which a test makes small.
-func serve(spec Spec, dial Dial, logf func(format string, args ...any), limit int, handshake time.Duration) (*Proxy, error) {
+// serve is Start with its limits named, which a test makes small.
+func serve(spec Spec, dial Dial, logf func(format string, args ...any), has limits) (*Proxy, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
 	kept, err := tsnode.ReservedSubnets()
 	if err != nil {
 		return nil, fmt.Errorf("socks5: %w", err)
+	}
+	if len(spec.Password) > maxPassword {
+		return nil, fmt.Errorf("socks5: the password is longer than the %d bytes a client can send", maxPassword)
 	}
 	ln, err := listen(spec)
 	if err != nil {
@@ -197,27 +250,183 @@ func serve(spec Spec, dial Dial, logf func(format string, args ...any), limit in
 		logf("socks5: %s", oneLine(fmt.Sprintf(format, args...)))
 	}, 10*time.Second, 5, 10)
 
-	server := tsnode.Socks5{
-		Dial:     only(dial, kept),
-		Password: spec.Password,
-		Logf:     limited,
+	p := &Proxy{
+		ln:     ln,
+		dial:   only(dial, kept),
+		limits: has,
+		logf:   limited,
+		done:   make(chan struct{}),
 	}
 	if spec.Password != "" {
-		server.Username = Username
+		p.wants = &login{name: fieldOf(Username), password: fieldOf(spec.Password)}
 	}
-	guarded := &guard{
-		Listener:  ln,
-		password:  spec.Password != "",
-		limit:     limit,
-		handshake: handshake,
-		logf:      limited,
-	}
-	p := &Proxy{ln: guarded, done: make(chan struct{})}
-	go func() {
-		defer close(p.done)
-		_ = server.Serve(guarded)
-	}()
+	p.life, p.end = context.WithCancel(context.Background())
+	go p.accept()
 	return p, nil
+}
+
+// accept has each client served until the listener is closed.
+func (p *Proxy) accept() {
+	defer close(p.done)
+	defer p.ln.Close()
+	for {
+		conn, err := p.ln.Accept()
+		if err != nil {
+			return
+		}
+		c := p.admit(conn)
+		if c == nil {
+			_ = conn.Close()
+			p.logf("closed a new connection: %d are open already, which is the most at once", p.most)
+			continue
+		}
+		p.each.Go(func() {
+			defer p.over(c)
+			p.serve(c)
+		})
+	}
+}
+
+// admit has conn be a client, or answers nil where there is no room for it.
+//
+// Where all there may be are there, the one whose program finished sending the
+// longest ago gives way. Its program may have hung up, which cannot be told at
+// once, and a peer that never answers would keep the place for all of
+// carry.Silence. So a program that waits for a slow answer has its place for as
+// long as there is room.
+func (p *Proxy) admit(conn net.Conn) *connection {
+	p.mu.Lock()
+	var out *connection
+	if len(p.open) >= p.most {
+		for _, c := range p.open {
+			if !c.finished.IsZero() && (out == nil || c.finished.Before(out.finished)) {
+				out = c
+			}
+		}
+		if out == nil {
+			p.mu.Unlock()
+			return nil
+		}
+		p.overLocked(out)
+	}
+	c := &connection{Conn: conn}
+	c.life, c.end = context.WithCancel(p.life)
+	p.open = append(p.open, c)
+	p.mu.Unlock()
+	if out != nil {
+		p.logf("gave up a connection to %s, whose program finished sending %s ago, for a new one: %d are open already, which is the most at once",
+			out.peer, time.Since(out.finished).Round(time.Second), p.most)
+		out.end()
+	}
+	return c
+}
+
+// over says that c is a client no more. It can be said again.
+func (p *Proxy) over(c *connection) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.overLocked(c)
+}
+
+func (p *Proxy) overLocked(c *connection) {
+	if at := slices.Index(p.open, c); at >= 0 {
+		p.open = slices.Delete(p.open, at, at+1)
+	}
+}
+
+// connected says where c has been connected to. It answers false where c has
+// been given up: Close asks which clients have a peer under the same lock.
+func (p *Proxy) connected(c *connection, peer string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c.peer = peer
+	return c.life.Err() == nil
+}
+
+// asks is how often a program that has finished sending is asked whether it is
+// there, and how often the answer is looked at.
+const asks = 2 * time.Second
+
+// finished says that c's program has ended its stream, and gives c up once the
+// program is found to be gone: at once on a unix socket, and on a loopback port
+// once this machine's system has forgotten its end of the connection, which is a
+// minute after it was closed (undelivered.Gone).
+func (p *Proxy) finished(c *connection) {
+	p.mu.Lock()
+	c.finished = time.Now()
+	p.mu.Unlock()
+	if tcp, ok := c.Conn.(*net.TCPConn); ok {
+		_ = tcp.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: asks, Interval: asks, Count: 3})
+	}
+	p.each.Go(func() {
+		tick := time.NewTicker(asks)
+		defer tick.Stop()
+		for {
+			select {
+			case <-c.life.Done():
+				return
+			case <-tick.C:
+			}
+			if undelivered.Gone(c.Conn) {
+				c.end()
+				return
+			}
+		}
+	})
+}
+
+// serve has a client say where it wants to go, and carries what it and its
+// peer say to each other until both are done, or it is given up (carry.Both).
+// The peer is given Silence and the program Linger, as the loopback proxy of an
+// exit gives them.
+//
+// A client the proxy refuses has been told so, and is closed the ordinary way.
+// One it has when it is closed itself is reset.
+func (p *Proxy) serve(c *connection) {
+	client := c.Conn
+	defer client.Close()
+	defer c.end()
+	unwatched := context.AfterFunc(c.life, func() { carry.Reset(client) })
+	defer unwatched()
+
+	_ = client.SetDeadline(time.Now().Add(p.handshake))
+	target, err := handshake(client, p.wants)
+	if err != nil {
+		if c.life.Err() == nil && !errors.Is(err, errWrongLogin) {
+			p.logf("client connection failed: %v", err)
+		}
+		return
+	}
+	// The request is in. From here the connection is the client's to keep for
+	// as long as it carries something.
+	_ = client.SetDeadline(time.Time{})
+
+	ctx, cancel := context.WithTimeout(c.life, dialTimeout)
+	peer, err := p.dial(ctx, "tcp", target)
+	cancel()
+	if c.life.Err() != nil {
+		// Whether the dial was given up or not. A peer that was reached has
+		// been told nothing.
+		if err == nil {
+			carry.Reset(peer)
+		}
+		carry.Reset(client)
+		return
+	}
+	if err != nil {
+		reply(client, generalFailure, netip.AddrPort{})
+		p.logf("client connection failed: %v", err)
+		return
+	}
+	from, _ := tsnode.AddrPort(peer.LocalAddr())
+	reply(client, succeeded, from)
+	if !p.connected(c, target) || !unwatched() {
+		// Closed since.
+		carry.Reset(peer)
+		carry.Reset(client)
+		return
+	}
+	carry.Noting(c.life, peer, client, nil, p.linger, func() { p.finished(c) })
 }
 
 // oneLine is s with every control character written as a space, so that what
@@ -239,11 +448,59 @@ func (p *Proxy) Port() uint16 {
 	return 0
 }
 
-// Close stops accepting, and removes a unix socket. Connections already open
-// end when the node they run through does.
+// batch is how many connections Close ends together, and pause how long it lets
+// what their peers are told leave before the next. A reset is one packet and is
+// sent once, and a queue on a relayed path that is full drops what is in it
+// (egress.Preflight.Drain has the sizes).
+const (
+	batch = 16
+	pause = 50 * time.Millisecond
+)
+
+// closing is how long Close waits for what it has ended to be over: a dial that
+// does not end when it is told to is left.
+const closing = 2 * time.Second
+
+// Close stops accepting, removes a unix socket, and ends every connection there
+// is: both sides are reset, except one whose stream had ended, which is closed
+// the ordinary way. A client that has no peer is ended at once, and the others a
+// batch at a time, the oldest first.
+//
+// It returns when the last batch has had its pause too, so the node is to be
+// closed after it: a node that is closed drops what it has not sent. On a
+// relayed path a peer may still not hear. It takes at most pause for each batch
+// of MaxConnections, and closing: under three seconds.
 func (p *Proxy) Close() {
 	_ = p.ln.Close()
 	<-p.done
+
+	var carried []*connection
+	p.mu.Lock()
+	for _, c := range p.open {
+		if c.peer == "" {
+			c.end()
+		} else {
+			carried = append(carried, c)
+		}
+	}
+	p.mu.Unlock()
+	for some := range slices.Chunk(carried, batch) {
+		for _, c := range some {
+			c.end()
+		}
+		time.Sleep(pause)
+	}
+
+	p.end()
+	over := make(chan struct{})
+	go func() {
+		p.each.Wait()
+		close(over)
+	}()
+	select {
+	case <-over:
+	case <-time.After(closing):
+	}
 }
 
 // only is the whole of what the proxy will dial: TCP, to an address written

@@ -1,0 +1,4 @@
+go test fuzz v1
+[]byte("\x05\x01\x00\x05\x01\x00\x03\x0bexample.com\x01\xbb")
+bool(false)
+byte('\x03')

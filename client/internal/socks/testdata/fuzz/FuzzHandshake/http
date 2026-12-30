@@ -1,0 +1,4 @@
+go test fuzz v1
+[]byte("CONNECT example.com:443 HTTP/1.1\x0d\x0a\x0d\x0a")
+bool(false)
+byte('\xff')

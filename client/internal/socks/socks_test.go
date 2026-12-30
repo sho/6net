@@ -382,9 +382,9 @@ func TestOnlyTCPIsCarried(t *testing.T) {
 	}
 }
 
-// The engine's server would answer a UDP ASSOCIATE by opening a UDP port on
-// this machine, which then takes datagrams from any process, password or not.
-// The proxy carries no UDP, so the request is refused and no port is opened.
+// A UDP ASSOCIATE asks for a UDP port on this machine, which would take
+// datagrams from any process, password or not. The proxy carries no UDP, so the
+// request is refused and no port is opened.
 func TestUDPAssociateIsRefusedAndOpensNoPort(t *testing.T) {
 	for name, password := range map[string]string{"with no password": "", "with a password": "open sesame, open sesame"} {
 		address, node, log := loopback(t, password)

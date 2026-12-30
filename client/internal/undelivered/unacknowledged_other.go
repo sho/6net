@@ -9,3 +9,6 @@ func unacknowledged(int) (int, error) { return 0, errors.ErrUnsupported }
 
 // isOver cannot tell here.
 func isOver(int) bool { return false }
+
+// hungUp cannot tell here.
+func hungUp(int) bool { return false }

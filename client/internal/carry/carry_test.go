@@ -64,7 +64,7 @@ func carries(t *testing.T, most limits) *carried {
 	c.peer, c.there = pair(t)
 	go func() {
 		defer close(c.done)
-		c.toProgram, c.toPeer = both(ctx, c.here, c.there, nil, most)
+		c.toProgram, c.toPeer = both(ctx, c.here, c.there, nil, most, func() {})
 	}()
 	return c
 }
@@ -325,7 +325,7 @@ func TestAProgramThatReadsNothingIsClosedAfterItsPeerIsGone(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		both(t.Context(), here, there, nil, limits{linger: 300 * time.Millisecond, silence: long})
+		both(t.Context(), here, there, nil, limits{linger: 300 * time.Millisecond, silence: long}, func() {})
 	}()
 	says(t, program, "to nobody")
 	select {
@@ -401,7 +401,7 @@ func TestAnEndReadAfterAWriteMetTheBreakIsNotPassedOn(t *testing.T) {
 				peer, there := pair(t)
 				here := &deaf{refuses: c.refuses, still: "answer", written: make(chan struct{}), gone: make(chan struct{})}
 				done := make(chan struct{})
-				go func() { defer close(done); both(t.Context(), here, there, nil, patient) }()
+				go func() { defer close(done); both(t.Context(), here, there, nil, patient, func() {}) }()
 				says(t, peer, "a request")
 				hears(t, peer, "answer"[:5])
 				if c.ended {
@@ -546,7 +546,7 @@ func TestAProgramBehindAUnixSocketIsClosedWhenItsPeerBreaks(t *testing.T) {
 
 	peer, there := pair(t)
 	done := make(chan struct{})
-	go func() { defer close(done); both(t.Context(), here, there, nil, patient) }()
+	go func() { defer close(done); both(t.Context(), here, there, nil, patient, func() {}) }()
 	says(t, peer, "part")
 	hears(t, program, "part")
 	breaks(t, peer)
