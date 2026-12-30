@@ -804,6 +804,53 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       refuse_described(ctx.laptop, material)
     end
 
+    # For a person's and a machine's alike, as the attach answers them.
+    test "and that the network is closed, while it is, and the same as before once it reopens",
+         ctx do
+      [network, _other] = ctx.two.networks
+      machine = machine!(ctx.two.credential, network)
+      path = "/networks/#{network}/subjects/#{machine}/enrollments"
+      %{"enrollment" => machines} = call!(ctx.two.credential, :post, path, 201, %{})
+      persons = mint!(ctx.two)
+      spent = attach!(ctx)
+      other = join_laptop!(ctx.one)
+
+      described =
+        for material <- [persons, machines] do
+          assert {200, answer} = describe_it(other, material)
+          assert answer["network_id"] == network
+          answer
+        end
+
+      assert Enum.map(described, & &1["person"]) == [true, false]
+      recorded = Repo.aggregate(EnrollmentEvent, :count)
+      call!(ctx.two.credential, :put, "/networks/#{network}/closure", 200)
+
+      for material <- [persons, machines] do
+        # With one key: neither the network's name nor its person's others.
+        assert {409, refusal} = describe_it(other, material)
+        assert refusal == %{"error" => "organization_closed"}
+        assert {409, ^refusal} = attach(other, material)
+
+        # Only for whoever has the nonce.
+        capture_log(fn ->
+          assert {403, %{"error" => "refused"}} =
+                   describe_it(other, %{material | "nonce" => "wrong"})
+        end)
+      end
+
+      # One that can be presented by nobody is refused as it is in an open one.
+      refuse_described(other, spent)
+      assert Repo.aggregate(EnrollmentEvent, :count) == recorded
+
+      call!(ctx.two.credential, :delete, "/networks/#{network}/closure", 200)
+
+      assert for(material <- [persons, machines], do: describe_it(other, material)) ==
+               Enum.map(described, &{200, &1})
+
+      assert {200, %{"network_id" => ^network}} = attach(other, persons)
+    end
+
     test "nor of the platform's, or of a computer's machine's", ctx do
       computer = machine!(ctx.two.credential, hd(ctx.two.networks))
       Repo.update_all(from(s in Subject, where: s.id == ^computer), set: [computer_id: computer])

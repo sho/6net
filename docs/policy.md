@@ -192,6 +192,10 @@ of them. A prefix in a test names no such device: it is answered by the
 organisation's own devices in it, or, where there are none, by a stand-in at an
 address no link's device has.
 
+A test that passed can stop passing when a device it names
+[changes hands](#links-between-organisations): the policy in force stays as it
+is, and the next one to be validated or saved with that test is refused.
+
 ## Selectors
 
 | Selector | Where | What it matches |
@@ -282,7 +286,7 @@ another (the consumer). Both must act, and both must say what they allow:
    or from standard input.
 3. The provider's policy has an `exports` rule `to` the consumer. Each device
    it matches is given an address in the consumer's `/80` and the name
-   `<name>.<provider-slug>` there.
+   `<name>.<provider-slug>` there, with the provider's slug exactly as it is.
 4. The consumer's policy has a rule whose `dst` is `link:<provider-slug>/<name>`
    or `link:<provider-slug>/*`.
 
@@ -304,6 +308,14 @@ A device that is there by a link stays for as long as the link stands and the
 export names it. The provider ends it too: the device goes from the consumer
 when its place in the provider ends, as it does when its owner leaves the
 provider.
+
+Two providers may export one device to the same consumer. It is there by the
+first link that brought it, under that provider's name, for as long as that
+link stands and its export names the device. A provider that is closed for a
+time keeps it. When the first link ends or no longer exports it, it is there by
+the other within a minute or two: at the same address, as
+`<name>.<other-provider-slug>`, and the `link:` rules that name the other
+provider match it.
 
 A device has one place in an organisation. A person's device is in the
 consumer in its own right for as long as the person is a member there. While

@@ -792,7 +792,11 @@ defmodule Sixnet.Import.GentilityTest do
       import!(tenant)
       %{id: enrollment} = Repo.get_by!(Enrollment, node_id: there.server)
       claim = Repo.get_by!(NodeClaim, node_id: there.server, enrollment_id: enrollment)
-      other = Enrollment |> Repo.all() |> Enum.find(&(&1.id != enrollment))
+
+      # One that no claim names: an enrollment is named by one claim at most,
+      # and the database refuses a second.
+      named = NodeClaim |> Repo.all() |> Enum.map(& &1.enrollment_id)
+      other = Enrollment |> Repo.all() |> Enum.find(&(&1.id not in named))
 
       for enrollment <- [nil, Ecto.UUID.dump!(other.id)] do
         Repo.query!("UPDATE node_claims SET enrollment_id = $1 WHERE id = $2", [

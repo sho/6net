@@ -36,6 +36,13 @@ defmodule Sixnet.Overlay.Network do
   @spec platform_id() :: Ecto.UUID.t()
   def platform_id, do: @platform_id
 
+  @doc """
+  The format a new network's slug has to have: the text of a DNS label. A
+  network that was imported may have a slug that is not of it.
+  """
+  @spec slug_format() :: Regex.t()
+  def slug_format, do: ~r/\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\z/
+
   # Thirty-two lower-case hexadecimal digits in groups of 8, 4, 4, 4 and 12:
   # every text a device reads as an id, whatever its version bits say
   # (`idWord` in the client's forwarder).

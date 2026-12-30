@@ -283,9 +283,11 @@ if config_env() == :prod do
     get.("DATABASE_URL") ||
       raise "DATABASE_URL is missing. For example: ecto://USER:PASS@HOST/DATABASE"
 
+  # The default is more than all the job queues in config.exs can hold at once,
+  # so that jobs that wait for one another leave connections for requests.
   config :sixnet, Sixnet.Repo,
     url: database_url,
-    pool_size: int.("POOL_SIZE", 5),
+    pool_size: int.("POOL_SIZE", 10),
     socket_options: if(bool.("ECTO_IPV6", false), do: [:inet6], else: [])
 
   secret_key_base =

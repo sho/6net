@@ -5,8 +5,8 @@ defmodule Sixnet.Overlay.RebuildTest do
 
   `mix ledger.rebuild --ledger <key> --org <slug>` is the operator's repair,
   and a rebuild nobody has run is a rebuild that does not work. These drive
-  `Sixnet.Ledger.rebuild/3` directly, which is the same body the Mix task
-  and `Sixnet.Release.ledger_rebuild/1` call.
+  `Sixnet.Ledger.rebuild/3` directly, which is what the Mix task calls through
+  `Sixnet.Ledger.Rebuild.run/1`.
 
   ## Why five of the six are damaged rather than deleted
 

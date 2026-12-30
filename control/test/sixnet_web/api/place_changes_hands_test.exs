@@ -369,6 +369,29 @@ defmodule SixnetWeb.Api.PlaceChangesHandsTest do
       assert opened(ctx) == {0, [{:platform_default, true, :gateway}]}
     end
 
+    # The gateway leases what its directory lists and nothing else, and closes
+    # what it has leased once the directory no longer has it.
+    test "the gateway's directory has its service while it is its own, and not after", ctx do
+      %NodeService{node_id: gateway} = Grants.gateway_service(ctx.acme)
+
+      directory = fn ->
+        settle()
+        for entry <- Store.latest_config(gateway).rendered["leasable"], do: entry["id"]
+      end
+
+      %{"id" => service} = put_service(ctx, 200, 8080, "api")
+      assert service in directory.()
+
+      before = emptied_queue()
+      left!(ctx)
+      assert gateway in queued_since(before)
+      refute service in directory.()
+
+      # Nor when it is its owner's own again.
+      joins!(ctx)
+      refute service in directory.()
+    end
+
     test "and joins and leaves again: one place, one address, a name for each", ctx do
       %{host_index: index} = own!(ctx)
 
@@ -825,7 +848,13 @@ defmodule SixnetWeb.Api.PlaceChangesHandsTest do
       actor = Actor.system(:test)
 
       assert {:ok, :already_member} =
-               Grants.ensure_link_guest(actor, tablet, consumer(ctx), ctx.link_id, "tablet")
+               Grants.ensure_link_guest(
+                 actor,
+                 tablet,
+                 consumer(ctx),
+                 ctx.link_id,
+                 {"tablet", "partner"}
+               )
     end
 
     test "a closed consumer's is left until it reopens", ctx do
@@ -947,7 +976,13 @@ defmodule SixnetWeb.Api.PlaceChangesHandsTest do
       assert %{made: 0} = sweep()
 
       assert {:ok, :already_member} =
-               Grants.ensure_link_guest(actor, ctx.server, consumer(ctx), ctx.link_id, "server")
+               Grants.ensure_link_guest(
+                 actor,
+                 ctx.server,
+                 consumer(ctx),
+                 ctx.link_id,
+                 {"server", "partner"}
+               )
     end
 
     # No door makes a second place for a device that is in the organisation by

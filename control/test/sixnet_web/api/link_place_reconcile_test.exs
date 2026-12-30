@@ -152,13 +152,6 @@ defmodule SixnetWeb.Api.LinkPlaceReconcileTest do
   end
 
   describe "a place a link made that is active is answered as it stands" do
-    # What a registration's grant comes to for a machine's device: the place
-    # that is there already, and not a job with nothing left to grant.
-    test "to the grant a registration owes a machine's device, and nothing is written", ctx do
-      assert outcome(ctx.server, ctx.acme) == :granted
-      stands!(ctx, ctx.server)
-    end
-
     test "to whoever asks for a machine's", ctx do
       actor = Actor.system(:overlay_head, network_id: ctx.acme)
       consumer = Repo.get!(Network, ctx.acme)
@@ -167,6 +160,13 @@ defmodule SixnetWeb.Api.LinkPlaceReconcileTest do
       assert {:ok, %NodeGrant{id: ^id, host_index: ^index, link_id: ^link, status: :active}} =
                Grants.ensure(actor, Repo.get!(Node, ctx.server), consumer)
 
+      stands!(ctx, ctx.server)
+    end
+
+    # The server is a machine of the provider's network, so a registration's
+    # grant in this one has nothing to give it, and leaves the link's place.
+    test "and is left by a grant job, since the machine is another network's", ctx do
+      assert outcome(ctx.server, ctx.acme) == :obsolete
       stands!(ctx, ctx.server)
     end
 

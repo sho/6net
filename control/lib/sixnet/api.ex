@@ -96,7 +96,7 @@ defmodule Sixnet.Api do
     |> Ecto.Changeset.cast(attrs, [:name, :slug])
     |> Ecto.Changeset.validate_required([:name, :slug])
     |> Ecto.Changeset.validate_length(:name, max: 200)
-    |> Ecto.Changeset.validate_format(:slug, ~r/\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\z/)
+    |> Ecto.Changeset.validate_format(:slug, Network.slug_format())
     |> Ecto.Changeset.validate_change(:slug, &not_an_id/2)
     |> Ecto.Changeset.unique_constraint(:slug)
     |> Ecto.Changeset.unique_constraint(:id, name: :networks_pkey)
