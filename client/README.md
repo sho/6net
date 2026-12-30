@@ -1647,7 +1647,9 @@ neither is a connection from this device to itself.
 - A side that has no more to send can say so and still be answered. The
   program on this machine may take its time over the answer: it is given up
   when it has said nothing for ten minutes, and so is a peer that takes
-  nothing of the answer for as long. The peer has 30 seconds: once the program
+  nothing of the answer for as long. Then the peer is reset, because the
+  answer has no end, and the program, which has all that the peer said, is
+  closed the ordinary way. The peer has 30 seconds: once the program
   has finished sending, or has hung up, the connection is closed 30 seconds
   later whatever the peer is sending, or when the peer has what the program
   said, if it is still taking that. An upload to a program that ends its own
@@ -2204,7 +2206,8 @@ a device removed.
   destination, which ends with it. Either end of a tunnel can finish sending
   and still be answered. Once the destination has finished, the caller has 30
   seconds, as the peer of a share has, and once the caller has finished, a
-  destination that says nothing for ten minutes is given up. Where one end
+  destination that says nothing for ten minutes is given up: it is closed the
+  ordinary way, and the caller is reset. Where one end
   breaks the other is given what the first had said and then reset: it reads
   an error and not the end of the stream. A relay that is closed resets both
   ends of its tunnels at once. A listener is closed, with every tunnel open

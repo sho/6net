@@ -60,8 +60,10 @@ const Linger = 30 * time.Second
 
 // Silence is how long one side may say nothing once the other has ended its
 // stream, and how long the one that ended it may take nothing of the answer.
-// Then the side that did nothing is reset, and so is the other unless its
-// stream had ended.
+// Then both are closed. The side that had ended its stream is reset, because its
+// answer has not ended. The other has the whole of what it was told, and its
+// end, and is closed the ordinary way: it learns that nobody listens any more
+// when it next says something.
 //
 // A side that has ended its stream may have hung up, which looks the same from
 // here, and nobody would say so again. Ten minutes is what a gateway gives the
