@@ -66,6 +66,7 @@ defmodule SixnetWeb.Api.LiveTrafficTest do
       :gen_tcp.send(socket, [
         "GET /api/v1/networks/#{network}/traffic/live HTTP/1.1\r\n",
         "host: localhost\r\naccept: #{accept}\r\n",
+        Keyword.get(opts, :headers, ""),
         "authorization: Bearer #{credential}\r\n\r\n"
       ])
 
@@ -119,6 +120,17 @@ defmodule SixnetWeb.Api.LiveTrafficTest do
 
     {:ok, %{accepted: accepted}} = Live.ingest(ctx.network, ctx.one, [row])
     accepted
+  end
+
+  # Every other route's answer to a reader is `SixnetWeb.Api.ActorRoleTest`'s.
+  test "is answered an actor that reads, and no role there is not", ctx do
+    socket = open!(ctx, headers: "x-sixnet-actor-role: read\r\n")
+    assert read_until(socket, ~r/event: snapshot\n/) =~ ~r/\AHTTP\/1.1 200/
+    :ok = :gen_tcp.close(socket)
+
+    socket = open!(ctx, headers: "x-sixnet-actor-role: admin\r\n")
+    assert read_until(socket, ~r/invalid_actor_role/) =~ ~r/\AHTTP\/1.1 422/
+    :ok = :gen_tcp.close(socket)
   end
 
   test "is a snapshot, then rates as they are measured, and leaves no watcher", ctx do

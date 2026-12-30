@@ -10,8 +10,10 @@ defmodule SixnetWeb.Api.TimelineTest do
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Credentials
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.Nodes
   alias Sixnet.Repo
 
   setup do
@@ -94,6 +96,127 @@ defmodule SixnetWeb.Api.TimelineTest do
     test "answers fifty when it is not told how many", ctx do
       for port <- 9001..9030, do: service!(ctx.credential, ctx.network, ctx.node, port)
       assert length(read(ctx)["events"]) == 50
+    end
+
+    test "says which device each event is about, and what it is called", ctx do
+      person = member!(ctx.credential, ctx.network)
+      laptop = node!(ctx.network, %{user_id: person})
+      service = service!(ctx.credential, ctx.network, laptop, 8080)
+
+      %{"id" => path} =
+        call!(ctx.credential, :post, "#{ctx.base}/reach", 201, %{
+          node_id: ctx.node,
+          service_id: service,
+          expires_at: in_an_hour()
+        })
+
+      call!(ctx.credential, :put, "#{ctx.base}/exit/allowed-hosts", 200, %{hosts: ["example.com"]})
+
+      call!(ctx.credential, :put, "#{ctx.base}/policy", 200, %{policy: "{}"})
+
+      named = fn ->
+        %{"nodes" => nodes} = call!(ctx.credential, :get, "#{ctx.base}/nodes", 200)
+        Map.new(nodes, &{&1["node_id"], &1["name"]})
+      end
+
+      names = named.()
+
+      place = fn node ->
+        Repo.get_by!(NodeGrant, node_id: node, organization_id: ctx.network).id
+      end
+
+      expected = %{
+        {"node", laptop} => laptop,
+        {"node", ctx.node} => ctx.node,
+        {"node_grant", place.(laptop)} => laptop,
+        {"node_grant", place.(ctx.node)} => ctx.node,
+        {"node_grant", place.(ctx.gateway.id)} => ctx.gateway.id,
+        {"node_service", service} => laptop,
+        # The device it leads to, and not the one it is from.
+        {"reach_grant", path} => laptop
+      }
+
+      told = fn ->
+        for %{"subject" => subject} <- read(ctx, "limit=200")["events"], into: %{} do
+          assert Enum.sort(Map.keys(subject)) == ~w(id kind name node_id)
+          {{subject["kind"], subject["id"]}, {subject["node_id"], subject["name"]}}
+        end
+      end
+
+      subjects = told.()
+
+      for {subject, node} <- expected do
+        assert subjects[subject] == {node, Map.fetch!(names, node)}, inspect(subject)
+      end
+
+      assert subjects[{"organization", ctx.network}] == {nil, "Network"}
+
+      # Still so of a device the tenant has let go of since.
+      call!(ctx.credential, :delete, "/nodes/#{laptop}", 200)
+      refute Map.has_key?(named.(), laptop)
+      subjects = told.()
+
+      for {subject, ^laptop} <- expected do
+        assert subjects[subject] == {laptop, Map.fetch!(names, laptop)}, inspect(subject)
+      end
+    end
+
+    test "names an enrolment by its label until a device has joined with it", ctx do
+      person = member!(ctx.credential, ctx.network)
+      path = "#{ctx.base}/members/#{person}/enrollments"
+
+      %{"enrollment" => for_person} =
+        call!(ctx.credential, :post, path, 201, %{label: "Ada's laptop"})
+
+      box = machine!(ctx.credential, ctx.network)
+      path = "#{ctx.base}/subjects/#{box}/enrollments"
+      %{"enrollment" => for_box} = call!(ctx.credential, :post, path, 201)
+
+      told = fn material ->
+        for %{"subject" => %{"kind" => "enrollment"} = subject} <-
+              read(ctx, "limit=200")["events"],
+            subject["id"] == material["enrollment_id"],
+            uniq: true,
+            do: {subject["node_id"], subject["name"]}
+      end
+
+      assert told.(for_person) == [{nil, "Ada's laptop"}]
+      assert told.(for_box) == [{nil, "box"}]
+
+      %{id: laptop} = register!(for_person)
+      name = NodeClaims.names_in([laptop], ctx.network)[laptop]
+      assert told.(for_person) == [{laptop, name}]
+      assert told.(for_box) == [{nil, "box"}]
+    end
+
+    # Each tenant has a name of its own for a device they both have.
+    test "gives a device the name this tenant has for it", ctx do
+      other = credential!()
+      theirs = network!(other)
+      person = member!(ctx.credential, ctx.network)
+      laptop = node!(ctx.network, %{user_id: person})
+
+      # Another tenant's person has it too, and a place for it there.
+      place_gateway!(other, theirs)
+      actor = Actor.system(:test, network_id: theirs)
+      attrs = %{user_id: member!(other, theirs), name: "their word for it"}
+      {:ok, node} = Nodes.claim(actor, Repo.get!(Node, laptop), attrs)
+
+      {:ok, _place} =
+        Overlay.grant_address(actor, node, Repo.get!(Sixnet.Overlay.Network, theirs))
+
+      ours = NodeClaims.names_in([laptop], ctx.network)[laptop]
+      refute ours == "their word for it"
+
+      for {credential, network, name} <- [
+            {ctx.credential, ctx.network, ours},
+            {other, theirs, "their word for it"}
+          ] do
+        %{"events" => events} = call!(credential, :get, "/networks/#{network}/timeline", 200)
+        about = for %{"subject" => %{"node_id" => ^laptop} = subject} <- events, do: subject
+        assert Enum.any?(about, &(&1["kind"] == "node_grant"))
+        assert Enum.uniq_by(about, & &1["name"]) |> Enum.map(& &1["name"]) == [name]
+      end
     end
 
     test "refuses what it cannot read", ctx do
