@@ -2345,8 +2345,10 @@ days.
 
 - The same key with a different call or actor is 422 `idempotency_key_reused`.
 - 409 `idempotency_key_in_use` means the first is still running: send it again
-  later. If the service died during an enrolment, a node's revocation or the
-  save of a policy this lasts up to five minutes, and the call then runs again.
+  later. Where an enrolment, a node's revocation or the save of a policy ended
+  in a 500, or the service died, the key is in use for up to five minutes, and
+  the same call then runs again. The key stays that call's: another document
+  under it is 422 `idempotency_key_reused`.
 - A policy is written at most once for a key, and its answer is kept with it.
   From the moment it is written the key answers with that, whatever became of
   the service. A save that finds another call has taken its key over writes
@@ -2367,8 +2369,9 @@ to 500 (100 if absent). `wait` holds the call for up to 30 seconds when there
 is nothing yet.
 
 An event names a `network_id`, a `resource` (`nodes`, `presence`, `services`,
-`reach`, `refusals`, `exit` or `traffic`) and the `record_id` that changed,
-where it is one record. It does not say what the record became: read that.
+`reach`, `refusals`, `exit`, `policy` or `traffic`) and the `record_id` that
+changed, where it is one record. It does not say what the record became: read
+that.
 
 `traffic` means new byte counts were kept for the network, and `GET /traffic`
 now answers with them. Counts are kept once a minute while nodes report any, so
