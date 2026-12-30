@@ -47,6 +47,17 @@ defmodule Sixnet.Api.Nodes do
     end
   end
 
+  @doc """
+  The devices that wait for approval in the network: those of its members that
+  have no place of their own there, while it asks. None where it does not. See
+  `Sixnet.Overlay.DeviceApproval`.
+  """
+  @spec waiting(Tenant.t(), term()) :: {:ok, [map()]} | error()
+  def waiting(%Tenant{} = tenant, network_id) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         do: {:ok, Overlay.waiting_devices(network)}
+  end
+
   @doc "One node in `list/2`."
   @spec in_network(Tenant.t(), term(), term()) :: {:ok, map()} | error()
   def in_network(tenant, network_id, id) do

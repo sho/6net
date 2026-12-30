@@ -135,6 +135,17 @@ defmodule SixnetWeb.Api.LockOrderTest do
     end
   end
 
+  test "asking for approval, letting a device in, and stopping", ctx do
+    place_gateway!(ctx.credential, ctx.network)
+    path = "#{ctx.base}/device-approval"
+    assert "node_grant_events:org:" in locks(ctx, :put, path, %{})
+    place = "#{ctx.base}/nodes/#{ctx.node}/place"
+    locks(ctx, :delete, place, %{enrollment_id: nil})
+    locks(ctx, :put, place, %{enrollment_id: nil})
+    locks(ctx, :delete, place, %{enrollment_id: nil})
+    assert "node_grant_events:org:" in locks(ctx, :delete, path, %{})
+  end
+
   # Makes the call under a key and answers every lock of `@order` it took,
   # having checked each transaction's own.
   defp locks(ctx, verb, path, body) do

@@ -33,7 +33,8 @@ defmodule Sixnet.Overlay.GrantWorker do
   `:obsolete` above; a person removed from one organization keeps their node in
   the others, so the node says nothing. Their grant therefore goes through
   `Sixnet.Overlay.UserGrants.ensure_member_grant/4`, which reads the membership
-  under the lock its removal takes. No live membership is `:obsolete` too.
+  under the lock its removal takes. No live membership is `:obsolete` too, and so
+  is a device that waits for approval there (`Sixnet.Overlay.DeviceApproval`).
 
   ## Whose node it is, there
 

@@ -1577,9 +1577,12 @@ do everything the tenant may.
 | Call | What it does |
 |---|---|
 | `PUT /api/v1/networks/:id` | Creates the network with a `name` and `slug`, or renames it. The slug is fixed once made. 422 `invalid` with `fields.slug`: a new slug is not one (lower-case letters, digits and hyphens, 63 at most, begun and ended by a letter or a digit), or has the form of an id (32 hexadecimal digits in groups of 8, 4, 4, 4 and 12), which a device reads as an id; only a new slug is asked. 409 `network_limit`: the tenant has made all the networks it may, closed ones included. 503 `prefix_space_exhausted`: no prefix is left for any tenant, and sending it again will not help. Neither makes a network, and renaming still works |
-| `GET /api/v1/networks/:id` | Reads it, with its address prefix and its `gateway` (`address` and `port`), null until one is placed there |
+| `GET /api/v1/networks/:id` | Reads it, with its address prefix and its `gateway` (`address` and `port`), null until one is placed there. `device_approval` is whether [people's devices wait for approval](#devices-that-wait-for-approval) in it, false unless it has been asked to |
 | `PUT /api/v1/networks/:id/closure` | Closes it: memberships end, nodes keep their credentials and addresses, and the network carries nothing. Safe to send again |
 | `DELETE /api/v1/networks/:id/closure` | Reopens it and restores the memberships the close ended. Each machine and runtime registered there is given its place, if it has none |
+| `PUT /api/v1/networks/:id/device-approval` | From now on a person's device has a place in the network only once it is let in: see [devices that wait for approval](#devices-that-wait-for-approval). Answers the network. Safe to send again |
+| `DELETE /api/v1/networks/:id/device-approval` | Stops that, and lets in the devices that wait. Answers the network. Safe to send again |
+| `GET /api/v1/networks/:id/waiting` | Lists the devices that wait |
 | `PUT /api/v1/people/:id` | Creates a person, or changes their `label` |
 | `DELETE /api/v1/people/:id` | Ends their memberships and removes them. No network that was closed meanwhile brings them back when it reopens |
 | `PUT /api/v1/networks/:id/members/:person_id` | Adds the person to the network |
@@ -1595,14 +1598,15 @@ do everything the tenant may.
 | `GET /api/v1/networks/:id/nodes/:node_id` | Reads one of them |
 | `DELETE /api/v1/networks/:id/nodes/:node_id` | Revokes a node, in every network of the tenant it is in. A device another tenant has too stays in that one's: see [one device, two tenants](#one-device-two-tenants). The platform's gateway is listed too and cannot be revoked |
 | `DELETE /api/v1/networks/:id/nodes/:node_id/place` | Takes a person's device out of this network and no other: see [a device in one network](#a-device-in-one-network) |
-| `PUT /api/v1/networks/:id/nodes/:node_id/place` | Lets it in, or back in |
+| `PUT /api/v1/networks/:id/nodes/:node_id/place` | Lets it in, or back in. Where the network asks for approval, this is it |
 
 The client chooses these ids, so it can use its own. An id that belongs to
 another tenant answers 404, the same as one that does not exist.
 
 ### A device in one network
 
-A person's device has a place in every network its person is a member of.
+A person's device has a place in every network its person is a member of, but
+for one that [asks for approval](#devices-that-wait-for-approval).
 `DELETE /networks/:id/nodes/:node_id/place` ends its place in one of them, and
 `PUT` of the same path gives it back. Both take `enrollment_id` in the body and
 answer `network_id`, `node_id` and `status`, which is `removed` or `active`.
@@ -1622,7 +1626,8 @@ A place that is ended:
   the last.
 - stays ended. Its person's membership ending and beginning again does not
   bring it back, nor does a link or a network's reopening. A `PUT` does. So does
-  joining the device anew, once the tenant has let it go.
+  joining the device anew, once the tenant has let it go, but in a network that
+  asks for approval, where it then waits.
 
 A place that is given back has the address, the name and the tags it had, and
 the paths any device of its person's is given there: to the gateway, and to what
@@ -1655,6 +1660,61 @@ Deploy this service, every instance of it, before a tenant's that calls these.
 An instance without them answers 404 to no route. It reads a place that was
 ended or given back here as it does any other, and does not bring back one
 that was ended.
+
+### Devices that wait for approval
+
+A network may ask for approval: `PUT /networks/:id/device-approval`. From then a
+person's device has a place of its own there only when `PUT
+/networks/:id/nodes/:node_id/place` gives it one. No membership, enrolment or
+reopening does. Who may let a device in is the client's to decide.
+
+`GET /networks/:id/waiting` answers `{"waiting": [...]}`: every device of a
+member of the network that has no active place of its own there, the one the
+tenant has had longest first. Each has `node_id`, `name`, `owner`,
+`registered_at`, `enrollment_id`, `claim_expires_at` and `claim_lapsed`, which
+are what `GET /networks/:id/nodes` has for a device. `enrollment_id` is what the
+`PUT` takes. The list is empty in a network that does not ask, and in a closed
+one, which has no members.
+
+- **While it waits**, a device has no address, name, service or path in that
+  network and is not among its nodes. In its person's other networks it is as
+  it was. One that waits in every network it could be in has no config.
+- **What is in stays in** when a network begins to ask. After that a device
+  waits whenever its own place there has ended, whatever ended it: it was taken
+  out, its person left and came back, or the tenant let it go and it joined
+  anew. Let in, it has the address and the name it had.
+- **A lapsed claim** ends no place, so a device whose claim is renewed does not
+  wait for it.
+- **A [link](../docs/policy.md#links-between-organisations)** brings in the
+  devices it exports with no approval but its own acceptance. A device that is
+  there by a link when its person becomes a member stays there by the link and
+  waits. Let in, its place is its own.
+- **Machines, runtimes, computers and the gateway** never wait.
+- **When the network stops asking**, the devices that waited are let in, by a
+  job, moments after. One that was taken out with `DELETE
+  /networks/:id/nodes/:node_id/place` stays out, as in any network.
+
+A change of the setting and a device's place there are made one after the other.
+A device that was given its place before the change is in, and one that asks for
+it after waits. Neither the setting nor a device's beginning to wait is an
+[event](#events) or in the timeline. Letting a device in is both.
+
+These calls refuse with 404 `not_found` for a network that is not the tenant's,
+and a setting that is already so is answered as it is.
+
+**Deploying.** The migration adds a column to `networks`, false for every one.
+Until a network is asked to, nothing changes. An instance of a release before
+this one does not know the setting and gives a waiting device its place, and
+this service cannot tell that such an instance is running. So:
+
+- deploy every instance of this service, and see that no older one is left,
+  before a tenant's that calls these;
+- before going back to an earlier release, see which networks ask, `SELECT id,
+  slug FROM networks WHERE device_approval`. The earlier release lets in the
+  devices that wait there as their people's memberships or devices change, and
+  they stay in when this one is back. One that was taken out with `DELETE
+  /networks/:id/nodes/:node_id/place` stays out under either. Leave the
+  migration where it is.
 
 ### An actor that only reads
 

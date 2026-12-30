@@ -47,6 +47,14 @@ defmodule Sixnet.Overlay.UserGrants do
       withdraw the reach grants an admin made there for good, while an active
       grant there only delays the World until the gateway returns.
 
+  ## A network that asks for approval
+
+  A membership alone gives a device no place in one
+  (`Sixnet.Overlay.DeviceApproval`): there the second step, and
+  `ensure_member_grant/4`, make none and bring none back, and the device waits
+  for `put_place/4`. What it has already it keeps, and the third step ends it as
+  in any other.
+
   ## A place that is a link's
 
   A device may also be in an organization because another exports it there
@@ -229,8 +237,9 @@ defmodule Sixnet.Overlay.UserGrants do
   that ends after finds the grant and ends it.
 
   `{:error, :obsolete}` when there is nothing to grant: no live membership, a
-  node no longer active, or a grant here that an admin ended. As in
-  `reconcile/1`, only a grant that a membership's end ended is brought back.
+  node no longer active, a grant here that an admin ended, or a device that waits
+  for approval here. As in `reconcile/1`, only a grant that a membership's end
+  ended is brought back.
   """
   @spec ensure_member_grant(Actor.t(), Node.t(), Network.ref(), keyword()) ::
           {:ok, NodeGrant.t()} | {:error, :obsolete | term()}
@@ -272,7 +281,8 @@ defmodule Sixnet.Overlay.UserGrants do
   Gives a person's device its own place in one network, by a decision about
   that device there: one that was ended, by `end_place/4` too, is brought back
   on the terms of `Sixnet.Overlay.Grants.ensure/4`, and one that is a link's
-  becomes the device's own. A place it has already is answered as it is.
+  becomes the device's own. A place it has already is answered as it is. Where
+  the network asks for approval, this is it (`Sixnet.Overlay.DeviceApproval`).
 
   `enrollment_id` is the enrollment of the claim the decision was about, nil
   for a claim none made. Everything is read under the locks:
@@ -304,7 +314,8 @@ defmodule Sixnet.Overlay.UserGrants do
         true ->
           with {:ok, _gateway} <- Grants.gateway_endpoint(org_id) do
             node = Repo.get!(Node, node_id)
-            Grants.ensure_in_transaction(actor, node, organization, owner_id: user_id)
+            opts = [owner_id: user_id, approved: true]
+            Grants.ensure_in_transaction(actor, node, organization, opts)
           end
       end
     end)
@@ -722,9 +733,10 @@ defmodule Sixnet.Overlay.UserGrants do
   end
 
   # `:obsolete` is a node revoked between the read above and the grant's own
-  # lock: nothing to ensure, and not a failure. `ensure_in_transaction/4` and
-  # not `ensure/4`, whose `:obsolete` comes out of a transaction frame of its
-  # own and so rolls this whole run back, the places already ensured with it.
+  # lock, or one that waits for approval: nothing to ensure, and not a failure.
+  # `ensure_in_transaction/4` and not `ensure/4`, whose `:obsolete` comes out of a
+  # transaction frame of its own and so rolls this whole run back, the places
+  # already ensured with it.
   defp ensure_each(node, org_ids, by_id) do
     org_ids
     |> Enum.sort()
