@@ -24,6 +24,7 @@ defmodule Sixnet.Api.Nodes do
   alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.PlaceAbsence
   alias Sixnet.Repo
   alias Sixnet.Tenants.Tenant
 
@@ -217,6 +218,25 @@ defmodule Sixnet.Api.Nodes do
   @spec end_absence(Tenant.t(), Actor.t(), term(), term(), map()) :: {:ok, map()} | error()
   def end_absence(tenant, actor, network_id, id, attrs),
     do: place(tenant, actor, network_id, id, attrs, &Overlay.end_absence/4)
+
+  @doc """
+  What a person keeps out of the tenant's networks, for that person alone: the
+  actor must be the one named, and live. For anybody else it is
+  `{:error, :not_found}`, whether or not there is such a person. See
+  `Sixnet.Overlay.PlaceAbsence.of_person/2`.
+  """
+  @spec absences(Tenant.t(), Actor.t(), term()) :: {:ok, [PlaceAbsence.kept_out()]} | error()
+  def absences(%Tenant{id: tenant_id} = tenant, %Actor{kind: "user", id: acting}, id) do
+    with {:ok, id} <- Lookup.uuid(id),
+         {:ok, ^id} <- Lookup.uuid(acting),
+         {:ok, person} <- Lookup.live_person(tenant, id) do
+      {:ok, Overlay.absences_of_person(tenant_id, person.id)}
+    else
+      _another_or_nobody -> {:error, :not_found}
+    end
+  end
+
+  def absences(%Tenant{}, %Actor{}, _id), do: {:error, :not_found}
 
   defp place(%Tenant{} = tenant, %Actor{} = actor, network_id, id, attrs, decide) do
     with {:ok, network} <- Lookup.network(tenant, network_id),
