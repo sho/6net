@@ -1,11 +1,14 @@
 defmodule SixnetAccountsWeb.SharesWebTest do
   use SixnetAccountsWeb.ConnCase, async: false
 
+  import ExUnit.CaptureLog
+
   alias SixnetAccounts.Accounts.Closing
   alias SixnetAccounts.Cli.CliToken
   alias SixnetAccounts.Control.Command
   alias SixnetAccounts.Control.Commands
   alias SixnetAccounts.Control.Lanes
+  alias SixnetAccounts.Control.State
   alias SixnetAccounts.Orgs
   alias SixnetAccounts.Orgs.DeviceAddress
   alias SixnetAccounts.Orgs.Invites
@@ -387,6 +390,23 @@ defmodule SixnetAccountsWeb.SharesWebTest do
       assert SixnetAccounts.Cli.Shares.outcome(command) == :taking_effect
     end
 
+    test "one that is refused is not shared, though another port is asked for behind it", ctx do
+      hold_lane!(ctx.acme)
+
+      for port <- [22, 80] do
+        body = %{"org" => ctx.acme.slug, "port" => port, "kind" => "ssh"}
+        assert %{"in_force" => false} = ctx.text |> share(body) |> json_response(200)
+      end
+
+      ControlStub.answer_with(fn call ->
+        if call.path =~ "/services/22", do: {409, %{error: "node_not_active"}}, else: :ok
+      end)
+
+      hold_lane!(ctx.acme, nil)
+      assert Lanes.deliver(ctx.acme.id) == :done
+      assert [80] = Repo.all(from(s in Share, where: is_nil(s.removed_at), select: s.port))
+    end
+
     test "a lost answer leaves it taking effect, and it lands later", ctx do
       ControlStub.answer_with(fn _call -> :no_answer end)
 
@@ -425,7 +445,7 @@ defmodule SixnetAccountsWeb.SharesWebTest do
                |> delete("/cli/v1/device/shares?org=#{ctx.acme.slug}&port=22")
                |> json_response(200)
 
-      assert ControlStub.calls() == []
+      assert asked() == [reading(ctx)]
       assert length(commands(:unshare_port)) == 1
 
       assert %{"error" => "invalid_request"} =
@@ -446,6 +466,133 @@ defmodule SixnetAccountsWeb.SharesWebTest do
       assert [%Command{state: :cancelled}] = commands(:share_port)
       assert commands(:unshare_port) == []
       assert ControlStub.calls() == []
+    end
+
+    test "a share whose first try may have opened the port is closed, whatever stopped the next",
+         ctx do
+      # The approval's answer is lost, and then the credential is refused.
+      ControlStub.answer_with(fn call ->
+        if call.path =~ "/approval", do: :no_answer, else: :ok
+      end)
+
+      ctx.text
+      |> share(%{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"})
+      |> json_response(200)
+
+      Repo.update_all(Command, set: [next_attempt_at: nil])
+      ControlStub.answer_with(fn _call -> {401, %{error: "unauthorized"}} end)
+      capture_log(fn -> assert Lanes.deliver(ctx.acme.id) == :paused end)
+      assert [%Command{state: :waiting}] = commands(:share_port)
+
+      assert %{"in_force" => false} =
+               ctx.text |> unshare(%{"org" => ctx.acme.slug, "port" => 22}) |> json_response(200)
+
+      assert [%Command{state: :cancelled}] = commands(:share_port)
+      assert [%Command{state: :queued}] = commands(:unshare_port)
+
+      Repo.update_all(State, set: [paused_at: nil, paused_reason: nil])
+      on_the_port(ctx, 22, "approved")
+      ControlStub.full_calls()
+      assert Lanes.deliver(ctx.acme.id) == :done
+      assert asked() == [reading(ctx), closing(ctx)]
+    end
+  end
+
+  # What the control API has on a port of the laptop in Acme.
+  defp on_the_port(ctx, port, state) do
+    service = %{
+      id: ControlStub.service_id(),
+      node_id: ctx.laptop,
+      port: port,
+      kind: "ssh",
+      state: state
+    }
+
+    ControlStub.answer_with(fn call ->
+      if in_full(call) == reading(ctx), do: {200, %{services: [service]}}, else: :ok
+    end)
+  end
+
+  # Every call so far, each with its query.
+  defp asked, do: Enum.map(ControlStub.full_calls(), &in_full/1)
+
+  defp in_full(%{query: ""} = call), do: {call.method, call.path}
+  defp in_full(call), do: {call.method, call.path <> "?" <> call.query}
+
+  defp reading(ctx), do: {"GET", "/networks/#{ctx.acme.id}/services?node_id=#{ctx.laptop}"}
+
+  defp closing(ctx),
+    do: {"DELETE", "/networks/#{ctx.acme.id}/services/#{ControlStub.service_id()}"}
+
+  describe "unsharing a port that no share here is for" do
+    test "closes what the control API has on it", ctx do
+      for state <- ["approved", "declared"] do
+        on_the_port(ctx, 22, state)
+
+        assert %{"in_force" => true} =
+                 ctx.text
+                 |> unshare(%{"org" => ctx.acme.slug, "port" => 22})
+                 |> json_response(200)
+
+        # Looked for again as it is closed, and nothing else is asked or made.
+        assert asked() == [reading(ctx), reading(ctx), closing(ctx)]
+      end
+
+      assert [%Command{state: :delivered} = sent, _second] = commands(:unshare_port)
+      assert sent.actor["id"] == ctx.ada.id
+      assert sent.account_id == ctx.ada.id
+      assert commands(:share_port) == []
+      refute Repo.exists?(from(s in Share, where: is_nil(s.removed_at)))
+    end
+
+    test "sends nothing where it has nothing there", ctx do
+      nothing = [
+        fn -> on_the_port(ctx, 22, "removed") end,
+        fn -> on_the_port(ctx, 80, "approved") end,
+        fn -> ControlStub.answer_with(fn _call -> {404, %{error: "not_found"}} end) end
+      ]
+
+      for has <- nothing do
+        has.()
+
+        assert %{"in_force" => true} =
+                 ctx.text
+                 |> unshare(%{"org" => ctx.acme.slug, "port" => 22})
+                 |> json_response(200)
+
+        assert asked() == [reading(ctx)]
+      end
+
+      assert {commands(:unshare_port), Repo.all(Share)} == {[], []}
+    end
+
+    test "says to try again where it does not answer, and writes nothing", ctx do
+      for answer <- [:no_answer, {500, %{error: "internal"}}, {200, %{}}, {404, %{}}] do
+        ControlStub.answer_with(fn _call -> answer end)
+
+        assert %{"error" => "retry"} =
+                 ctx.text
+                 |> unshare(%{"org" => ctx.acme.slug, "port" => 22})
+                 |> json_response(503)
+      end
+
+      assert {commands(:unshare_port), Repo.all(Share)} == {[], []}
+    end
+
+    test "is taking effect until it is sent, and asked again is one removal", ctx do
+      hold_lane!(ctx.acme)
+      on_the_port(ctx, 22, "approved")
+
+      for _twice <- 1..2 do
+        assert %{"in_force" => false} =
+                 ctx.text
+                 |> unshare(%{"org" => ctx.acme.slug, "port" => 22})
+                 |> json_response(200)
+      end
+
+      assert asked() == [reading(ctx)]
+      assert [%Command{state: :queued}] = commands(:unshare_port)
+      assert [%Share{port: 22, kind: "ssh", removed_at: %DateTime{}}] = Repo.all(Share)
     end
   end
 

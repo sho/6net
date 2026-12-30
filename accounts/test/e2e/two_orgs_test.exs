@@ -805,6 +805,8 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
 
     documents(native, personal.id, laptop, &(Enum.sort(into(&1, laptop_acme, 8080)) == api_open))
 
+    # As with this service's database restored to before she shared it.
+    Repo.delete_all(from(s in Share, where: s.node_id == ^laptop and s.port == 8080))
     unshare!(ctx, laptop_token, acme, 8080)
     documents(native, personal.id, laptop, &(into(&1, laptop_acme, 8080) == []))
 
