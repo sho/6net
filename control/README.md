@@ -1599,6 +1599,8 @@ do everything the tenant may.
 | `DELETE /api/v1/networks/:id/nodes/:node_id` | Revokes a node, in every network of the tenant it is in. A device another tenant has too stays in that one's: see [one device, two tenants](#one-device-two-tenants). The platform's gateway is listed too and cannot be revoked |
 | `DELETE /api/v1/networks/:id/nodes/:node_id/place` | Takes a person's device out of this network and no other: see [a device in one network](#a-device-in-one-network) |
 | `PUT /api/v1/networks/:id/nodes/:node_id/place` | Lets it in, or back in. Where the network asks for approval, this is it |
+| `PUT /api/v1/networks/:id/nodes/:node_id/absence` | Keeps a person's device out of this network, for the person: see [a device its person keeps out](#a-device-its-person-keeps-out) |
+| `DELETE /api/v1/networks/:id/nodes/:node_id/absence` | Ends that |
 
 The client chooses these ids, so it can use its own. An id that belongs to
 another tenant answers 404, the same as one that does not exist.
@@ -1606,7 +1608,8 @@ another tenant answers 404, the same as one that does not exist.
 ### A device in one network
 
 A person's device has a place in every network its person is a member of, but
-for one that [asks for approval](#devices-that-wait-for-approval).
+for one that [asks for approval](#devices-that-wait-for-approval) and one its
+person [keeps it out of](#a-device-its-person-keeps-out).
 `DELETE /networks/:id/nodes/:node_id/place` ends its place in one of them, and
 `PUT` of the same path gives it back. Both take `enrollment_id` in the body and
 answer `network_id`, `node_id` and `status`, which is `removed` or `active`.
@@ -1643,11 +1646,12 @@ comes. Send `DELETE` once `GET /networks/:id/nodes` has the device.
 
 | Status | `error` | Why |
 |---|---|---|
-| 404 | `not_found` | The network is not the tenant's, or the tenant has no claim on the node. For `DELETE`, also a device with no place there that such a call could have ended: it has had none yet, it ended with a membership, or it was a link's and has ended |
+| 404 | `not_found` | The network is not the tenant's, or the tenant has no claim on the node. For `DELETE`, also a device with no place there that such a call could have ended: it has had none yet, it ended with a membership, its person keeps it out, or it was a link's and has ended |
 | 409 | `claim_changed` | The tenant's claim on the device is not the one `enrollment_id` made |
 | 409 | `not_a_persons_device` | The claim is a machine's, a computer's or a runtime's |
 | 409 | `link_place` | `DELETE` only: the device is there now by a link. End the link, or the export |
 | 409 | `not_a_member` | `PUT` only: its person is no member of the network |
+| 409 | `absent` | `PUT` only: its person [keeps it out](#a-device-its-person-keeps-out) |
 | 409 | `network_closed` | `PUT` only, for an active place too. A place in a closed network can be ended |
 | 409 | `no_gateway` | `PUT` only, for an active place too: the network has no gateway, or has none while it is being replaced |
 | 422 | `invalid` | `enrollment_id` is absent, or is not an id or null |
@@ -1677,10 +1681,11 @@ are what `GET /networks/:id/nodes` has for a device. `enrollment_id` is what the
 one, which has no members. It is answered whole: there are no pages.
 
 A device is on the list until it is let in, the tenant lets it go, its person
-leaves the network, or the network closes or stops asking. There is no call
-that refuses one and takes it off: `DELETE
-/networks/:id/nodes/:node_id/place` is 404 `not_found` for a device that never
-had a place there, and one it takes out is on the list from then.
+leaves the network or [keeps the device out](#a-device-its-person-keeps-out), or
+the network closes or stops asking. There is no call that refuses one and takes
+it off: `DELETE /networks/:id/nodes/:node_id/place` is 404 `not_found` for a
+device that never had a place there, and one it takes out is on the list from
+then.
 
 - **While it waits**, a device has no address, name, service or path in that
   network and is not among its nodes. In its person's other networks it is as
@@ -1694,7 +1699,9 @@ had a place there, and one it takes out is on the list from then.
 - **A [link](../docs/policy.md#links-between-organisations)** brings in the
   devices it exports with no approval but its own acceptance. A device that is
   there by a link when its person becomes a member stays there by the link and
-  waits. Let in, its place is its own.
+  waits. Let in, its place is its own. If its person
+  [keeps it out](#a-device-its-person-keeps-out) and then ends that, no link
+  brings it back while they are a member: it has no place there, and waits.
 - **Machines, runtimes, computers and the gateway** never wait.
 - **When the network stops asking**, the devices that waited are let in, by a
   job for each person that is queued with the change, moments after. One that
@@ -1722,6 +1729,81 @@ this service cannot tell that such an instance is running. So:
   they stay in when this one is back. One that was taken out with `DELETE
   /networks/:id/nodes/:node_id/place` stays out under either. Leave the
   migration where it is.
+
+### A device its person keeps out
+
+`PUT /networks/:id/nodes/:node_id/absence` keeps a person's device out of one
+network, and `DELETE` of the same path ends that. Meanwhile the device has no
+place there, its own or a [link's](../docs/policy.md#links-between-organisations),
+whoever would give it one. In its person's other networks it is as it was.
+
+Both take `enrollment_id` in the body, as [a place](#a-device-in-one-network)
+does, and answer `network_id`, `node_id` and `absent`, true or false. Both are
+safe to send again: one that is so already is answered as it is.
+
+This is a decision of the person's whose device it is. This service does not
+know who is asking on whose behalf: send it only for that person.
+
+- **It ends the place** the device has there, with its services in that network,
+  the paths to them and the paths it holds there, and the places it has in other
+  networks by links from that one. The timeline has a `deactivated` for it, by
+  the acting person.
+- **It may come first.** The person need not be a member of the network yet. Sent
+  before `PUT /networks/:id/members/:person_id`, the device is never in. Nor need
+  the network be open.
+- **It outranks the network's decisions.** While it lasts, `PUT` of the device's
+  place is 409 `absent`, and the device does not
+  [wait for approval](#devices-that-wait-for-approval).
+- **`DELETE` of its place** meanwhile is 404 and records nothing, as for any
+  device with no place to end. So it does not keep the device out: when the
+  absence ends the device comes back, or waits where the network asks. Only a
+  place that such a call ended before the absence stays ended, and for that one
+  it answers `removed` still.
+- **It lasts** as long as the tenant's claim on the device: through a lapse of the
+  claim and its renewal, a close and a reopening, and the person's leaving this
+  network and coming back while they are in another of the tenant's. It goes when
+  the claim ends, which is when the tenant lets the device go and when its person
+  leaves the last of the tenant's networks they were in. Claimed again, the device
+  is absent from nothing.
+- **When it ends**, the device has what it would have had without it. In a network
+  its person is a member of that is its own place, by a job, moments after, with
+  the address and the name it had. No service comes back, and no path but those
+  any device of its person's is given. Where the network asks for approval it
+  waits, let in before or not. A place the network had ended with `DELETE` stays
+  ended. Where its person is no member and a link's export names it, it is there
+  by the link again within a minute or two.
+
+No reading says that a device is absent, to anybody: it is only not there. Apart
+from these two calls, the 409 `absent` is the one answer that does. A client that
+shows it keeps its own record.
+
+| Status | `error` | Why |
+|---|---|---|
+| 404 | `not_found` | The network is not the tenant's, or the tenant has no claim on the node |
+| 409 | `claim_changed` | The tenant's claim on the device is not the one `enrollment_id` made |
+| 409 | `not_a_persons_device` | The claim is a machine's, a computer's or a runtime's |
+| 422 | `invalid` | `enrollment_id` is absent, or is not an id or null |
+| 503 | `retry` | The device was joining another network meanwhile. Nothing was written: send the same call again |
+
+An absence is itself no [event](#events) and not in the timeline. The end of a
+place and its return are both.
+
+**Deploying.** The migration makes a table, `place_absences`, which is empty until
+a person keeps a device out. An instance of a release before this one does not
+read it, and this service cannot tell that such an instance is running. So:
+
+- deploy every instance of this service, and see that no older one is left,
+  before a tenant calls these. If one was, send the `PUT` again: it ends a place
+  the device was given meanwhile;
+- before going back to an earlier release, see whether there are any, `SELECT
+  count(*) FROM place_absences`. The earlier release leaves out a device whose own
+  place an absence ended, also once the absence is over, until a `PUT` of its
+  place or a new claim. It lets in one that was kept out before it had a place,
+  and gives a link's place back. Leave the migration where it is: the absences
+  hold again for whatever asks for a place when this release is back. Taking it
+  down is refused while the table has a row, since the devices would be let in
+  again with nothing left to say that a person had chosen otherwise. To do it all
+  the same, delete the rows first.
 
 ### An actor that only reads
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"reflect"
 	"sync/atomic"
 	"syscall"
@@ -75,9 +76,15 @@ func stackFieldIn(t reflect.Type) ([]int, error) {
 // resettable is a connection the node's netstack dialled or accepted, which can
 // also be closed with a reset, and whose reads say the end of the stream only
 // where the far end ended its side.
+//
+// It answers with the addresses it had when it was made, open or over. gVisor
+// has a far address only for a connection that is open, and answers nil for
+// one that is not.
 type resettable struct {
 	*gonet.TCPConn
 	stack *stack.Stack
+	// local and far are the connection's addresses, and neither is nil.
+	local, far net.Addr
 	// own is the connection's endpoint, or nil where the connection was over
 	// before it could be found.
 	own *tcp.Endpoint
@@ -85,12 +92,29 @@ type resettable struct {
 	closed atomic.Bool
 }
 
-// newResettable is conn, which s has just dialled or accepted.
-func newResettable(conn *gonet.TCPConn, s *stack.Stack) *resettable {
-	c := &resettable{TCPConn: conn, stack: s}
+// newResettable is conn, which s has just dialled or accepted, between local
+// and far.
+func newResettable(conn *gonet.TCPConn, s *stack.Stack, local, far net.Addr) *resettable {
+	c := &resettable{TCPConn: conn, stack: s, local: local, far: far}
 	c.own, _ = c.endpoint(s.FindTransportEndpoint).(*tcp.Endpoint)
 	return c
 }
+
+// newDialled is conn, which s has just dialled from src to dst. One that is over
+// already has no far address of its own to ask for: dst is what was asked for.
+func newDialled(conn *gonet.TCPConn, s *stack.Stack, src netip.Addr, dst netip.AddrPort) *resettable {
+	local := conn.LocalAddr()
+	if local == nil {
+		local = net.TCPAddrFromAddrPort(netip.AddrPortFrom(src, 0))
+	}
+	return newResettable(conn, s, local, net.TCPAddrFromAddrPort(dst))
+}
+
+// LocalAddr is this end's address, open or over.
+func (c *resettable) LocalAddr() net.Addr { return c.local }
+
+// RemoteAddr is the far end's address, open or over.
+func (c *resettable) RemoteAddr() net.Addr { return c.far }
 
 // Read is the connection's read, except in what it says when there is no
 // more to read.
@@ -216,28 +240,46 @@ func (c *resettable) endpoint(find find) stack.TransportEndpoint {
 }
 
 // remote is the connection's far address, and whether the connection is
-// open: a gonet.TCPConn has a far address for as long as it is.
+// open: the gonet.TCPConn under it has a far address for as long as it is.
 func (c *resettable) remote() (*net.TCPAddr, bool) {
-	remote, ok := c.RemoteAddr().(*net.TCPAddr)
+	remote, ok := c.TCPConn.RemoteAddr().(*net.TCPAddr)
 	return remote, ok
 }
 
 // resettables is a listener of the node's netstack whose connections are
-// resettable.
+// resettable. One that is over before it is accepted is not handed on: it has
+// no far address, so nobody can say whose it was, and nothing can come of it.
 type resettables struct {
 	net.Listener
 	stack *stack.Stack
 }
 
 func (l resettables) Accept() (net.Conn, error) {
-	conn, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		local, far := conn.LocalAddr(), conn.RemoteAddr()
+		if local == nil || far == nil {
+			_ = conn.Close()
+			continue
+		}
+		if tcp, ok := conn.(*gonet.TCPConn); ok {
+			return newResettable(tcp, l.stack, local, far), nil
+		}
+		return conn, nil
 	}
-	if tcp, ok := conn.(*gonet.TCPConn); ok {
-		return newResettable(tcp, l.stack), nil
+}
+
+// AddrPort is what a connection says one of its addresses is, as an address
+// and port. A connection may have none to say, and that is an error as an
+// address that does not parse is.
+func AddrPort(addr net.Addr) (netip.AddrPort, error) {
+	if addr == nil {
+		return netip.AddrPort{}, errors.New("the connection has no address")
 	}
-	return conn, nil
+	return netip.ParseAddrPort(addr.String())
 }
 
 // Queued is what the connection under it answers.

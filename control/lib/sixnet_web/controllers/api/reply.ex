@@ -84,6 +84,7 @@ defmodule SixnetWeb.Api.Reply do
     # A person's device's place in one network.
     claim_changed: {409, "claim_changed"},
     not_a_member: {409, "not_a_member"},
+    absent: {409, "absent"},
     link_place: {409, "link_place"},
     node_not_claimed: {404, "not_found"},
     kind_not_allowed_for_owner: {422, "kind_not_allowed"},

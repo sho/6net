@@ -19,9 +19,11 @@ defmodule Sixnet.Overlay.UserGrantWorker do
   up together are serialised by the same lock, so the later one reads what
   the earlier wrote and changes nothing.
 
-  A network that stops asking for approval does not hold the persons' locks,
-  and queues a run for each whether or not one waits
-  (`Sixnet.Overlay.DeviceApproval.put/2`).
+  `enqueue_each/1` queues a run for each person whether or not one waits. It is
+  for a decision that the run carries out, and that nothing would carry out if
+  the run were lost: a network that stops asking for approval
+  (`Sixnet.Overlay.DeviceApproval.put/2`), and a person who lets a device back
+  into one (`Sixnet.Overlay.UserGrants.end_absence/4`).
 
   ## How long a failed run is retried
 
@@ -53,8 +55,29 @@ defmodule Sixnet.Overlay.UserGrantWorker do
 
   alias Sixnet.Overlay.UserGrants
 
+  # How many jobs are written at once.
+  @insert_batch 500
+
   @spec enqueue(Ecto.UUID.t()) :: {:ok, Oban.Job.t()} | {:error, Ecto.Changeset.t()}
   def enqueue(user_id), do: %{user_id: user_id} |> new() |> Oban.insert()
+
+  @doc """
+  Queues a run of its own for each person, whether or not one waits already, as
+  at a reopen (`Sixnet.Overlay.GrantWorker`, "At a reopen"). A run that another
+  transaction has queued and not committed may never be there to join. This one
+  is there once the caller's transaction is, and is started by nobody before.
+  Where two run, the second finds the places there and writes nothing.
+  """
+  @spec enqueue_each([Ecto.UUID.t()]) :: :ok
+  def enqueue_each(user_ids) do
+    for batch <- Enum.chunk_every(user_ids, @insert_batch) do
+      batch
+      |> Enum.map(&new(%{user_id: &1}, unique: false))
+      |> Oban.insert_all()
+    end
+
+    :ok
+  end
 
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"user_id" => user_id}}) do

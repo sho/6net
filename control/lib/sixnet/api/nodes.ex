@@ -49,7 +49,8 @@ defmodule Sixnet.Api.Nodes do
 
   @doc """
   The devices that wait for approval in the network: those of its members that
-  have no place of their own there, while it asks. None where it does not. See
+  have no place of their own there, while it asks. None where it does not, and
+  not one its person keeps out. See
   `Sixnet.Overlay.DeviceApproval`.
   """
   @spec waiting(Tenant.t(), term()) :: {:ok, [map()]} | error()
@@ -190,6 +191,21 @@ defmodule Sixnet.Api.Nodes do
           {:ok, NodeGrant.t()} | error()
   def end_place(tenant, actor, network_id, id, attrs),
     do: place(tenant, actor, network_id, id, attrs, &Overlay.end_place/4)
+
+  @doc """
+  Keeps a person's device out of one of the tenant's networks, for the person,
+  and ends the place it has there. That it is the person who asks is the
+  tenant's to see to. `"enrollment_id"` is as in `put_place/5`. See
+  `Sixnet.Overlay.UserGrants.keep_out/4`.
+  """
+  @spec put_absence(Tenant.t(), Actor.t(), term(), term(), map()) :: {:ok, map()} | error()
+  def put_absence(tenant, actor, network_id, id, attrs),
+    do: place(tenant, actor, network_id, id, attrs, &Overlay.keep_out/4)
+
+  @doc "Ends `put_absence/5`. See `Sixnet.Overlay.UserGrants.end_absence/4`."
+  @spec end_absence(Tenant.t(), Actor.t(), term(), term(), map()) :: {:ok, map()} | error()
+  def end_absence(tenant, actor, network_id, id, attrs),
+    do: place(tenant, actor, network_id, id, attrs, &Overlay.end_absence/4)
 
   defp place(%Tenant{} = tenant, %Actor{} = actor, network_id, id, attrs, decide) do
     with {:ok, network} <- Lookup.network(tenant, network_id),

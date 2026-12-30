@@ -122,6 +122,9 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
       {:put, "/networks/:network_id/nodes/:node_id/place"} => {%{enrollment_id: nil}, 200, 200},
       {:delete, "/networks/:network_id/nodes/:node_id/place"} =>
         {%{enrollment_id: nil}, 200, 200},
+      {:put, "/networks/:network_id/nodes/:node_id/absence"} => {%{enrollment_id: nil}, 200, 200},
+      {:delete, "/networks/:network_id/nodes/:node_id/absence"} =>
+        {%{enrollment_id: nil}, 200, 200},
       {:delete, "/nodes/:node_id"} => {%{reason: "stolen"}, 200, 200},
       {:put, "/nodes/:node_id/claim-expiry"} =>
         {%{expires_at: in_an_hour(), shorten: true}, 200, 200},
@@ -158,12 +161,13 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
     call(ctx.credential, verb, fill(route, ids || ids(ctx, {verb, route})), body, headers)
   end
 
-  # A claim's expiry and a place are a person's device's. Every other call is a
+  # A claim's expiry, a place and an absence are a person's device's. Every other call is a
   # machine's.
   defp ids(ctx, "/nodes/:node_id/claim-expiry"), do: %{ctx.ids | "node_id" => ctx.laptop}
 
-  defp ids(ctx, "/networks/:network_id/nodes/:node_id/place"),
-    do: %{ctx.ids | "node_id" => ctx.laptop}
+  defp ids(ctx, "/networks/:network_id/nodes/:node_id/" <> of)
+       when of in ["place", "absence"],
+       do: %{ctx.ids | "node_id" => ctx.laptop}
 
   defp ids(ctx, {:put, "/service-kinds/:name"}), do: %{ctx.ids | "name" => "scanner"}
   defp ids(ctx, {_verb, route}) when is_binary(route), do: ids(ctx, route)
