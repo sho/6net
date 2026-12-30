@@ -1051,6 +1051,10 @@ did. When the rest fails as well, both are said. What the cleanup does not
 report, it does not report here either: it restores what it can and says
 nothing of a resolver command that failed, as at the daemon's start.
 
+Where the supervisor did not stop the daemon, the cleanup is not run. For an
+interface service the message then says to run `sudo 6net cleanup --interface`
+once the daemon has stopped.
+
 `uninstall`, `leave` and `logout` can be called off, by Ctrl-C or a
 SIGTERM, until they begin to remove the service. Called off by then, nothing
 is stopped and nothing is removed from the machine. From there the removal
