@@ -1421,9 +1421,9 @@ func TestTheDirectoryAndTheNodesRuleKeepAndCloseTheSameLeases(t *testing.T) {
 		after   time.Duration
 		present bool
 	}
-	// back is how long a service that goes away a second time was there in
-	// between. The node reads its rules once a second, and does not see one
-	// that came and went between two readings.
+	// back is how long a service is there before it goes away, the first time
+	// and the second. The node reads its rules once a second, and does not see
+	// one that came and went between two readings.
 	const back = 2 * time.Second
 	sequences := map[string]struct {
 		steps []step
@@ -1477,7 +1477,7 @@ func TestTheDirectoryAndTheNodesRuleKeepAndCloseTheSameLeases(t *testing.T) {
 		// The node has read its rules and admits the connection before
 		// anything is taken away: a connection it never admitted is not its
 		// to close.
-		time.Sleep(time.Second)
+		time.Sleep(back)
 
 		var decisive time.Time
 		for i, s := range steps {
