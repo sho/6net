@@ -465,14 +465,16 @@ func (r *Rig) Said(words string) int {
 
 // Asked sends a CONNECT for the target to the exit at the address and port,
 // and answers the connection and the status it was given. A connection that
-// cannot be made at all answers status 0.
+// cannot be made at all answers status 0, and so does an exit whose listener is
+// closed: its loopback port is anybody's by then, and whatever answers there is
+// not the exit.
 func (r *Rig) Asked(address string, port uint16, target string) (*Tunnel, int) {
 	r.t.Helper()
 
 	r.mu.Lock()
 	at, ok := r.bound[netip.AddrPortFrom(netip.MustParseAddr(address), port)]
 	r.mu.Unlock()
-	if !ok {
+	if !ok || at.closed() {
 		return nil, 0
 	}
 

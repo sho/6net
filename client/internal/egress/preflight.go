@@ -3,12 +3,16 @@ package egress
 import (
 	"bufio"
 	"context"
-	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/sho/6net/client/internal/carry"
 )
 
 // Preflight is the loopback CONNECT proxy a case node points HTTPS_PROXY at.
@@ -22,6 +26,8 @@ import (
 // and the same recorded fact.
 //
 // An empty Allow forwards everything: "we were told no hint" is not "deny".
+//
+// Closing its listener ends none of the connections it carries. Drain does.
 type Preflight struct {
 	Allow     []string
 	DialRelay func(ctx context.Context) (net.Conn, error)
@@ -31,6 +37,160 @@ type Preflight struct {
 	// dial makes the client wait out its own ceiling for a refusal that was
 	// already certain.
 	DialTimeout time.Duration
+
+	// mu guards the connections there are to the relay. open has each that is
+	// being dialled or carried, the oldest first. carried says there has been
+	// one, and draining that there is to be no other.
+	mu       sync.Mutex
+	open     []*carriage
+	carried  bool
+	draining bool
+}
+
+// carriage is a connection to the relay, from before it is dialled until it is
+// over. The proxy has the context each lives by, so that it can end a few at a
+// time.
+type carriage struct {
+	life context.Context
+	// cut ends its dial, and resets both ends of what it carries.
+	cut context.CancelFunc
+	// over is closed once whatever was still to be said to the relay of it is
+	// queued on the node.
+	over chan struct{}
+}
+
+// begin has a connection to the relay counted, before it is dialled. There is
+// none to be had once draining has begun, and then it answers nil.
+func (p *Preflight) begin() *carriage {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.draining {
+		return nil
+	}
+	c := &carriage{over: make(chan struct{})}
+	c.life, c.cut = context.WithCancel(context.Background())
+	p.open = append(p.open, c)
+	p.carried = true
+	return c
+}
+
+// end says that a connection is over.
+func (p *Preflight) end(c *carriage) {
+	c.cut()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if at := slices.Index(p.open, c); at >= 0 {
+		p.open = slices.Delete(p.open, at, at+1)
+	}
+	close(c.over)
+}
+
+// left is the oldest of the connections that are not over, most of them at the
+// most.
+func (p *Preflight) left(most int) []*carriage {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.open[:min(most, len(p.open))])
+}
+
+// cut resets each of some, and says whether all of them were over before ctx
+// ended.
+func cut(ctx context.Context, some []*carriage) bool {
+	for _, c := range some {
+		c.cut()
+	}
+	for _, c := range some {
+		select {
+		case <-c.over:
+		case <-ctx.Done():
+			return false
+		}
+	}
+	return true
+}
+
+// asked says whether the relay's node answered a dial before ctx ended. What
+// was queued for that node before the dial has gone out ahead of it.
+//
+// The connection is closed with nothing asked on it. Should the relay not hear
+// that either, it gives up waiting for the request at its own limit, and such a
+// connection has no place there.
+func (p *Preflight) asked(ctx context.Context) bool {
+	conn, err := p.DialRelay(ctx)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+// batch is how many connections Drain resets before it asks the relay's node
+// for an answer. A DERP server holds 32 packets for one client and drops the
+// oldest to take another, and a node that has no session with a peer yet does
+// the same with the 128 it holds for it. A reset is one packet, so this is half
+// of the smaller, and leaves the rest of it to the packets of the dial.
+const batch = 16
+
+// Drain ends every connection the proxy is carrying, and every dial to the
+// relay that is under way: both ends of each are reset. It returns once the
+// relay's node has heard so, so that the node here can be closed, or when it
+// has had all of within. From when it begins no program gets a tunnel. A proxy
+// that never went to the relay has said nothing, and is not waited for, and
+// neither is a program that has connected and not asked for anything.
+//
+// A reset is sent once, and is only queued on the node when a connection is
+// over. The relay keeps the tunnel, and its place, where it is lost: a node
+// that is closed drops what it has queued, and a queue on the way that is full
+// drops what is oldest in it. So the resets go a batch at a time, which fills
+// none, and the relay's node is asked between them. Packets to one peer leave
+// in the order they were queued, so the answer to a dial says that the resets
+// before it have arrived. The first dial is made before any reset: it makes the
+// session, where the node has none with the relay's. The last begins when
+// nothing is open any more.
+//
+// The connections still open go on carrying meanwhile, by the same queues.
+// Where what they send fills one, a reset may be lost and the dial answered
+// all the same.
+//
+// What is still open when a fifth of within is left, or when a dial has no
+// answer, is reset at once, and has what remains to leave in. Those resets may
+// not arrive, and for the relay it is then as if this machine had vanished.
+//
+// Where the relay's node no longer has this one as a peer, nothing sent from
+// here arrives. The relay ends those tunnels once its rules no longer admit
+// them.
+func (p *Preflight) Drain(within time.Duration) {
+	p.mu.Lock()
+	p.draining = true
+	carried := p.carried
+	p.mu.Unlock()
+	if !carried {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), within)
+	defer cancel()
+	batches, done := context.WithTimeout(ctx, within-within/5)
+	defer done()
+
+	for {
+		// Looked for before the dial, whose answer says nothing of a connection
+		// that ends while it is made.
+		some := p.left(batch)
+		if !p.asked(batches) {
+			break
+		}
+		if len(some) == 0 {
+			return
+		}
+		if !cut(batches, some) {
+			break
+		}
+	}
+
+	if !cut(ctx, p.left(math.MaxInt)) || !p.asked(ctx) {
+		// Until then the node may still be sending.
+		<-ctx.Done()
+	}
 }
 
 func (p *Preflight) Serve(ln net.Listener) error {
@@ -87,7 +247,13 @@ func (p *Preflight) handle(client net.Conn) {
 	if timeout == 0 {
 		timeout = 2 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	carried := p.begin()
+	if carried == nil {
+		writeStatus(client, http.StatusBadGateway, "this node is stopping")
+		return
+	}
+	defer p.end(carried)
+	ctx, cancel := context.WithTimeout(carried.life, timeout)
 	upstream, err := p.DialRelay(ctx)
 	cancel()
 	if err != nil {
@@ -99,11 +265,21 @@ func (p *Preflight) handle(client net.Conn) {
 	// Forwarded verbatim: the relay re-parses the request line itself, and
 	// rewriting it here would put a second opinion in the path.
 	if err := req.Write(upstream); err != nil {
+		// The relay is gone, and nobody has answered: the program reads that,
+		// as it does where the relay goes a moment later.
+		carry.Reset(client)
 		return
 	}
 
-	go func() { _, _ = io.Copy(upstream, br) }()
-	_, _ = io.Copy(client, upstream)
+	// The program is the relay's client through this proxy, and each is told
+	// how the other ended: a relay that was not told that its client has gone
+	// would keep the tunnel, and its place. The relay is the side that is
+	// given Silence, and the program the one that is given Linger, as the
+	// relay itself gives them to the host and to its client.
+	//
+	// What the program said before the relay was reached is read already.
+	early, _ := br.Peek(br.Buffered())
+	carry.Both(carried.life, upstream, client, early, carry.Linger)
 }
 
 // The name matched is the name dialled, so the preflight's fast refusal must be

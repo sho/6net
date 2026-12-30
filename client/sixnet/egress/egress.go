@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/sho/6net/client/internal/config"
 	internal "github.com/sho/6net/client/internal/egress"
@@ -276,6 +277,13 @@ type ProxyOptions struct {
 	LibraryLog func(format string, args ...any)
 }
 
+// drainWait is the longest that a proxy which is stopped keeps its node up to
+// end the tunnels through it and for the relay to hear that they are over
+// (Preflight.Drain). It takes a round trip to the relay for every few tunnels
+// and one more, and all of this only where those do not fit, or the relay does
+// not answer.
+const drainWait = time.Second
+
 // RunProxy brings the node up on the overlay and serves the loopback CONNECT
 // preflight proxy once the organization selects an egress relay. When
 // opts.SiteRuntime is true it also reconciles the trusted site_runtime forward.
@@ -377,10 +385,14 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 
 	var wg sync.WaitGroup
 	var proxyLn net.Listener
+	var proxy *internal.Preflight
 	defer func() {
 		cancel()
 		if proxyLn != nil {
 			_ = proxyLn.Close()
+		}
+		if proxy != nil {
+			proxy.Drain(drainWait)
 		}
 		wg.Wait()
 	}()
@@ -455,7 +467,7 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 				document.Egress.Via, document.Egress.Port, err)
 		}
 
-		proxy := &internal.Preflight{
+		serving := &internal.Preflight{
 			Allow: document.Egress.PreflightAllow,
 			DialRelay: func(ctx context.Context) (net.Conn, error) {
 				return node.DialInOrg(ctx, via)
@@ -466,7 +478,7 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 		if err != nil {
 			return fmt.Errorf("binding the preflight proxy on loopback: %w", err)
 		}
-		proxyLn = ln
+		proxyLn, proxy = ln, serving
 		if opts.OnListen != nil {
 			opts.OnListen(ln.Addr().String())
 		}
@@ -477,7 +489,7 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 			_ = ln.Close()
 		})
 		wg.Go(func() {
-			if err := proxy.Serve(ln); err != nil && runCtx.Err() == nil {
+			if err := serving.Serve(ln); err != nil && runCtx.Err() == nil {
 				say("proxy: stopped: %v", err)
 			}
 		})
