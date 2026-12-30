@@ -2339,15 +2339,16 @@ a device removed.
   is delivered if it reads it, for as long as the gateway is up. If the service
   takes none of it for ten minutes it is dropped, and there that can be up to
   two minutes late: nothing waits for the service any more, and the limit is
-  looked at only when the gateway's node next asks it for room. A service that
-  was still answering can be reset by what it goes on to say, and then reads
-  what had reached it and an error. The lease keeps its slot only for a caller
-  that is still to have the rest of an answer that ended, as above.
+  looked at only when the gateway's node next asks it for room. Over a link
+  that loses packets it can be dropped there though it is still taking some. A
+  service that was still answering can be reset by what it goes on to say, and
+  then reads what had reached it and an error. The lease keeps its slot only
+  for a caller that is still to have the rest of an answer that ended, as
+  above.
 
-  Where it is the node's own rules that withdraw the service, and the service
-  had ended its answer, a lease whose caller says nothing stays until the
-  caller ends its side. It keeps its slot until then, and what is held for the
-  service with it. Only then is the ten minutes' limit on that looked at.
+  Where the node's own rules withdraw a service whose answer had ended, the
+  caller is not cut off. The lease ends when the caller ends its side, or when
+  the service leaves the gateway's directory.
 
   `OVERLAY_LEASE_SILENCE` sets another time, of a minute or more.
 
@@ -2696,8 +2697,9 @@ caller, directly and through the relay. A lease whose two ends have ended and
 that waits for its service is open too: the stop closes it and counts it in
 the line it logs. A service that is behind is given what it takes while the
 gateway is up, and the rest goes with the gateway, which does not stay up
-longer for it. A stop with no lease open is as long as it was. `OVERLAY_LEAVE_WITHDRAWN_OPEN` does not change this: a gateway that
-stops takes its leases with it either way.
+longer for it. A stop with no lease open is as long as it was.
+`OVERLAY_LEAVE_WITHDRAWN_OPEN` does not change this: a gateway that stops takes
+its leases with it either way.
 
 ## Embed the client
 

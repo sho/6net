@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"reflect"
 	"time"
 
@@ -20,17 +19,19 @@ import (
 // is still the stack's to deliver, and a far end that is there and does not
 // read can have the stack keep it for ever: it answers each time it is asked
 // for room, and has none. gVisor has a limit for that, the one a kernel calls
-// TCP_USER_TIMEOUT, and it is off unless it is set. Finish sets it.
+// TCP_USER_TIMEOUT, and it is off unless it is set. Finish sets it on a
+// connection that is closed, and counts for itself on one that is not.
 //
 // It is counted from when the far end last took something, so one that is
-// slow is not cut. gVisor looks at it when it next asks the far end for room,
-// which it does less and less often, and at least every two minutes. Whatever
-// comes from the far end puts that off. So Finish also counts for itself, for
-// as long as it waits: a far end that has taken nothing for the limit is given
-// up then, whatever it says meanwhile. gVisor's limit is what holds for a
-// connection that is closed and not waited on. Nothing counts for that one,
-// so it can be up to two minutes late; and nothing listens to it, so a far end
-// that says something on it is answered with a reset and ends it.
+// slow is not cut. gVisor's own limit is not counted so: it goes on counting
+// while a link loses some of what is sent, though the far end takes the rest,
+// and it is looked at only when gVisor next asks the far end for room, on a
+// schedule the node does not set. So Finish keeps its own count for as long as
+// it waits, and the limit holds whatever arrives meanwhile. A connection that
+// is closed is not waited on and has gVisor's limit alone. That can be up to
+// two minutes late, and over a link that loses packets it can pass though the
+// far end is still taking. A far end that still sends on it is answered with a
+// reset.
 //
 // Either way the queue is dropped and the connection is over, and a far end
 // that reads again reads what had reached it and then an error.
@@ -84,16 +85,10 @@ func (c *resettable) Finish(limit time.Duration) (gaveUp bool) {
 		_ = c.Close()
 		return false
 	}
-	timeout := tcpip.TCPUserTimeoutOption(limit)
-	_ = c.own.SetSockOpt(&timeout)
-	if c.closed.Load() {
-		return false
-	}
 
 	_ = c.CloseWrite()
 	queued := c.queued()
 	owed, took := queued(), time.Now()
-	gone := (&tcpip.ErrTimeout{}).String()
 	thrown := make([]byte, 32<<10)
 	for look := time.Millisecond; !c.taken() && !c.closed.Load(); look = min(2*look, finishLook) {
 		if now := queued(); now != owed {
@@ -106,19 +101,19 @@ func (c *resettable) Finish(limit time.Duration) (gaveUp bool) {
 		next := time.Now().Add(look)
 		_ = c.SetReadDeadline(next)
 		_, err := c.TCPConn.Read(thrown)
-		// The stack gives the error of a connection that is over once, and
-		// it may be given here.
-		var why *net.OpError
-		if errors.As(err, &why) && why.Err.Error() == gone {
-			gaveUp = true
-		}
 		if errors.Is(err, io.EOF) {
 			time.Sleep(time.Until(next))
 		}
 	}
-	if _, timedOut := c.own.LastError().(*tcpip.ErrTimeout); timedOut {
-		gaveUp = true
+	if c.closed.Load() {
+		// Nothing waits for its far end from here on.
+		timeout := tcpip.TCPUserTimeoutOption(limit)
+		_ = c.own.SetSockOpt(&timeout)
+		return false
 	}
+	// The stack gives a far end up by itself where it has asked it often
+	// enough.
+	_, gaveUp = c.own.LastError().(*tcpip.ErrTimeout)
 	_ = c.Close()
 	return gaveUp
 }

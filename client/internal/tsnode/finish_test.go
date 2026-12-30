@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 
 	"github.com/sho/6net/client/internal/version"
@@ -73,7 +74,7 @@ func finished(t *testing.T, done <-chan bool, within time.Duration, want bool) {
 // for it any more, and when it reads again it reads what had reached it and
 // an error, not the end of the stream.
 func TestAFarEndThatTakesNothingIsGivenUpAndItsQueueWithIt(t *testing.T) {
-	for name, close := range map[string]bool{"finished": false, "closed first": true} {
+	for _, name := range []string{"finished", "closed first", "closed meanwhile"} {
 		t.Run(name, func(t *testing.T) {
 			near, far := newInMemory(t).dial()
 			queued := queuedOn(t, near)
@@ -82,12 +83,19 @@ func TestAFarEndThatTakesNothingIsGivenUpAndItsQueueWithIt(t *testing.T) {
 				t.Fatalf("%d bytes are queued: the far end is not behind", queued())
 			}
 
-			if close {
+			switch name {
+			case "finished":
+				finished(t, finishing(near, finishLimit), 20*finishLimit, true)
+			case "closed first":
 				_ = near.Close()
 				// Its place is not waited on once it was closed.
 				finished(t, finishing(near, finishLimit), finishLimit/2, false)
-			} else {
-				finished(t, finishing(near, finishLimit), 20*finishLimit, true)
+			case "closed meanwhile":
+				// Long enough that it is closed well before.
+				done := finishing(near, 4*finishLimit)
+				time.Sleep(2 * finishLook)
+				_ = near.Close()
+				finished(t, done, finishLimit, false)
 			}
 			for until := time.Now().Add(20 * finishLimit); queued() != 0; time.Sleep(10 * time.Millisecond) {
 				if time.Now().After(until) {
@@ -151,6 +159,56 @@ func TestAFarEndThatTakesSlowlyIsGivenAllOfIt(t *testing.T) {
 	finished(t, done, 5*time.Second, false)
 	if waited := <-waited; waited < limit {
 		t.Errorf("it was waited for %s, so this did not show a far end that needs more than the limit of %s", waited, limit)
+	}
+}
+
+// Nor is one cut that goes on taking over a link that loses some of what is
+// sent. gVisor's own limit would: it goes on counting while anything is on its
+// way to the far end.
+func TestAFarEndThatTakesOverALinkThatLosesIsGivenAllOfIt(t *testing.T) {
+	m := newInMemoryOver(t, &losing{LinkEndpoint: loopback.New(), small: true})
+	// As a node's stack has them.
+	sack, recovery := tcpip.TCPSACKEnabled(true), tcpip.TCPRecovery(0)
+	for _, option := range []tcpip.SettableTransportProtocolOption{&sack, &recovery} {
+		if err := m.stack.SetTransportProtocolOption(tcp.ProtocolNumber, option); err != nil {
+			t.Fatal(err)
+		}
+	}
+	near, far := m.dial()
+	queued := queuedOn(t, near)
+	m.link.every.Store(3)
+	sent := 512 << 10
+	_ = near.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if n, err := near.Write(make([]byte, sent)); err != nil {
+		t.Fatalf("the stack took %d of %d bytes and then %v", n, sent, err)
+	}
+	type reading struct {
+		got int64
+		err error
+	}
+	reads := make(chan reading, 1)
+	go func() {
+		got, err := io.Copy(io.Discard, far)
+		reads <- reading{got, err}
+	}()
+
+	done := finishing(near, finishLimit)
+	for range 3 {
+		before := queued()
+		select {
+		case <-done:
+			t.Fatalf("the far end was given up while it was taking, with %d bytes queued for it", queued())
+		case <-time.After(finishLimit):
+		}
+		if queued() == before {
+			t.Fatalf("the far end took nothing in %s, so this does not show one that goes on taking", finishLimit)
+		}
+	}
+
+	m.link.every.Store(0) // the link loses no more
+	finished(t, done, 20*time.Second, false)
+	if r := <-reads; r.got != int64(sent) || r.err != nil {
+		t.Errorf("the far end read %d of %d bytes and then %v, want all of them and the end of the stream", r.got, sent, r.err)
 	}
 }
 
@@ -258,6 +316,22 @@ func TestAFarEndThatIsGoneIsGivenUp(t *testing.T) {
 	if state := tcp.EndpointState(near.own.State()); state != tcp.StateError {
 		t.Errorf("the connection is in %v, want it over", state)
 	}
+}
+
+// The stack can give a far end up before the limit, where it has asked it often
+// enough. That is one given up all the same.
+func TestAFarEndThatTheStackGivesUpIsGivenUp(t *testing.T) {
+	m := newInMemory(t)
+	few := tcpip.TCPMaxRetriesOption(2)
+	if err := m.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &few); err != nil {
+		t.Fatal(err)
+	}
+	near, _ := m.dial()
+	m.link.lost.Store(true)
+	if _, err := near.Write([]byte("lost")); err != nil {
+		t.Fatal(err)
+	}
+	finished(t, finishing(near, time.Minute), 30*time.Second, true)
 }
 
 // A connection closed for another reason while its far end is waited for is
