@@ -146,6 +146,16 @@ defmodule SixnetWeb.Api.LockOrderTest do
     assert "node_grant_events:org:" in locks(ctx, :delete, path, %{})
   end
 
+  test "keeping a device out, and letting it back", ctx do
+    place_gateway!(ctx.credential, ctx.network)
+    absence = "#{ctx.base}/nodes/#{ctx.node}/absence"
+
+    for verb <- [:put, :delete] do
+      taken = locks(ctx, verb, absence, %{enrollment_id: nil})
+      for lock <- ~w(user_grants node_grant_events:org: node_events:), do: assert(lock in taken)
+    end
+  end
+
   # Makes the call under a key and answers every lock of `@order` it took,
   # having checked each transaction's own.
   defp locks(ctx, verb, path, body) do

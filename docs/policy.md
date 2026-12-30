@@ -360,6 +360,9 @@ changes hands:
   (`control/README.md`, "Devices that wait for approval"). The place stays the
   link's until the device is let in, and is then theirs. A device that has no
   place there waits, and no link brings it in while they are a member.
+- **They keep it out of the consumer**
+  (`control/README.md`, "A device its person keeps out"). It has no place there,
+  its own or by a link, whether or not they are a member, until they end that.
 - **The consumer takes it out** while they are a member
   (`DELETE …/nodes/:node_id/place`). It has no place there, and none by a link
   either, until the consumer gives it back or it is joined anew.

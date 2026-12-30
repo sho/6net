@@ -161,12 +161,13 @@ defmodule SixnetWeb.Api.ServiceKindsSweepTest do
 
   defp body(_verb, _path, base, said), do: Map.merge(base, said)
 
-  # A claim's expiry and a place are a person's device's. Every other call is a
+  # A claim's expiry, a place and an absence are a person's device's. Every other call is a
   # machine's.
   defp ids(ctx, "/nodes/:node_id/claim-expiry"), do: %{ctx.ids | "node_id" => ctx.laptop}
 
-  defp ids(ctx, "/networks/:network_id/nodes/:node_id/place"),
-    do: %{ctx.ids | "node_id" => ctx.laptop}
+  defp ids(ctx, "/networks/:network_id/nodes/:node_id/" <> of)
+       when of in ["place", "absence"],
+       do: %{ctx.ids | "node_id" => ctx.laptop}
 
   defp ids(ctx, _path), do: ctx.ids
 
@@ -201,7 +202,7 @@ defmodule SixnetWeb.Api.ServiceKindsSweepTest do
                |> Jason.decode!()
     end
 
-    assert length(@routes) == 67
+    assert length(@routes) == 69
   end
 
   for {verb, path} = route <- @routes do

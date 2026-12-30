@@ -198,7 +198,8 @@ defmodule Sixnet.Overlay do
       tenant. `grant_address/3` is checked against the organization NAMED, not
       the actor's own, because that is whose address is being spent.
     * `put_place/4` and `end_place/4` — a person's device in one tenant's
-      organization, checked against the organization named.
+      organization, checked against the organization named. So are
+      `keep_out/4` and `end_absence/4`, which a tenant sends for the person.
     * `create_enrollment_for_machine/3` — putting a machine on the network,
       checked against the machine's own organization.
     * `place_gateway/3` — the one decision here that is not the tenant's at
@@ -725,6 +726,26 @@ defmodule Sixnet.Overlay do
   def end_place(actor, %Node{} = node, %Network{} = organization, enrollment_id) do
     with :ok <- manages(actor, organization),
          do: UserGrants.end_place(actor, node, organization, enrollment_id)
+  end
+
+  @doc """
+  Keeps a person's device out of an organization, for the person, if the actor
+  manages that organization. Whether it is the person who asks is the tenant's
+  to see to. See `Sixnet.Overlay.UserGrants.keep_out/4`.
+  """
+  @spec keep_out(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
+          {:ok, UserGrants.absence()} | {:error, term()}
+  def keep_out(actor, %Node{} = node, %Network{} = organization, enrollment_id) do
+    with :ok <- manages(actor, organization),
+         do: UserGrants.keep_out(actor, node, organization, enrollment_id)
+  end
+
+  @doc "Ends `keep_out/4`. See `Sixnet.Overlay.UserGrants.end_absence/4`."
+  @spec end_absence(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
+          {:ok, UserGrants.absence()} | {:error, term()}
+  def end_absence(actor, %Node{} = node, %Network{} = organization, enrollment_id) do
+    with :ok <- manages(actor, organization),
+         do: UserGrants.end_absence(actor, node, organization, enrollment_id)
   end
 
   @doc """
