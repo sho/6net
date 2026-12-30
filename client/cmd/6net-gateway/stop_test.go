@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -320,7 +321,13 @@ func TestLeaveWaitsForACallerToHaveAnAnswerThatEnded(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			l := openALease(t)
 			_ = l.caller.(*net.TCPConn).SetReadBuffer(32 << 10)
-			answer := bytes.Repeat([]byte("answer. "), 32<<10)
+			// macOS keeps a window of some hundreds of kilobytes whatever read
+			// buffer it is asked for.
+			long := 256 << 10
+			if runtime.GOOS == "darwin" {
+				long = 640 << 10
+			}
+			answer := bytes.Repeat([]byte("answer. "), long/8)
 			if _, err := l.far.Write(answer); err != nil {
 				t.Fatal(err)
 			}
@@ -336,6 +343,13 @@ func TestLeaveWaitsForACallerToHaveAnAnswerThatEnded(t *testing.T) {
 				time.AfterFunc(later, func() {
 					_ = l.caller.SetReadDeadline(time.Now().Add(10 * time.Second))
 					all, err := io.ReadAll(l.caller)
+					// The caller is still sending, so it is reset once its
+					// system has all of the answer and its end. macOS may tell
+					// a read that comes after that of the reset.
+					if runtime.GOOS == "darwin" && errors.Is(err, syscall.ECONNRESET) {
+						t.Logf("the caller read %d bytes of %d and then a reset", len(all), len(answer))
+						err = nil
+					}
 					if err != nil {
 						t.Errorf("the caller's reading ended with %v, want the end of the stream", err)
 					}

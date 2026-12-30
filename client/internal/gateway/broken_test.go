@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -477,7 +478,7 @@ func TestALeaseTheGatewayClosesResetsACallerWhoseAnswerHadNotEnded(t *testing.T)
 					t.Errorf("%d slot(s) are taken while the caller has not got its answer, want 1", n)
 				}
 
-				readsAll(t, caller, answer)
+				readsAll(t, caller, answer, sending)
 				settled(t, "the lease gives its slot back", func() bool { return c.lease.slotsTaken() == 0 && c.lease.releasingNow() == 0 })
 			})
 		}
@@ -500,7 +501,13 @@ func (c *carrying) answeredAtLength(caller, service net.Conn) string {
 	_ = caller.(*net.TCPConn).SetReadBuffer(32 << 10)
 	_ = held.Conn.(*net.TCPConn).SetWriteBuffer(1 << 20)
 
-	answer := strings.Repeat("a long answer. ", 200<<10/15)
+	// macOS keeps a window of some hundreds of kilobytes whatever read buffer
+	// it is asked for.
+	long := 200 << 10
+	if runtime.GOOS == "darwin" {
+		long = 1 << 20
+	}
+	answer := strings.Repeat("a long answer. ", long/15)
 	sends(c.t, service, answer)
 	_ = service.(*net.TCPConn).CloseWrite()
 	settled(c.t, "the caller is told that its answer has ended", func() bool {
@@ -514,10 +521,21 @@ func (c *carrying) answeredAtLength(caller, service net.Conn) string {
 	return answer
 }
 
-func readsAll(t *testing.T, conn net.Conn, want string) {
+// readsAll fails the test unless conn reads all of want and the end of the
+// stream.
+//
+// sending says that conn is still sending. It is reset then, once its system
+// has all of the answer and its end. macOS may tell a read that comes after
+// that of the reset and not of the end, and there that is taken for the end.
+func readsAll(t *testing.T, conn net.Conn, want string, sending bool) {
 	t.Helper()
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	if got, err := io.ReadAll(conn); err != nil || string(got) != want {
+	got, err := io.ReadAll(conn)
+	if runtime.GOOS == "darwin" && sending && errors.Is(err, syscall.ECONNRESET) {
+		t.Logf("the caller read %d bytes of %d and then a reset", len(got), len(want))
+		err = nil
+	}
+	if err != nil || string(got) != want {
 		t.Errorf("the caller read %d bytes and %v, want all %d and the end of the stream", len(got), err, len(want))
 	}
 }
@@ -567,7 +585,7 @@ func TestALeaseGivenUpForItsServiceDoesNotCutAnAnswerThatEnded(t *testing.T) {
 		return strings.Contains(c.log.String(), "the service took nothing of what its caller sent")
 	})
 
-	readsAll(t, caller, answer)
+	readsAll(t, caller, answer, true)
 	settled(t, "the lease gives its slot back", func() bool { return c.lease.slotsTaken() == 0 })
 	if said := c.log.String(); strings.Count(said, "gateway: closed") != 1 {
 		t.Errorf("the gateway did not say once that it closed the lease:\n%s", said)
