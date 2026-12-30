@@ -6,12 +6,14 @@ defmodule SixnetAccounts.Orgs.Inspection do
 
   ## Who may ask
 
-  An owner may ask about any two devices of the organisation's. A member may
-  ask where at least one of the two is their own, and is told whether, and as
-  the reason only what the policy or the organisation as a whole gives.
-  Whatever else the reason is, it may be about the other person's device, and
-  the member is told that it is an owner's to see. The refused connections and
-  the activity are for owners.
+  An owner may ask about any two devices of the organisation's, and a member
+  where at least one of the two is their own. An owner is told every reason,
+  and so is a member both of whose devices they are. A member whose other
+  device is somebody else's is told one of three things: that it is allowed,
+  and by the policy where that is what allows it; that the organisation's
+  network is closed; or, in the same words whatever the reason is, that
+  nothing lets the one reach the other. The refused connections and the
+  activity are for owners.
 
   That is decided here, from this service's own rows, before anything is
   asked. The control API answers for a network as a whole and does not know an
@@ -66,7 +68,8 @@ defmodule SixnetAccounts.Orgs.Inspection do
   @bases %{"acl_policy" => :policy, "same_owner" => :same_owner, "explicit" => :opened}
 
   # Those a member is told where one of the two devices is another person's.
-  @for_a_member [:policy, :no_grant, :port_not_declared, :network_closed]
+  # Every other is an owner's to read.
+  @for_a_member [:policy, :network_closed]
 
   @doc "Whether there are two devices here that this person may ask about."
   @spec may_ask?(Account.t(), :owner | :member, [map()]) :: boolean()
@@ -113,7 +116,7 @@ defmodule SixnetAccounts.Orgs.Inspection do
   Whether one device may reach another now, and why. For an owner, and for a
   member one of whose own devices is asked about. `why` is nil where the
   control API gave no reason that is known here, and `:an_owners` for a refusal
-  whose reason is not this member's to read.
+  whose reason is an owner's to read and not this member's.
   """
   @spec check(Account.t(), String.t(), question()) ::
           {:ok, %{allowed: boolean(), why: atom() | nil}}
@@ -284,16 +287,17 @@ defmodule SixnetAccounts.Orgs.Inspection do
 
   defp about(_none, _known), do: nil
 
-  # Where the control API has no name for a person it may give their id.
+  # Where the control API has no name for a person it may give their id, so
+  # what holds one anywhere is no name, and nor is what is blank.
   defp by(%{"kind" => "user"} = actor) do
     name = named(actor["display"])
-    if name && not id?(name), do: name, else: "Somebody"
+    if name && String.trim(name) != "" && not holds_id?(name), do: name, else: "Somebody"
   end
 
   defp by(_ours), do: nil
 
-  defp id?(name),
-    do: name =~ ~r/\A\s*[[:xdigit:]]{8}(-?[[:xdigit:]]{4}){3}-?[[:xdigit:]]{12}\s*\z/
+  defp holds_id?(name),
+    do: name =~ ~r/[[:xdigit:]]{8}(-?[[:xdigit:]]{4}){3}-?[[:xdigit:]]{12}/
 
   ## Asking
 

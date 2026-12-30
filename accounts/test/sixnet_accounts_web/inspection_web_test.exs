@@ -256,12 +256,12 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
     end
 
     # What each word of the control API's is to an owner, and whether a member
-    # reads it where the other device is somebody else's: what the policy or
-    # the organisation as a whole gives, and nothing that may be about that
-    # device or whoever has it.
+    # reads it where the other device is somebody else's: that the organisation
+    # is closed, and what allows it where that is the policy. Every other
+    # refusal is one sentence.
     @reasons [
-      {"no_grant", "Nothing here allows it: no rule of the policy and no share.", :told},
-      {"port_not_declared", "may reach the other, but not on this port.", :told},
+      {"no_grant", "Nothing here allows it: no rule of the policy and no share.", :an_owners},
+      {"port_not_declared", "may reach the other, but not on this port.", :an_owners},
       {"network_closed", "network is closed.", :told},
       {"grant_expired", "It was allowed, and that has ended.", :an_owners},
       {"claim_expired", "The sign-in of one of the two has expired.", :an_owners},
@@ -276,9 +276,10 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
       {"explicit", "was opened for this device", :untold},
       {"a word from later", "port 5432. </p>", :untold}
     ]
-    @an_owners "the reason is for an owner of this organisation to see."
+    @an_owners "Nothing lets the one reach the other now. An owner of this organisation can see why."
 
-    test "gives an owner every reason, and a member those that are not another's", ctx do
+    test "gives an owner every reason, and a member one sentence for all but a closed network",
+         ctx do
       phone = placed!(ctx.org, ctx.ada, "phone.ada", "fd06:6e7:0:3::4")
       out = ask(ctx)
       back = ask(ctx, %{"from" => ctx.server, "to" => ctx.laptop})
@@ -302,15 +303,22 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
       end
     end
 
-    test "is the same to a member for every reason that is an owner's to see", ctx do
-      pages =
-        for {reason, _said, :an_owners} <- @reasons do
-          control("check", {200, %{allowed: false, reason: reason}})
-          [_all, answer] = Regex.run(~r{<section(.*?)</section>}s, read(ctx.ada_conn, ask(ctx)))
-          answer
-        end
+    test "is the same page to a member, to the byte, as for a sign-in that has expired", ctx do
+      # But for the token of the form that signs out, which is new each time.
+      page = fn reason, asked ->
+        control("check", {200, %{allowed: false, reason: reason}})
+        page = read(ctx.ada_conn, asked)
+        assert [_one] = Regex.scan(~r/name="_csrf_token" value="[^"]*"/, page)
+        String.replace(page, ~r/name="_csrf_token" value="[^"]*"/, "")
+      end
 
-      assert [_one] = Enum.uniq(pages)
+      for asked <- [ask(ctx), ask(ctx, %{"from" => ctx.server, "to" => ctx.laptop})] do
+        expired = page.("claim_expired", asked)
+        assert expired =~ @an_owners
+
+        for {reason, _said, :an_owners} <- @reasons,
+            do: assert(page.(reason, asked) == expired, inspect(reason))
+      end
     end
 
     test "tells a member what allows it where that is the policy, and else only that", ctx do
@@ -629,7 +637,14 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
             {%{kind: "user", display: ctx.ada.id}, "Somebody"},
             {%{kind: "user", display: String.upcase(ctx.ada.id)}, "Somebody"},
             {%{kind: "user", display: String.replace(ctx.ada.id, "-", "")}, "Somebody"},
+            {%{kind: "user", display: "{#{ctx.ada.id}}"}, "Somebody"},
+            {%{kind: "user", display: "urn:uuid:#{ctx.ada.id}"}, "Somebody"},
+            {%{kind: "user", display: "user #{ctx.ada.id}"}, "Somebody"},
+            {%{kind: "user", display: "#{ctx.ada.id} (Ada)"}, "Somebody"},
+            {%{kind: "user", display: ""}, "Somebody"},
+            {%{kind: "user", display: " \t\u00A0"}, "Somebody"},
             {%{kind: "user", display: "sixteen letters!"}, "sixteen letters!"},
+            {%{kind: "user", display: "Ada 01a2c5f6-fe19"}, "Ada 01a2c5f6-fe19"},
             {%{kind: "admin", display: "Operator Olga"}, "6net"},
             {%{kind: "system", display: "link_sweep"}, "6net"},
             {%{kind: "tenant", display: "accounts-tenant"}, "6net"},

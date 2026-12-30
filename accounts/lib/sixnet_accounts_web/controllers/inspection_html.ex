@@ -42,9 +42,7 @@ defmodule SixnetAccountsWeb.InspectionHTML do
     do: "It is allowed, and the device had not been told of that yet."
 
   def refused_for(:an_owners),
-    do:
-      "One of the two devices is somebody else's, so the reason is for an owner of this " <>
-        "organisation to see."
+    do: "Nothing lets the one reach the other now. An owner of this organisation can see why."
 
   def refused_for(nil), do: "6net did not say why."
 

@@ -17,8 +17,11 @@ policy with its tags and links, written in a subset of Tailscale's policy
 syntax: see [`docs/policy.md`](../docs/policy.md). Three pages of an
 organisation only read: a member can ask whether a device of theirs may reach
 another or be reached by it, and an owner can ask that of any two and see the
-refused connections and the activity. As of 2026-12-28 the service is deployed,
-and answers at <https://login.6net.io>.
+refused connections and the activity. Where the other device is somebody
+else's, a member is told that it is allowed, that the organisation's network is
+closed, or that nothing lets the one reach the other, and only an owner is told
+why. As of 2026-12-28 the service is deployed, and answers at
+<https://login.6net.io>.
 
 It is an application of its own. It shares no code and no database with
 `control/`, and reaches it only over `/api/v1`, as one tenant. The one
