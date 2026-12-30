@@ -48,6 +48,29 @@ defmodule Sixnet.Overlay.Policy.Tester do
   name. A range names none of these devices, in a test as in a rule: one that no
   other device is in is given a device at an address in it that no link's device
   has, and none if there is no such address.
+
+  ## The time a run has
+
+  A run has eight seconds (`budget_ms/0`). What it costs grows with the tests,
+  their targets, the rules and the devices, and a save runs it with the
+  organization's policy lock held and inside a transaction that ends at
+  fifteen. The time is counted from when the run starts, so none of it is spent
+  waiting for that lock.
+
+  Whoever sent the policy has to be there still when the answer comes. 6net's
+  sign-in service waits ten seconds for it, so eight leaves two for the rest of
+  the call (`Sixnet.Overlay.PolicyTestsTimeTest` holds the two together).
+
+  The clock is asked before each test and before each of a test's targets is
+  looked up and answered, since one test may have thousands. So a run goes over
+  by what one test's compile costs, or one target, and no more. A run that has
+  finished is answered as it came out, however long it took. One that has not
+  says how many of its tests did, and nothing of those: neither that they
+  passed nor what failed. It is a limit on time and finds no fault in the
+  policy, which may finish when the machine has less to do.
+
+  All of it is done in the process that asked, so nothing is left running once
+  it has answered.
   """
 
   alias Sixnet.Overlay.Network
@@ -58,6 +81,12 @@ defmodule Sixnet.Overlay.Policy.Tester do
 
   @type diagnostic :: %{path: String.t(), message: String.t()}
 
+  @budget_ms 8_000
+
+  @doc "How long the tests of one policy may run, in milliseconds."
+  @spec budget_ms() :: pos_integer()
+  def budget_ms, do: @budget_ms
+
   @doc """
   Runs every entry in `parsed_policy["tests"]`.
 
@@ -65,36 +94,71 @@ defmodule Sixnet.Overlay.Policy.Tester do
     * `:subjects_by_handle` — `%{lowercased_handle => subject}` for live members.
     * `:link_places` — the `:host_index` and `:dns_label` of every place a link
       has made here, those that have ended among them.
+    * `:clock` — what tells the time, in milliseconds: a function of no
+      arguments. The monotonic clock unless one is given.
 
-  Returns `{:ok, passed_count}` or `{:error, [diagnostic]}`.
+  Returns `{:ok, passed_count}` or `{:error, [diagnostic]}`. Tests that did not
+  finish in `budget_ms/0` are one diagnostic, at `$.tests`.
   """
   @spec run(map(), Network.t(), map()) :: {:ok, non_neg_integer()} | {:error, [diagnostic()]}
   def run(%{"tests" => []}, _network, _opts), do: {:ok, 0}
 
   def run(%{"tests" => tests} = policy, %Network{} = network, opts) when is_list(tests) do
+    clock = Map.get(opts, :clock, fn -> System.monotonic_time(:millisecond) end)
+    ends_at = clock.() + @budget_ms
+    in_time! = fn -> if clock.() >= ends_at, do: throw(:out_of_time) end
+
     places = places(policy, network, opts)
     prepared = Compiler.prepare(policy, opts)
 
-    failures =
-      tests
-      |> Enum.with_index()
-      |> Enum.flat_map(&run_one(&1, prepared, places))
-
-    if failures == [] do
-      {:ok, length(tests)}
-    else
-      {:error, failures}
+    tests
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, []}, fn {_test, finished} = test, {:ok, failures} ->
+      case run_one(test, prepared, places, in_time!) do
+        {:ok, failed} -> {:cont, {:ok, [failed | failures]}}
+        :out_of_time -> {:halt, {:out_of_time, finished}}
+      end
+    end)
+    |> case do
+      {:ok, failures} -> verdict(failures |> Enum.reverse() |> Enum.concat(), length(tests))
+      {:out_of_time, finished} -> {:error, [out_of_time(finished, length(tests))]}
     end
   end
 
   def run(_policy, _network, _opts), do: {:ok, 0}
 
-  defp run_one(
+  defp verdict([], count), do: {:ok, count}
+  defp verdict(failures, _count), do: {:error, failures}
+
+  # How long a run takes hangs on what else the machine is doing, so this
+  # finds no fault in the document.
+  defp out_of_time(finished, count) do
+    %{
+      path: "$.tests",
+      message:
+        "the tests did not finish in the #{div(@budget_ms, 1000)} seconds they are given: " <>
+          "#{finished} of #{count} did. This is a limit on time, not a fault found in the policy. " <>
+          "Fewer tests, or fewer targets in a test, finish sooner. The same policy may also be " <>
+          "sent again, and may finish when the server is less busy"
+    }
+  end
+
+  # One test's failures, or that the time ran out before it had them all.
+  defp run_one(test, prepared, places, in_time!) do
+    in_time!.()
+    {:ok, failures(test, prepared, places, in_time!)}
+  catch
+    :throw, :out_of_time -> :out_of_time
+  end
+
+  defp failures(
          {%{"src" => src_sel, "proto" => proto, "accept" => accepts, "deny" => denies}, idx},
          prepared,
-         places
+         places,
+         in_time!
        ) do
-    {made, src_cidrs, target_map} = augment_for_test(src_sel, accepts ++ denies, places)
+    {made, src_cidrs, target_map} =
+      augment_for_test(src_sel, accepts ++ denies, places, in_time!)
 
     # A test reads the edges whose source is one of `src_cidrs`, by the same
     # string, and no other edge: those are the ones built.
@@ -121,6 +185,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
 
     accept_failures =
       Enum.flat_map(accepts, fn %{"raw" => raw, "target" => target, "port" => port} ->
+        in_time!.()
         dst_cidrs = Map.fetch!(target_map, target)
 
         if src_cidrs != [] and dst_cidrs != [] and
@@ -139,6 +204,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
 
     deny_failures =
       Enum.flat_map(denies, fn %{"raw" => raw, "target" => target, "port" => port} ->
+        in_time!.()
         dst_cidrs = Map.fetch!(target_map, target)
 
         if src_cidrs != [] and dst_cidrs != [] and
@@ -198,7 +264,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
     }
   end
 
-  defp augment_for_test(src_sel, targets, state) do
+  defp augment_for_test(src_sel, targets, state, in_time!) do
     {src_cidrs, state} = ensure_endpoint(src_sel, :src, state)
 
     # Every target is looked up among the places and what was made for the
@@ -210,6 +276,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
       |> Enum.map(& &1["target"])
       |> Enum.uniq()
       |> Enum.reduce({%{}, state}, fn target, {map, st} ->
+        in_time!.()
         {cidrs, st} = ensure_endpoint(target, {:dst, src_sel, src_cidrs}, st)
         {Map.put(map, target, cidrs), %{st | endpoints: state.endpoints}}
       end)

@@ -179,6 +179,15 @@ address counts for both. And a rule that names a stand-in by its label or its
 address is asked of all the test's stand-ins together. A member with no device
 is the same person by handle and by `user:<id>`, in a rule and in a test.
 
+The tests of a policy have 8 seconds to run in, all together, when it is
+validated and again when it is saved. What they take grows with the tests,
+their targets, the rules and the devices in the organisation, and with how busy
+the server is. If they have not finished by then the policy is refused, with
+one diagnostic at `$.tests` that says how many did. That is a limit on time and
+finds no fault in the policy. Fewer tests, or fewer targets in a test, finish
+sooner. The same policy may also be sent again as it is, and may finish. Time a
+save spends waiting for another change to the same policy is not counted.
+
 A device that is there by a link gets no stand-in, however the test names it:
 by `link:<slug>/<name>`, by its address here, by a name in `hosts` for that
 address, or by its own name here. It passes an `accept` only while the link is
@@ -515,7 +524,8 @@ The API takes the policy as a string: `{"policy": "<the HuJSON text>"}`.
 
 A policy that is refused is 422 `invalid_policy`, with `diagnostics`: a list of
 `path` and `message`, such as `$.acls[0].dst[1]` and `invalid port "0"; must
-be 1..65535 or *`. A failed test is reported the same way. Nothing is saved
+be 1..65535 or *`. A failed test is reported the same way, and so are
+[tests that did not finish in their time](#tests). Nothing is saved
 unless the whole document is accepted and every test passes.
 
 To ask what the rules allow between two devices as things stand, use
