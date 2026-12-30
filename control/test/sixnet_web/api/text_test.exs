@@ -152,14 +152,14 @@ defmodule SixnetWeb.Api.TextTest do
     path = "/networks/#{ctx.network}"
     characters = ["é", "👩\u200D👩\u200D👧", "🇹🇭", "e\u0301"]
 
-    for {name, kept} <- [{"kind", 255}, {"id", 255}, {"display", :all}],
+    for {{name, kept}, m} <- Enum.with_index([{"kind", 255}, {"id", 255}, {"display", :all}]),
         {character, n} <- Enum.with_index(characters) do
       sent = String.duplicate(character, 200)
       key = "#{name}-#{n}"
       headers = %{"x-sixnet-actor-#{name}" => sent <> character}
 
       ask(ctx, :get, path, 200, %{}, headers)
-      service = "#{path}/nodes/#{ctx.node}/services/#{7000 + n}"
+      service = "#{path}/nodes/#{ctx.node}/services/#{7000 + 10 * m + n}"
       headers = Map.put(headers, "idempotency-key", key)
       %{"id" => id} = ask(ctx, :put, service, 200, %{kind: "api"}, headers)
       assert %Key{response_status: 200} = Repo.get_by(Key, key: key)
@@ -171,8 +171,6 @@ defmodule SixnetWeb.Api.TextTest do
       if name == "kind", do: assert(declared.actor_kind == kept)
       if name == "id", do: assert(declared.actor_subject_id == kept)
       assert String.valid?(kept) and String.starts_with?(sent, kept)
-
-      ask(ctx, :delete, "#{path}/services/#{id}", 200)
     end
   end
 
