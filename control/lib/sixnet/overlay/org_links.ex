@@ -696,7 +696,7 @@ defmodule Sixnet.Overlay.OrgLinks do
   @typedoc """
   What changes hands at the first reconciles and sweeps of the release that has
   the rule. `edges` is what the network's policy opens at the place now, which
-  only a `link:` rule can.
+  only a `link:` rule can, a device whose claim has lapsed counted as there.
   """
   @type hand_overs :: %{
           to_owners: [

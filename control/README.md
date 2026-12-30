@@ -2190,6 +2190,12 @@ nothing has ended:
   401 `claim_expired`, which a device retries, from the instant of the expiry
   by the database's clock. A device in no other network is given an empty
   World, and stays registered with the head.
+- A policy's tests, its warnings and its `compiled_rules` read the device as not
+  there, so they say what is rendered. A test that names it, by its name or its
+  address, finds it reached by nothing and reaching nothing: an `accept` fails
+  and a `deny` passes. The policy in force stays as it is, whatever its tests
+  would say now, and the next one validated or saved is asked. One validation or
+  save reads once which claims have lapsed, and answers from that throughout.
 - Its grants, addresses, names, services and paths are the rows they were, each
   path with the expiry of its own it had. It is still in `GET /nodes`, with
   `claim_lapsed` true.
