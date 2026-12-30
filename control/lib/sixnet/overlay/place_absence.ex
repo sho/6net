@@ -26,12 +26,22 @@ defmodule Sixnet.Overlay.PlaceAbsence do
 
   It says nothing of what the network would have for the device, and ends without
   changing that: `Sixnet.Overlay.PlaceStanding` does.
+
+  ## What is told of one
+
+  A network is not told that a person keeps a device out, only that the device is
+  not there. What an absence ends, the ledgers have by the person, whose act it
+  is, with a mark (`by_its_person/1`). `Sixnet.Overlay.Inspection.timeline/2`
+  tells an event that has the mark as it tells what the end of a membership ended,
+  to every reader. What comes back afterwards comes by a job, in no person's name
+  or in that of whoever let the device in meanwhile.
   """
 
   use Sixnet.Schema
 
   import Ecto.Query
 
+  alias Sixnet.Actor
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Repo
@@ -43,6 +53,20 @@ defmodule Sixnet.Overlay.PlaceAbsence do
     belongs_to :organization, Network, primary_key: true
     field :inserted_at, :utc_datetime_usec
   end
+
+  @doc """
+  The person, as the actor of everything that their keeping a device out ends:
+  the place, its services and paths, and the places it had by links from there.
+  The mark is in the actor's `detail`, which no client writes.
+  """
+  @spec by_its_person(Actor.t()) :: Actor.t()
+  def by_its_person(%Actor{detail: detail} = person),
+    do: %{person | detail: Map.put(detail, "act", "kept_out")}
+
+  @doc "Whether an event with this `actor_principal` is of `by_its_person/1`."
+  @spec by_its_person?(map() | nil) :: boolean()
+  def by_its_person?(%{"detail" => %{"act" => "kept_out"}}), do: true
+  def by_its_person?(_another), do: false
 
   @doc """
   The absence of the claim `:claim` from the network `:network`, for a query

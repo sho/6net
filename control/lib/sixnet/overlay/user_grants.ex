@@ -326,7 +326,7 @@ defmodule Sixnet.Overlay.UserGrants do
   @spec put_place(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
           {:ok, NodeGrant.t() | :absent} | {:error, term()}
   def put_place(%Actor{} = actor, %Node{id: node_id}, %Network{id: org_id}, enrollment_id) do
-    deciding(node_id, org_id, enrollment_id, fn %NodeClaim{user_id: user_id} ->
+    deciding(:the_network, node_id, org_id, enrollment_id, fn %NodeClaim{user_id: user_id} ->
       organization = Repo.get!(Network, org_id)
 
       cond do
@@ -364,7 +364,7 @@ defmodule Sixnet.Overlay.UserGrants do
   @spec end_place(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
           {:ok, NodeGrant.t() | :removed} | {:error, term()}
   def end_place(%Actor{} = actor, %Node{id: node_id}, %Network{id: org_id}, enrollment_id) do
-    deciding(node_id, org_id, enrollment_id, fn %NodeClaim{id: claim_id} ->
+    deciding(:the_network, node_id, org_id, enrollment_id, fn %NodeClaim{id: claim_id} ->
       case Repo.get_by(NodeGrant, node_id: node_id, organization_id: org_id) do
         %NodeGrant{status: :active, link_id: nil} = place ->
           Grants.deactivate(actor, place, @removed, claim_id: claim_id)
@@ -403,9 +403,15 @@ defmodule Sixnet.Overlay.UserGrants do
   link's, and has nothing give it one until `end_absence/4`. A place of its own
   ends as by `end_place/4`, with what rested on it.
 
+  The actor is the person whose claim it is, a `user` by that id. To anybody else,
+  and of a machine's or a runtime's device to everybody, it is `{:error,
+  :not_found}`, whatever `enrollment_id` they name. That is read under the locks,
+  as the claim is.
+
   The person need be no member of the network, and the network may be closed. The
-  refusals are `put_place/4`'s that are about the claim. Doing it again answers
-  the same, and ends a place that the device has all the same.
+  other refusals are `:node_not_claimed` and `:claim_changed`, as `put_place/4`
+  has them. Doing it again answers the same, and ends a place that the device has
+  all the same.
 
   It undoes nothing of the network's: a device that is in when its person takes it
   out is in still by its standing (`Sixnet.Overlay.PlaceStanding`).
@@ -413,10 +419,10 @@ defmodule Sixnet.Overlay.UserGrants do
   @spec keep_out(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
           {:ok, absence()} | {:error, term()}
   def keep_out(%Actor{} = actor, %Node{id: node_id}, %Network{id: org_id}, enrollment_id) do
-    deciding(node_id, org_id, enrollment_id, fn %NodeClaim{id: claim_id} ->
+    deciding({:its_person, actor}, node_id, org_id, enrollment_id, fn %NodeClaim{id: claim_id} ->
       :ok = PlaceAbsence.put(claim_id, org_id)
 
-      with {:ok, _ended} <- leave(actor, node_id, org_id),
+      with {:ok, _ended} <- leave(PlaceAbsence.by_its_person(actor), node_id, org_id),
            do: {:ok, %{network_id: org_id, node_id: node_id, absent: true}}
     end)
   end
@@ -445,12 +451,17 @@ defmodule Sixnet.Overlay.UserGrants do
   network decided before the absence and during it holds: one it has taken out
   stays out, and one it has let in does not wait for approval. One that is not
   absent is answered as it is.
+
+  The actor and the refusals are `keep_out/4`'s. No event is the person's: the run
+  that makes the place writes them.
   """
   @spec end_absence(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
           {:ok, absence()} | {:error, term()}
-  def end_absence(%Actor{}, %Node{id: node_id}, %Network{id: org_id}, enrollment_id) do
-    deciding(node_id, org_id, enrollment_id, fn %NodeClaim{id: claim_id, user_id: user_id} ->
-      if PlaceAbsence.delete(claim_id, org_id), do: :ok = UserGrantWorker.enqueue_each([user_id])
+  def end_absence(%Actor{} = actor, %Node{id: node_id}, %Network{id: org_id}, enrollment_id) do
+    deciding({:its_person, actor}, node_id, org_id, enrollment_id, fn %NodeClaim{} = claim ->
+      if PlaceAbsence.delete(claim.id, org_id),
+        do: :ok = UserGrantWorker.enqueue_each([claim.user_id])
+
       {:ok, %{network_id: org_id, node_id: node_id, absent: false}}
     end)
   end
@@ -459,14 +470,18 @@ defmodule Sixnet.Overlay.UserGrants do
   # it: the person's lock, those of every organization the device is in, for
   # the places at the far ends of links that end with this one, and then the
   # device's own, under which the claim is read again.
-  defp deciding(node_id, org_id, enrollment_id, fun) do
+  #
+  # `whose` is `:the_network`, for a decision of the network's, or `{:its_person,
+  # actor}` for one that is only the person's to make.
+  defp deciding(whose, node_id, org_id, enrollment_id, fun) do
     Nodes.with_fresh_orgs(fn ->
       AfterCommit.transact(fn ->
-        with {:ok, %{id: claim_id, user_id: user_id}} <- named(node_id, org_id, enrollment_id),
+        with {:ok, %{id: claim_id, user_id: user_id}} <-
+               named(whose, node_id, org_id, enrollment_id),
              :ok <- lock(user_id),
              {:ok, locked} <- lock_organizations(user_id, [org_id]),
              :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node_id, Repo),
-             {:ok, %{id: ^claim_id} = claim} <- named(node_id, org_id, enrollment_id),
+             {:ok, %{id: ^claim_id} = claim} <- named(whose, node_id, org_id, enrollment_id),
              :ok <- Nodes.check_revocation_orgs(node_id, locked) do
           fun.(claim)
         else
@@ -479,14 +494,25 @@ defmodule Sixnet.Overlay.UserGrants do
 
   # The person's claim that the decision names. An enrollment makes one claim,
   # but where none is named two claims may be meant one after the other.
-  defp named(node_id, org_id, enrollment_id) do
-    case NodeClaims.live_for(node_id, NodeClaims.tenant_of(org_id)) do
-      nil -> {:error, :node_not_claimed}
-      %NodeClaim{user_id: nil} -> {:error, :not_a_persons_device}
-      %NodeClaim{enrollment_id: ^enrollment_id} = claim -> {:ok, claim}
-      %NodeClaim{} -> {:error, :claim_changed}
+  # Whose it is comes first: to anybody else nothing is said of the claim.
+  defp named(whose, node_id, org_id, enrollment_id) do
+    claim = NodeClaims.live_for(node_id, NodeClaims.tenant_of(org_id))
+
+    cond do
+      is_nil(claim) -> {:error, :node_not_claimed}
+      not theirs?(whose, claim) -> {:error, :not_found}
+      is_nil(claim.user_id) -> {:error, :not_a_persons_device}
+      claim.enrollment_id != enrollment_id -> {:error, :claim_changed}
+      true -> {:ok, claim}
     end
   end
+
+  defp theirs?(:the_network, %NodeClaim{}), do: true
+
+  defp theirs?({:its_person, %Actor{kind: "user", id: id}}, %NodeClaim{user_id: person}),
+    do: Ecto.UUID.cast(id) == {:ok, person}
+
+  defp theirs?({:its_person, %Actor{}}, %NodeClaim{}), do: false
 
   # A person with no node has nothing to bring onto 6net: an organization's /80
   # and its gateway arrive with its first machine. An installation whose

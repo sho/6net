@@ -35,7 +35,8 @@ defmodule SixnetWeb.Api.PlaceAbsenceTest do
     node = Keyword.get(opts, :node, ctx.laptop)
     body = Keyword.get(opts, :body, %{enrollment_id: ctx.enrollment})
     path = "/networks/#{network}/nodes/#{node}/absence"
-    call!(Keyword.get(opts, :cred, ctx.cred), verb, path, status, body, acting(ctx.person))
+    headers = Keyword.get(opts, :headers, acting(ctx.person))
+    call!(Keyword.get(opts, :cred, ctx.cred), verb, path, status, body, headers)
   end
 
   defp keep_out!(ctx, network) do
@@ -409,15 +410,107 @@ defmodule SixnetWeb.Api.PlaceAbsenceTest do
           assert %{"error" => "claim_changed"} = absence(ctx, verb, work, 409, body: body)
         end
 
-        opts = [node: server, body: %{enrollment_id: nil}]
-        assert %{"error" => "not_a_persons_device"} = absence(ctx, verb, work, 409, opts)
-
-        for opts <- [[node: gateway], [node: UUIDv7.generate()], [cred: credential!()]],
+        for opts <- [
+              [node: server, body: %{enrollment_id: nil}],
+              [node: gateway],
+              [node: UUIDv7.generate()],
+              [cred: credential!()]
+            ],
             do: assert(%{"error" => "not_found"} = absence(ctx, verb, work, 404, opts))
       end
 
       assert in?(ctx, home) and in?(ctx, work)
       assert Repo.aggregate(PlaceAbsence, :count) == 0
+    end
+  end
+
+  describe "whose it is to say" do
+    setup do
+      platform!()
+      cred = credential!()
+      work = network!(cred)
+      place_gateway!(cred, work)
+      person = member!(cred, work)
+      ctx = Map.merge(%{cred: cred, work: work, person: person}, join!(cred, work, person))
+      reconciled!(ctx, [work])
+      assert in?(ctx, work)
+      # Another member's, who manages, and has a device there too.
+      other = member!(cred, work)
+      Map.merge(ctx, %{other: other, theirs: join!(cred, work, other)})
+    end
+
+    test "is its person's alone, and to anybody else it is not there", ctx do
+      %{work: work, person: person, other: other} = ctx
+      manages = %{"x-sixnet-actor-role" => "manage"}
+
+      others = [
+        %{},
+        manages,
+        acting(other),
+        Map.merge(acting(other), manages),
+        %{acting(person) | "x-sixnet-actor-kind" => "admin"},
+        %{acting(person) | "x-sixnet-actor-kind" => "llm_on_behalf_of_user"},
+        acting(UUIDv7.generate()),
+        acting("its person")
+      ]
+
+      # Whichever claim they name.
+      bodies = for id <- [ctx.enrollment, nil, UUIDv7.generate()], do: %{enrollment_id: id}
+
+      refused = fn verb ->
+        before = {story(ctx, work), Repo.all(PlaceAbsence), all_enqueued()}
+
+        for headers <- others, body <- bodies do
+          answer = absence(ctx, verb, work, 404, headers: headers, body: body)
+          assert answer == %{"error" => "not_found"}
+        end
+
+        assert {story(ctx, work), Repo.all(PlaceAbsence), all_enqueued()} == before
+      end
+
+      for verb <- [:put, :delete], do: refused.(verb)
+      assert in?(ctx, work)
+      keep_out!(ctx, work)
+      for verb <- [:put, :delete], do: refused.(verb)
+      refute in?(ctx, work)
+
+      # However the id is written, and with no kind, which is a user's.
+      named = %{"x-sixnet-actor-id" => String.upcase(person)}
+      assert %{"absent" => false} = absence(ctx, :delete, work, 200, headers: named)
+      assert %{"absent" => true} = absence(ctx, :put, work, 200, headers: named)
+    end
+
+    test "is no reader's, not even its person's", ctx do
+      headers = Map.put(acting(ctx.person), "x-sixnet-actor-role", "read")
+
+      for verb <- [:put, :delete],
+          do:
+            assert(
+              %{"error" => "read_only"} = absence(ctx, verb, ctx.work, 403, headers: headers)
+            )
+
+      assert in?(ctx, ctx.work)
+    end
+
+    test "is answered again under its key to its person, and to nobody else", ctx do
+      %{cred: cred, work: work} = ctx
+      path = "/networks/#{work}/nodes/#{ctx.laptop}/absence"
+      body = %{enrollment_id: ctx.enrollment}
+
+      ask = fn verb, headers ->
+        conn = call(cred, verb, path, body, Map.put(headers, "idempotency-key", "one-#{verb}"))
+        {conn.status, conn.resp_body, get_resp_header(conn, "idempotency-replayed")}
+      end
+
+      for verb <- [:put, :delete] do
+        assert {200, said, []} = ask.(verb, acting(ctx.person))
+        told = story(ctx, work)
+        assert ask.(verb, acting(ctx.person)) == {200, said, ["true"]}
+        assert story(ctx, work) == told
+
+        for headers <- [%{}, acting(ctx.other)],
+            do: assert({422, ~s({"error":"idempotency_key_reused"}), []} = ask.(verb, headers))
+      end
     end
   end
 
@@ -615,6 +708,164 @@ defmodule SixnetWeb.Api.PlaceAbsenceTest do
       keep_out!(ctx, ctx.partner)
       assert %NodeGrant{status: :inactive} = row(ctx, ctx.partner)
       assert %NodeGrant{status: :inactive} = row(ctx, ctx.acme)
+    end
+  end
+
+  # Of the phone, in the provider and in the consumer it is exported to. Its
+  # person has a place to be in besides, so that leaving the provider is not
+  # leaving the tenant.
+  describe "what the timeline tells" do
+    setup do
+      ctx = linked!()
+      home = network!(ctx.cred)
+      place_gateway!(ctx.cred, home)
+      phone = node!(ctx.partner, %{user_id: ctx.ops_id})
+      tag!(ctx, phone)
+      server = machine_node!(ctx.cred, ctx.partner)
+
+      ctx =
+        Map.merge(ctx, %{
+          laptop: phone,
+          person: ctx.ops_id,
+          enrollment: nil,
+          server: server,
+          theirs: service!(ctx.cred, ctx.partner, server, 9090)
+        })
+
+      member(ctx, :put, home)
+      back!(ctx)
+      ctx
+    end
+
+    # In both, with a service there, a path to it and a path from the device.
+    defp back!(ctx) do
+      %{cred: cred, partner: partner, laptop: phone, server: server} = ctx
+      reconciled!(ctx, [partner])
+      export!(ctx)
+      assert in?(ctx, partner) and in?(ctx, ctx.acme)
+      service = service!(cred, partner, phone, 8080)
+
+      for {from, to} <- [{server, service}, {phone, ctx.theirs}] do
+        path = %{node_id: from, service_id: to, expires_at: in_an_hour()}
+        assert call(cred, :post, "/networks/#{partner}/reach", path).status in [200, 201]
+      end
+    end
+
+    defp timeline(ctx, network),
+      do: call!(ctx.cred, :get, "/networks/#{network}/timeline?limit=200", 200)["events"]
+
+    # What `act` adds to both timelines: every key of each row but which event it
+    # is and when, and for a path, which may be made anew, but which path.
+    defp added(ctx, act) do
+      networks = [ctx.partner, ctx.acme]
+      before = for network <- networks, event <- timeline(ctx, network), do: event["event_id"]
+      act.()
+
+      for network <- networks do
+        rows = Enum.reject(timeline(ctx, network), &(&1["event_id"] in before))
+        ids = Enum.map(rows, & &1["event_id"])
+
+        rows
+        |> Enum.map(fn row ->
+          subject = if row["ledger"] == "reach_grant_events", do: %{"id" => nil}, else: %{}
+
+          row
+          |> Map.drop(["event_id", "at"])
+          |> Map.update!("subject", &Map.merge(&1, subject))
+          |> Map.update!("causation_id", &(&1 && {:one_of_these, &1 in ids}))
+        end)
+        |> Enum.sort()
+      end
+    end
+
+    defp named(person, name), do: Map.put(acting(person), "x-sixnet-actor-display", name)
+
+    test "of a device kept out is what the end of its person's membership is", ctx do
+      %{partner: partner, person: person} = ctx
+
+      left =
+        added(ctx, fn ->
+          member(ctx, :delete, partner)
+          run_queued()
+        end)
+
+      returned =
+        added(ctx, fn ->
+          emptied_queue()
+          member(ctx, :put, partner)
+          run_queued()
+          sweep()
+        end)
+
+      back!(ctx)
+      by = [headers: named(person, "Priya")]
+
+      kept_out =
+        added(ctx, fn -> assert %{"absent" => true} = absence(ctx, :put, partner, 200, by) end)
+
+      # The place, its service, both paths, and the place by the link.
+      assert [there, by_the_link] = kept_out
+      count = &(&1 |> Enum.map(fn row -> {row["ledger"], row["type"]} end) |> Enum.frequencies())
+
+      assert %{
+               {"node_grant_events", "deactivated"} => 1,
+               {"node_service_events", "removed"} => 1,
+               {"reach_grant_events", "revoked"} => paths
+             } = count.(there)
+
+      assert paths >= 2
+      assert count.(by_the_link) == %{{"node_grant_events", "deactivated"} => 1}
+      assert kept_out == left
+
+      for row <- List.flatten(kept_out) do
+        assert Map.keys(row["actor"]) == ["display", "kind"]
+        assert row["actor"] == %{"kind" => "system", "display" => "overlay_membership"}
+        refute inspect(row) =~ person
+        refute inspect(row) =~ "Priya"
+        refute inspect(row) =~ "kept"
+      end
+
+      # The ledgers have whose act it was, in either network.
+      for network <- [partner, ctx.acme],
+          do: assert(List.last(story(ctx, network)) == {"deactivated", "user"})
+
+      let_back =
+        added(ctx, fn ->
+          emptied_queue()
+          assert %{"absent" => false} = absence(ctx, :delete, partner, 200, by)
+          run_queued()
+          sweep()
+        end)
+
+      assert [[_ | _], [_ | _]] = let_back
+      assert let_back == returned
+    end
+
+    test "of a link's place its person ends alone names nobody", ctx do
+      assert [[], [row]] = added(ctx, fn -> keep_out!(ctx, ctx.acme) end)
+      assert %{"ledger" => "node_grant_events", "type" => "deactivated"} = row
+      assert row["actor"] == %{"kind" => "system", "display" => "overlay_membership"}
+    end
+
+    test "of what a person does otherwise to their device is by them", ctx do
+      %{cred: cred, partner: partner, laptop: phone} = ctx
+      as_priya = named(ctx.person, "Priya")
+      by_them = %{"kind" => "user", "display" => "Priya"}
+      service = service!(cred, partner, phone, 8081)
+
+      unshared =
+        added(ctx, fn ->
+          call!(cred, :delete, "/networks/#{partner}/services/#{service}", 200, %{}, as_priya)
+        end)
+
+      assert [[_ | _] = rows, []] = unshared
+      assert Enum.all?(rows, &(&1["actor"] == by_them))
+
+      removed =
+        added(ctx, fn -> call!(cred, :delete, "/nodes/#{phone}", 200, %{}, as_priya) end)
+
+      assert [[_ | _] = there, [_ | _] = by_the_link] = removed
+      assert Enum.all?(there ++ by_the_link, &(&1["actor"] == by_them))
     end
   end
 

@@ -26,6 +26,7 @@ defmodule SixnetWeb.Api.LockOrderTest do
       credential: credential,
       network: network,
       base: "/networks/#{network}",
+      person: person,
       node: node!(network, %{user_id: person}),
       # Another of the person's, for the paths an approval opens.
       sibling: node!(network, %{user_id: person}),
@@ -151,15 +152,15 @@ defmodule SixnetWeb.Api.LockOrderTest do
     absence = "#{ctx.base}/nodes/#{ctx.node}/absence"
 
     for verb <- [:put, :delete] do
-      taken = locks(ctx, verb, absence, %{enrollment_id: nil})
+      taken = locks(ctx, verb, absence, %{enrollment_id: nil}, acting(ctx.person))
       for lock <- ~w(user_grants node_grant_events:org: node_events:), do: assert(lock in taken)
     end
   end
 
   # Makes the call under a key and answers every lock of `@order` it took,
   # having checked each transaction's own.
-  defp locks(ctx, verb, path, body) do
-    headers = %{"idempotency-key" => UUIDv7.generate()}
+  defp locks(ctx, verb, path, body, headers \\ %{}) do
+    headers = Map.put(headers, "idempotency-key", UUIDv7.generate())
     {conn, transactions} = capture(fn -> call(ctx.credential, verb, path, body, headers) end)
     assert conn.status in [200, 201], conn.resp_body
     assert [_ | _] = transactions

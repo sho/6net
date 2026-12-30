@@ -1751,13 +1751,19 @@ Both take `enrollment_id` in the body, as [a place](#a-device-in-one-network)
 does, and answer `network_id`, `node_id` and `absent`, true or false. Both are
 safe to send again: one that is so already is answered as it is.
 
-This is a decision of the person's whose device it is. This service does not
-know who is asking on whose behalf: send it only for that person.
+**Only the person whose device it is decides this.** The acting person,
+`x-sixnet-actor-id`, must be the one the tenant's claim on the device is for, with
+a kind of `user` or none given. To any other, with none named, and for a device
+that is no person's, both calls are 404 `not_found`, whichever claim
+`enrollment_id` names. Name the person who is signed in, and never the one whose
+device it is.
 
 - **It ends the place** the device has there, with its services in that network,
   the paths to them and the paths it holds there, and the places it has in other
-  networks by links from that one. The timeline has a `deactivated` for it, by
-  the acting person.
+  networks by links from that one. The timeline tells it as it tells the end of a
+  membership, to every reader: a `deactivated`, and what ended with it, as this
+  service's own. So is the place that comes when the absence ends, or by whoever
+  let the device in meanwhile.
 - **It may come first.** The person need not be a member of the network yet. Sent
   before `PUT /networks/:id/members/:person_id`, the device is never in. Nor need
   the network be open.
@@ -1815,9 +1821,8 @@ the network's nodes.
 
 | Status | `error` | Why |
 |---|---|---|
-| 404 | `not_found` | The network is not the tenant's, or the tenant has no claim on the node |
+| 404 | `not_found` | The network is not the tenant's, the tenant has no claim on the node, or the claim is not the acting person's |
 | 409 | `claim_changed` | The tenant's claim on the device is not the one `enrollment_id` made |
-| 409 | `not_a_persons_device` | The claim is a machine's, a computer's or a runtime's |
 | 422 | `invalid` | `enrollment_id` is absent, or is not an id or null |
 | 503 | `retry` | The device was joining another network meanwhile. Nothing was written: send the same call again |
 
