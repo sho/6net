@@ -6,7 +6,7 @@ defmodule SixnetWeb.Api.PolicyController do
 
   # A lease request is a grant of one connection, and not a reading of it.
   use SixnetWeb.Api.Reply,
-    claimed: [:put_policy],
+    recorded: [:put_policy],
     unkeyed: [:validate_policy],
     manage: [:lease_request]
 

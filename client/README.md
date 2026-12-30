@@ -1640,20 +1640,42 @@ not from the peer. One that trusts a local connection more than a remote one
 should not be shared this way. The proxy's own port is never carried, and
 neither is a connection from this device to itself.
 
-- The share ending closes the port and its open connections. A peer's access
-  ending while the share stays does not: a connection that is already open
-  goes on until one side closes it, as on a device with an interface.
+- The share ending closes the port and ends its open connections. So does the
+  client stopping. A peer's access ending while the share stays ends that
+  peer's connections ("When access to an open connection is withdrawn",
+  below).
 - A side that has no more to send can say so and still be answered. The
-  program on this machine may take as long as it likes over its answer. The
-  peer has 30 seconds: once the program has finished sending, or has hung
-  up, the connection is closed 30 seconds later whatever the peer is doing.
-  An upload to a program that ends its own sending half first is cut off
-  there.
+  program on this machine may take its time over the answer: it is given up
+  when it has said nothing for ten minutes, and so is a peer that takes
+  nothing of the answer for as long. Then the peer is reset, because the
+  answer has no end, and the program, which has all that the peer said, is
+  closed the ordinary way. The peer has 30 seconds: once the program
+  has finished sending, or has hung up, the connection is closed 30 seconds
+  later whatever the peer is sending, or when the peer has what the program
+  said, if it is still taking that. An upload to a program that ends its own
+  sending half first is cut off there, and the program reads an error after
+  what it was given.
+- **A side reads the end of the stream only where the other side ended it.**
+  Where one side breaks instead (its connection is reset, or it stops
+  answering, or the node's rules withdraw it), the other is reset: it reads
+  what it had been given and then an error. When the share ends, or the client
+  stops, both sides are reset at once. A side whose stream had ended before
+  then is closed the ordinary way. A program that is killed with nothing
+  unread is closed by its system as one that finished, and its peer reads an
+  end.
+- **What a side said is delivered before the other is reset.** A program can
+  refuse a request without reading all of it, answer, and hang up: the peer
+  reads all of the answer that reached this client, and what the peer goes on
+  sending is thrown away. That holds both ways, for as long as the side that is
+  owed goes on taking it: one that takes nothing for 30 seconds, or has not
+  taken it all in ten minutes, is reset with what it has. Delivered means that
+  the side's system has it. What a program's own system had not passed on when
+  the program hung up is lost there.
 - At most 1024 connections are carried at once, over every shared port
   together, and at most 256 of them from one peer address. One more is
   closed as it arrives. 6net's gateway is one peer, so an `api` share has at
   most 256 connections through it at once. A quiet connection is never
-  closed for being quiet while the program on this machine keeps it open.
+  closed for being quiet while neither side has ended its stream.
 - At most 256 ports are carried. A device that shares more has the first 256
   carried, in address and port order, and the log says once how many are
   not.
@@ -1681,6 +1703,10 @@ Unix socket on this machine.
   in the organisation the forward is for; the log says why while it waits.
 - Only that organisation's gateway is let in. Any other peer is closed before
   the socket is opened, whatever the organisation's policy allows.
+- The two sides end as a share's do, above, with one difference: a Unix socket
+  has no reset to send, so a program whose gateway breaks, or whose forward
+  ends, reads the end of the stream. The gateway is reset when the program's
+  connection says that it broke, and when the forward ends.
 - **Which organisation.** `KIND=SOCKET` is for the device's home organisation,
   the one whose gateway its config names. `KIND@ORG=SOCKET` is for the
   organisation named, by its id or its slug, and for no other. On a device
@@ -2177,8 +2203,15 @@ a device removed.
   listener for each organization it is an exit for, on its own address there.
   A tunnel through it is the caller's connection over the overlay, which the
   node's rules close as above, and the relay's own connection to the
-  destination, which ends with it. A listener is closed, with every tunnel
-  open through it, when the node's document no longer names it: the service's
+  destination, which ends with it. Either end of a tunnel can finish sending
+  and still be answered. Once the destination has finished, the caller has 30
+  seconds, as the peer of a share has, and once the caller has finished, a
+  destination that says nothing for ten minutes is given up: it is closed the
+  ordinary way, and the caller is reset. Where one end
+  breaks the other is given what the first had said and then reset: it reads
+  an error and not the end of the stream. A relay that is closed resets both
+  ends of its tunnels at once. A listener is closed, with every tunnel open
+  through it, when the node's document no longer names it: the service's
   approval was withdrawn, the service was removed, or it moved to another port
   or address. The node says one line for each: `egress: closed <organization>
   [<address>]:<port> and the tunnels open through it: this node's document no

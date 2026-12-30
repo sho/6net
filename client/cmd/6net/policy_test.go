@@ -157,6 +157,58 @@ func TestPolicyCLIWorkflow(t *testing.T) {
 	}
 }
 
+func TestPolicySetSaysWhereItMayBeSaved(t *testing.T) {
+	answer := func(status int, body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		}
+	}
+	for name, tc := range map[string]struct {
+		handler http.HandlerFunc
+		closed  bool
+		says    string
+		maybe   bool
+	}{
+		"an answer that says to ask again": {handler: answer(503, `{"error":"retry"}`), says: "503 retry", maybe: true},
+		"a 500":                            {handler: answer(500, ""), says: "500", maybe: true},
+		"no answer":                        {handler: func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, says: "EOF", maybe: true},
+		"an answer cut short":              {handler: answer(200, `{"policy":`), says: "invalid JSON response", maybe: true},
+		"a refusal":                        {handler: answer(409, `{"error":"etag_mismatch"}`), says: "etag mismatch"},
+		"a service that is not ready":      {handler: answer(503, `{"error":"not_ready"}`), says: "503 not_ready"},
+		"a service that is not there":      {handler: answer(200, "{}"), closed: true, says: "refused"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(tc.handler)
+			defer srv.Close()
+			stateDir := t.TempDir()
+			store := &accountscli.AuthStore{Dir: stateDir}
+			if err := store.Save(accountscli.Credentials{Origin: srv.URL, Token: "6nc_testtoken", DeviceLabel: "laptop"}); err != nil {
+				t.Fatal(err)
+			}
+			deps := accountDeps{HTTPClient: srv.Client()}
+			if tc.closed {
+				srv.Close()
+			}
+
+			var out, errBuf bytes.Buffer
+			args := []string{"policy", "set", "--org", "acme", "--state-dir", stateDir, "-"}
+			code := runWithDeps(context.Background(), args, strings.NewReader("{}"), &out, &errBuf, nil, deps)
+			if code != 1 || out.Len() != 0 {
+				t.Fatalf("code=%d out=%q err=%q", code, out.String(), errBuf.String())
+			}
+			said := errBuf.String()
+			if !strings.Contains(said, tc.says) {
+				t.Errorf("does not say %q: %q", tc.says, said)
+			}
+			maybe := strings.Contains(said, "may have been saved") && strings.Contains(said, "`6net policy get --org acme`")
+			if maybe != tc.maybe {
+				t.Errorf("says it may be saved: %v, want %v: %q", maybe, tc.maybe, said)
+			}
+		})
+	}
+}
+
 func TestPolicyWarningsAndTagsAndLinksCLI(t *testing.T) {
 	var acceptedToken string
 	var lastTags []string

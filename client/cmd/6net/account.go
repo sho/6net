@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -962,7 +963,7 @@ func cmdPolicy(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		}
 		resp, err := client.SetPolicy(ctx, orgSlug, raw, ifMatch)
 		if err != nil {
-			return err
+			return maybeSaved(err, orgSlug)
 		}
 		if asJSON {
 			enc := json.NewEncoder(out)
@@ -996,6 +997,22 @@ func cmdPolicy(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 	default:
 		return policyUsage
 	}
+}
+
+// maybeSaved adds to an error of a policy's save that the policy may be saved
+// all the same: no answer came, or one that does not say. A refusal says that
+// it is not, and so does a service that is not ready to be asked or was never
+// reached.
+func maybeSaved(err error, orgSlug string) error {
+	var answered *accountscli.APIError
+	if errors.As(err, &answered) && (answered.StatusCode < 500 || answered.Code == "not_ready") {
+		return err
+	}
+	var reached *net.OpError
+	if errors.As(err, &reached) && reached.Op == "dial" {
+		return err
+	}
+	return fmt.Errorf("%w\nThe policy may have been saved. Before you set it again, see what is there: `6net policy get --org %s`", err, orgSlug)
 }
 
 func printPolicyWarnings(stderr io.Writer, warnings []accountscli.PolicyWarning) {

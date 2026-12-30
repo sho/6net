@@ -11,8 +11,9 @@ import (
 	"slices"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
+
+	"github.com/sho/6net/client/internal/carry"
 )
 
 // PeerResolver attributes an inbound overlay connection to the address that
@@ -69,29 +70,30 @@ type Relay struct {
 	// defaultDialTimeout. A test's knob, as HeaderDeadline is.
 	DialTimeout time.Duration
 
-	// mu guards the two connection sets, the in-flight counter, the shutdown
-	// flag, the relay's context, and LiteralAllow once the relay serves.
+	// Linger bounds how long a client may go on sending once the host has
+	// finished; zero means carry.Linger. A test's knob, as HeaderDeadline is.
+	Linger time.Duration
+
+	// mu guards the connection set, the in-flight counter, the shutdown flag,
+	// the relay's context, and LiteralAllow once the relay serves.
 	//
 	// accepted holds every connection the accept loop has handed to handle,
-	// from the moment it is accepted until handle returns. A connection blocked
+	// from the moment it is accepted until it is a tunnel, which ctx ends, or
+	// handle returns. A connection blocked
 	// in http.ReadRequest is already counted in active but is not yet a tunnel, so
 	// without this set Shutdown would not close it and WaitIdle would never
 	// return: a peer that connects and sends nothing would stall the drain, and
 	// with it serve's whole reconcile.
-	//
-	// conns holds the client and upstream conns of every established tunnel so
-	// Shutdown can force-close them: an idle-but-open tunnel has no other
-	// interruption point, its copy loops block until one of these is closed.
 	mu       sync.Mutex
 	cond     *sync.Cond
 	active   int
 	accepted map[net.Conn]struct{}
-	conns    map[net.Conn]struct{}
 	shutdown bool
 
 	// ctx is what the relay's onward work for a request runs on: who the
-	// peer is, the question to 6net, the lookup and the dial. Shutdown ends
-	// it, so a relay that is shut has nothing still under way for anybody.
+	// peer is, the question to 6net, the lookup, the dial and the tunnel.
+	// Shutdown ends it, so a relay that is shut has nothing still under way
+	// for anybody.
 	ctx    context.Context
 	cancel context.CancelFunc
 }
@@ -130,9 +132,10 @@ func (r *Relay) WaitIdle() {
 	r.mu.Unlock()
 }
 
-// Shutdown force-closes every connection the relay has accepted — established
-// tunnels and connections still reading their request headers alike — so their
-// blocking reads return, any close report fires, and WaitIdle can drain.
+// Shutdown ends every connection the relay has accepted — established tunnels
+// and connections still reading their request headers alike — so their blocking
+// reads return, any close report fires, and WaitIdle can drain. An end of a
+// tunnel whose stream had not ended is reset (carry.Both).
 // Without it a single open tunnel (neither direction ever reaching EOF), or a
 // single peer that connects and says nothing, would block WaitIdle forever:
 // those reads have no other interruption point, and the connector owns no
@@ -149,9 +152,6 @@ func (r *Relay) Shutdown(ctx context.Context) error {
 	r.lifeLocked()
 	r.cancel()
 	for c := range r.accepted {
-		_ = c.Close()
-	}
-	for c := range r.conns {
 		_ = c.Close()
 	}
 	r.mu.Unlock()
@@ -225,30 +225,6 @@ func (r *Relay) unaccept(c net.Conn) {
 		r.cond.Broadcast()
 	}
 	r.mu.Unlock()
-}
-
-// track registers a tunnel's conns so Shutdown can force-close them. It returns
-// false if Shutdown has already begun, in which case the caller closes the
-// conns itself rather than leaving them open past a Shutdown that has already
-// swept the set.
-func (r *Relay) track(conns ...net.Conn) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.conns == nil {
-		r.conns = make(map[net.Conn]struct{})
-	}
-	for _, c := range conns {
-		r.conns[c] = struct{}{}
-	}
-	return !r.shutdown
-}
-
-func (r *Relay) untrack(conns ...net.Conn) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, c := range conns {
-		delete(r.conns, c)
-	}
 }
 
 func (r *Relay) Serve(ln net.Listener) error {
@@ -365,35 +341,21 @@ func (r *Relay) handle(client net.Conn) {
 
 	writeStatus(client, http.StatusOK, "")
 
-	// From here the tunnel is established and its copy loops block until a conn
-	// closes. Register both conns so Shutdown can force-close them; if Shutdown
-	// already began, close them now so the loops return at once.
-	if !r.track(client, upstream) {
-		_ = client.Close()
-		_ = upstream.Close()
+	// From here it is a tunnel, and Shutdown ends it through ctx: an end whose
+	// stream had not ended is reset, where closing it would say that it had.
+	r.mu.Lock()
+	delete(r.accepted, client)
+	r.mu.Unlock()
+
+	// What the client said before it was answered is read already.
+	early, _ := br.Peek(br.Buffered())
+	linger := r.Linger
+	if linger == 0 {
+		linger = carry.Linger
 	}
-	defer r.untrack(client, upstream)
+	toHost, fromHost := carry.Both(ctx, upstream, client, early, linger)
 
-	var toHost, fromHost int64
-	done := make(chan struct{}, 2)
-
-	go func() {
-		n, _ := io.Copy(upstream, br)
-		atomic.AddInt64(&toHost, n)
-		done <- struct{}{}
-	}()
-	go func() {
-		n, _ := io.Copy(client, upstream)
-		atomic.AddInt64(&fromHost, n)
-		done <- struct{}{}
-	}()
-
-	<-done
-	_ = upstream.Close()
-	_ = client.Close()
-	<-done
-
-	_ = r.Admit.Close(reported, decision.FactID, atomic.LoadInt64(&toHost), atomic.LoadInt64(&fromHost), "eof")
+	_ = r.Admit.Close(reported, decision.FactID, toHost, fromHost, "eof")
 }
 
 // dialPinned dials exactly the addresses CheckResolved just cleared, in order,

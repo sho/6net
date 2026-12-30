@@ -6,6 +6,9 @@ defmodule SixnetWeb.Api.PolicyKeyConcurrencyTest do
   committed is answered from its key, and one whose key another call has taken
   over writes nothing. A sandboxed test commits nothing and has one connection,
   so this runs unsandboxed and deletes what it committed.
+
+  So do the counts of the renders a save queues: a render joins a job its own
+  transaction queued, and in a sandbox every transaction is the same one.
   """
 
   use SixnetWeb.ConnCase, async: false
@@ -20,8 +23,10 @@ defmodule SixnetWeb.Api.PolicyKeyConcurrencyTest do
   alias Sixnet.Idempotency.Key
   alias Sixnet.Overlay.CAKey
   alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.NetworkPolicy
   alias Sixnet.Overlay.NetworkPolicyEvent
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.Grants.Slot
   alias Sixnet.Overlay.Policies
@@ -92,6 +97,78 @@ defmodule SixnetWeb.Api.PolicyKeyConcurrencyTest do
     end
   end
 
+  # What the partner exports is read before anything is written, and cannot be.
+  test "a save that ended in a 500 and wrote nothing leaves its key free", ctx do
+    exports = from(p in NetworkPolicy, where: p.organization_id == ^ctx.partner)
+    mended = unboxed(fn -> Repo.one!(exports) end).parsed_policy
+
+    set = fn parsed ->
+      unboxed(fn -> Repo.update_all(exports, set: [parsed_policy: parsed]) end)
+    end
+
+    revision = revision(ctx, ctx.acme)
+
+    # The same document again, and then another.
+    set.(%{"exports" => [%{"to" => ctx.acme_org.slug}]})
+
+    for document <- [~s({"acls": []}), ~s({"acls": []}), "{}"] do
+      assert_error_sent(500, fn -> unboxed(fn -> save(ctx, document, ctx.acme) end) end)
+      refute unboxed(fn -> Repo.exists?(Key) end)
+    end
+
+    set.(mended)
+    first = unboxed(fn -> save(ctx, "{}", ctx.acme) end)
+    assert json_response(first, 200)["revision"] == revision + 1
+    assert Plug.Conn.get_resp_header(first, "idempotency-replayed") == []
+
+    again = unboxed(fn -> save(ctx, "{}", ctx.acme) end)
+    assert again.resp_body == first.resp_body
+    assert Plug.Conn.get_resp_header(again, "idempotency-replayed") == ["true"]
+  end
+
+  # By an actor whose name the policy's event would have, so it is turned down
+  # in the transaction that writes the policy.
+  test "a save refused for text the database does not hold leaves its key free", ctx do
+    named = Map.put(acting(ctx.ops_id), "x-sixnet-actor-display", "O\0ps")
+    before = {revision(ctx), events(ctx)}
+
+    refused = unboxed(fn -> save(ctx, "{}", ctx.partner, named) end)
+    assert json_response(refused, 422) == %{"error" => "invalid"}
+    refute unboxed(fn -> Repo.exists?(Key) end)
+    assert {revision(ctx), events(ctx)} == before
+
+    saved = unboxed(fn -> save(ctx, "{}") end)
+    assert json_response(saved, 200)["revision"] == ctx.revision + 1
+    assert Plug.Conn.get_resp_header(saved, "idempotency-replayed") == []
+    assert_answered_from_the_key(ctx, "{}")
+  end
+
+  describe "a save queues" do
+    test "each node of both ends once, where no guest changes", ctx do
+      document = String.replace(exported(ctx), "tcp:5432", "tcp:5433")
+      renders = renders_of(ctx, document)
+      assert Enum.uniq(Map.values(renders)) == [1]
+
+      # The provider's own, its gateway among them, and the consumer's.
+      placed = Enum.uniq(placed(ctx.partner) ++ placed(ctx.acme))
+      assert Enum.sort(Map.keys(renders)) == Enum.sort(placed)
+      assert ctx.ada_laptop in placed(ctx.acme)
+      assert hd(ctx.hosts) in placed(ctx.partner)
+      assert guest_status(ctx) == :active
+    end
+
+    # A guest ends after the save, in a transaction of its own, so what it
+    # changes is queued with it.
+    test "the consumer's again with the end of a guest", ctx do
+      renders = renders_of(ctx, export_nothing())
+      assert guest_status(ctx) == :inactive
+      assert renders[ctx.ada_laptop] == 2
+      assert renders[hd(ctx.hosts)] == 2
+
+      for node <- placed(ctx.partner) -- [hd(ctx.hosts)], do: assert(renders[node] == 1)
+    end
+  end
+
   # The first is held before it writes for longer than its claim lasts.
   test "a save whose key another call has taken over writes nothing, and says so", ctx do
     first = held_in_its_reading(fn -> save(ctx, "{}") end)
@@ -115,9 +192,10 @@ defmodule SixnetWeb.Api.PolicyKeyConcurrencyTest do
 
   # ── Saves ─────────────────────────────────────────────────────────────────
 
-  defp save(ctx, document) do
-    path = "/networks/#{ctx.partner}/policy"
-    call(ctx.cred, :put, path, %{policy: document}, %{"idempotency-key" => "one"})
+  defp save(ctx, document, network \\ nil, headers \\ %{}) do
+    path = "/networks/#{network || ctx.partner}/policy"
+    headers = Map.put(headers, "idempotency-key", "one")
+    call(ctx.cred, :put, path, %{policy: document}, headers)
   end
 
   defp assert_answered_from_the_key(ctx, document) do
@@ -186,8 +264,23 @@ defmodule SixnetWeb.Api.PolicyKeyConcurrencyTest do
 
   # ── What is there ─────────────────────────────────────────────────────────
 
+  # How many renders of each node saving this queues.
+  defp renders_of(ctx, document) do
+    jobs = unboxed(&queued/0)
+    assert json_response(unboxed(fn -> save(ctx, document) end), 200)
+    Enum.frequencies(for {_job, node} <- unboxed(&queued/0) -- jobs, do: node)
+  end
+
+  # The nodes with a place there.
+  defp placed(network) do
+    active = from(g in NodeGrant, where: g.organization_id == ^network and g.status == :active)
+    unboxed(fn -> Repo.all(select(active, [g], g.node_id)) end)
+  end
+
   defp exported(ctx), do: unboxed(fn -> Policies.get(ctx.partner).raw_policy end)
-  defp revision(ctx), do: unboxed(fn -> Policies.get(ctx.partner).revision end)
+
+  defp revision(ctx, network \\ nil),
+    do: unboxed(fn -> Policies.get(network || ctx.partner).revision end)
 
   defp events(ctx) do
     written = from(e in NetworkPolicyEvent, where: e.organization_id == ^ctx.partner)

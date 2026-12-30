@@ -134,6 +134,46 @@ defmodule SixnetWeb.Api.TextTest do
     assert %{"services" => []} = ask(ctx, :get, "#{network}/services?kind=#{nul}", 200)
   end
 
+  # A document is read before anything is looked for, and what is kept of it is
+  # marked. So it is refused as a policy is, or saved.
+  test "in a policy is refused with the key free, or saved with its answer", ctx do
+    path = "/networks/#{ctx.network}/policy"
+    accept = %{action: "accept", src: ["*"], dst: ["*:*"]}
+    test = %{src: "ada@acme.test", deny: ["bob@acme.test:80"]}
+
+    refused = [
+      %{groups: %{"group:#{@nul}" => []}},
+      %{hosts: %{"h" => @nul}},
+      %{acls: [%{accept | dst: ["link:#{@nul}/*:*"]}]},
+      %{exports: [%{to: @nul, dst: ["tag:web"], ip: ["*"]}]},
+      %{tests: [%{test | src: "link:#{@nul}"}]}
+    ]
+
+    saved = [
+      %{groups: %{"group:a" => [@nul <> "@acme.test"]}},
+      %{tagOwners: %{"tag:web" => [@nul <> "@acme.test"]}},
+      %{acls: [%{accept | src: [@nul <> "@acme.test"]}]},
+      %{tests: [%{test | src: @nul <> "@acme.test"}]},
+      %{tests: [%{test | deny: [@nul <> "@acme.test:80"]}]}
+    ]
+
+    save = fn document, status, key ->
+      body = %{policy: Jason.encode!(document)}
+      ask(ctx, :put, path, status, body, %{"idempotency-key" => key})
+    end
+
+    for document <- refused do
+      assert %{"error" => "invalid_policy"} = save.(document, 422, "refused")
+      refute Repo.get_by(Key, key: "refused")
+      assert %{"revision" => 0} = ask(ctx, :get, path, 200)
+    end
+
+    for {document, n} <- Enum.with_index(saved, 1) do
+      assert %{"revision" => ^n} = answer = save.(document, 200, "saved-#{n}")
+      assert save.(document, 200, "saved-#{n}") == answer
+    end
+  end
+
   test "is marked in a reason, and left out of a new device's name", ctx do
     network = "/networks/#{ctx.network}"
     ask(ctx, :delete, "#{network}/nodes/#{ctx.node}", 200, %{reason: @nul})

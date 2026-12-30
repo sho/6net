@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
@@ -50,7 +51,10 @@ type Node struct {
 	// them. What is left underneath is bookkeeping — the listener set, the
 	// grant set, the org boundary — and bookkeeping should not need a head, a
 	// netstack and ninety seconds to be proved right.
-	listen  func(network, addr string) (net.Listener, error)
+	listen func(network, addr string) (net.Listener, error)
+	// under is the gVisor stack that listen's connections are in, and nil where
+	// they are the kernel's.
+	under   func() (*stack.Stack, error)
 	dial    func(ctx context.Context, src netip.Addr, dst netip.AddrPort) (net.Conn, error)
 	whois   func(ctx context.Context, remoteAddr string) (*apitype.WhoIsResponse, error)
 	status  func(ctx context.Context) (*ipnstate.Status, error)
@@ -99,6 +103,13 @@ func New(srv *tsnet.Server) (*Node, error) {
 
 	return &Node{
 		listen: srv.Listen,
+		under: func() (*stack.Stack, error) {
+			impl, err := netstackImpl(srv)
+			if err != nil {
+				return nil, err
+			}
+			return gvisorStack(impl)
+		},
 		dial: func(ctx context.Context, src netip.Addr, dst netip.AddrPort) (net.Conn, error) {
 			impl, err := netstackImpl(srv)
 			if err != nil {
@@ -299,6 +310,14 @@ func (n *Node) Listen(addr netip.Addr, port uint16) (net.Listener, error) {
 	ln, err := n.listen("tcp", netip.AddrPortFrom(addr, port).String())
 	if err != nil {
 		return nil, err
+	}
+	if n.under != nil {
+		under, err := n.under()
+		if err != nil {
+			_ = ln.Close()
+			return nil, err
+		}
+		ln = resettables{Listener: ln, stack: under}
 	}
 	return n.heldListener(ln), nil
 }

@@ -16,10 +16,11 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"tailscale.com/wgengine/netstack"
 
+	"github.com/sho/6net/client/internal/undelivered"
 	"github.com/sho/6net/client/internal/version"
 )
 
-// Closing a connection the node dialled with a reset.
+// Closing a connection the node dialled or accepted with a reset.
 //
 // A connection that is closed the ordinary way delivers what is queued on it
 // and then the end of the stream. One that is reset keeps nothing, and its
@@ -63,7 +64,7 @@ func stackFieldIn(t reflect.Type) ([]int, error) {
 	}
 	if !ok || field.Type != want {
 		return nil, fmt.Errorf(
-			"tsnode: the field %s of %s %s, want a %s: a connection this node dialled could not be reset. "+
+			"tsnode: the field %s of %s %s, want a %s: a connection of this node's could not be reset. "+
 				"The pinned library has moved from what this was written for (genscale %s is pinned); do not ship this binary",
 			stackField, t, is, want, version.Genscale,
 		)
@@ -71,9 +72,9 @@ func stackFieldIn(t reflect.Type) ([]int, error) {
 	return field.Index, nil
 }
 
-// resettable is a connection the node's netstack dialled, which can also be
-// closed with a reset, and whose reads say the end of the stream only where
-// the far end ended its side.
+// resettable is a connection the node's netstack dialled or accepted, which can
+// also be closed with a reset, and whose reads say the end of the stream only
+// where the far end ended its side.
 type resettable struct {
 	*gonet.TCPConn
 	stack *stack.Stack
@@ -84,7 +85,7 @@ type resettable struct {
 	closed atomic.Bool
 }
 
-// newResettable is conn, which s has just dialled.
+// newResettable is conn, which s has just dialled or accepted.
 func newResettable(conn *gonet.TCPConn, s *stack.Stack) *resettable {
 	c := &resettable{TCPConn: conn, stack: s}
 	c.own, _ = c.endpoint(s.FindTransportEndpoint).(*tcp.Endpoint)
@@ -117,6 +118,25 @@ func (c *resettable) Read(b []byte) (int, error) {
 	return n, err
 }
 
+// Write is the connection's write, except that one on a connection this end
+// has closed says so. gVisor's own error for that is not net.ErrClosed.
+func (c *resettable) Write(b []byte) (int, error) {
+	n, err := c.TCPConn.Write(b)
+	if err != nil && c.closed.Load() {
+		err = &net.OpError{Op: "write", Net: "tcp", Source: c.LocalAddr(), Addr: c.RemoteAddr(), Err: net.ErrClosed}
+	}
+	return n, err
+}
+
+// Queued answers how much of what was written the far end's system does not
+// have yet (package undelivered). A connection that is over holds nothing.
+func (c *resettable) Queued() (int64, bool) {
+	if c.own == nil || c.closed.Load() {
+		return 0, true
+	}
+	return c.queued()(), true
+}
+
 // ended reports, for a connection that has no more to read, whether its far
 // end ended its side.
 //
@@ -126,8 +146,8 @@ func (c *resettable) Read(b []byte) (int, error) {
 // read only in that state, which nothing leaves and in which nothing sets it.
 // In every other state there is an end to read only because the far end's
 // has come. A connection that was over before its endpoint was found was
-// broken: nothing had been sent on it yet, and an endpoint whose far end has
-// only ended its side is still there to be found.
+// broken: an endpoint whose far end has only ended its side is still there to
+// be found.
 func (c *resettable) ended() bool {
 	if c.own == nil {
 		return false
@@ -180,8 +200,8 @@ func (c *resettable) endpoint(find find) stack.TransportEndpoint {
 	if len(remote.IP) == net.IPv4len {
 		proto = header.IPv4ProtocolNumber
 	}
-	// No NIC, because a connection the node dials is bound to an address and
-	// not to a NIC, and that is what it is registered under.
+	// No NIC, because a connection the node dials or accepts is bound to an
+	// address and not to a NIC, and that is what it is registered under.
 	found := find(proto, tcp.ProtocolNumber, stack.TransportEndpointID{
 		LocalAddress:  tcpip.AddrFromSlice(local.IP),
 		LocalPort:     uint16(local.Port),
@@ -201,6 +221,27 @@ func (c *resettable) remote() (*net.TCPAddr, bool) {
 	remote, ok := c.RemoteAddr().(*net.TCPAddr)
 	return remote, ok
 }
+
+// resettables is a listener of the node's netstack whose connections are
+// resettable.
+type resettables struct {
+	net.Listener
+	stack *stack.Stack
+}
+
+func (l resettables) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	if tcp, ok := conn.(*gonet.TCPConn); ok {
+		return newResettable(tcp, l.stack), nil
+	}
+	return conn, nil
+}
+
+// Queued is what the connection under it answers.
+func (c *held) Queued() (int64, bool) { return undelivered.Bytes(c.Conn) }
 
 // Reset closes the connection as resettable's does, where the connection
 // under it can be reset, and closes it the ordinary way where it cannot.
