@@ -1051,6 +1051,27 @@ did. When the rest fails as well, both are said. What the cleanup does not
 report, it does not report here either: it restores what it can and says
 nothing of a resolver command that failed, as at the daemon's start.
 
+`uninstall`, `leave` and `logout` can be called off, by Ctrl-C or a
+SIGTERM, until they begin to remove the service. Called off by then, nothing
+is stopped and nothing is removed from the machine. From there the removal
+goes to its end: the service is stopped, its unit removed, systemd told, and
+the cleanup above run. What the command then does, called off before the
+removal began or during it:
+
+| Command | Before | During |
+| --- | --- | --- |
+| `uninstall` | Says so and ends with status 1. The service runs on. | The service is removed, and it ends as it would have. |
+| `leave` | Says so and ends with status 1. The service runs on, the device is on 6net and its key is kept. | The service is removed, and the device is not withdrawn. It says that and ends with status 1. `leave` run again finishes. |
+| `logout` | The account has removed the device by then. Says both and ends with status 1. The service runs on, and the key and the login are kept. `logout` run again finishes. | The service is removed, and the key and the login are deleted: it ends as it would have. |
+
+Once the removal has begun, Ctrl-C does not cut it short: it finishes, and a
+command that hangs is given up two minutes after the Ctrl-C, or after its own
+start when that was later. The `systemctl`, `launchctl` and cleanup it runs
+are in a session of their own, where a Ctrl-C in the terminal does not reach
+them. Nor does a terminal that closes end the removal, or a program its output
+was piped to that is gone, as with `6net update`: `leave` and `logout` then go
+on to do the rest as well.
+
 A unit of the service's name anywhere but `/etc/systemd/system`, in `/run`
 or `/usr/lib` or written by a generator, is not one `6net install` wrote. It
 is a refusal that names the file, whether or not there is a unit in

@@ -228,7 +228,8 @@ type stagedRun struct {
 // finishTime bounds what an install does once it can no longer be called
 // off: the discard is made, or the service is stopped and owed a start. Those
 // steps run on a context of their own, which the caller's ending does not
-// end, and this is the whole of the time they have.
+// end, and this is the whole of the time they have. A step of an uninstall
+// that has begun has as long once its caller has given up (Finishing).
 const finishTime = 2 * time.Minute
 
 // installStaged is the rest of an install that has an enrollment to put in

@@ -246,7 +246,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	case "install":
 		return installSays(installService(ctx, svc, place))
 	case "uninstall":
-		return svc.Uninstall(ctx)
+		return deps.uninstallService(ctx, svc)
 	case "leave":
 		// Before the service is touched: a person who says no has changed
 		// nothing.
