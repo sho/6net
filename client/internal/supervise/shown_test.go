@@ -81,7 +81,7 @@ func TestWhatSystemd252AnswersIsHeldToTheFile(t *testing.T) {
 		// Another command than the file's: the daemon on /b.
 		"dropin-unit":           {refusal: "another command", with: func(l *loaded) { l.dropIns = []string{"/etc/systemd/system/" + recordedUnit + ".d/override.conf"} }},
 		"bare-cr":               {refusal: "another command"},
-		"nul":                   {refusal: "another command"},
+		"nul-byte":              {refusal: "another command"},
 		"dropin-etc-attached":   {refusal: "another command"},
 		"dropin-run-attached":   {refusal: "another command"},
 		"dropin-generator":      {refusal: "another command"},
