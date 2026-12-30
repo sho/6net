@@ -2780,8 +2780,8 @@ directory held:
    daemon has used, may have used, or has begun to join with since step 1,
    and, without `ReplaceIdentity`, any other over an identity earned since
    then. Then it looks at the enrollment again, for the time the stop took,
-   and wants a minute of life left. A name that does not lead to the directory it holds is
-   refused last, before anything there is changed.
+   and wants a minute of life left. A name that does not lead to the
+   directory it holds is refused last, before anything there is changed.
 6. It discards the identity, when it was told to.
 7. It stages the enrollment in the directory it holds, by what it opened and
    not by the name, and gives it to the account the daemon runs as.

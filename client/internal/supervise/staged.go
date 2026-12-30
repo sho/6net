@@ -401,7 +401,11 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 		before, listed := holds(occupied)
 		if err := occupied.ClearIdentity(); err != nil {
 			cause := fmt.Errorf("supervise: discarding the identity in %s: %w", opts.StateDir, err)
-			if after, again := holds(occupied); listed == nil && again == nil && after == before && occupied.Held() == nil {
+			after, again := holds(occupied)
+			if discardFailed != nil {
+				discardFailed()
+			}
+			if listed == nil && again == nil && after == before && occupied.Held() == nil {
 				// Refused at the first thing it would have removed, by two
 				// listings of the directory that is held, which is the one
 				// it would have removed it from.
@@ -496,6 +500,10 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 // beforeDiscard is told that an install is about to discard the identity, with
 // the directory's name looked at. Nothing sets it but a test, as beforeStaging.
 var beforeDiscard func()
+
+// discardFailed is told that a discard failed, with the directory listed again
+// and its name not looked at yet. Nothing sets it but a test, as beforeStaging.
+var discardFailed func()
 
 // beforeStaging is told that an install is about to stage the enrollment,
 // with everything asked that it asks before. Nothing sets it but a test, which

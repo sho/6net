@@ -112,3 +112,55 @@ func TestWhatIsReadOnceTheDirectoryIsHeldIsReadThere(t *testing.T) {
 		})
 	}
 }
+
+// Whether a discard that failed changed anything is told by two listings of
+// the directory that is held. The name leads to another directory while they
+// are made, and back before it is looked at again: one that holds what the
+// held one held before the discard, or what is left there after it.
+func TestADiscardIsToldByTheDirectoryThatIsHeld(t *testing.T) {
+	for name, tsnet := range map[string]bool{"as it was before": true, "as it is after": false} {
+		t.Run(name, func(t *testing.T) {
+			opts, runner, _ := replacing(t, "linux")
+			inTheWayOfTheDiscard(t, opts.StateDir)
+			was, other := opts.StateDir+"-was", filepath.Join(filepath.Dir(opts.StateDir), "other")
+			if err := os.CopyFS(other, os.DirFS(opts.StateDir)); err != nil {
+				t.Fatal(err)
+			}
+			if !tsnet {
+				if err := os.RemoveAll(filepath.Join(other, state.TSNetDir)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			move := func(from, to string) {
+				t.Helper()
+				if err := os.Rename(from, to); err != nil {
+					t.Fatal(err)
+				}
+			}
+			back := false
+			beforeDiscard = func() {
+				// The lock file as well: the listings have it.
+				if err := os.WriteFile(filepath.Join(other, lockFile), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				move(opts.StateDir, was)
+				move(other, opts.StateDir)
+			}
+			discardFailed = func() {
+				move(opts.StateDir, other)
+				move(was, opts.StateDir)
+				back = true
+			}
+			t.Cleanup(func() { beforeDiscard, discardFailed = nil, nil })
+
+			err := Install(t.Context(), opts, runner)
+			if !back {
+				t.Fatalf("the name did not lead away and back: Install = %v", err)
+			}
+			says(t, err, "Part of the identity of node node_01 is gone, so io.6net.connector is left stopped")
+			if got := ranLast(runner); got != "systemctl stop 6net-connector" {
+				t.Errorf("the last command was %q, want the stop", got)
+			}
+		})
+	}
+}

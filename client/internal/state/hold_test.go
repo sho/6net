@@ -520,3 +520,26 @@ func TestInfoIsOfTheDirectoryThatWasOpened(t *testing.T) {
 		t.Error("a store that holds no directory gave one")
 	}
 }
+
+// A link by the name of a held store's file is refused as one, and what the
+// directory's name has come to lead to, a loop of links here, is not looked at.
+func TestALinkInAHeldStoreIsRefusedAsOneWhateverTheNameLeadsTo(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "6net")
+	must(t, os.Mkdir(dir, 0o700))
+	for _, name := range []string{nodeFile, enrollmentFile} {
+		must(t, os.Symlink("elsewhere", filepath.Join(dir, name)))
+	}
+	store, err := Hold(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	must(t, os.Rename(dir, dir+"-was"))
+	must(t, os.Symlink(dir, dir))
+	if _, err := store.LoadNodeInPlace(); !errors.Is(err, ErrNodeNotAFile) {
+		t.Errorf("LoadNodeInPlace = %v, want %v", err, ErrNodeNotAFile)
+	}
+	if _, err := store.LoadStagedEnrollment(); !errors.Is(err, ErrEnrollmentNotAFile) {
+		t.Errorf("LoadStagedEnrollment = %v, want %v", err, ErrEnrollmentNotAFile)
+	}
+}
