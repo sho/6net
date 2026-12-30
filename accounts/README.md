@@ -580,13 +580,30 @@ Nothing of either is kept here, so:
 
 - a page that could not be told says so, and answers 503. It never shows an
   empty list, or a setting that is off, for want of an answer;
+- the answer to letting a device in is the same whatever the device's state,
+  and nothing 6net shows states that a device is kept out by its person;
 - each press is one call, sent once more with the same key where there was no
   answer. It is no command in a lane, and nothing sends it again later;
-- `Reconcile` does not bring a setting back. After the control plane's
-  database is restored to an earlier time, an organisation asks or not as it
-  did at that time, and its owners should look;
-- who turned the setting is recorded nowhere. That a device was let in, and by
-  whom, is in the organisation's activity.
+- a device that was taken out is on the list like any other that waits, and
+  the page says so. When approval is turned off, it stays out;
+- who turned the setting is a line in this service's log, with the
+  organisation's id and the account's, and is recorded nowhere else. The
+  organisation's activity has an entry when a device is given its address,
+  with who let it in, and none for the letting in itself.
+
+### After the control plane's database is restored
+
+`Reconcile` brings back neither the setting nor what people keep out, since
+neither is kept here. An organisation asks or not as it did at the time of the
+backup, and what was kept out since then is not. `Reconcile` adds the members
+again all the same, and their devices come in with them. So before
+[reconciling](#when-the-control-api-is-not-what-we-left), while this service is
+still paused:
+
+- tell the owners of shared organisations that approval may be off again, and
+  that devices may have come in. Once it is resumed they should look at the page
+  and at the organisation's devices;
+- tell people that what they had kept out may be in again.
 
 ### Deploying the approval page
 
@@ -599,9 +616,11 @@ older `control/` the page says that it could not show this, and offers nothing.
 approval off in every organisation that asks. Otherwise its new devices go on
 waiting and no owner has a page to let them in on. Which ones ask is in the
 control plane's database: `SELECT id, slug FROM networks WHERE
-device_approval`. Turning it off lets in every device that waits there, so tell
-the owners first. Once the page is gone the same is done with this service's
-credential, `DELETE /api/v1/networks/<id>/device-approval`.
+device_approval AND tenant_id = '<tenant id>'`, with this service's own tenant.
+Without that it lists other tenants' networks too, which this service's
+credential does not reach: 404. Turning it off lets in the devices that wait
+there, so tell the owners first. Once the page is gone the same is done with
+this service's credential, `DELETE /api/v1/networks/<id>/device-approval`.
 
 ## Disabling an account
 

@@ -28,14 +28,19 @@ defmodule SixnetAccountsWeb.ApprovalController do
     end
   end
 
-  def set(conn, %{"slug" => slug, "approval" => said}) when said in ["on", "off"] do
-    case Approval.put(account(conn), slug, said == "on") do
+  # What the form says is read after who sends it.
+  def set(conn, %{"slug" => slug} = params) do
+    said = params["approval"]
+
+    case Approval.put(account(conn), slug, asks(said)) do
       {:ok, _org} -> conn |> put_flash(:info, ApprovalHTML.turned(said)) |> back(slug)
       {:error, reason} -> refused(conn, slug, reason)
     end
   end
 
-  def set(conn, %{"slug" => slug}), do: refused(conn, slug, :refused)
+  defp asks("on"), do: true
+  defp asks("off"), do: false
+  defp asks(_neither), do: nil
 
   # The same is said whatever the control API made of it.
   def let_in(conn, %{"slug" => slug, "node_id" => node_id} = params) do

@@ -3,9 +3,24 @@ defmodule SixnetAccountsWeb.ApprovalHTML do
 
   embed_templates "approval_html/*"
 
+  @doc "What becomes of the devices that wait when approval is turned off, and how many they are."
+  def when_off([]), do: "new devices come in by themselves. None is waiting now."
+  def when_off([_one]), do: "the 1 device that is waiting comes in, unless it was taken out."
+
+  def when_off([_one | _more] = waiting),
+    do: "the #{length(waiting)} devices that are waiting come in, but for any that was taken out."
+
+  def when_off(:unknown),
+    do:
+      "the devices that are waiting come in, but for any that was taken out. " <>
+        "6net could not count them right now."
+
   @doc "What to say of the setting once it is turned."
   def turned("on"), do: "New devices now wait here until an owner lets them in."
-  def turned("off"), do: "New devices no longer wait. Those that did are coming in."
+
+  def turned("off"),
+    do:
+      "New devices no longer wait. Those that did are coming in, but for any that was taken out."
 
   @doc "What to say of a device that was let in."
   def let_in,
@@ -15,7 +30,11 @@ defmodule SixnetAccountsWeb.ApprovalHTML do
   def problem(:forbidden), do: "Only an owner can do that."
   def problem(:personal), do: "Your personal organisation takes in every device of yours."
   def problem(:org_not_ready), do: "This organisation's network is not ready yet."
-  def problem(:no_such_device), do: "Nothing was changed. That is no device of a member's here."
+
+  def problem(:no_such_device),
+    do:
+      "Nothing was changed. 6net did not find that device among the members' devices. " <>
+        "If it has just joined, try again in a moment."
 
   def problem(:claim_changed),
     do: "Nothing was changed. This device was signed in again since you opened the page."
@@ -32,7 +51,9 @@ defmodule SixnetAccountsWeb.ApprovalHTML do
         "Try again later."
 
   def problem(:unsure),
-    do: "6net did not say whether this was done, so it may have been. Look again in a moment."
+    do:
+      "6net did not say whether this was done, so it may have been. " <>
+        "This page shows how things are now. Look again in a moment."
 
   def problem(_refused), do: "Nothing was changed. 6net could not do that right now."
 end

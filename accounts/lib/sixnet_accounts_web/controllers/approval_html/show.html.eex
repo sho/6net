@@ -19,9 +19,9 @@
   <div class="box">
     <div class="box-body split">
 <%= if @asks do %>
-      <p>A member's new device waits until an owner lets it in.<%= if @role == :owner do %> If you turn this off, every device that is waiting comes in.<% end %></p>
+      <p>A member's new device waits until an owner lets it in.<%= if @role == :owner do %> If you turn this off, <%= when_off(@waiting) %><% end %></p>
 <% else %>
-      <p>A member's new device comes in by itself.<%= if @role == :owner do %> If you turn approval on, the devices that are in stay in, and each new one waits until an owner lets it in, your own among them.<% end %></p>
+      <p>A member's new device comes in by itself.<%= if @role == :owner do %> Turning approval on puts no device out: the ones that are in stay in, and each new one waits until an owner lets it in, your own among them.<% end %></p>
 <% end %>
 <%= if @role == :owner do %>
       <form method="post" action="<%= ~p"/orgs/#{@org.slug}/devices/approval" %>">
@@ -42,6 +42,9 @@
     <span class="count"><%= length(@waiting) %></span>
 <% end %>
   </div>
+<%= if @role == :owner do %>
+  <p class="dim small">Letting a device in gives it its place the next time it is here. A device's person can keep it out of a network. A device that was taken out of this organisation is listed as waiting like any other, and 6net does not mark it: ask the other owners if you are not sure.</p>
+<% end %>
 <%= cond do %>
 <% @waiting == :unknown -> %>
   <div class="box">

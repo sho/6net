@@ -6,9 +6,13 @@ defmodule SixnetAccountsWeb.ApprovalWebTest do
 
   use SixnetAccountsWeb.ConnCase, async: false
 
+  import ExUnit.CaptureLog
+
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Control.State
   alias SixnetAccounts.Orgs
+  alias SixnetAccounts.Orgs.Approval
+  alias SixnetAccounts.Orgs.Device
   alias SixnetAccounts.Orgs.Membership
   alias SixnetAccounts.Orgs.Org
   alias SixnetAccountsWeb.ApprovalHTML
@@ -188,7 +192,36 @@ defmodule SixnetAccountsWeb.ApprovalWebTest do
       end
 
       assert page =~ "Turn approval off"
-      assert page =~ "every device that is waiting comes in"
+    end
+
+    test "says beside the button how many come in when approval is turned off", ctx do
+      rows = Enum.map([:bob, :ada, :cy], &row(ctx, &1))
+
+      for {answer, status, said} <- [
+            {{200, %{waiting: rows}}, 200, "the 3 devices that are waiting come in"},
+            {{200, %{waiting: Enum.take(rows, 1)}}, 200, "the 1 device that is waiting comes in"},
+            {{200, %{waiting: []}}, 200, "None is waiting now."},
+            {:no_answer, 503, "6net could not count them right now."}
+          ] do
+        control(%{"waiting" => answer})
+        assert page(ctx.bob_conn, status) =~ said
+        refute page(ctx.ada_conn, status) =~ said
+      end
+    end
+
+    test "says to an owner what letting in does and what the list does not tell", ctx do
+      for {answer, status} <- [
+            {{200, %{waiting: [row(ctx, :ada)]}}, 200},
+            {{200, %{waiting: []}}, 200},
+            {:no_answer, 503}
+          ] do
+        control(%{"waiting" => answer})
+        page = page(ctx.bob_conn, status)
+        assert page =~ "gives it its place the next time it is here"
+        assert page =~ "person can keep it out of a network"
+        assert page =~ "taken out of this organisation is listed as waiting like any other"
+        refute page(ctx.ada_conn, status) =~ "keep it out"
+      end
     end
 
     test "shows a member their own alone, whatever is answered, and nothing to press", ctx do
@@ -217,6 +250,17 @@ defmodule SixnetAccountsWeb.ApprovalWebTest do
 
     test "does not say that nothing waits of a device no row here knows yet", ctx do
       control(%{"waiting" => {200, %{waiting: [row(ctx, :ada, %{node_id: UUIDv7.generate()})]}}})
+      page = page(ctx.ada_conn, 503)
+      assert page =~ "could not show the devices that are waiting"
+      refute page =~ "is waiting."
+    end
+
+    test "leaves nothing out of a member's list for a row here that is marked removed", ctx do
+      {1, _rows} =
+        Repo.update_all(from(d in Device, where: d.node_id == ^ctx.devices.ada),
+          set: [removed_at: DateTime.utc_now()]
+        )
+
       page = page(ctx.ada_conn, 503)
       assert page =~ "could not show the devices that are waiting"
       refute page =~ "is waiting."
@@ -274,6 +318,7 @@ defmodule SixnetAccountsWeb.ApprovalWebTest do
       page = page(ctx.bob_conn)
       assert page =~ "comes in by itself"
       assert page =~ "Turn approval on"
+      assert page =~ "puts no device out"
       refute page =~ "waiting-title"
       assert ControlStub.calls() == [{"GET", "/networks/#{ctx.org.id}"}]
 
@@ -336,6 +381,7 @@ defmodule SixnetAccountsWeb.ApprovalWebTest do
         end
 
       assert Enum.uniq(said) == [ApprovalHTML.problem(:no_such_device)]
+      assert hd(said) =~ "If it has just joined, try again in a moment."
       assert ControlStub.calls() == []
     end
 
@@ -379,9 +425,73 @@ defmodule SixnetAccountsWeb.ApprovalWebTest do
 
       assert ControlStub.calls() == []
     end
+
+    test "a form that says neither on nor off is answered by who sends it", ctx do
+      said = %{"approval" => "maybe"}
+      assert ctx.eve_conn |> post("/orgs/acme/devices/approval", said) |> html_response(404)
+      assert ctx.eve_conn |> post("/orgs/nothing/devices/approval", said) |> html_response(404)
+      member = post(ctx.ada_conn, "/orgs/acme/devices/approval", said)
+      assert error(member) == "Only an owner can do that."
+      assert ControlStub.calls() == []
+    end
   end
 
   describe "a change" do
+    test "is made on the word of the claim the page gave", ctx do
+      claim = ControlStub.claim_of(ctx.devices.ada)
+      let_in(ctx.bob_conn, ctx.devices.ada, claim)
+      assert [%{body: body}] = ControlStub.full_calls()
+      assert body == %{"enrollment_id" => claim}
+    end
+
+    test "of the setting is logged with who made it, unless nothing was changed", ctx do
+      Logger.put_module_level(Approval, :info)
+      on_exit(fn -> Logger.delete_module_level(Approval) end)
+
+      log = fn who, said, answers ->
+        ControlStub.answer_in_turn(answers)
+        capture_log(fn -> set(who, said) end)
+      end
+
+      for said <- ["on", "off"] do
+        what =
+          "device approval of organisation #{ctx.org.id} turned #{said} by account #{ctx.bob.id}"
+
+        done = log.(ctx.bob_conn, said, [:ok])
+        assert done =~ what
+        refute done =~ "no answer says"
+        refute done =~ ctx.bob.label
+        unsure = log.(ctx.bob_conn, said, [:no_answer, :no_answer])
+        assert unsure =~ what <> ": no answer says whether it was done"
+        refute log.(ctx.bob_conn, said, [{404, %{error: "not_found"}}]) =~ "device approval"
+        refute log.(ctx.ada_conn, said, [:ok]) =~ "device approval"
+      end
+    end
+
+    @tag :capture_log
+    test "is not said to be undone where the service was paused between the two tries", ctx do
+      ControlStub.answer_with(fn _call ->
+        State.pause("a test")
+        :no_answer
+      end)
+
+      assert error(set(ctx.bob_conn, "off")) == ApprovalHTML.problem(:unsure)
+      assert length(ControlStub.calls()) == 1
+    end
+
+    test "is not said to be undone where the second try was refused unread", ctx do
+      for second <- [
+            {401, %{error: "unauthorized"}},
+            {403, %{error: "read_only"}},
+            {404, %{errors: %{detail: "Not Found"}}},
+            {429, %{error: "rate_limited"}}
+          ],
+          act <- [&set(&1, "on"), &set(&1, "off"), &let_in(&1, ctx.devices.ada)] do
+        ControlStub.answer_in_turn([:no_answer, second])
+        assert error(act.(ctx.bob_conn)) == ApprovalHTML.problem(:unsure), inspect(second)
+      end
+    end
+
     test "says what was done", ctx do
       assert info(set(ctx.bob_conn, "on")) =~ "wait here until an owner lets them in"
       assert info(set(ctx.bob_conn, "off")) =~ "are coming in"

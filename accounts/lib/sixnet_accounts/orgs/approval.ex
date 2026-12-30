@@ -26,15 +26,19 @@ defmodule SixnetAccounts.Orgs.Approval do
   ## What is passed on
 
   The control API answers `active` or `absent` when a device is let in. Both
-  are `:ok` here, and which it was does not leave this module: whether a person
-  keeps a device of theirs out is theirs to say.
+  are `:ok` here, and which it was does not leave this module: nothing here says
+  that a person keeps a device of theirs out.
 
   An answer that cannot be read is `:unknown`, and never an empty list or a
   setting that is off. A `control/` without these routes is answered for in
   the same way.
+
+  Who turned the setting is written to the log, and nowhere else.
   """
 
   import Ecto.Query
+
+  require Logger
 
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Control.Answer
@@ -183,13 +187,23 @@ defmodule SixnetAccounts.Orgs.Approval do
 
   @doc """
   Has the organisation ask for approval, or stop asking. Owners only. When it
-  stops, the devices that wait come in.
+  stops, the devices that wait come in. Nil, for a form that says neither, is
+  `:refused` to an owner, and to anybody else what they are told of any other.
   """
-  @spec put(Account.t(), String.t(), boolean()) ::
+  @spec put(Account.t(), String.t(), boolean() | nil) ::
           {:ok, Org.t()} | {:error, error() | refusal()}
-  def put(%Account{} = account, slug, asks?) when is_boolean(asks?) do
+  def put(%Account{} = account, slug, asks?) when is_boolean(asks?) or is_nil(asks?) do
     with {:ok, org} <- owned(account, slug),
-         {:ok, body} <-
+         {:ok, asks?} <- said_setting(asks?) do
+      org |> turn(account, asks?) |> logged(org, account, asks?)
+    end
+  end
+
+  defp said_setting(nil), do: {:error, :refused}
+  defp said_setting(asks?), do: {:ok, asks?}
+
+  defp turn(org, account, asks?) do
+    with {:ok, body} <-
            change(account, %{
              method: if(asks?, do: :put, else: :delete),
              path: "/networks/#{org.id}/device-approval",
@@ -197,6 +211,24 @@ defmodule SixnetAccounts.Orgs.Approval do
            }) do
       if body["device_approval"] == asks?, do: {:ok, org}, else: {:error, :unsure}
     end
+  end
+
+  # No record is kept of who turned it, here or by the control API.
+  defp logged(result, org, account, asks?) do
+    what = "device approval of organisation #{org.id} turned #{if asks?, do: "on", else: "off"}"
+
+    case result do
+      {:ok, _org} ->
+        Logger.info("#{what} by account #{account.id}")
+
+      {:error, :unsure} ->
+        Logger.info("#{what} by account #{account.id}: no answer says whether it was done")
+
+      {:error, _not_done} ->
+        :ok
+    end
+
+    result
   end
 
   @doc """
@@ -262,19 +294,25 @@ defmodule SixnetAccounts.Orgs.Approval do
 
   defp again(call), do: Client.call(call, timeout_ms: @call_ms)
 
-  # `held_back` is what it is when nothing could be sent: nothing was changed,
-  # unless a try before this one may have changed it.
+  # `held_back` is what it is when the call was not taken up: it could not be
+  # sent, or was refused by something before the route that would have read it.
+  # Nothing was changed then, unless a try before this one may have changed it.
   defp decided(answer, held_back) do
     case answer do
       {:ok, %Answer{status: 200, body: %{} = body}} -> {:ok, body}
       {:ok, %Answer{status: 503, error: "retry"}} -> {:error, :refused}
       {:ok, %Answer{error: "idempotency_key_in_use"}} -> {:error, :unsure}
       {:ok, %Answer{status: 409, error: why}} -> {:error, Map.get(@refusals, why, :refused)}
-      {:ok, %Answer{status: status}} when status in 400..499 -> {:error, :refused}
+      {:ok, %Answer{status: 404, error: "not_found"}} -> {:error, :refused}
+      {:ok, %Answer{status: 422, error: "invalid"}} -> {:error, :refused}
+      {:ok, %Answer{status: status}} when status in 400..499 -> {:error, unread(held_back)}
       {:error, {:paused, _reason}} -> {:error, held_back}
       _no_answer_to_it -> {:error, :unsure}
     end
   end
+
+  defp unread(:unsure), do: :unsure
+  defp unread(_nothing_sent_before), do: :refused
 
   ## Who asks
 
