@@ -2444,9 +2444,16 @@ days.
 - A call that was refused does not spend its key. Nothing it began is left
   open, so it can be sent again with the same key.
 - 503 `retry` means what the call was about changed while it ran: ending a
-  membership, removing a person or a machine, or closing or reopening a network
-  may meet a device being attached to another tenant. Nothing was changed. Send
+  membership, removing a person or a machine, closing or reopening a network, or
+  ending or giving back [a device's place](#a-device-in-one-network) may meet a
+  device being attached to another tenant. Nothing was changed. Send
   it again.
+
+### Times
+
+A time a client sends is an RFC 3339 one. A time the database cannot take, in
+`before` of a timeline or an `expires_at`, is 422 `invalid`: one before 24
+November of the year -4713. So is an `expires_at` after the year 9999 in UTC.
 
 ### Events
 

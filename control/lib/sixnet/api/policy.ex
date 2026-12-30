@@ -733,7 +733,7 @@ defmodule Sixnet.Api.Policy do
   defp future(nil), do: {:error, :expiry_required}
 
   defp future(at) do
-    with {:ok, at} <- Params.time(at),
+    with {:ok, at} <- Params.stored_time(at),
          do: if(DateTime.after?(at, DateTime.utc_now()), do: {:ok, at}, else: {:error, :invalid})
   end
 

@@ -123,7 +123,7 @@ defmodule Sixnet.Api.Nodes do
 
   # The key must be there: a body without one is not a request for never.
   defp expires_at(%{"expires_at" => nil}), do: {:ok, nil}
-  defp expires_at(%{"expires_at" => at}), do: Params.time(at)
+  defp expires_at(%{"expires_at" => at}), do: Params.stored_time(at)
   defp expires_at(_attrs), do: {:error, :invalid}
 
   defp network_ids(%Node{id: node_id}, tenant_id) do
