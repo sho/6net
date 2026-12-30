@@ -82,11 +82,10 @@ type limits struct{ linger, silence time.Duration }
 // this began, which the program is given first.
 //
 // A side that has sent all it has to send, and says so by closing its sending
-// half, is still owed the reply: `ssh host command < file` and a request sent
-// with `nc -N` both work that way. So when one direction ends only that
-// direction is ended on the other connection, and the other direction goes on
-// until it ends too. Where a connection cannot end one direction alone, both
-// end at once.
+// half, is still owed the reply: a request sent with `nc -N` works that way. So
+// when one direction ends only that direction is ended on the other connection,
+// and the other direction goes on until it ends too. Where a connection cannot
+// end one direction alone, both end at once.
 //
 // A side that takes no more may have answered before it stopped: a program can
 // refuse a request without reading all of it, and hang up. What it said is
@@ -104,10 +103,18 @@ type limits struct{ linger, silence time.Duration }
 // the two connections stops the carrying that way and does not close them:
 // closing one tells its far side of an end that nobody said.
 func Both(ctx context.Context, program, peer net.Conn, early []byte, linger time.Duration) (toProgram, toPeer int64) {
-	return both(ctx, program, peer, early, limits{linger: linger, silence: Silence})
+	return both(ctx, program, peer, early, limits{linger: linger, silence: Silence}, func() {})
 }
 
-func both(ctx context.Context, program, peer net.Conn, early []byte, most limits) (toProgram, toPeer int64) {
+// Noting is Both, and calls finished once the peer has ended its stream, if it
+// does, while the program may still answer. Whoever can find out whether the
+// peer is still there, or has a better use for its connection, starts then, and
+// stops the carrying by ending ctx.
+func Noting(ctx context.Context, program, peer net.Conn, early []byte, linger time.Duration, finished func()) (toProgram, toPeer int64) {
+	return both(ctx, program, peer, early, limits{linger: linger, silence: Silence}, finished)
+}
+
+func both(ctx context.Context, program, peer net.Conn, early []byte, most limits, finished func()) (toProgram, toPeer int64) {
 	here, there := endOf(program), endOf(peer)
 	stopped := context.AfterFunc(ctx, func() {
 		here.cut()
@@ -126,9 +133,13 @@ func both(ctx context.Context, program, peer net.Conn, early []byte, most limits
 			// other direction's.
 			gone(here, there, most)
 			if how = discard(there); how == ended {
+				finished()
 				waits(there, here, most)
 				return
 			}
+		}
+		if how == ended {
+			finished()
 		}
 		over(here, there, how, most)
 	})
