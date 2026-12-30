@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -895,17 +894,7 @@ func TestACallerThatComesAfterTheGraceAndBeforeTheNextLookIsNotDialled(t *testin
 	}
 	lease.mu.Unlock()
 
-	// It is reset, and that can be before the caller's connect has returned.
-	caller, err := net.DialTimeout("tcp", net.JoinHostPort(answer.Host, strconv.Itoa(answer.Port)), 2*time.Second)
-	switch {
-	case err == nil:
-		defer caller.Close()
-		if took, did := ends(caller, 5*time.Second); !did {
-			t.Fatalf("the caller's connection was still open %s on", took.Round(time.Millisecond))
-		}
-	case !errors.Is(err, syscall.ECONNRESET):
-		t.Fatalf("dialling the lease: %v", err)
-	}
+	isReset(t, answer)
 	settled(t, "the slot is given back", func() bool { return lease.slotsTaken() == 0 })
 	select {
 	case <-dialled:
