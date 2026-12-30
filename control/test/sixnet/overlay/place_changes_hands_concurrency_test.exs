@@ -435,6 +435,40 @@ defmodule Sixnet.Overlay.PlaceChangesHandsConcurrencyTest do
       assert {:ok, %{ensured: []}} = unboxed(fn -> UserGrants.reconcile(ctx.owner.id) end)
       assert %NodeGrant{status: :inactive} = place(ctx)
     end
+
+    # In a transaction of its caller's, which alone can let go of the locks. On
+    # its own it starts again.
+    test "is refused where the device has a place in a network it has not locked", ctx do
+      test = self()
+
+      granting =
+        Task.async(fn ->
+          unboxed(fn ->
+            Repo.transact(fn ->
+              {:ok, place} = Grants.grant(actor(), ctx.laptop, ctx.provider)
+              send(test, :held)
+
+              receive do
+                :resume -> {:ok, place}
+              after
+                20_000 -> raise "never told to resume"
+              end
+            end)
+          end)
+        end)
+
+      assert_receive :held, 10_000
+      ending = fn -> UserGrants.end_place(actor(), ctx.laptop, ctx.consumer, nil) end
+      deciding = Task.async(fn -> unboxed(fn -> Repo.transact(ending) end) end)
+      assert eventually(fn -> waiting_for_advisory_lock() == 1 end)
+
+      send(granting.pid, :resume)
+      assert {:ok, _place} = Task.await(granting, 20_000)
+      id = ctx.laptop.id
+      assert {:error, {:revocation_orgs_changed, ^id}} = Task.await(deciding, 20_000)
+
+      assert {:ok, %NodeGrant{status: :inactive}} = unboxed(ending)
+    end
   end
 
   describe "a hand-over is whole or has not happened" do

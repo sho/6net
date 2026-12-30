@@ -336,7 +336,8 @@ defmodule SixnetWeb.Api.NodePlaceTest do
       call!(ctx.cred, :delete, "/nodes/#{ctx.laptop}", 200)
 
       for verb <- [:put, :delete],
-          do: assert(%{"error" => "not_found"} = place(ctx, verb, ctx.network, 404))
+          body <- [nil, %{}],
+          do: assert(%{"error" => "not_found"} = place(ctx, verb, ctx.network, 404, body))
     end
 
     test "is a person's: a machine's device and the gateway have no such place", ctx do
