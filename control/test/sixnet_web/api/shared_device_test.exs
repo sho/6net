@@ -2066,6 +2066,13 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
 
       assert refusals(ctx, ctx.second, "read") == []
       for id <- [ahead, late], do: refusal(ctx, ctx.second, "read", id, 404)
+
+      # Nor does the later time of the first person's lend its id to the entry
+      # the second has for the same connection.
+      own = ctx.refused.(22, DateTime.utc_now())
+      assert refusals(ctx, ctx.second, "read") == [{22, own, 1}]
+      assert %{"id" => ^own, "count" => 1} = refusal(ctx, ctx.second, "read", own, 200)
+      assert [{22, ^ahead, 2}, {23, ^late, 1}] = refusals(ctx, ctx.second, "manage")
     end
   end
 
