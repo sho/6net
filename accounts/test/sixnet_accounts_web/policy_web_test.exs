@@ -200,6 +200,30 @@ defmodule SixnetAccountsWeb.PolicyWebTest do
     end
   end
 
+  # Control answers so while it is still working on a save with the same key,
+  # and for five minutes after it died in one. It is no fault of the policy's.
+  test "a save control is still working on is one to send again, on the page and on the API" do
+    {owner_conn, owner} = signed_in("in-use@example.com")
+    org = create_ready_org(owner_conn, "Delta")
+
+    ControlStub.answer_with(fn
+      %{method: "PUT", path: "/networks/" <> _} ->
+        {409, %{"error" => "idempotency_key_in_use"}}
+
+      _other ->
+        :ok
+    end)
+
+    path = "/orgs/#{org.slug}/policy"
+    told = post(owner_conn, path, %{"policy" => "{}", "etag" => "empty"})
+    assert redirected_to(told) == path
+    assert Phoenix.Flash.get(told.assigns.flash, :error) =~ "Please try again."
+
+    answer = owner |> cli_conn() |> put("/cli/v1" <> path, %{"policy" => "{}"})
+    assert json_response(answer, 503) == %{"error" => "retry"}
+    assert get_resp_header(answer, "retry-after") == ["2"]
+  end
+
   describe "web policy warnings and cross-org links" do
     test "displays validation warnings and lets owner offer, accept, and revoke links" do
       {owner_conn, owner} = signed_in("links-owner@example.com")

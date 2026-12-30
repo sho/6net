@@ -190,6 +190,13 @@ sooner. The same policy may also be sent again as it is, and may finish. Reading
 the policy is in the 8 seconds. Time a save spends waiting for another change to
 the same policy is not.
 
+A save runs its tests first and writes the policy after, so they are answered
+for the organisation as it was up to about 8 seconds before. A device that joins
+or leaves in between does not stop the save. If somebody else saves the policy
+in between, the last save to finish is the one in force, unless it named the
+version it was to replace (`--if-match`, and always from the web page): then it
+is refused.
+
 A device that is there by a link gets no stand-in, however the test names it:
 by `link:<slug>/<name>`, by its address here, by a name in `hosts` for that
 address, or by its own name here. It passes an `accept` only while the link is

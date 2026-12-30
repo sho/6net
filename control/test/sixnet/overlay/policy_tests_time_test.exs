@@ -15,6 +15,7 @@ defmodule Sixnet.Overlay.PolicyTestsTimeTest do
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Actor
+  alias Sixnet.Idempotency
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.NetworkPolicyEvent
   alias Sixnet.Overlay.Policies
@@ -26,9 +27,10 @@ defmodule Sixnet.Overlay.PolicyTestsTimeTest do
   @budget Tester.budget_ms()
 
   setup do
-    network = Repo.get!(Network, network!(credential!()))
+    credential = credential!()
+    network = Repo.get!(Network, network!(credential))
     start_clock()
-    %{network: network}
+    %{credential: credential, network: network}
   end
 
   # The clock. It is kept in this process, which is the one that asks it.
@@ -220,22 +222,60 @@ defmodule Sixnet.Overlay.PolicyTestsTimeTest do
     assert saved.revision == before.revision + 1
   end
 
-  # A test is one transaction here, and keeps a lock it has once taken. So
-  # this is a network that nothing before has locked.
-  test "a save that ran out of time gives the lock back with its answer", ctx do
-    network = %{ctx.network | id: UUIDv7.generate()}
+  # A test is one transaction here, and keeps a lock it has once taken, so a
+  # lock the save took and gave back would be seen too.
+  test "a save takes no lock before its tests are done, and none where they are not", ctx do
     free = locks()
+    document = policy([passing(), passing()])
+    unlocked = fn _asked -> assert locks() == free end
 
     late =
       clock(fn asked ->
-        # It is held while the tests run, or its being free after says nothing.
-        assert locks() > free
+        unlocked.(asked)
         if asked == @second, do: Process.put(:now, @budget)
       end)
 
-    assert save(network, policy([passing(), passing()]), late) == out_of_time(1, 2)
+    assert save(ctx.network, document, late) == out_of_time(1, 2)
     assert asked() == @second
     assert locks() == free
+
+    start_clock()
+    assert {:ok, _policy, %{tests_passed: 2}} = save(ctx.network, document, clock(unlocked))
+    assert asked() == 1 + 2 * @a_test
+    assert locks() > free
+  end
+
+  test "a save that names another version than there is reads no document", ctx do
+    assert {:ok, saved, _meta} = save(ctx.network, policy([]), clock())
+    set = &Policies.set(Actor.system(:test), ctx.network, &1, clock: clock(), expected_etag: &2)
+
+    start_clock()
+    assert set.("not a policy", "another") == {:error, :etag_mismatch}
+    assert asked() == 0
+
+    assert {:error, {:invalid_policy, _said}} = set.("not a policy", saved.etag)
+    assert asked() == 1
+  end
+
+  # A key that shared the save's transaction would open one before the tests.
+  test "a save with a key claims it, and is answered from it", ctx do
+    put = fn status, document, key ->
+      path = "/networks/#{ctx.network.id}/policy"
+      call!(ctx.credential, :put, path, status, %{policy: document}, %{"idempotency-key" => key})
+    end
+
+    calls =
+      TracedCalls.during([{Idempotency, :run, 5}], fn ->
+        assert %{"revision" => 1} = saved = put.(200, policy([passing()]), "one")
+        assert put.(200, policy([passing()]), "one") == saved
+      end)
+
+    assert [:claimed, :claimed] = for(call <- calls, do: Enum.at(call.arguments, 3))
+    assert Policies.get(ctx.network.id).revision == 1
+
+    # A refusal does not spend the key.
+    assert %{"error" => "invalid_policy"} = put.(422, policy([failing()]), "two")
+    assert %{"revision" => 2} = put.(200, policy([]), "two")
   end
 
   # A run is done by whoever asked, so its answer is the end of it. A process

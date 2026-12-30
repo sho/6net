@@ -418,21 +418,17 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   def naming_the_gateway(%{} = policy, opts) do
     ctx = build_ctx(policy, opts)
 
-    for section <- ["acls", "grants"],
-        {rule, at} <- Enum.with_index(Map.get(policy, section, [])),
-        {side, key, mode} <- [{:src, "src", :local}, {:dst, "dst", :dst}],
-        {entry, nth} <- Enum.with_index(Map.get(rule, key, [])),
-        selector = written(entry),
-        named = named_by(selector, mode, rule, ctx),
+    for %{side: side, rule: rule} = at <- entries(policy),
+        named = named_by(at.selector, side, rule, ctx),
         gateways = Enum.filter(named, & &1.gateway?),
         gateways != [] do
       %{
-        path: "$.#{section}[#{at}].#{key}[#{nth}]",
-        selector: selector,
+        path: at.path,
+        selector: at.selector,
         side: side,
         others: others(side, named, & &1.gateway?),
         at_gateway:
-          if(side == :dst, do: at_gateway(section, rule, entry, gateways, ctx), else: [])
+          if(side == :dst, do: at_gateway(at.section, rule, at.entry, gateways, ctx), else: [])
       }
     end
   end
@@ -468,18 +464,79 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   def naming_platform_machines(%{} = policy, opts) do
     ctx = build_ctx(policy, opts)
 
+    for %{side: side} = at <- entries(policy),
+        named = named_by(at.selector, side, at.rule, ctx),
+        Enum.any?(named, &machine?/1),
+        do: naming(at, others(side, named, &machine?/1))
+  end
+
+  @doc """
+  Both lists for whoever wants no edge: the entries `naming_the_gateway/2`
+  gives, without `at_gateway`, and those `naming_platform_machines/2` gives,
+  each in its order. `opts` as for `compile/2`.
+
+  Both are of one look at what an entry names, and a selector that is written
+  again is not looked up again. Where the organization has no gateway and no
+  other machine of the platform's, no entry names one and none is looked up.
+  """
+  @spec naming_the_platforms(map() | nil, map()) :: %{
+          gateway: [machine_naming()],
+          machines: [machine_naming()]
+        }
+  def naming_the_platforms(nil, _opts), do: %{gateway: [], machines: []}
+
+  def naming_the_platforms(%{} = policy, opts) do
+    ctx = build_ctx(policy, opts)
+
+    named =
+      if Enum.any?(ctx.endpoints, &(&1.gateway? or machine?(&1))),
+        do: policy |> entries() |> Enum.map_reduce(%{}, &named_once(&1, &2, ctx)) |> elem(0),
+        else: []
+
+    %{
+      gateway: for({at, %{gateway: others}} when others != nil <- named, do: naming(at, others)),
+      machines: for({at, %{machines: others}} when others != nil <- named, do: naming(at, others))
+    }
+  end
+
+  # What an entry names beside the gateway, and beside the other machines of
+  # the platform's: nil where it does not name one. `seen` has the entries
+  # before it. What `autogroup:self` names as a destination is its rule's, and
+  # what any other selector names on one side is the same in every rule.
+  defp named_once(%{side: side, selector: selector} = at, seen, ctx) do
+    key =
+      if {side, selector} == {:dst, "autogroup:self"},
+        do: {at.section, at.nth_rule},
+        else: {side, selector}
+
+    seen =
+      Map.put_new_lazy(seen, key, fn ->
+        named = named_by(selector, side, at.rule, ctx)
+        beside = fn picked -> if Enum.any?(named, picked), do: others(side, named, picked) end
+        %{gateway: beside.(& &1.gateway?), machines: beside.(&machine?/1)}
+      end)
+
+    {{at, Map.fetch!(seen, key)}, seen}
+  end
+
+  defp naming(at, others),
+    do: at |> Map.take([:path, :selector, :side]) |> Map.put(:others, others)
+
+  # Every `src` and `dst` entry of `acls` and `grants`, in the order they are
+  # written.
+  defp entries(policy) do
     for section <- ["acls", "grants"],
-        {rule, at} <- Enum.with_index(Map.get(policy, section, [])),
-        {side, key, mode} <- [{:src, "src", :local}, {:dst, "dst", :dst}],
-        {entry, nth} <- Enum.with_index(Map.get(rule, key, [])),
-        selector = written(entry),
-        named = named_by(selector, mode, rule, ctx),
-        Enum.any?(named, &machine?/1) do
+        {rule, nth_rule} <- Enum.with_index(Map.get(policy, section, [])),
+        {side, key} <- [src: "src", dst: "dst"],
+        {entry, nth} <- Enum.with_index(Map.get(rule, key, [])) do
       %{
-        path: "$.#{section}[#{at}].#{key}[#{nth}]",
-        selector: selector,
+        path: "$.#{section}[#{nth_rule}].#{key}[#{nth}]",
+        section: section,
+        nth_rule: nth_rule,
+        rule: rule,
         side: side,
-        others: others(side, named, &machine?/1)
+        entry: entry,
+        selector: written(entry)
       }
     end
   end
@@ -522,7 +579,8 @@ defmodule Sixnet.Overlay.Policy.Compiler do
         do: device
   end
 
-  defp named_by(selector, mode, _rule, ctx), do: resolve_selector(selector, ctx, mode)
+  defp named_by(selector, :dst, _rule, ctx), do: resolve_selector(selector, ctx, :dst)
+  defp named_by(selector, :src, _rule, ctx), do: resolve_selector(selector, ctx, :local)
 
   defp sources(rule, ctx), do: rule_sources(Map.get(rule, "src", []), ctx)
 

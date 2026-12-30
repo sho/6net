@@ -248,7 +248,7 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
   # The functions of the compiler's that read which nodes are the platform's
   # machines.
   @readers ~w(compile count prepare compile_exports naming_the_gateway naming_platform_machines
-              machines_beside_the_gateway)a
+              naming_the_platforms machines_beside_the_gateway)a
 
   # Every call of one of them in `lib`, outside the compiler: the module and
   # the function the call is in, and the function called. A function that
@@ -257,8 +257,7 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
     {Render, :compile_policy_edges, :compile},
     {Policies, :validate, :count},
     {Tester, :run, :prepare},
-    {Warnings, :check_platform_machines, :naming_platform_machines},
-    {Warnings, :check_gateway, :naming_the_gateway},
+    {Warnings, :check, :naming_the_platforms},
     {OrgLinks, :compute_provider_exports, :compile_exports},
     {OrgLinks, :exports_of, :compile_exports},
     {Policies, :gateway_report, :compile},
@@ -778,6 +777,7 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
             fn -> Compiler.compile_exports(policy, "consumer", none) end,
             fn -> Compiler.naming_the_gateway(policy, none) end,
             fn -> Compiler.naming_platform_machines(policy, none) end,
+            fn -> Compiler.naming_the_platforms(policy, none) end,
             fn -> Compiler.machines_beside_the_gateway(none) end
           ] do
         assert_raise KeyError, ~r/platform_machines/, compile
@@ -838,18 +838,16 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
         {"a policy written, with a test of its own",
          [
            {Tester, :run, :prepare},
-           {Warnings, :check_platform_machines, :naming_platform_machines},
-           {Warnings, :check_gateway, :naming_the_gateway}
+           {Warnings, :check, :naming_the_platforms}
          ], fn -> policy!(one, old, written) end,
          &(Enum.sort(&1) ==
-             [naming_platform_machines: :known, naming_the_gateway: :known, prepare: :known])},
+             [naming_the_platforms: :known, prepare: :known])},
         # Asked whether it would be taken, its edges are counted as well.
         {"a policy validated, with a test of its own",
          [
            {Policies, :validate, :count},
            {Tester, :run, :prepare},
-           {Warnings, :check_platform_machines, :naming_platform_machines},
-           {Warnings, :check_gateway, :naming_the_gateway}
+           {Warnings, :check, :naming_the_platforms}
          ],
          fn ->
            body = %{
@@ -861,8 +859,7 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
          &(Enum.sort(&1) ==
              [
                count: :known,
-               naming_platform_machines: :known,
-               naming_the_gateway: :known,
+               naming_the_platforms: :known,
                prepare: :known
              ])},
         # The export is behind a policy's write and a link taken, and renders

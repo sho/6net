@@ -44,6 +44,23 @@ defmodule SixnetWeb.Api.NetworkPolicyTest do
     }
   end
 
+  test "a save and a clear are each an event of the network's, and a refused save is none", ctx do
+    %{credential: cred, network: net} = ctx
+    path = "/networks/#{net}/policy"
+
+    events = fn change ->
+      %{"cursor" => cursor} = call!(cred, :get, "/events?limit=500", 200)
+      change.()
+      %{"events" => events} = call!(cred, :get, "/events?limit=500&after=#{cursor}", 200)
+      for event <- events, do: {event["network_id"], event["resource"], event["record_id"]}
+    end
+
+    saved = {net, "policy", nil}
+    assert events.(fn -> call!(cred, :put, path, 200, %{policy: ~s({"acls": []})}) end) == [saved]
+    assert events.(fn -> call!(cred, :put, path, 422, %{policy: ~s({"acls": 1})}) end) == []
+    assert events.(fn -> call!(cred, :delete, path, 200) end) == [saved]
+  end
+
   test "GET/validate/PUT/DELETE policy, renders World v2, updates check/map/timeline, and respects ETag",
        ctx do
     %{credential: cred, network: net, ada_node: ada_node, bob_node: bob_node} = ctx

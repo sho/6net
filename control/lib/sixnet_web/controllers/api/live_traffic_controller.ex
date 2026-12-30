@@ -27,7 +27,7 @@ defmodule SixnetWeb.Api.LiveTrafficController do
   def stream(conn, %{"network_id" => id}) do
     case Lookup.network(conn.assigns.tenant, id) do
       {:ok, network} -> follow(conn, network.id)
-      {:error, reason} -> Reply.run(conn, [], fn -> Reply.refuse(reason) end)
+      {:error, reason} -> Reply.run(conn, [], fn _conn -> Reply.refuse(reason) end)
     end
   end
 

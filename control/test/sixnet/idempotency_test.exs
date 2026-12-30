@@ -76,6 +76,87 @@ defmodule Sixnet.IdempotencyTest do
              Idempotency.run(tenant, "k", "f", :claimed, fn -> flunk("ran") end)
   end
 
+  describe "a claimed call that records its answer" do
+    test "has it with its change, whatever becomes of it after", %{tenant: tenant} do
+      assert_raise RuntimeError, fn ->
+        Idempotency.run(tenant, "k", "f", :claimed, fn record ->
+          {:ok, :ok} = writes("change", record, {200, "written"})
+          raise "died"
+        end)
+      end
+
+      assert written?("change")
+
+      # At once, and not when its claim is stale.
+      assert {:replayed, {200, "written"}} =
+               Idempotency.run(tenant, "k", "f", :claimed, fn -> flunk("ran twice") end)
+
+      age("k", 301)
+
+      assert {:replayed, {200, "written"}} =
+               Idempotency.run(tenant, "k", "f", :claimed, fn -> flunk("ran twice") end)
+    end
+
+    test "writes nothing once another call has its key", %{tenant: tenant} do
+      assert {:ok, {409, "lost"}} =
+               Idempotency.run(tenant, "k", "f", :claimed, fn record ->
+                 age("k", 301)
+
+                 {:ok, {200, "second"}} =
+                   Idempotency.run(tenant, "k", "f", :claimed, fn record ->
+                     {:ok, :ok} = writes("second's", record, {200, "second"})
+                     {:ok, {200, "second"}}
+                   end)
+
+                 assert {:error, :claim_lost} = writes("first's", record, {200, "first"})
+                 {:error, {409, "lost"}}
+               end)
+
+      assert written?("second's")
+      refute written?("first's")
+
+      assert {:replayed, {200, "second"}} =
+               Idempotency.run(tenant, "k", "f", :claimed, fn -> flunk("ran") end)
+    end
+
+    test "records it in a transaction or not at all", %{tenant: tenant} do
+      assert_raise ArgumentError, ~r/in the transaction of its change/, fn ->
+        Idempotency.run(tenant, "k", "f", :claimed, fn record -> record.({200, "no"}) end)
+      end
+
+      assert %Key{response_status: nil} = Repo.get_by!(Key, key: "k")
+    end
+
+    test "and does not, is a claimed call like any other", %{tenant: tenant} do
+      assert_raise RuntimeError, fn ->
+        Idempotency.run(tenant, "k", "f", :claimed, fn _record -> raise "died" end)
+      end
+
+      never = fn _record -> flunk("ran") end
+      assert {:error, :in_progress} = Idempotency.run(tenant, "k", "f", :claimed, never)
+      age("k", 301)
+
+      # A refusal frees the key, and an answer is kept.
+      assert {:ok, {409, "no"}} =
+               Idempotency.run(tenant, "k", "f", :claimed, fn _record -> {:error, {409, "no"}} end)
+
+      assert {:ok, {200, "ran"}} =
+               Idempotency.run(tenant, "k", "f", :claimed, fn _record -> {:ok, {200, "ran"}} end)
+
+      assert {:replayed, {200, "ran"}} = Idempotency.run(tenant, "k", "f", :claimed, never)
+    end
+  end
+
+  # A change that is there or not, and its answer in the same transaction.
+  defp writes(name, record, reply) do
+    Repo.transact(fn ->
+      {:ok, _tenant, _credential} = Tenants.create(name)
+      with :ok <- record.(reply), do: {:ok, :ok}
+    end)
+  end
+
+  defp written?(name), do: Repo.exists?(from(t in Tenants.Tenant, where: t.name == ^name))
+
   test "keys are pruned after a week", %{tenant: tenant} do
     for key <- ["old", "new"],
         do: Idempotency.run(tenant, key, "f", :atomic, fn -> {:ok, {200, "{}"}} end)
