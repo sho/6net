@@ -1164,7 +1164,8 @@ defmodule Sixnet.Overlay.Grants do
   are cheaper than one deadlock.
 
   `:claim_id` in `opts` is the tenant's claim on the device that a decision
-  about the place was made under, and is kept with the reason
+  about the place was made under, or that ends with it, and is kept with the
+  reason
   (`Sixnet.Overlay.UserGrants.ended_by_an_administrator?/1`).
   """
   @spec deactivate(term(), NodeGrant.t(), String.t(), keyword()) ::

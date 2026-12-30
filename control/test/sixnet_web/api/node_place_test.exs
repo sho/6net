@@ -426,6 +426,29 @@ defmodule SixnetWeb.Api.NodePlaceTest do
       assert in?(ctx, ctx.network)
     end
 
+    test "is over with its places, and one made after has them, whatever its time says", ctx do
+      other = credential!()
+      theirs = network!(other)
+      claimed!(ctx, theirs, member!(other, theirs))
+      second = network!(ctx.cred)
+      place_gateway!(ctx.cred, second)
+      member(ctx, :put, second)
+      reconciled!(ctx, [])
+
+      for seconds <- [-60, -2, 2, 60] do
+        assert in?(ctx, ctx.network) and in?(ctx, second)
+        call!(ctx.cred, :delete, "/nodes/#{ctx.laptop}", 200)
+        for network <- [ctx.network, second], do: refute(row(ctx, network).status == :active)
+
+        # Of one tenant, so of both its networks.
+        claimed!(ctx, ctx.network, ctx.person)
+        claimed_at!(ctx, ctx.network, seconds)
+        reconciled!(ctx, [])
+      end
+
+      assert in?(ctx, ctx.network) and in?(ctx, second)
+    end
+
     test "is one tenant's: another's place for the device is not touched", ctx do
       other = credential!()
       theirs = network!(other)
