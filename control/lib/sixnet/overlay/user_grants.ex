@@ -675,9 +675,10 @@ defmodule Sixnet.Overlay.UserGrants do
   end where reconciliation wrote it, or where the network's tenant has claimed
   the device since. An end nothing recorded is taken for one.
 
-  An end that names the claim it was decided under (`end_place/4`) stands for
-  as long as the tenant's claim is that one. For any other the claim's time is
-  held against the end's, and each is the clock of the host that wrote it.
+  An end that names the claim it was decided under (`end_place/4`, and the
+  tenant's letting the device go) stands for as long as the tenant's claim is
+  that one. For any other the claim's time is held against the end's, and each
+  is the clock of the host that wrote it.
   """
   @spec ended_by_an_administrator?(NodeGrant.t()) :: boolean()
   def ended_by_an_administrator?(%NodeGrant{

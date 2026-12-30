@@ -126,6 +126,23 @@ defmodule SixnetWeb.Api.PolicyKeyConcurrencyTest do
     assert Plug.Conn.get_resp_header(again, "idempotency-replayed") == ["true"]
   end
 
+  # By an actor whose name the policy's event would have, so it is turned down
+  # in the transaction that writes the policy.
+  test "a save refused for text the database does not hold leaves its key free", ctx do
+    named = Map.put(acting(ctx.ops_id), "x-sixnet-actor-display", "O\0ps")
+    before = {revision(ctx), events(ctx)}
+
+    refused = unboxed(fn -> save(ctx, "{}", ctx.partner, named) end)
+    assert json_response(refused, 422) == %{"error" => "invalid"}
+    refute unboxed(fn -> Repo.exists?(Key) end)
+    assert {revision(ctx), events(ctx)} == before
+
+    saved = unboxed(fn -> save(ctx, "{}") end)
+    assert json_response(saved, 200)["revision"] == ctx.revision + 1
+    assert Plug.Conn.get_resp_header(saved, "idempotency-replayed") == []
+    assert_answered_from_the_key(ctx, "{}")
+  end
+
   describe "a save queues" do
     test "each node of both ends once, where no guest changes", ctx do
       document = String.replace(exported(ctx), "tcp:5432", "tcp:5433")
@@ -175,9 +192,10 @@ defmodule SixnetWeb.Api.PolicyKeyConcurrencyTest do
 
   # ── Saves ─────────────────────────────────────────────────────────────────
 
-  defp save(ctx, document, network \\ nil) do
+  defp save(ctx, document, network \\ nil, headers \\ %{}) do
     path = "/networks/#{network || ctx.partner}/policy"
-    call(ctx.cred, :put, path, %{policy: document}, %{"idempotency-key" => "one"})
+    headers = Map.put(headers, "idempotency-key", "one")
+    call(ctx.cred, :put, path, %{policy: document}, headers)
   end
 
   defp assert_answered_from_the_key(ctx, document) do

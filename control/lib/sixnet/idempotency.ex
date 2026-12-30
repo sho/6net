@@ -19,7 +19,9 @@ defmodule Sixnet.Idempotency do
   again when the networks it must lock have changed. They commit a claim on the
   key first, run, and then write the answer. If the process dies in between, or
   the call raises, whether it took effect is not known, so a retry is
-  `:in_progress` until the claim is five minutes old, and then runs again.
+  `:in_progress` until the claim is five minutes old, and then runs again. Text
+  the database turns down is no raise here: `SixnetWeb.Api.Reply` answers it as
+  a refusal, and the key is free at once.
 
   Use it only where running twice is safe, whether the first run died or was
   refused: an enrolment nobody received expires unused and one that failed ends
@@ -35,10 +37,12 @@ defmodule Sixnet.Idempotency do
   call has taken the key since, nothing is recorded and the call must roll back
   what it wrote: `:claim_lost`. So of the calls with one key at most one writes.
 
-  Such a call that raises with no answer recorded has written nothing, so its
-  key is free at once. The row says which it is, and not where the call raised:
-  one whose commit is still under way holds the row until it is over. If the
-  process dies, nothing is there to free the key, and it is a `:claimed` one's.
+  Such a call that raises or is refused with no answer recorded has written
+  nothing, so its key is free at once. One that has recorded its answer keeps
+  it, however the call then ends. The row says which it is, and not where the
+  call ended: one whose commit is still under way holds the row until it is
+  over. If the process dies, nothing is there to free the key, and it is a
+  `:claimed` one's.
 
   The key's row is the last thing such a transaction takes, after every lock of
   the change. Whoever else takes that row holds nothing a change waits for: a
@@ -105,7 +109,7 @@ defmodule Sixnet.Idempotency do
           {:ok, reply}
 
         {:error, reply} ->
-          Repo.delete_all(held(claim))
+          Repo.delete_all(unanswered(claim))
           {:error, {:refused, reply}}
       end
     end

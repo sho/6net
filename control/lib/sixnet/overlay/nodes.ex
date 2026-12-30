@@ -742,8 +742,11 @@ defmodule Sixnet.Overlay.Nodes do
     org_ids = tenant_org_ids(node_id, tenant_id)
     grants = node_id |> grants_of() |> Enum.filter(&(&1.organization_id in org_ids))
 
+    # Each place's end names the claim that ends with it, so a claim made after
+    # it has its places whatever the clock of the host that writes either.
     with {:ok, node} <- append(actor, node_id, [event], tenant_id),
-         :ok <- deactivate_grants(actor, grants, "the node was revoked: #{reason}") do
+         :ok <-
+           deactivate_grants(actor, grants, "the node was revoked: #{reason}", claim_id: claim.id) do
       {:ok, node}
     end
   end
@@ -1080,9 +1083,9 @@ defmodule Sixnet.Overlay.Nodes do
     )
   end
 
-  defp deactivate_grants(actor, grants, reason) do
+  defp deactivate_grants(actor, grants, reason, opts \\ []) do
     Enum.reduce_while(grants, :ok, fn grant, :ok ->
-      case Grants.deactivate(actor, grant, reason) do
+      case Grants.deactivate(actor, grant, reason, opts) do
         {:ok, _grant} -> {:cont, :ok}
         {:error, error} -> {:halt, {:error, error}}
       end
