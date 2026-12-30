@@ -364,16 +364,12 @@ defmodule Sixnet.Overlay.Policy.Tester do
       Map.has_key?(hosts, selector) ->
         {:ok, net_addr, mask} = Validator.parse_ipv6_cidr(Map.fetch!(hosts, selector))
 
-        local
-        |> Enum.filter(&Validator.cidr_contains?(net_addr, mask, &1.addr_tuple))
-        |> Enum.map(& &1.cidr)
+        inside(local, Validator.cidr_range(net_addr, mask))
 
       String.contains?(selector, ":") ->
         case Validator.parse_ipv6_cidr(selector) do
           {:ok, net_addr, mask} ->
-            local
-            |> Enum.filter(&Validator.cidr_contains?(net_addr, mask, &1.addr_tuple))
-            |> Enum.map(& &1.cidr)
+            inside(local, Validator.cidr_range(net_addr, mask))
 
           {:error, _} ->
             []
@@ -390,8 +386,15 @@ defmodule Sixnet.Overlay.Policy.Tester do
     end
   end
 
-  # A place as a test's selectors read it: its address as an edge writes it,
-  # whose it is, its tags, and the link that brought it.
+  # The addresses in a prefix, as an edge writes them.
+  defp inside(endpoints, {first, last}) do
+    for %{address: address, cidr: cidr} <- endpoints,
+        address >= first and address <= last,
+        do: cidr
+  end
+
+  # A place as a test's selectors read it: its address as an edge writes it
+  # and as a number, whose it is, its tags, and the link that brought it.
   defp endpoint(%NodeGrant{} = grant, claims, links_by_id) do
     %Postgrex.INET{address: addr_tuple} =
       Prefix.address(grant.organization.overlay_prefix, grant.host_index)
@@ -404,7 +407,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
 
     %{
       dns_label: grant.dns_label,
-      addr_tuple: addr_tuple,
+      address: Validator.address_number(addr_tuple),
       cidr: "#{:inet.ntoa(addr_tuple)}/128",
       user_id: if(is_nil(grant.link_id), do: Map.get(claim, :user_id), else: nil),
       handle:

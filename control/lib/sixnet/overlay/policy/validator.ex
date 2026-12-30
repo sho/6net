@@ -896,6 +896,24 @@ defmodule Sixnet.Overlay.Policy.Validator do
     bxor(ipv6_to_int(net_addr), ipv6_to_int(ip_addr)) >>> (128 - mask) == 0
   end
 
+  @doc """
+  An address as one number, to be compared with a prefix's `cidr_range/2`. A
+  caller that asks many prefixes of one address reads it once.
+  """
+  @spec address_number(tuple()) :: non_neg_integer()
+  def address_number(addr), do: ipv6_to_int(addr)
+
+  @doc """
+  The first and the last address of a prefix, as numbers. The addresses
+  between them, both included, are the ones `cidr_contains?/3` says yes to.
+  """
+  @spec cidr_range(tuple(), non_neg_integer()) :: {non_neg_integer(), non_neg_integer()}
+  def cidr_range(net_addr, mask) do
+    host_bits = 128 - mask
+    first = (ipv6_to_int(net_addr) >>> host_bits) <<< host_bits
+    {first, first + (1 <<< host_bits) - 1}
+  end
+
   defp mask_ipv6(addr, 128), do: addr
 
   defp mask_ipv6(addr, mask) when mask >= 0 and mask < 128 do

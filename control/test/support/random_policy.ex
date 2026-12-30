@@ -10,10 +10,13 @@ defmodule Sixnet.RandomPolicy do
   gateway and other machines of the platform's among the sources and the
   destinations, services that shut a port to everybody or to all but the
   gateway, a person's own devices, and devices there by a link, under a
-  ceiling that overlaps itself.
+  ceiling that overlaps itself, whose addresses the prefixes and the `hosts`
+  hold and which carry tags as any device does.
 
   Ports are few, so that rules meet. The policy is what the validator makes of
-  a document, and `document` is that document.
+  a document, and `document` is that document. In some, the groups have a
+  `link:` selector put among their members after that. The validator takes none
+  there, and in a stored policy it names nobody.
   """
 
   alias Sixnet.Overlay.Network
@@ -46,6 +49,7 @@ defmodule Sixnet.RandomPolicy do
     places = for index <- 1..:rand.uniform(9), do: place(network, index, link)
     document = document(network)
     {:ok, policy} = Validator.validate(document, network.overlay_prefix)
+    policy = if chance(2), do: with_a_link_in_a_group(policy), else: policy
     %{network: network, opts: opts(places, link), document: document, policy: policy}
   end
 
@@ -154,6 +158,11 @@ defmodule Sixnet.RandomPolicy do
 
     # A rule written twice opens nothing more, and is counted twice.
     if chance(3), do: Map.update!(document, "acls", &(&1 ++ Enum.take(&1, 1))), else: document
+  end
+
+  defp with_a_link_in_a_group(policy) do
+    member = Enum.random(["link:#{@slug}/*", "link:#{@slug}/d2"])
+    update_in(policy["groups"], &Map.new(&1, fn {name, all} -> {name, all ++ [member]} end))
   end
 
   defp acl(network) do
