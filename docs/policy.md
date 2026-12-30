@@ -362,7 +362,8 @@ changes hands:
   place there waits, and no link brings it in while they are a member.
 - **They keep it out of the consumer**
   (`control/README.md`, "A device its person keeps out"). It has no place there,
-  its own or by a link, whether or not they are a member, until they end that.
+  its own or by a link, whether or not they are a member, until they end that or
+  the consumer's claim on the device ends.
 - **The consumer takes it out** while they are a member
   (`DELETE …/nodes/:node_id/place`). It has no place there, and none by a link
   either, until the consumer gives it back or it is joined anew.

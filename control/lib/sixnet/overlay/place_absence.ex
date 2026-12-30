@@ -8,7 +8,8 @@ defmodule Sixnet.Overlay.PlaceAbsence do
 
   An absence is of one claim, the one the network's tenant has on the device,
   and lasts as long as the claim does. A person who leaves the network and comes
-  back finds the device absent still. One the tenant let go and claims again is
+  back finds the device absent still, unless it was the last of the tenant's
+  they were in, which ends the claim. One the tenant let go and claims again is
   a new claim, and is absent from nothing. An absence may be set where the
   person is no member yet.
 

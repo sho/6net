@@ -751,7 +751,8 @@ defmodule Sixnet.Overlay.UserGrants do
 
   The reason its last `deactivated` gives is what says so. It is not such an
   end where reconciliation wrote it, where its person did (`keep_out/4`), or
-  where the network's tenant has claimed the device since. An end nothing recorded is taken for one.
+  where the network's tenant has claimed the device since. An end nothing
+  recorded is taken for one.
 
   An end that names the claim it was decided under (`end_place/4`, and the
   tenant's letting the device go) stands for as long as the tenant's claim is

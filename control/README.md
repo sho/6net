@@ -1699,7 +1699,9 @@ then.
 - **A [link](../docs/policy.md#links-between-organisations)** brings in the
   devices it exports with no approval but its own acceptance. A device that is
   there by a link when its person becomes a member stays there by the link and
-  waits. Let in, its place is its own.
+  waits. Let in, its place is its own. If its person
+  [keeps it out](#a-device-its-person-keeps-out) and then ends that, no link
+  brings it back while they are a member: it has no place there, and waits.
 - **Machines, runtimes, computers and the gateway** never wait.
 - **When the network stops asking**, the devices that waited are let in, by a
   job for each person that is queued with the change, moments after. One that
@@ -1751,13 +1753,18 @@ know who is asking on whose behalf: send it only for that person.
   the network be open.
 - **It outranks the network's decisions.** While it lasts, `PUT` of the device's
   place is 409 `absent`, and the device does not
-  [wait for approval](#devices-that-wait-for-approval). `DELETE` of its place is
-  404, as for any device with none to end, or `removed` still where such a call
-  ended it before.
-- **It lasts** through the person's leaving and coming back, a close and a
-  reopening, and a lapse of the tenant's claim and its renewal. It is of the claim
-  the tenant has on the device now, and goes with it: a device the tenant lets go
-  and that joins anew is absent from nothing.
+  [wait for approval](#devices-that-wait-for-approval).
+- **`DELETE` of its place** meanwhile is 404 and records nothing, as for any
+  device with no place to end. So it does not keep the device out: when the
+  absence ends the device comes back, or waits where the network asks. Only a
+  place that such a call ended before the absence stays ended, and for that one
+  it answers `removed` still.
+- **It lasts** as long as the tenant's claim on the device: through a lapse of the
+  claim and its renewal, a close and a reopening, and the person's leaving this
+  network and coming back while they are in another of the tenant's. It goes when
+  the claim ends, which is when the tenant lets the device go and when its person
+  leaves the last of the tenant's networks they were in. Claimed again, the device
+  is absent from nothing.
 - **When it ends**, the device has what it would have had without it. In a network
   its person is a member of that is its own place, by a job, moments after, with
   the address and the name it had. No service comes back, and no path but those
@@ -1793,7 +1800,10 @@ read it, and this service cannot tell that such an instance is running. So:
   place an absence ended, also once the absence is over, until a `PUT` of its
   place or a new claim. It lets in one that was kept out before it had a place,
   and gives a link's place back. Leave the migration where it is: the absences
-  hold again for whatever asks for a place when this release is back.
+  hold again for whatever asks for a place when this release is back. Taking it
+  down is refused while the table has a row, since the devices would be let in
+  again with nothing left to say that a person had chosen otherwise. To do it all
+  the same, delete the rows first.
 
 ### An actor that only reads
 

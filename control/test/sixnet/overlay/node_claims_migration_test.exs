@@ -182,9 +182,7 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
     assert Repo.get!(Node, ctx.laptop).status == :active
   end
 
-  # A rollback forgets what a person keeps a device out of. The place that ended
-  # with it is not given back by the migrations, and is by the next reconcile.
-  test "a device its person keeps out is kept out no more", ctx do
+  test "going down is refused while a person keeps a device out", ctx do
     %{credential: credential, network: network, person: person} = ctx.one
     place_gateway!(credential, network)
 
@@ -193,33 +191,40 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
       Repo.get_by!(NodeGrant, node_id: ctx.laptop, organization_id: network).status
     end
 
-    keep_out! = fn ->
-      claim = Repo.one!(from(c in NodeClaim, where: c.node_id == ^ctx.laptop))
-      path = "/networks/#{network}/nodes/#{ctx.laptop}/absence"
-      call!(credential, :put, path, 200, %{enrollment_id: claim.enrollment_id}, acting(person))
-      assert Repo.all(from(a in PlaceAbsence, select: a.claim_id)) == [claim.id]
-    end
-
     assert place.() == :active
     before = claims()
+    claim = Repo.one!(from(c in NodeClaim, where: c.node_id == ^ctx.laptop))
+    path = "/networks/#{network}/nodes/#{ctx.laptop}/absence"
+    call!(credential, :put, path, 200, %{enrollment_id: claim.enrollment_id}, acting(person))
+    absences = Repo.all(PlaceAbsence)
+    assert [%{claim_id: claim_id}] = absences
+    assert claim_id == claim.id
 
-    # Its own migration alone, and then with every one down to the claims'.
-    for migrations <- [[List.last(ctx.migration)], ctx.migration] do
-      keep_out!.()
+    # By its own migration alone, and by every one down to the claims'.
+    both = [[List.last(ctx.migration)], ctx.migration]
+
+    for migrations <- both do
+      assert_raise Postgrex.Error, ~r/cannot roll back place_absences: 1 row/, fn ->
+        migrate(migrations, :down)
+      end
+
+      assert Repo.all(PlaceAbsence) == absences
+      assert claims() == before
       refute place.() == :active
+    end
 
+    # With the rows deleted, as the message says, it goes down.
+    Repo.delete_all(PlaceAbsence)
+
+    for migrations <- both do
       assert {:ok, _} = migrate(migrations, :down)
       assert %{rows: [[nil]]} = Repo.query!("SELECT to_regclass('place_absences')")
       assert {:ok, _} = migrate(migrations, :up)
-
       assert claims() == before
       refute Repo.exists?(PlaceAbsence)
-
-      refute Repo.get_by!(NodeGrant, node_id: ctx.laptop, organization_id: network).status ==
-               :active
-
-      assert place.() == :active
     end
+
+    assert place.() == :active
   end
 
   describe "a device two tenants have had" do

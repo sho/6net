@@ -213,6 +213,66 @@ defmodule SixnetWeb.Api.PlaceAbsenceTest do
       assert [{"granted", _by}] = story(ctx, club)
     end
 
+    test "is kept out of that network alone, and no other device with it", ctx do
+      %{cred: cred, home: home, work: work, laptop: laptop, person: person} = ctx
+      phone = Map.merge(ctx, join!(cred, home, person))
+      reconciled!(phone, [work])
+      [club, den] = [network!(cred), network!(cred)]
+      for network <- [club, den], do: place_gateway!(cred, network)
+      approval(ctx, :put, club)
+      keep_out!(ctx, work)
+      keep_out!(phone, club)
+      for network <- [club, den], do: member(ctx, :put, network)
+      for device <- [ctx, phone], do: reconciled!(device, [work, club, den])
+
+      assert waiting(ctx, club) == [laptop]
+      assert in?(ctx, den) and in?(phone, den) and in?(phone, work)
+
+      # Let back into one, it is out of the other still, and so is the phone.
+      keep_out!(ctx, den)
+      keep_out!(phone, work)
+      let_back!(ctx, work)
+      for device <- [ctx, phone], do: reconciled!(device, [work, den])
+      assert in?(ctx, work)
+      refute in?(ctx, den)
+      refute in?(phone, work)
+      assert waiting(ctx, club) == [laptop]
+    end
+
+    test "is refused a place for the network's own reasons first", ctx do
+      %{cred: cred, work: work} = ctx
+      keep_out!(ctx, work)
+      member(ctx, :delete, work)
+      assert %{"error" => "not_a_member"} = place(ctx, :put, work, 409)
+      call!(cred, :put, "/networks/#{work}/closure", 200)
+      assert %{"error" => "network_closed"} = place(ctx, :put, work, 409)
+
+      bare = network!(cred)
+      member(ctx, :put, bare)
+      assert %{"error" => "no_gateway"} = place(ctx, :put, bare, 409)
+      keep_out!(ctx, bare)
+      assert %{"error" => "absent"} = place(ctx, :put, bare, 409)
+    end
+
+    test "leaves by the same call again, where it was given a place all the same", ctx do
+      %{work: work} = ctx
+      keep_out!(ctx, work)
+      # As by an instance that does not know of absences.
+      absences = Repo.all(PlaceAbsence)
+      Repo.delete_all(PlaceAbsence)
+      place(ctx, :put, work, 200)
+
+      Repo.insert_all(
+        PlaceAbsence,
+        for(a <- absences, do: Map.take(a, PlaceAbsence.__schema__(:fields)))
+      )
+
+      assert in?(ctx, work)
+
+      keep_out!(ctx, work)
+      refute in?(ctx, work)
+    end
+
     test "stays out after a decision of the network's, whatever its person does", ctx do
       %{work: work} = ctx
       place(ctx, :delete, work, 200)
@@ -419,6 +479,21 @@ defmodule SixnetWeb.Api.PlaceAbsenceTest do
       assert node == ctx.laptop
       sweep()
       assert %NodeGrant{status: :active, link_id: ^link} = row(ctx, acme)
+    end
+
+    test "waits after, where the consumer asks and its person is a member", ctx do
+      %{acme: acme, link_id: link, laptop: phone} = ctx
+      approval(ctx, :put, acme)
+      member(ctx, :put, acme)
+      reconciled!(ctx, [acme])
+      assert %NodeGrant{status: :active, link_id: ^link} = row(ctx, acme)
+
+      keep_out!(ctx, acme)
+      assert waiting(ctx, acme) == []
+      let_back!(ctx, acme)
+      reconciled!(ctx, [acme])
+      assert %NodeGrant{status: :inactive} = row(ctx, acme)
+      assert waiting(ctx, acme) == [phone]
     end
 
     test "leaves the consumer when its person keeps it out of the provider", ctx do
