@@ -447,16 +447,31 @@ func TestAConnectionOfTheNetstackIsToldHowToAskWhetherItsFarEndIsThere(t *testin
 			t.Errorf("it asks (%v) after %s, every %s, %d times, want (%v) %s, %s, %d", got, time.Duration(i), time.Duration(v), n, on, idle, interval, count)
 		}
 	}
-	set(net.KeepAliveConfig{Enable: true, Idle: 50 * time.Second, Interval: 10 * time.Second, Count: 7})
-	has(true, 50*time.Second, 10*time.Second, 7)
+	set(net.KeepAliveConfig{Enable: true, Idle: 50 * time.Second, Interval: 20 * time.Second, Count: 12})
+	has(true, 50*time.Second, 20*time.Second, 12)
 	// What is not positive is left as it is.
 	set(net.KeepAliveConfig{Enable: true, Idle: -1, Count: 3})
-	has(true, 50*time.Second, 10*time.Second, 3)
+	has(true, 50*time.Second, 20*time.Second, 3)
 	set(net.KeepAliveConfig{})
-	has(false, 50*time.Second, 10*time.Second, 3)
+	has(false, 50*time.Second, 20*time.Second, 3)
 
 	_ = conn.Reset()
 	if err := conn.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true}); !errors.Is(err, net.ErrClosed) {
 		t.Errorf("a connection that is closed answered %v, want that it is", err)
+	}
+}
+
+// A connection that was over before its endpoint was found has nobody to ask.
+func TestAConnectionThatWasOverBeforeItWasFoundHasNobodyToAsk(t *testing.T) {
+	m := newInMemory(t)
+	conn, far := m.dial()
+	defer far.Close()
+	_ = conn.Reset()
+	over := newResettable(conn.TCPConn, m.stack, conn.LocalAddr(), conn.RemoteAddr())
+	if over.own != nil {
+		t.Fatal("the endpoint of a connection that is over was found")
+	}
+	if err := over.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: 1, Interval: 1, Count: 1}); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("it answered %v, want that it is closed", err)
 	}
 }
