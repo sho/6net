@@ -14,15 +14,19 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeEvent
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.PlaceAbsence
+  alias Sixnet.Overlay.UserGrants
 
   @file_name "20261220000100_create_node_claims.exs"
   @version 20_261_220_000_100
 
-  # What has changed `node_claims` since, which goes down before it and up
-  # after it, as a rollback and a migration run them.
+  # What has changed `node_claims` or come to depend on it since, which goes
+  # down before it and up after it, as a rollback and a migration run them.
   @later [
     {"20261228000100_add_claim_expiry.exs", 20_261_228_000_100},
-    {"20261229000210_add_claim_stored_revisions.exs", 20_261_229_000_210}
+    {"20261229000210_add_claim_stored_revisions.exs", 20_261_229_000_210},
+    {"20261230000200_create_place_absences.exs", 20_261_230_000_200}
   ]
 
   setup_all do
@@ -176,6 +180,46 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
     attach!(ctx.two, ctx.laptop)
     assert %{"status" => "revoked"} = revoke!(ctx.one, ctx.laptop)
     assert Repo.get!(Node, ctx.laptop).status == :active
+  end
+
+  # A rollback forgets what a person keeps a device out of. The place that ended
+  # with it is not given back by the migrations, and is by the next reconcile.
+  test "a device its person keeps out is kept out no more", ctx do
+    %{credential: credential, network: network, person: person} = ctx.one
+    place_gateway!(credential, network)
+
+    place = fn ->
+      assert {:ok, _} = UserGrants.reconcile(person)
+      Repo.get_by!(NodeGrant, node_id: ctx.laptop, organization_id: network).status
+    end
+
+    keep_out! = fn ->
+      claim = Repo.one!(from(c in NodeClaim, where: c.node_id == ^ctx.laptop))
+      path = "/networks/#{network}/nodes/#{ctx.laptop}/absence"
+      call!(credential, :put, path, 200, %{enrollment_id: claim.enrollment_id}, acting(person))
+      assert Repo.all(from(a in PlaceAbsence, select: a.claim_id)) == [claim.id]
+    end
+
+    assert place.() == :active
+    before = claims()
+
+    # Its own migration alone, and then with every one down to the claims'.
+    for migrations <- [[List.last(ctx.migration)], ctx.migration] do
+      keep_out!.()
+      refute place.() == :active
+
+      assert {:ok, _} = migrate(migrations, :down)
+      assert %{rows: [[nil]]} = Repo.query!("SELECT to_regclass('place_absences')")
+      assert {:ok, _} = migrate(migrations, :up)
+
+      assert claims() == before
+      refute Repo.exists?(PlaceAbsence)
+
+      refute Repo.get_by!(NodeGrant, node_id: ctx.laptop, organization_id: network).status ==
+               :active
+
+      assert place.() == :active
+    end
   end
 
   describe "a device two tenants have had" do

@@ -6,6 +6,10 @@ defmodule Sixnet.Repo.Migrations.CreatePlaceAbsences do
   A new table, empty, that no release from before this one reads or writes.
   Making it takes a lock on `networks` and on `node_claims` for an instant, for
   the two keys.
+
+  Going down forgets every absence. It gives no device a place, and what then
+  does is up to the release that runs. It goes down before the migration that
+  made `node_claims` does.
   """
 
   use Ecto.Migration
