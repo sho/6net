@@ -2279,24 +2279,35 @@ leases", below).
   that is still being decided counts, and gives it back when it is refused or
   when its tunnel is over. A request that cannot be read, that is for an IP
   literal that is not allowed, or whose sender the relay cannot name, takes
-  none. A tunnel is not closed for being quiet while
-  neither end has finished, so a client can keep all 256 of its places for as
-  long as it likes, and an address that has none left is refused while others
-  are not. A client whose machine is gone without a word gives its places
-  back in about five minutes: a tunnel on which nothing passes has its client
-  asked after 40 to 60 seconds, and then every twenty, and one that has not
-  answered twelve times is gone. A client whose machine has started again
-  answers the first question with a reset, and its old places are given back
-  then. One that is cut off or asleep for a minute or two keeps its quiet
-  tunnels, and one that is for more than a few minutes can lose them. The
-  program behind the loopback proxy is told: the proxy asks the relay in the
-  same way, and resets the program when the tunnel is over. A node asks the
-  same in userspace mode and with an interface of its own. Either end is
-  asked only where nothing is waiting to be acknowledged: where an end that is
-  gone was sent something it never acknowledged, or had stopped reading, the
-  system gives up by its own count, in a quarter to half an hour, unless the
-  host ends the tunnel before that. 6net's gateway is one client address, for
-  everything it sends through an exit.
+  none. A connection waits until its request is read and has a place or a
+  refusal. At most 1024 wait at once for each organization, and at most 256 of
+  them from one client address, beside the places. One more from an address
+  that has 256 waiting is reset before anything on it is read. Where 1024
+  wait, the address that has the most of them gives way to one that has at
+  least two fewer: its oldest waiting connection is reset, and the new one
+  waits. Where no address has that many more, the new one is reset. The log
+  says `refused <client> before its request: <reason>`, about the address
+  whose connection was reset, as often as it says the line above and counted
+  apart from it. A connection that has sent no request after ten seconds is
+  closed. A request may be 64 KiB long, at the relay and at the loopback
+  proxy; a longer one is ended. A tunnel is not closed for
+  being quiet while neither end has finished, so a client can keep all 256 of
+  its places for as long as it likes, and an address that has none left is
+  refused while others are not. A client whose machine is gone without a word
+  gives its places back in about five minutes: a tunnel on which nothing
+  passes has its client asked after 40 to 60 seconds, and then every twenty,
+  and one that has not answered twelve times is gone. A client whose machine
+  has started again answers the first question with a reset, and its old
+  places are given back then. One that is cut off or asleep for a minute or
+  two keeps its quiet tunnels, and one that is for more than a few minutes can
+  lose them. The program behind the loopback proxy is told: the proxy asks the
+  relay in the same way, and resets the program when the tunnel is over. A
+  node asks the same in userspace mode and with an interface of its own.
+  Either end is asked only where nothing is waiting to be acknowledged: where
+  an end that is gone was sent something it never acknowledged, or had stopped
+  reading, the system gives up by its own count, in a quarter to half an hour,
+  unless the host ends the tunnel before that. 6net's gateway is one client
+  address, for everything it sends through an exit.
 - **What the dialling end does not close.** A connection a node dialled is
   held to its rules from the first time they admit it, asked as the dial
   begins and as it returns: until then the far end's rules let it in, and

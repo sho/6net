@@ -3,6 +3,7 @@ package egress
 import (
 	"bufio"
 	"context"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -210,7 +211,8 @@ func (p *Preflight) Serve(ln net.Listener) error {
 func (p *Preflight) handle(client net.Conn) {
 	defer client.Close()
 
-	br := bufio.NewReader(client)
+	// Only the request is read within the limit, as at the relay.
+	br := bufio.NewReader(io.LimitReader(client, maxRequest))
 	req, err := http.ReadRequest(br)
 	if err != nil {
 		return

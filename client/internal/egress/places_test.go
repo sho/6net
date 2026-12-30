@@ -163,17 +163,17 @@ func TestARelayHas1024PlacesAndAnAddress256OfThem(t *testing.T) {
 	relay := &Relay{}
 	for n := range 4 {
 		for i := range 256 {
-			if full := relay.take(clientAt(n)); full != "" {
+			if full := place(relay, clientAt(n)); full != "" {
 				t.Fatalf("address %d was refused its place %d: %s", n+1, i+1, full)
 			}
 		}
 		if n < 3 {
-			if full := relay.take(clientAt(n)); !strings.Contains(full, "this address has 256 tunnels") {
+			if full := place(relay, clientAt(n)); !strings.Contains(full, "this address has 256 tunnels") {
 				t.Fatalf("address %d asked for a 257th place and was told %q", n+1, full)
 			}
 		}
 	}
-	if full := relay.take(clientAt(4)); !strings.Contains(full, "this exit has 1024 tunnels") {
+	if full := place(relay, clientAt(4)); !strings.Contains(full, "this exit has 1024 tunnels") {
 		t.Errorf("a fifth address asked for the 1025th place and was told %q", full)
 	}
 }
@@ -522,7 +522,7 @@ func TestTheNodeSaysWhichExitHadNoPlace(t *testing.T) {
 
 	relay := relays.running[l].Relay
 	for range MaxClientTunnels {
-		if full := relay.take(clientAt(0)); full != "" {
+		if full := place(relay, clientAt(0)); full != "" {
 			t.Fatal(full)
 		}
 	}
