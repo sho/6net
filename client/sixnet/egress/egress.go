@@ -460,6 +460,7 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 			DialRelay: func(ctx context.Context) (net.Conn, error) {
 				return node.DialInOrg(ctx, via)
 			},
+			Context: runCtx,
 		}
 
 		ln, err := net.Listen("tcp", listenAddr)

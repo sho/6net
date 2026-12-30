@@ -3,12 +3,13 @@ package egress
 import (
 	"bufio"
 	"context"
-	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"strings"
 	"time"
+
+	"github.com/sho/6net/client/internal/carry"
 )
 
 // Preflight is the loopback CONNECT proxy a case node points HTTPS_PROXY at.
@@ -31,6 +32,11 @@ type Preflight struct {
 	// dial makes the client wait out its own ceiling for a refusal that was
 	// already certain.
 	DialTimeout time.Duration
+
+	// Context ends every connection the proxy is carrying, and every dial to
+	// the relay that is under way, when it ends: both ends of each are reset.
+	// Nil is one that does not end. Closing the listener ends none of them.
+	Context context.Context
 }
 
 func (p *Preflight) Serve(ln net.Listener) error {
@@ -87,7 +93,11 @@ func (p *Preflight) handle(client net.Conn) {
 	if timeout == 0 {
 		timeout = 2 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	life := p.Context
+	if life == nil {
+		life = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(life, timeout)
 	upstream, err := p.DialRelay(ctx)
 	cancel()
 	if err != nil {
@@ -99,11 +109,21 @@ func (p *Preflight) handle(client net.Conn) {
 	// Forwarded verbatim: the relay re-parses the request line itself, and
 	// rewriting it here would put a second opinion in the path.
 	if err := req.Write(upstream); err != nil {
+		// The relay is gone, and nobody has answered: the program reads that,
+		// as it does where the relay goes a moment later.
+		carry.Reset(client)
 		return
 	}
 
-	go func() { _, _ = io.Copy(upstream, br) }()
-	_, _ = io.Copy(client, upstream)
+	// The program is the relay's client through this proxy, and each is told
+	// how the other ended: a relay that was not told that its client has gone
+	// would keep the tunnel, and its place. The relay is the side that is
+	// given Silence, and the program the one that is given Linger, as the
+	// relay itself gives them to the host and to its client.
+	//
+	// What the program said before the relay was reached is read already.
+	early, _ := br.Peek(br.Buffered())
+	carry.Both(life, upstream, client, early, carry.Linger)
 }
 
 // The name matched is the name dialled, so the preflight's fast refusal must be
