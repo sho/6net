@@ -183,6 +183,29 @@ func (c *resettable) readError(why error) error {
 	return &net.OpError{Op: "read", Net: "tcp", Source: c.LocalAddr(), Addr: c.RemoteAddr(), Err: why}
 }
 
+// SetKeepAliveConfig is net.TCPConn's, for a connection of the node's
+// netstack: a figure that is not positive is left as it is. gVisor asks only
+// while nothing is waiting to be acknowledged, as a kernel does. One that is
+// over has nobody to ask.
+func (c *resettable) SetKeepAliveConfig(config net.KeepAliveConfig) error {
+	if c.own == nil || c.closed.Load() {
+		return &net.OpError{Op: "set", Net: "tcp", Source: c.LocalAddr(), Addr: c.RemoteAddr(), Err: net.ErrClosed}
+	}
+	if config.Idle > 0 {
+		idle := tcpip.KeepaliveIdleOption(config.Idle)
+		_ = c.own.SetSockOpt(&idle)
+	}
+	if config.Interval > 0 {
+		interval := tcpip.KeepaliveIntervalOption(config.Interval)
+		_ = c.own.SetSockOpt(&interval)
+	}
+	if config.Count > 0 {
+		_ = c.own.SetSockOptInt(tcpip.KeepaliveCountOption, config.Count)
+	}
+	c.own.SocketOptions().SetKeepAlive(config.Enable)
+	return nil
+}
+
 // Close closes the connection the ordinary way.
 func (c *resettable) Close() error {
 	c.closed.Store(true)
@@ -284,6 +307,17 @@ func AddrPort(addr net.Addr) (netip.AddrPort, error) {
 
 // Queued is what the connection under it answers.
 func (c *held) Queued() (int64, bool) { return undelivered.Bytes(c.Conn) }
+
+// SetKeepAliveConfig is what the connection under it does with it, a kernel's
+// or the netstack's.
+func (c *held) SetKeepAliveConfig(config net.KeepAliveConfig) error {
+	if conn, ok := c.Conn.(interface {
+		SetKeepAliveConfig(net.KeepAliveConfig) error
+	}); ok {
+		return conn.SetKeepAliveConfig(config)
+	}
+	return errors.ErrUnsupported
+}
 
 // Reset closes the connection as resettable's does, where the connection
 // under it can be reset, and closes it the ordinary way where it cannot.

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -87,6 +88,10 @@ type Relay struct {
 	// knobs, as HeaderDeadline is.
 	max, each int
 
+	// alive is how clients are asked whether they are there; zero means
+	// clientAlive. A test's knob, as HeaderDeadline is.
+	alive asking
+
 	// mu guards the connection set, the in-flight counter, the shutdown flag,
 	// the relay's context, the places, and LiteralAllow once the relay serves.
 	//
@@ -146,6 +151,50 @@ const MaxTunnels = 1024
 // client is not always one program: 6net's gateway is a client of an exit, and
 // stands for everything 6net itself sends through it.
 const MaxClientTunnels = 256
+
+// asking is how the relay asks a client whether it is there while nothing
+// passes: first after idle and up to spread more, then every interval, and one
+// that has not answered count times is gone.
+type asking struct {
+	idle, spread, interval time.Duration
+	count                  int
+}
+
+// clientAlive finds a client whose machine is gone in 110 to 130 seconds from
+// when it was last heard. Its connection is then one that broke, and its
+// tunnel gives its place back.
+//
+// A client that is there is not lost to a path that loses everything for a
+// while: the questions it would have to miss are a minute from first to last.
+// A quiet tunnel has its client asked once in 40 to 60 seconds.
+//
+// The spread is each connection's own. Tunnels that fell quiet together would
+// otherwise be asked together, each time, and a DERP server that is handed more
+// packets for one client than it holds drops some of them (batch).
+//
+// It asks only where nothing is waiting to be acknowledged. What was sent to a
+// client that is gone is sent again by the system, which gives up by its own
+// count: in about a quarter of an hour. There is a limit that would be sooner,
+// TCP_USER_TIMEOUT, and it is not set, because it ends a client that is there
+// and reads nothing for as long.
+//
+// The host's connection has what Go gives every connection it dials: a
+// question every 15 seconds, and nine of them.
+var clientAlive = asking{idle: 40 * time.Second, spread: 20 * time.Second, interval: 10 * time.Second, count: 7}
+
+// ask has the system ask, on a connection the relay accepted.
+func (a asking) ask(client net.Conn) {
+	if a == (asking{}) {
+		a = clientAlive
+	}
+	if conn, ok := client.(interface {
+		SetKeepAliveConfig(net.KeepAliveConfig) error
+	}); ok {
+		_ = conn.SetKeepAliveConfig(net.KeepAliveConfig{
+			Enable: true, Idle: a.idle + rand.N(a.spread+1), Interval: a.interval, Count: a.count,
+		})
+	}
+}
 
 // WaitIdle blocks until every in-flight tunnel has reported its close. It drains
 // reports; it does not interrupt them. An open-but-idle tunnel never ends on its
@@ -333,6 +382,7 @@ func (r *Relay) Serve(ln net.Listener) error {
 		}
 		go func() {
 			defer r.unaccept(conn)
+			r.alive.ask(conn)
 			r.handle(conn)
 		}()
 	}
