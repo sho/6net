@@ -33,7 +33,16 @@ defmodule Sixnet.Overlay.Policies do
   alias Sixnet.Subjects.Membership
   alias Sixnet.Subjects.Subject
 
-  @type diagnostic :: %{path: String.t(), message: String.t()}
+  @typedoc """
+  Why a policy is refused. `:code` says what kind of reason it is:
+
+    * `too_large` — it holds more than a policy may (`Sixnet.Overlay.Policy.Limits`);
+    * `tests_out_of_time` — its tests did not finish in their time
+      (`Sixnet.Overlay.Policy.Tester`), and it may be sent again as it is;
+    * `test_failed` — it can be read, and one of its tests does not hold;
+    * `invalid` — any other fault in the document.
+  """
+  @type diagnostic :: %{path: String.t(), message: String.t(), code: String.t()}
 
   @doc """
   One organization's current network policy.
@@ -688,7 +697,23 @@ defmodule Sixnet.Overlay.Policies do
   defp check_etag(_current, _other), do: {:error, :etag_mismatch}
 
   defp wrap_diagnostics({:ok, _} = ok), do: ok
-  defp wrap_diagnostics({:error, diagnostics}), do: {:error, {:invalid_policy, diagnostics}}
+  defp wrap_diagnostics({:error, diagnostics}), do: {:error, {:invalid_policy, said(diagnostics)}}
+
+  # What a refusal says: every diagnostic with its `code`, and no more of them
+  # than somebody can act on, with how many more there were.
+  @most_diagnostics 100
+
+  defp said(diagnostics) do
+    case diagnostics
+         |> Enum.map(&Map.put_new(&1, :code, "invalid"))
+         |> Enum.split(@most_diagnostics) do
+      {all, []} ->
+        all
+
+      {first, [%{code: code} | _rest] = more} ->
+        first ++ [%{path: "$", message: "and #{length(more)} more, not listed", code: code}]
+    end
+  end
 
   # Every place a link has made in the organization, one that has ended among
   # them: its address and its name stay its device's, and a policy's tests ask

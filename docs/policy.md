@@ -523,10 +523,17 @@ The API takes the policy as a string: `{"policy": "<the HuJSON text>"}`.
   line that is `--if-match`.
 
 A policy that is refused is 422 `invalid_policy`, with `diagnostics`: a list of
-`path` and `message`, such as `$.acls[0].dst[1]` and `invalid port "0"; must
-be 1..65535 or *`. A failed test is reported the same way, and so are
-[tests that did not finish in their time](#tests). Nothing is saved
-unless the whole document is accepted and every test passes.
+`path`, `message` and `code`, such as `$.acls[0].dst[1]`, `invalid port "0";
+must be 1..65535 or *` and `invalid`. A failed test is reported the same way,
+with the code `test_failed`, and so are
+[tests that did not finish in their time](#tests), with `tests_out_of_time`.
+At most 100 are listed, and then one that says how many more there are.
+Nothing is saved unless the whole document is accepted and every test passes.
+
+A policy may hold only so much: 256 KiB, and among other things a number of
+destinations with their ports in `acls` and `grants` together. One that holds
+more has the code `too_large`. The limits, and how each is counted, are in
+[`control/README.md`](../control/README.md#what-a-policy-may-hold).
 
 To ask what the rules allow between two devices as things stand, use
 `GET /api/v1/networks/:id/check?from=&to=&port=&proto=`. `proto` is `tcp` if

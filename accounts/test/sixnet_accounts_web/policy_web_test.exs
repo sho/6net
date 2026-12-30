@@ -96,7 +96,9 @@ defmodule SixnetAccountsWeb.PolicyWebTest do
           {422,
            %{
              "error" => "invalid_policy",
-             "diagnostics" => [%{"path" => "$.ssh", "message" => "unsupported field"}]
+             "diagnostics" => [
+               %{"path" => "$.ssh", "message" => "unsupported field", "code" => "invalid"}
+             ]
            }}
 
         _other ->
@@ -167,6 +169,34 @@ defmodule SixnetAccountsWeb.PolicyWebTest do
 
       assert cleared["policy"] == nil
       assert cleared["etag"] == "empty"
+    end
+
+    test "what is wrong with a policy is answered as control says it, its code too" do
+      {owner_conn, owner} = signed_in("cli-codes@example.com")
+      org = create_ready_org(owner_conn, "Gamma")
+      owner_cli = cli_conn(owner)
+
+      diagnostics = [
+        %{"path" => "$", "message" => "too many openings", "code" => "too_large"},
+        %{"path" => "$.tests", "message" => "took too long", "code" => "tests_out_of_time"},
+        %{"path" => "$.tests[0]", "message" => "x may not", "code" => "test_failed"},
+        %{"path" => "$.ssh", "message" => "unsupported field", "code" => "invalid"}
+      ]
+
+      ControlStub.answer_with(fn
+        %{method: method, path: "/networks/" <> _} when method in ["PUT", "POST"] ->
+          {422, %{"error" => "invalid_policy", "diagnostics" => diagnostics}}
+
+        _other ->
+          :ok
+      end)
+
+      refused = %{"error" => "invalid_policy", "diagnostics" => diagnostics}
+      path = "/cli/v1/orgs/#{org.slug}/policy"
+      body = %{"policy" => "{}"}
+
+      assert owner_cli |> post(path <> "/validate", body) |> json_response(422) == refused
+      assert owner_cli |> put(path, body) |> json_response(422) == refused
     end
   end
 
