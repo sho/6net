@@ -21,7 +21,8 @@ import (
 //
 // **Reset does not cut an answer that ended.** Once the caller has been told
 // that its service has nothing more to say, what is queued for it is the rest
-// of a whole answer, and closing the connection the ordinary way delivers it.
+// of a whole answer, and closing the connection the ordinary way delivers it,
+// unless the caller is still sending. Release is for a caller that may be.
 //
 // One copy reads it and one writes it, and CloseWrite and Reset may come from
 // anywhere.
@@ -162,4 +163,58 @@ func (c *callersEnd) Reset() error {
 	}
 	reset(c.Conn)
 	return nil
+}
+
+// Release is Reset for a caller that may still be sending. A connection that
+// is closed with something on it unread, or that is sent something after it
+// was closed, is reset by the system, and what is queued for the caller is
+// lost. So a caller whose answer had ended is closed only when its system has
+// all of the answer, or after limit where that comes first. Until then what it
+// sends is to be read and thrown away, which the copy that reads it does
+// (discard, in pipe.go). done is called when the connection has been closed.
+//
+// A caller whose answer had not ended is reset at once.
+func (c *callersEnd) Release(limit time.Duration, done func()) {
+	c.ending.Lock()
+	whole := c.whole
+	if !whole {
+		reset(c.Conn)
+	}
+	c.ending.Unlock()
+	if !whole || has(c.Conn) {
+		_ = c.Conn.Close()
+		done()
+		return
+	}
+	go func() {
+		defer done()
+		until := time.Now().Add(limit)
+		for wait := time.Millisecond; !has(c.Conn) && time.Now().Before(until); wait = min(2*wait, releaseLook) {
+			time.Sleep(min(wait, time.Until(until)))
+		}
+		_ = c.Conn.Close()
+	}()
+}
+
+// releaseLook is the longest time between two looks at whether a caller has
+// its answer.
+const releaseLook = 50 * time.Millisecond
+
+// has reports whether the system at the far end of conn, whose sending half is
+// closed, has everything that was sent on it and the end of the stream, or
+// conn is over. It answers false where it cannot tell.
+func has(conn net.Conn) bool {
+	c, ok := conn.(syscall.Conn)
+	if !ok {
+		return false
+	}
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return true
+	}
+	all := false
+	if err := raw.Control(func(fd uintptr) { all = acknowledged(int(fd)) }); err != nil {
+		return true
+	}
+	return all
 }

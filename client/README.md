@@ -2228,7 +2228,13 @@ a device removed.
   tell this close from the service's connection breaking. The reason is in the gateway's log,
   one line for each lease: `gateway: closed the lease to [address]:port
   from address in org (node service id): the service was withdrawn, and has
-  been out of this gateway's directory for 3s`. This does not wait for the
+  been out of this gateway's directory for 3s`. A caller whose answer had
+  ended may not have all of it yet, and may still be sending. The gateway
+  throws away what it sends, and closes its connection once the caller's
+  system has the whole answer. The lease keeps its slot until then, for ten
+  minutes at most (`OVERLAY_LEASE_SILENCE`, below). A caller that has not
+  taken its answer by then can lose what is left of it, and its next read or
+  write gets an error. None of this waits for the
   head: on the stack a lease was closed 3.1 seconds
   after its service was removed with the head stopped, where the gateway's
   node, which learns its rules from the head, closed it 33 seconds after,
@@ -2620,19 +2626,25 @@ devices hold to it before it closes its node. A request in flight has a second
 to finish. After that its connection is closed, so the device is told the
 gateway has gone and asks again, and does not wait for its own request to run
 out. The stop takes about a second while a device is connected and two at
-most, and a second signal changes nothing. A stop timeout of ten seconds,
+most, a lease's caller that is still taking its answer included, and a second signal changes nothing. A stop timeout of ten seconds,
 which is Docker's default, is enough.
 
 The leases that are open are closed first, as the stop begins, at both ends:
-the service at the far end is told its connection has ended, and so is the
-caller. Before, the caller's end closed when the process ended and the service
+the service at the far end is told its connection has ended, and the caller is
+reset, so that an answer that was cut does not read as a whole one. A caller
+whose answer had ended is not reset. It has until the end of the stop, two
+seconds after the stop began, to take what is left of the answer, though it is
+still sending, and the gateway stays up for it that long and no longer. If its
+system does not have all of the answer by then, it can lose the rest, and its
+next read or write gets an error. Before, the caller's end closed when the
+process ended and the service
 was told nothing; on the stack it had heard nothing 55 seconds later. A lease
 asked for from then on is answered 503, and a lease whose caller has not
 connected yet has no listener any more. Where a lease was open the node stays
 up at least 300 milliseconds for those closes to leave, inside the time the
 stop already takes; on the stack the far end heard within 3 milliseconds of the
-caller, directly and through the relay. A stop with no lease open is as long
-as it was. `OVERLAY_LEAVE_WITHDRAWN_OPEN` does not change this: a gateway that
+caller, directly and through the relay. A stop with no lease open, or none
+whose caller is still taking its answer, is as long as it was. `OVERLAY_LEAVE_WITHDRAWN_OPEN` does not change this: a gateway that
 stops takes its leases with it either way.
 
 ## Embed the client

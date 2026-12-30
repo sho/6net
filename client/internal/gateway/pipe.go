@@ -78,7 +78,9 @@ import (
 // service has answered and gone is read, and what it sends is thrown away,
 // until it ends its side, or for Silence from the end of its answer: a
 // connection that is closed with something on it unread is closed by the
-// system with a reset, and the answer that is queued on it is lost.
+// system with a reset, and the answer that is queued on it is lost. Where it
+// is the gateway that closes the lease, it is the same discarding that keeps
+// the answer, until the caller has it (release, in open.go).
 //
 // **A lease whose caller has not ended its direction is not touched** for
 // saying nothing, nor is the service: a connection held open and idle, as one

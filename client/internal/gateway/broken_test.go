@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -457,33 +458,119 @@ func TestALeaseTheGatewayClosesResetsACallerWhoseAnswerHadNotEnded(t *testing.T)
 			}
 		})
 
-		// The end of a short answer is at the caller already, and a reset that
-		// comes after it changes nothing the caller reads. The end of a long
-		// one is still queued at the gateway behind what the caller has not
-		// read, and a reset would lose it.
-		t.Run(name+", after a long answer the caller has not read", func(t *testing.T) {
-			c := carries(t, approvedService())
-			caller, service := c.opened()
-			held := c.held()
-			_ = caller.(*net.TCPConn).SetReadBuffer(32 << 10)
-			_ = held.Conn.(*net.TCPConn).SetWriteBuffer(1 << 20)
+		// The end of a short answer is at the caller already, and nothing that
+		// comes after it changes what the caller reads. The end of a long one
+		// is still queued at the gateway behind what the caller has not read,
+		// and a reset would lose it: the gateway's own, or the system's, for a
+		// caller that is still sending when its connection is closed.
+		for _, sending := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, after a long answer the caller has not read, still sending: %t", name, sending), func(t *testing.T) {
+				c := carries(t, approvedService())
+				caller, service := c.opened()
+				answer := c.answeredAtLength(caller, service)
+				if sending {
+					floods(caller)
+				}
+				closes(c)
+				settled(t, "the lease is closed", func() bool { return c.lease.releasingNow() == 1 })
+				if n := c.lease.slotsTaken(); n != 1 {
+					t.Errorf("%d slot(s) are taken while the caller has not got its answer, want 1", n)
+				}
 
-			answer := strings.Repeat("a long answer. ", 200<<10/15)
-			sends(t, service, answer)
-			_ = service.(*net.TCPConn).CloseWrite()
-			settled(t, "the caller is told that its answer has ended", func() bool {
-				held.ending.Lock()
-				defer held.ending.Unlock()
-				return held.whole
+				readsAll(t, caller, answer)
+				settled(t, "the lease gives its slot back", func() bool { return c.lease.slotsTaken() == 0 && c.lease.releasingNow() == 0 })
 			})
-			closes(c)
-			settled(t, "the lease gives its slot back", func() bool { return c.lease.slotsTaken() == 0 })
+		}
+	}
+}
 
-			_ = caller.SetReadDeadline(time.Now().Add(10 * time.Second))
-			if got, err := io.ReadAll(caller); err != nil || string(got) != answer {
-				t.Errorf("the caller read %d bytes and %v, want all %d and the end of the stream", len(got), err, len(answer))
+// releasingNow is how many callers the gateway is releasing.
+func (l *Lease) releasingNow() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.releasing
+}
+
+// answeredAtLength has the service send an answer longer than its caller's
+// system takes unread, and end it, and answers what was sent once the gateway
+// has told the caller that it ended.
+func (c *carrying) answeredAtLength(caller, service net.Conn) string {
+	c.t.Helper()
+	held := c.held()
+	_ = caller.(*net.TCPConn).SetReadBuffer(32 << 10)
+	_ = held.Conn.(*net.TCPConn).SetWriteBuffer(1 << 20)
+
+	answer := strings.Repeat("a long answer. ", 200<<10/15)
+	sends(c.t, service, answer)
+	_ = service.(*net.TCPConn).CloseWrite()
+	settled(c.t, "the caller is told that its answer has ended", func() bool {
+		held.ending.Lock()
+		defer held.ending.Unlock()
+		return held.whole
+	})
+	if has(held.Conn) {
+		c.t.Fatal("the caller's system has all of the answer: nothing is queued at the gateway")
+	}
+	return answer
+}
+
+func readsAll(t *testing.T, conn net.Conn, want string) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if got, err := io.ReadAll(conn); err != nil || string(got) != want {
+		t.Errorf("the caller read %d bytes and %v, want all %d and the end of the stream", len(got), err, len(want))
+	}
+}
+
+// A caller that does not take its answer is released when the limit is over
+// and not before, and one line says that the lease was closed. The gateway's
+// stop waits for such a caller no longer than it is told to.
+func TestACallerThatDoesNotTakeItsAnswerIsReleasedAtTheLimit(t *testing.T) {
+	const limit = time.Second
+	for name, sending := range map[string]bool{"and is still sending": true, "and says nothing": false} {
+		t.Run(name, func(t *testing.T) {
+			c := carries(t, approvedService())
+			c.lease.Silence = limit
+			caller, service := c.opened()
+			c.answeredAtLength(caller, service)
+			if sending {
+				floods(caller)
+			}
+			c.say([]config.Service{})
+			settled(t, "the lease is closed", func() bool { return c.lease.releasingNow() == 1 })
+			began := time.Now()
+
+			c.lease.Released(limit / 4)
+			if took := time.Since(began); took < limit/4 || took > limit*3/4 {
+				t.Errorf("Released waited %s for a caller that takes nothing, want the %s it was given", took.Round(time.Millisecond), limit/4)
+			}
+			settled(t, "the lease gives its slot back", func() bool { return c.lease.slotsTaken() == 0 })
+			if took := time.Since(began); took < limit*8/10 || took > limit+2*time.Second {
+				t.Errorf("the slot came back %s after the lease was closed, want the limit of %s", took.Round(time.Millisecond), limit)
+			}
+			if said := c.log.String(); strings.Count(said, "gateway: closed") != 1 || !strings.Contains(said, "the service was withdrawn") {
+				t.Errorf("the gateway did not say once that it closed the lease, and why:\n%s", said)
 			}
 		})
+	}
+}
+
+// A lease given up because its service takes nothing is closed in the same way
+// towards a caller whose answer had ended.
+func TestALeaseGivenUpForItsServiceDoesNotCutAnAnswerThatEnded(t *testing.T) {
+	c := carries(t, approvedService())
+	c.lease.Silence = time.Second
+	caller, service := c.opened()
+	answer := c.answeredAtLength(caller, service)
+	floods(caller)
+	settled(t, "the lease is given up", func() bool {
+		return strings.Contains(c.log.String(), "the service took nothing of what its caller sent")
+	})
+
+	readsAll(t, caller, answer)
+	settled(t, "the lease gives its slot back", func() bool { return c.lease.slotsTaken() == 0 })
+	if said := c.log.String(); strings.Count(said, "gateway: closed") != 1 {
+		t.Errorf("the gateway did not say once that it closed the lease:\n%s", said)
 	}
 }
 

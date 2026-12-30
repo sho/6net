@@ -128,9 +128,15 @@ func drain(stop context.CancelFunc, leases func() int, linger time.Duration, lis
 }
 
 // leave is drain as the gateway runs it: with its own leases, the linger
-// their close is given, and the bound the inbound door is given.
+// their close is given, and the bound the inbound door is given. What is left
+// of that bound is for the callers whose answer had ended and who do not have
+// all of it yet: they are released while the door is waited for, and the
+// process does not end under them before the bound.
 func leave(stop context.CancelFunc, leases *gateway.Lease, listening <-chan struct{}, say func(string, ...any)) {
-	drain(stop, leases.Stop, gateway.LeaseLinger, listening, gateway.InboundGrace+time.Second, say)
+	const bound = gateway.InboundGrace + time.Second
+	began := time.Now()
+	drain(stop, leases.Stop, gateway.LeaseLinger, listening, bound, say)
+	leases.Released(bound - time.Since(began))
 }
 
 // nodeClosed is told when the gateway's node has been closed, on its way

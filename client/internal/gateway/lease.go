@@ -446,7 +446,9 @@ type Lease struct {
 	again   *time.Timer
 	taken   int
 	slots   int
-	charged map[netip.Prefix]int
+	// releasing is how many callers the gateway is releasing (release).
+	releasing int
+	charged   map[netip.Prefix]int
 
 	secrets   [][]byte
 	directory Directory
