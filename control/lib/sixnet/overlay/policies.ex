@@ -115,16 +115,16 @@ defmodule Sixnet.Overlay.Policies do
 
   `closed` is the difference of two compilations of the stored policy: as
   releases before the rule compiled it (`:gateway_as_named`), and as this one
-  does. Both are against the organization as it is rendered, which is with its
-  gateway's listener approved: a network whose listener is declared and not
-  approved has no node rendered until it is, so the report says what its
-  first render gives and not what `*` would reach at a node no release ever
-  rendered it reaching. `opened` is the difference the other way: the rule
-  only takes away, so anything in it is a fault in the rule and a reason not
-  to deploy.
+  does. Both are with the organization's gateway's listener approved, as in a
+  render: a network whose listener is declared and not approved has no node
+  rendered until it is, so the report says what its first render gives and not
+  what `*` would reach at a node no release ever rendered it reaching. `opened`
+  is the difference the other way: the rule only takes away, so anything in it
+  is a fault in the rule and a reason not to deploy.
 
-  A device whose claim has lapsed counts as there. An edge of its that the rule
-  takes away does not come back when the claim is renewed.
+  A device whose claim has lapsed counts as there, which a render leaves out. An
+  edge of its that the rule takes away does not come back when the claim is
+  renewed.
 
   A stored policy the compiler raises on is not a reason to say nothing of the
   others: it is in `unread`, with what was raised.
@@ -281,10 +281,10 @@ defmodule Sixnet.Overlay.Policies do
   With `moved: true` it answers the question before a move of the gateway and
   not after a deploy: what each stored policy would lose if its
   organization's gateway were moved to another node now. The two compilations
-  are then as the organization is rendered today, and with its gateway's
-  listener removed, which leaves the node it is on a machine of the
-  platform's that is not the gateway. `machines` is that node alone, and the
-  entries are the ones that name it. The node the gateway moves to has no
+  are then of the organization as it is today, and with its gateway's listener
+  removed, which leaves the node it is on a machine of the platform's that is
+  not the gateway. `machines` is that node alone, and the entries are the ones
+  that name it. The node the gateway moves to has no
   address in the organization until it is placed, so what a range would give
   it there is not in the report.
 
@@ -486,9 +486,10 @@ defmodule Sixnet.Overlay.Policies do
 
   A save that has committed is whole, whatever becomes of the process. The
   nodes of the organizations this one exports to are queued with its own, since
-  the ports an export allows are in what they are given. The guests are made and
-  ended after it, in transactions of their own, and by the next
-  `Sixnet.Overlay.OrgLinks.sweep/2` where that did not run.
+  the ports an export allows are in what they are given, and each node once. The
+  guests are made and ended after it, in transactions of their own that queue
+  what each changes, and by the next `Sixnet.Overlay.OrgLinks.sweep/2` where
+  that did not run.
   """
   @spec set(term(), Network.t(), String.t(), keyword()) ::
           {:ok, NetworkPolicy.t(), %{tests_passed: non_neg_integer()}}
@@ -512,7 +513,7 @@ defmodule Sixnet.Overlay.Policies do
          {:ok, checked, _read} <- check(network, raw_policy, opts),
          {parsed, said} = Map.pop!(checked, :parsed),
          {:ok, policy} <- write(actor, org_id, raw_policy, parsed, said, opts) do
-      OrgLinks.sync_provider(actor, org_id)
+      OrgLinks.sync_guests(actor, org_id)
       {:ok, policy, said}
     end
   end

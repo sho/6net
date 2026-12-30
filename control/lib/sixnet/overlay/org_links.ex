@@ -24,11 +24,11 @@ defmodule Sixnet.Overlay.OrgLinks do
 
   The other writers are two steps. `accept/3` activates the link and then
   makes the guests; a policy, a tag or a node's grant in the provider commits
-  and then calls `sync_provider/2` or `deactivate_node_exports/3`. A process
-  that stops between the two leaves guests that were not made or not ended,
-  and so does a write that is refused, which those callers do not hear about.
-  `sweep/2` is what repairs that, once a minute, from
-  `Sixnet.Overlay.LinkSweepWorker`.
+  and then calls `sync_guests/2`, `sync_provider/2` or
+  `deactivate_node_exports/3`. A process that stops between the two leaves
+  guests that were not made or not ended, and so does a write that is refused,
+  which those callers do not hear about. `sweep/2` is what repairs that, once a
+  minute, from `Sixnet.Overlay.LinkSweepWorker`.
 
   A person's device whose owner joins or leaves the consumer changes from a
   link's place to its own or back (`Sixnet.Overlay.Grants`, "A place is its
@@ -392,14 +392,28 @@ defmodule Sixnet.Overlay.OrgLinks do
   @doc "Reconciles guest grants for every active outgoing link of `provider_org_id`."
   @spec sync_provider(term(), Ecto.UUID.t()) :: :ok
   def sync_provider(actor, provider_org_id) when is_binary(provider_org_id) do
+    provider_org_id |> outgoing() |> Enum.each(&reconcile(actor, &1, :sync))
+  end
+
+  @doc """
+  `sync_provider/2` for a writer whose own transaction has queued a render of
+  the provider's nodes and of its consumers' (`enqueue_consumers/1`), as a
+  policy's save does. It makes and ends the guests and queues nothing itself, so
+  that each node is rendered once for the save. A guest that is made or ended
+  queues what it changes with its own write, as every change of a place does
+  (`Sixnet.Overlay.Grants`).
+  """
+  @spec sync_guests(term(), Ecto.UUID.t()) :: :ok
+  def sync_guests(actor, provider_org_id) when is_binary(provider_org_id) do
+    provider_org_id |> outgoing() |> Enum.each(&reconcile(actor, &1, :guests))
+  end
+
+  defp outgoing(provider_org_id) do
     from(l in OrgLink,
       where: l.provider_org_id == ^provider_org_id and l.status == :active,
       preload: [:provider_org, :consumer_org]
     )
     |> Repo.all()
-    |> Enum.each(&sync_link(actor, &1))
-
-    :ok
   end
 
   @doc """
@@ -994,13 +1008,13 @@ defmodule Sixnet.Overlay.OrgLinks do
   # whatever it raises has left nothing half written and is that guest's
   # refusal, to be counted and passed over like one that was answered. A
   # sync's is left to raise to the writer that called it, as it always has.
-  defp guest_write(:sync, write), do: write.()
-
   defp guest_write(:repair, write) do
     write.()
   rescue
     raised -> {:error, raised}
   end
+
+  defp guest_write(_sync, write), do: write.()
 
   # One link's turn in the sweep. Whatever is raised here is not a guest's
   # write, which `guest_write/2` has already answered for: it is the link's
@@ -1032,8 +1046,10 @@ defmodule Sixnet.Overlay.OrgLinks do
   end
 
   # `:sync` asks every exported node for its guest and always renders, for a
-  # writer that has just changed the exports. `:repair` asks only the nodes a
-  # read says have none and renders only what it changed, for the sweep.
+  # writer that has just changed the exports. `:guests` asks them all too and
+  # renders nothing, for the writer that queued both ends with its change.
+  # `:repair` asks only the nodes a read says have none and renders only what it
+  # changed, for the sweep.
   defp reconcile(actor, %OrgLink{status: :active} = link, mode) do
     link = Repo.preload(link, [:provider_org, :consumer_org])
     provider = link.provider_org
@@ -1051,8 +1067,8 @@ defmodule Sixnet.Overlay.OrgLinks do
 
       wanted =
         case mode do
-          :sync -> theirs
           :repair -> Map.drop(theirs, placed(link, Map.keys(theirs)))
+          _sync -> theirs
         end
 
       made =
@@ -1077,7 +1093,7 @@ defmodule Sixnet.Overlay.OrgLinks do
 
       # Re-render consumer org nodes + all touched provider nodes so export ip
       # ceiling updates propagate immediately.
-      if mode == :sync or changed != [] do
+      if mode == :sync or (mode == :repair and changed != []) do
         AfterCommit.transact(fn ->
           {:ok, _} = RenderWorker.enqueue_organization(consumer.id)
           touched = if(mode == :sync, do: exported, else: wanted)

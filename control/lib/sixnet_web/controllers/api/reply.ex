@@ -11,10 +11,12 @@ defmodule SixnetWeb.Api.Reply do
       use SixnetWeb.Api.Reply
 
   `claimed:` names the actions that cannot share a transaction with their key:
-  an enrolment calls the head part way through, a revocation starts again when
-  the networks it must lock have changed, and a policy's tests may take seconds
-  that no transaction should be open for. One that makes its change in one last
-  transaction calls `record/2` there, with the answer it will give.
+  an enrolment calls the head part way through, and a revocation starts again
+  when the networks it must lock have changed.
+
+  `recorded:` names those of them that make their change in one last transaction
+  and call `record/2` there, with the answer they will give: a policy's save,
+  whose tests may take seconds that no transaction should be open for.
 
   `unkeyed:` names the actions that change nothing though they are not a `GET`.
   Their key is ignored and nothing is stored for it, not even a hash of what
@@ -36,7 +38,7 @@ defmodule SixnetWeb.Api.Reply do
 
   alias Sixnet.Idempotency
 
-  # Where a claimed call's connection keeps its `t:Sixnet.Idempotency.recorder/0`.
+  # Where a recorded call's connection keeps its `t:Sixnet.Idempotency.recorder/0`.
   @record :sixnet_record_answer
 
   @type t :: {status :: pos_integer(), body :: map()}
@@ -160,7 +162,7 @@ defmodule SixnetWeb.Api.Reply do
 
   @doc """
   Keeps the answer an action is about to give with the change it is making. For
-  an action named in `claimed:`, in the transaction of its change and as the
+  an action named in `recorded:`, in the transaction of its change and as the
   last thing in it. Anything but `:ok` must roll that transaction back, and is
   what the action then refuses with. It is `:ok` where the call has no key.
   """
@@ -199,7 +201,7 @@ defmodule SixnetWeb.Api.Reply do
   end
 
   defp mode(action, opts),
-    do: if(action in Keyword.get(opts, :claimed, []), do: :claimed, else: :atomic)
+    do: Enum.find([:claimed, :recorded], :atomic, &(action in Keyword.get(opts, &1, [])))
 
   defp keyed(conn, key, mode, fun) do
     if key =~ ~r/\A[\x21-\x7e]{1,255}\z/ do
@@ -210,8 +212,8 @@ defmodule SixnetWeb.Api.Reply do
 
       call =
         case mode do
-          :atomic -> fn -> took_effect.(conn) end
-          :claimed -> fn record -> took_effect.(put_private(conn, @record, record)) end
+          :recorded -> fn record -> took_effect.(put_private(conn, @record, record)) end
+          _atomic_or_claimed -> fn -> took_effect.(conn) end
         end
 
       case Idempotency.run(conn.assigns.tenant, key, fingerprint(conn), mode, call) do

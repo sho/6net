@@ -220,7 +220,8 @@ It reads the stored policies and writes nothing: no row, no job, no render,
 and it starts no listener, so it is safe beside the serving release and safe
 to run again. It compiles each open organization's stored policy twice, as the
 releases before did and as this one does, against the organization as it is
-rendered, and prints for each organization with anything to say:
+rendered but with a device whose claim has lapsed counted as there, and prints
+for each organization with anything to say:
 
     network 0195…e1 (acme), tenant 0195…07, policy revision 4
       loses at the gateway: 2 paths (port 443 there stays open: it is the gateway's own listener)
@@ -248,7 +249,9 @@ What to do with the answer:
   to, not a policy rule; hold the deploy until that is settled. If nothing
   does, go on: the entry stays in their policy, opens nothing, and their next
   save answers the warning `gateway_destination` where the entry names the
-  gateway alone.
+  gateway alone. A save counts a device whose claim has lapsed as not there and
+  the report counts it as there, so an entry the report shows with that device
+  beside the gateway is warned of as naming the gateway alone.
 - **`the gateway's listener here is declared and not approved`** under an
   organization's heading: no node of that network is rendered until the
   listener is approved, so its devices do not reach the gateway today by any
@@ -341,7 +344,8 @@ the end of that line when there are any:
   rule written for the gateway by address or by name: it should name the
   gateway the network has now. Its next save answers the warning
   `platform_machine_destination` or `platform_machine_source` where the entry
-  names the old node alone.
+  names the old node alone, a device whose claim has lapsed counted by the
+  report and not by the save, as at the gateway.
 - **A default path line**: the node it names holds a path that is the
   gateway's, is not the gateway there, and reaches nothing by it. Where the
   network has a gateway, the gateway holds a path of its own to the service.
@@ -2387,14 +2391,16 @@ days.
 
 - The same key with a different call or actor is 422 `idempotency_key_reused`.
 - 409 `idempotency_key_in_use` means the first is still running: send it again
-  later. Where an enrolment, a node's revocation or the save of a policy ended
-  in a 500, or the service died, the key is in use for up to five minutes, and
-  the same call then runs again. The key stays that call's: another document
-  under it is 422 `idempotency_key_reused`.
+  later. Where an enrolment or a node's revocation ended in a 500, or the
+  service died or lost its database during one of those or the save of a policy,
+  the key is in use for up to five minutes, and the same call then runs again.
+  The key stays that call's: another one under it is 422
+  `idempotency_key_reused`.
 - A policy is written at most once for a key, and its answer is kept with it.
   From the moment it is written the key answers with that, whatever became of
-  the service. A save that finds another call has taken its key over writes
-  nothing, and is 409 `idempotency_key_in_use` too.
+  the service. A save that ended in a 500 and wrote nothing does not spend its
+  key: send it again at once. A save that finds another call has taken its key
+  over writes nothing, and is 409 `idempotency_key_in_use` too.
 - A call that was refused does not spend its key. Nothing it began is left
   open, so it can be sent again with the same key.
 - 503 `retry` means what the call was about changed while it ran: ending a
