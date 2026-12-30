@@ -22,7 +22,7 @@ defmodule Sixnet.Overlay.Policy.Limits do
   """
 
   @most_entries 10_000
-  @most_openings 1_000
+  @most_openings 250
   @most_lookups 10_000
 
   @listed %{

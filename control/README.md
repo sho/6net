@@ -562,7 +562,7 @@ WITH policies AS (
   FROM networks n WHERE id IN (SELECT organization_id FROM policies)
 )
 SELECT * FROM sizes
-WHERE entries > 10000 OR openings > 1000 OR export_openings > 1000 OR lookups > 10000
+WHERE entries > 10000 OR openings > 250 OR export_openings > 250 OR lookups > 10000
 ORDER BY slug;
 ```
 
@@ -2135,7 +2135,7 @@ every tenant and are not settings.
 - The document: 256 KiB.
 - `acls`, `grants` and `hosts`: 1,000 of each.
 - `groups`, `tagOwners`, `exports` and `tests`: 256 of each.
-- **Openings: 1,000** in `acls` and `grants` together, and 1,000 in `exports`.
+- **Openings: 250** in `acls` and `grants` together, and 250 in `exports`.
   An opening is one destination with one range of ports. `tag:web:80,443` is
   two, and `tag:web:8000-8099` is one. In `grants` and `exports`, three
   destinations with two ranges in `ip` are six. The numbers of `acls` and
