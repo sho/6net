@@ -30,11 +30,21 @@ defmodule SixnetWeb.Api.Reply do
 
   `manage:` names the `GET`s that are more than a reading, and are refused a
   reader too.
+
+  ## Text the database does not hold
+
+  Postgres holds no text with a NUL byte in it, nor any that is not UTF-8. A
+  call whose text it turns down for that is 422 `invalid`, whichever text it
+  was: what the call wrote is rolled back, and its key is left free. Text that
+  never gets there is answered as it is for its own sake.
   """
 
   import Plug.Conn
 
   alias Sixnet.Idempotency
+
+  # What Postgres says of text it does not hold: as text, and within JSON.
+  @not_held [:character_not_in_repertoire, :untranslatable_character]
 
   # Where a claimed call's connection keeps its `t:Sixnet.Idempotency.recorder/0`.
   @record :sixnet_record_answer
@@ -176,8 +186,18 @@ defmodule SixnetWeb.Api.Reply do
   @spec run(Plug.Conn.t(), keyword([atom()]), (Plug.Conn.t() -> t())) :: Plug.Conn.t()
   def run(conn, opts, fun) do
     if conn.assigns.actor.role == :manage or reading?(conn, opts),
-      do: carry_out(conn, opts, fun),
+      do: carry_out(conn, opts, &held(fun, &1)),
       else: reply(conn, encode(refuse(:read_only)))
+  end
+
+  # The service writes no such text of its own, so it is the caller's.
+  defp held(fun, conn) do
+    fun.(conn)
+  rescue
+    error in Postgrex.Error ->
+      if error.postgres[:code] in @not_held,
+        do: refuse(:invalid),
+        else: reraise(error, __STACKTRACE__)
   end
 
   defp reading?(conn, opts) do
