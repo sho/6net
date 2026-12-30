@@ -915,7 +915,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	sameDir := false
 	if staged != nil {
 		defer staged.offer.close()
-		if err := staged.joinBegun(opts); err != nil {
+		if err := staged.joinBegun(opts, &state.Store{Dir: opts.StateDir}); err != nil {
 			return fmt.Errorf("%w. Nothing was written, and nothing was stopped. %s", err, awaitTheJoin)
 		}
 		if err := staged.inTime(opts); err != nil {
@@ -2411,9 +2411,10 @@ func (o offer) outdated(opts Options, nodeID string) error {
 
 // usedFor is the refusal of an offer that the daemon's record says was used,
 // or may have been, for node, the identity in the state directory, and nil
-// for any other (UsedEnrollmentError).
-func (o offer) usedFor(opts Options, node state.Node) *UsedEnrollmentError {
-	claim, used := (&state.Store{Dir: opts.StateDir}).ClaimedWith(node.NodeID, o.enrollment.EnrollmentID)
+// for any other (UsedEnrollmentError). The record is read from daemon, the
+// store node was read from.
+func (o offer) usedFor(opts Options, daemon *state.Store, node state.Node) *UsedEnrollmentError {
+	claim, used := daemon.ClaimedWith(node.NodeID, o.enrollment.EnrollmentID)
 	if !used {
 		return nil
 	}
@@ -2974,7 +2975,7 @@ func settleReplace(opts Options, node state.Node, fromEnv *offer) (*staging, err
 	// Before either answer: an enrollment that was used already for the
 	// identity that is here is no offer to replace it with, and no reason
 	// to tell anybody to replace it either (UsedEnrollmentError).
-	if used := offered.usedFor(opts, node); used != nil {
+	if used := offered.usedFor(opts, &state.Store{Dir: opts.StateDir}, node); used != nil {
 		offered.close()
 		return nil, used
 	}

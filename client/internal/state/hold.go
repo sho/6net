@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -340,6 +342,72 @@ func (s *Store) names() ([]string, error) {
 	again := os.NewFile(uintptr(fd), s.Dir)
 	defer again.Close()
 	return again.Readdirnames(-1)
+}
+
+// Under is every name under a store's directory, those in the directories
+// in it included, as paths from it and in one order. A link is a name, and
+// what it leads to is not looked at. In a held store it is read as
+// removeAllAt deletes: each directory is opened in the one above it, so
+// every name is of the directory that is held.
+func Under(s *Store) ([]string, error) {
+	var all []string
+	dir, ok := s.at()
+	if !ok {
+		err := filepath.WalkDir(s.Dir, func(path string, _ fs.DirEntry, err error) error {
+			if err != nil || path == s.Dir {
+				return err
+			}
+			name, err := filepath.Rel(s.Dir, path)
+			all = append(all, name)
+			return err
+		})
+		slices.Sort(all)
+		return all, err
+	}
+	err := namesUnder(dir, ".", "", &all)
+	slices.Sort(all)
+	return all, err
+}
+
+// namesUnder adds to all what is under the directory name in the open
+// directory dir, each with within before it. A name that is gone by the time
+// it is looked at is an error: the listing is of a directory that changed as
+// it was read.
+func namesUnder(dir int, name, within string, all *[]string) error {
+	fd, err := openat(dir, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW)
+	if err != nil {
+		return &os.PathError{Op: "open", Path: filepath.Join(within, name), Err: err}
+	}
+	inside := os.NewFile(uintptr(fd), filepath.Join(within, name))
+	defer inside.Close()
+	names, err := inside.Readdirnames(-1)
+	if err != nil {
+		return err
+	}
+	for _, entry := range names {
+		path := filepath.Join(within, entry)
+		*all = append(*all, path)
+		var st unix.Stat_t
+		if err := fstatat(fd, entry, &st); err != nil {
+			return &os.PathError{Op: "stat", Path: path, Err: err}
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			continue
+		}
+		if err := namesUnder(fd, entry, path, all); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// fstatat is what name is in the open directory dir, a link not followed.
+func fstatat(dir int, name string, st *unix.Stat_t) error {
+	for {
+		if err := unix.Fstatat(dir, name, st, unix.AT_SYMLINK_NOFOLLOW); err != unix.EINTR {
+			return err
+		}
+	}
 }
 
 // modTime is when a file of the store's was last written, a link not

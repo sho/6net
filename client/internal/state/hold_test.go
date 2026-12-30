@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -132,6 +133,64 @@ func TestAHeldStoreReadsAndDeletesInTheDirectoryThatWasOpened(t *testing.T) {
 	// Forgetting what is forgotten is no error, held or not.
 	if err := store.ClearIdentity(); err != nil {
 		t.Fatalf("ClearIdentity again = %v", err)
+	}
+}
+
+// The names under a held store's directory are those of the directory that
+// was opened, at every depth, with another put where it was named. A link is
+// one of them, and what it leads to is not. A store that is not held lists
+// the directory its path leads to, in the same words.
+func TestAHeldStoreListsTheDirectoryThatWasOpened(t *testing.T) {
+	held, other, aside, swap := twoDirectories(t)
+	deep := filepath.Join(TSNetDir, "profiles", "deep")
+	if err := os.WriteFile(filepath.Join(held, deep, "only-here"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(held, TSNetDir, "out")); err != nil {
+		t.Fatal(err)
+	}
+	theirs := []string{claimsFile, nodeFile, statusFile, TSNetDir, filepath.Join(TSNetDir, "profiles"), deep,
+		filepath.Join(deep, "key"), filepath.Join(TSNetDir, "tailscaled.state")}
+	want := append([]string{filepath.Join(deep, "only-here"), filepath.Join(TSNetDir, "out")}, theirs...)
+	slices.Sort(theirs)
+	slices.Sort(want)
+
+	store, err := Hold(held)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	swap()
+	for name, tc := range map[string]struct {
+		store *Store
+		want  []string
+	}{
+		"held":                   {store, want},
+		"the same, by its name":  {&Store{Dir: aside}, want},
+		"the other, by its name": {&Store{Dir: held}, theirs},
+	} {
+		// Twice: a listing leaves the directory as it found it to read.
+		for range 2 {
+			if got, err := Under(tc.store); err != nil || !slices.Equal(got, tc.want) {
+				t.Errorf("%s: Under = %q, %v, want %q", name, got, err, tc.want)
+			}
+		}
+	}
+
+	// A directory that cannot be listed whole is an error, and not a shorter
+	// listing.
+	if os.Geteuid() == 0 {
+		return
+	}
+	shut := filepath.Join(aside, deep)
+	if err := os.Chmod(shut, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(shut, 0o700) })
+	for name, s := range map[string]*Store{"held": store, "by its name": {Dir: aside}} {
+		if got, err := Under(s); !errors.Is(err, os.ErrPermission) {
+			t.Errorf("%s, with a directory in it that cannot be read: Under = %q, %v", name, got, err)
+		}
 	}
 }
 
@@ -459,5 +518,28 @@ func TestInfoIsOfTheDirectoryThatWasOpened(t *testing.T) {
 	}
 	if _, err := (&Store{Dir: held}).Info(); err == nil {
 		t.Error("a store that holds no directory gave one")
+	}
+}
+
+// A link by the name of a held store's file is refused as one, and what the
+// directory's name has come to lead to, a loop of links here, is not looked at.
+func TestALinkInAHeldStoreIsRefusedAsOneWhateverTheNameLeadsTo(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "6net")
+	must(t, os.Mkdir(dir, 0o700))
+	for _, name := range []string{nodeFile, enrollmentFile} {
+		must(t, os.Symlink("elsewhere", filepath.Join(dir, name)))
+	}
+	store, err := Hold(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	must(t, os.Rename(dir, dir+"-was"))
+	must(t, os.Symlink(dir, dir))
+	if _, err := store.LoadNodeInPlace(); !errors.Is(err, ErrNodeNotAFile) {
+		t.Errorf("LoadNodeInPlace = %v, want %v", err, ErrNodeNotAFile)
+	}
+	if _, err := store.LoadStagedEnrollment(); !errors.Is(err, ErrEnrollmentNotAFile) {
+		t.Errorf("LoadStagedEnrollment = %v, want %v", err, ErrEnrollmentNotAFile)
 	}
 }

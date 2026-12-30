@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -205,11 +206,24 @@ func namesIn(t *testing.T, dir string) []string {
 	return names
 }
 
+// pathsUnder is every path under a directory, by its name, as one string.
+func pathsUnder(dir string) (string, error) {
+	var names []string
+	err := filepath.WalkDir(dir, func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		names = append(names, path)
+		return nil
+	})
+	return strings.Join(names, "\n"), err
+}
+
 // everything is every name under a directory, but for the lock file at its
 // top, for "nothing in it changed".
 func everything(t *testing.T, dir string) string {
 	t.Helper()
-	all, err := holds(dir)
+	all, err := pathsUnder(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +254,7 @@ func emptyLockFile(t *testing.T, dir, when string) {
 func TestAnInstallLeavesTheLockFileAndNothingElse(t *testing.T) {
 	all := func(t *testing.T, dir string) string {
 		t.Helper()
-		names, err := holds(dir)
+		names, err := pathsUnder(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
