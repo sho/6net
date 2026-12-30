@@ -88,6 +88,12 @@ func (c fromPeer) RemoteAddr() net.Addr { return c.remote }
 // CloseWrite ends the sending half, as a connection on the overlay can.
 func (c fromPeer) CloseWrite() error { return c.Conn.(*net.TCPConn).CloseWrite() }
 
+// Reset closes it with a reset, as a connection on the overlay can.
+func (c fromPeer) Reset() error {
+	_ = c.Conn.(*net.TCPConn).SetLinger(0)
+	return c.Conn.Close()
+}
+
 func newShared(t *testing.T) *shared {
 	t.Helper()
 	h := &shared{t: t, bound: map[netip.AddrPort]net.Listener{}, from: map[uint16]string{}}

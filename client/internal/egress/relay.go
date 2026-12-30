@@ -11,8 +11,9 @@ import (
 	"slices"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
+
+	"github.com/sho/6net/client/internal/carry"
 )
 
 // PeerResolver attributes an inbound overlay connection to the address that
@@ -68,6 +69,10 @@ type Relay struct {
 	// DialTimeout bounds the dial of one resolved address; zero means
 	// defaultDialTimeout. A test's knob, as HeaderDeadline is.
 	DialTimeout time.Duration
+
+	// Linger bounds how long a client may go on sending once the host has
+	// finished; zero means carry.Linger. A test's knob, as HeaderDeadline is.
+	Linger time.Duration
 
 	// mu guards the two connection sets, the in-flight counter, the shutdown
 	// flag, the relay's context, and LiteralAllow once the relay serves.
@@ -374,26 +379,15 @@ func (r *Relay) handle(client net.Conn) {
 	}
 	defer r.untrack(client, upstream)
 
-	var toHost, fromHost int64
-	done := make(chan struct{}, 2)
+	// What the client said before it was answered is read already.
+	early, _ := br.Peek(br.Buffered())
+	linger := r.Linger
+	if linger == 0 {
+		linger = carry.Linger
+	}
+	toHost, fromHost := carry.Both(upstream, client, early, linger)
 
-	go func() {
-		n, _ := io.Copy(upstream, br)
-		atomic.AddInt64(&toHost, n)
-		done <- struct{}{}
-	}()
-	go func() {
-		n, _ := io.Copy(client, upstream)
-		atomic.AddInt64(&fromHost, n)
-		done <- struct{}{}
-	}()
-
-	<-done
-	_ = upstream.Close()
-	_ = client.Close()
-	<-done
-
-	_ = r.Admit.Close(reported, decision.FactID, atomic.LoadInt64(&toHost), atomic.LoadInt64(&fromHost), "eof")
+	_ = r.Admit.Close(reported, decision.FactID, toHost, fromHost, "eof")
 }
 
 // dialPinned dials exactly the addresses CheckResolved just cleared, in order,

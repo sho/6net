@@ -135,14 +135,89 @@ func TestADirectionThatFailsEndsBoth(t *testing.T) {
 			}()
 			ended(t, done)
 			// The side that did nothing wrong, and has said nothing, is
-			// closed in both directions, not only told there is no more.
-			if got := all(t, idle); got != "" {
-				t.Fatalf("the other side read %q", got)
-			}
+			// closed in both directions, and not told that there is no more.
+			wasReset(t, idle)
 			if _, err := here.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
 				t.Fatalf("the other connection: %v, want it closed", err)
 			}
 		})
+	}
+}
+
+// wasReset fails the test unless all there is to read on conn is an error.
+func wasReset(t *testing.T, conn net.Conn) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	got, err := io.ReadAll(conn)
+	if err == nil || errors.Is(err, os.ErrDeadlineExceeded) || len(got) != 0 {
+		t.Fatalf("read %q and then %v (nil is the end of the stream), want a reset", got, err)
+	}
+}
+
+// breaks closes conn with a reset.
+func breaks(t *testing.T, conn net.Conn) {
+	t.Helper()
+	if err := conn.(*net.TCPConn).SetLinger(0); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+}
+
+// Through a share, the peer of a program that breaks is reset, and so is the
+// program of a peer that does.
+func TestASideOfAShareWhoseOtherSideBreaksIsReset(t *testing.T) {
+	for name, programBreaks := range map[string]bool{"the program breaks": true, "the peer breaks": false} {
+		t.Run(name, func(t *testing.T) {
+			h := newShared(t)
+			programs := make(chan *net.TCPConn, 1)
+			h.programs(func(conn *net.TCPConn) { programs <- conn })
+			h.apply(document(share("api", 8080, "approved")))
+
+			peer := h.connect(nodeAddress, 8080)
+			program := <-programs
+			defer program.Close()
+			for _, way := range [][2]net.Conn{{peer, program}, {program, peer}} {
+				if _, err := io.WriteString(way[0], "part"); err != nil {
+					t.Fatal(err)
+				}
+				_ = way[1].SetReadDeadline(time.Now().Add(5 * time.Second))
+				if _, err := io.ReadFull(way[1], make([]byte, 4)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if programBreaks {
+				breaks(t, program)
+				wasReset(t, peer)
+			} else {
+				breaks(t, peer)
+				wasReset(t, program)
+			}
+			h.none()
+		})
+	}
+}
+
+// Through a forward, a gateway that breaks ends the program's connection. A
+// Unix socket has no reset to send, so the program reads an end.
+func TestAForwardWhoseGatewayBreaksEndsItsProgram(t *testing.T) {
+	h := newHarness(t)
+	ln, err := net.Listen("unix", h.socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	defer os.Remove(h.socket)
+	h.apply(document(vmrunner("approved", true)))
+
+	gateway := h.connect()
+	program, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer program.Close()
+	breaks(t, gateway)
+	if !closed(program) {
+		t.Fatal("the program's connection is open, and its gateway broke")
 	}
 }
 

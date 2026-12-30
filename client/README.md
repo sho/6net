@@ -1648,7 +1648,16 @@ neither is a connection from this device to itself.
   peer has 30 seconds: once the program has finished sending, or has hung
   up, the connection is closed 30 seconds later whatever the peer is doing.
   An upload to a program that ends its own sending half first is cut off
-  there.
+  there, and the program reads an error after what it was given.
+- **A side reads the end of the stream only where the other side ended it.**
+  Where one side breaks instead (its connection is reset, or it stops
+  answering, or the node's rules withdraw it), the other is reset: it reads
+  what it had been given and then an error. A side whose stream had ended
+  before then is closed the ordinary way. A program can refuse a request
+  without reading all of it: what it said is delivered, with its end, and what
+  the peer goes on sending is thrown away. A program that is killed with
+  nothing unread is closed by its system as one that finished, and its peer
+  reads an end.
 - At most 1024 connections are carried at once, over every shared port
   together, and at most 256 of them from one peer address. One more is
   closed as it arrives. 6net's gateway is one peer, so an `api` share has at
@@ -1681,6 +1690,10 @@ Unix socket on this machine.
   in the organisation the forward is for; the log says why while it waits.
 - Only that organisation's gateway is let in. Any other peer is closed before
   the socket is opened, whatever the organisation's policy allows.
+- The two sides end as a share's do, above, with one difference: a Unix socket
+  has no reset to send, so a program whose gateway breaks reads the end of the
+  stream. The gateway is reset when the program's connection says that it
+  broke.
 - **Which organisation.** `KIND=SOCKET` is for the device's home organisation,
   the one whose gateway its config names. `KIND@ORG=SOCKET` is for the
   organisation named, by its id or its slug, and for no other. On a device
@@ -2177,7 +2190,10 @@ a device removed.
   listener for each organization it is an exit for, on its own address there.
   A tunnel through it is the caller's connection over the overlay, which the
   node's rules close as above, and the relay's own connection to the
-  destination, which ends with it. A listener is closed, with every tunnel
+  destination, which ends with it. Either end of a tunnel can finish sending
+  and still be answered. Once the destination has finished, the caller has 30
+  seconds, as the peer of a share has. Where one end breaks the other is reset,
+  and reads an error and not the end of the stream. A listener is closed, with every tunnel
   open through it, when the node's document no longer names it: the service's
   approval was withdrawn, the service was removed, or it moved to another port
   or address. The node says one line for each: `egress: closed <organization>
