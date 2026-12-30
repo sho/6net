@@ -1565,7 +1565,9 @@ the wrong origin cannot be given another: remove it and join it again
 
 Send the credential as `Authorization: Bearer ...`. To record who acted, add
 `x-sixnet-actor-id`, and optionally `x-sixnet-actor-kind` and
-`x-sixnet-actor-display`.
+`x-sixnet-actor-display`. Each is UTF-8 with no NUL byte in it. A call with one
+that is not, a `GET` included, is 422 `invalid`: nothing is read or changed, and
+an `Idempotency-Key` is not spent.
 
 `x-sixnet-actor-role` says what the actor may do, and is not recorded: see
 [an actor that only reads](#an-actor-that-only-reads). Without it the actor may
@@ -2470,13 +2472,13 @@ days.
 ### Text
 
 The database holds no text with a NUL byte in it. Such text is 422 `invalid`
-where it would be stored or looked for, in the query, the body or a header that
-names the actor. The transaction that met it is rolled back. A call that works in
-several, as an enrolment and a revocation do, keeps what an earlier one
-committed, as with any other refusal of it. The `Idempotency-Key` is not spent,
-and the call can be sent again. What is refused before that has its own answer,
-as an id that is not one is 404. A `reason` is kept with U+FFFD in the place of
-each NUL, and the name a device is given at its enrolment leaves it out.
+where it would be stored or looked for, in the query or the body. The
+transaction that met it is rolled back. A call that works in several, as an
+enrolment and a revocation do, keeps what an earlier one committed, as with any
+other refusal of it. The `Idempotency-Key` is not spent, and the call can be sent
+again. What is refused before that has its own answer, as an id that is not one
+is 404. A `reason` is kept with U+FFFD in the place of each NUL, and the name a
+device is given at its enrolment leaves it out.
 
 ### Times
 

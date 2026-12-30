@@ -40,6 +40,8 @@ defmodule SixnetWeb.Api.Reply do
   transaction that met it is rolled back. A call that works in several keeps
   what an earlier one committed, as with any other refusal of it, and can be
   sent again. Text that never gets there is answered as it is for its own sake.
+  What names the actor is not left to the database: `SixnetWeb.Plugs.TenantAuth`
+  refuses it before any action is run or its key looked at.
   """
 
   import Plug.Conn

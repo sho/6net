@@ -9,6 +9,8 @@ defmodule SixnetWeb.Plugs.TenantAuth do
   The tenant says who is acting in three optional headers, which are
   recorded and not interpreted: `x-sixnet-actor-kind`, `x-sixnet-actor-id`
   and `x-sixnet-actor-display`. Without them the actor is the tenant itself.
+  Each is text the ledgers can hold: UTF-8, with no NUL byte. One that is not
+  is 422 `invalid` on any call, and nothing the call asks for is looked at.
 
   A fourth, `x-sixnet-actor-role`, is what the tenant says the actor may do:
   `read` or `manage`, and `manage` where it is absent. It is read, and not
@@ -34,14 +36,17 @@ defmodule SixnetWeb.Plugs.TenantAuth do
   def call(conn, _opts) do
     with ["Bearer " <> credential] <- get_req_header(conn, "authorization"),
          {:ok, tenant} <- Tenants.authenticate(credential) do
-      case role(conn) do
-        {:ok, role} ->
+      case {role(conn), named_in_text?(conn)} do
+        {{:ok, role}, true} ->
           conn
           |> assign(:tenant, tenant)
           |> assign(:actor, actor(conn, tenant, role))
 
-        :error ->
+        {:error, _named} ->
           answer(conn, 422, "invalid_actor_role")
+
+        {_role, false} ->
+          answer(conn, 422, "invalid")
       end
     else
       _refused -> refuse(conn)
@@ -55,6 +60,14 @@ defmodule SixnetWeb.Plugs.TenantAuth do
       ["read"] -> {:ok, :read}
       _any_other -> :error
     end
+  end
+
+  @names ["x-sixnet-actor-kind", "x-sixnet-actor-id", "x-sixnet-actor-display"]
+
+  defp named_in_text?(conn) do
+    @names
+    |> Enum.flat_map(&get_req_header(conn, &1))
+    |> Enum.all?(&(String.valid?(&1) and not String.contains?(&1, <<0>>)))
   end
 
   defp actor(conn, tenant, role) do
