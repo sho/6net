@@ -9,7 +9,9 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
   the end, the same place.
   """
 
-  use SixnetWeb.ConnCase, async: true
+  # Not async: a test here is long, and one that makes a network holds the lock on
+  # prefixes until it ends, which every other test that makes one waits for.
+  use SixnetWeb.ConnCase, async: false
   use Oban.Testing, repo: Sixnet.Repo
 
   import Ecto.Query
@@ -278,33 +280,36 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
       histories(ctx, state, answers, %{nil => :waits, put: :in, delete: :waits})
     end
 
-    test "where they are no members", ctx do
-      absent = &absence(ctx, :put, &1)
+    test "where they have never been members", ctx do
+      state = &absence(ctx, :put, &1)
+      answers = [put: [{409, "not_a_member"}], delete: [{404, "not_found"}]]
+      histories(ctx, state, answers, %{nil => :out, put: :out, delete: :out})
+    end
 
-      in_before = fn club ->
+    test "where they were in and have left", ctx do
+      state = fn club ->
         members(ctx, :put, club)
         settle(ctx, [club])
-      end
-
-      left = fn club ->
-        in_before.(club)
-        absent.(club)
+        absence(ctx, :put, club)
         members(ctx, :delete, club)
       end
 
       answers = [put: [{409, "not_a_member"}], delete: [{404, "not_found"}]]
-      nothing = %{nil => :out, put: :out, delete: :out}
-      for state <- [absent, left], do: histories(ctx, state, answers, nothing)
+      histories(ctx, state, answers, %{nil => :out, put: :out, delete: :out})
+    end
 
-      # Taken out, that stands for as long as the claim does.
-      taken_out = fn club ->
-        in_before.(club)
-        absent.(club)
+    # That stands for as long as the claim does.
+    test "where the network took them out and they have left", ctx do
+      state = fn club ->
+        members(ctx, :put, club)
+        settle(ctx, [club])
+        absence(ctx, :put, club)
         assert "removed" = both(ctx, :delete, club)
         members(ctx, :delete, club)
       end
 
-      histories(ctx, taken_out, [put: answers[:put], delete: ["removed"]], nothing)
+      answers = [put: [{409, "not_a_member"}], delete: ["removed"]]
+      histories(ctx, state, answers, %{nil => :out, put: :out, delete: :out})
     end
   end
 
