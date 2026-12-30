@@ -184,21 +184,19 @@ defmodule SixnetAccounts.Cli.Shares do
   end
 
   @doc """
-  Withdraws every live share of a device that had an address in the
-  organisation and is not among `listed`, the nodes the control API listed
-  there. Its services there ended with its place, and none comes back with it.
+  Withdraws every live share of a device that is not among `listed`, the nodes the
+  control API listed in the organisation. A port is shared only where the device
+  has a place, so it had one and lost it, whether or not that was ever read here.
+  Its services there ended with its place, and none comes back with it.
   A share made after `asked_at`, which is before that list was asked for, is of a
   place the device has been given since, and is left.
   """
   @spec withdraw_unlisted(Ecto.UUID.t(), [Ecto.UUID.t()], DateTime.t()) :: :ok
   def withdraw_unlisted(org_id, listed, %DateTime{} = asked_at) do
-    had_a_place = from(a in DeviceAddress, where: a.org_id == ^org_id, select: a.node_id)
-
     withdraw_live(
       org_id,
       from(s in live_in(org_id),
-        where: s.node_id in subquery(had_a_place) and s.node_id not in ^listed,
-        where: s.inserted_at < ^asked_at
+        where: s.node_id not in ^listed and s.inserted_at < ^asked_at
       ),
       nil
     )

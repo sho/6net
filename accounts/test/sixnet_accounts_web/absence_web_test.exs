@@ -453,6 +453,34 @@ defmodule SixnetAccountsWeb.AbsenceWebTest do
       refute page =~ "bob-laptop"
     end
 
+    test "does not say that a device is in where its sign-in has lapsed", ctx do
+      node =
+        ctx.laptop.node_id
+        |> ControlStub.node(ctx.ada.id, "fd06::a")
+        |> Map.put("claim_lapsed", true)
+
+      control(%{node_path(ctx.acme, ctx.laptop) => {200, node}})
+      row = row(page(ctx.ada_conn, ctx.laptop), "Acme")
+      refute row =~ "In, at"
+      assert row =~ "sign-in has expired"
+      assert row =~ "/keep-out"
+    end
+
+    test "does not count an organisation that is closed as one to join again", ctx do
+      Repo.update_all(from(o in Org, where: o.id == ^ctx.acme.id),
+        set: [closed_at: DateTime.utc_now()]
+      )
+
+      control(absences(ctx, [absent(ctx.acme.id, ctx.laptop)]))
+      refute page(ctx.ada_conn, ctx.laptop) =~ "that you are not in now"
+    end
+
+    test "is a wide console, and says where it is in the top bar", ctx do
+      page = page(ctx.ada_conn, ctx.laptop)
+      assert page =~ ~s(<body class="shell-console">)
+      assert page =~ ~s(<a href="/" aria-current="page">Overview</a>)
+    end
+
     test "is linked from the first page, for each device", ctx do
       assert ctx.ada_conn |> get("/") |> html_response(200) =~
                ~s(href="/devices/#{ctx.laptop.node_id}")

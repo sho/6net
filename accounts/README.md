@@ -628,8 +628,9 @@ A person can keep a device of theirs out of one shared organisation and stay a
 member of it. The page is the device's, `/devices/<node id>`, linked from the
 first page, and is for that person alone: anybody else is answered 404, an owner
 of the organisation too. It says how the device stands in each shared
-organisation of theirs: they keep it out, it is in, it waits for an owner, or
-none of these. For each it offers to keep the device out or to let it back.
+organisation of theirs: they keep it out, it is in, its sign-in has expired, it
+waits for an owner, or none of these. For each it offers to keep the device out
+or to let it back.
 
 The control API keeps the choice
 ([`control/README.md`](../control/README.md#a-device-its-person-keeps-out)) and
@@ -647,12 +648,12 @@ nothing of it is kept here, so:
   told, nothing is sent;
 - what the device shares in an organisation is withdrawn when it is kept out,
   and is not shared again when it is let back. The events reader withdraws it as
-  well for a device that is listed in an organisation no more, for whatever
+  well for a device that is not listed in the organisation, for whatever
   reason;
 - a device is not kept out of its person's own organisation. That is where this
   service reads that a device is there at all;
-- 6net does not say why a device is not there. An owner's pages ask for nothing
-  of what a person keeps out.
+- 6net does not say that a person keeps a device out. An owner sees that the
+  device is not there.
 
 ### Deploying the device page
 

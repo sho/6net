@@ -260,6 +260,19 @@ defmodule SixnetAccounts.Control.EventsTest do
       assert length(unshares()) == 1
     end
 
+    test "is withdrawn though the device's place there was never read here", ctx do
+      %{ada: ada, personal: personal, acme: acme, laptop: laptop} = ctx
+
+      Repo.delete_all(
+        from(a in DeviceAddress, where: a.node_id == ^laptop and a.org_id == ^acme.id)
+      )
+
+      gone = %{everywhere(ada, personal, acme, laptop) | acme.id => []}
+      control([event(3, acme.id)], gone)
+      assert Events.poll(wait: 0) == :ok
+      assert withdrawn?(ctx.share)
+    end
+
     test "stays where it is listed still, with an address or without", ctx do
       %{ada: ada, personal: personal, acme: acme, laptop: laptop} = ctx
       lists = everywhere(ada, personal, acme, laptop)

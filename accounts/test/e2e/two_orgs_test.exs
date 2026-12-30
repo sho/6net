@@ -1857,6 +1857,19 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     press.(laptop, "let-back")
     addressed!(native, den.id, laptop)
 
+    # With its sign-in expired it keeps its address, and is not said to be in.
+    past = DateTime.utc_now() |> DateTime.add(-60) |> DateTime.to_iso8601()
+
+    assert %{"claim_lapsed" => true} =
+             api!(native, :put, "/nodes/#{laptop}/claim-expiry", 200, %{
+               expires_at: past,
+               shorten: true
+             })
+
+    assert here?.(laptop)
+    assert page.(laptop) =~ "sign-in has expired"
+    refute page.(laptop) =~ "In, at"
+
     for method <- ["PUT", "DELETE"],
         do: assert({method, "/api/v1/networks/#{den.id}/nodes/#{laptop}/absence"} in Lossy.lost())
 

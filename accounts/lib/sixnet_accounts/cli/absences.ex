@@ -56,18 +56,20 @@ defmodule SixnetAccounts.Cli.Absences do
 
     * `:kept_out` - they keep it out;
     * `{:in, address}` - it is in;
+    * `:lapsed` - it has its place, and its sign-in has expired;
     * `:waiting` - it waits for an owner to let it in;
     * `:out` - none of these. It is on its way in, or the organisation has it out;
     * `:not_ready` - the organisation's network is not made yet;
     * `:unknown` - the control API did not say.
   """
-  @type standing :: :kept_out | {:in, String.t()} | :waiting | :out | :not_ready | :unknown
+  @type standing ::
+          :kept_out | {:in, String.t()} | :lapsed | :waiting | :out | :not_ready | :unknown
 
   @typedoc """
   A device and its shared organisations. `claim` is what a form gives back.
   `orgs` is `:unknown` where the control API did not say what the person keeps
-  out. `elsewhere` is how many organisations it is kept out of that they are not
-  in now. `changeable` is whether it may be kept out of any: one that is
+  out. `elsewhere` is how many open organisations it is kept out of that they are
+  not in now. `changeable` is whether it may be kept out of any: one that is
   `:not_joined_yet` may only be let back, and one that is `:being_removed`
   neither.
   """
@@ -115,8 +117,13 @@ defmodule SixnetAccounts.Cli.Absences do
     end
   end
 
-  defp elsewhere(orgs, kept_out),
-    do: kept_out |> MapSet.difference(MapSet.new(orgs, & &1.id)) |> MapSet.size()
+  # A closed organisation is none to join again.
+  defp elsewhere(orgs, kept_out) do
+    others = MapSet.difference(kept_out, MapSet.new(orgs, & &1.id))
+    ids = MapSet.to_list(others)
+    closed = from(o in Org, where: o.id in ^ids and not is_nil(o.closed_at))
+    MapSet.size(others) - Repo.aggregate(closed, :count)
+  end
 
   # The networks the account keeps the device out of. One row that cannot be
   # read is a choice of theirs that would be missing.
@@ -167,6 +174,15 @@ defmodule SixnetAccounts.Cli.Absences do
 
   defp there(%Account{id: id} = account, org, node_id) do
     case Direct.read(account, "/networks/#{org.id}/nodes/#{node_id}") do
+      # It is listed still, with the address it keeps.
+      {:ok,
+       %{
+         "node_id" => ^node_id,
+         "owner" => %{"kind" => "user", "id" => ^id},
+         "claim_lapsed" => true
+       }} ->
+        :lapsed
+
       {:ok,
        %{
          "node_id" => ^node_id,

@@ -6,6 +6,10 @@ defmodule SixnetAccountsWeb.DevicesHTML do
   @doc "How a device stands in an organisation, to its person."
   def standing(:kept_out), do: "You keep it out"
   def standing({:in, address}), do: "In, at #{address}"
+
+  def standing(:lapsed),
+    do: "Its sign-in has expired. Run 6net login on the device to bring it back"
+
   def standing(:waiting), do: "Waiting for an owner to let it in"
 
   def standing(:out),

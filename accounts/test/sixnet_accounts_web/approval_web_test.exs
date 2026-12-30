@@ -194,6 +194,11 @@ defmodule SixnetAccountsWeb.ApprovalWebTest do
       assert page =~ "Turn approval off"
     end
 
+    test "is a wide console", ctx do
+      for conn <- [ctx.bob_conn, ctx.ada_conn],
+          do: assert(page(conn) =~ ~s(<body class="shell-console">))
+    end
+
     test "says beside the button how many come in when approval is turned off", ctx do
       rows = Enum.map([:bob, :ada, :cy], &row(ctx, &1))
 
@@ -291,6 +296,15 @@ defmodule SixnetAccountsWeb.ApprovalWebTest do
       control(%{"waiting" => {200, %{waiting: [row]}}})
       page = page(ctx.ada_conn, 503)
       refute page =~ "no-longer-cys"
+      refute page =~ "is waiting."
+    end
+
+    test "does not go by a row marked removed where neither it nor the list names a claim", ctx do
+      gone = device!(ctx.ada, enrollment_id: nil, removed_at: DateTime.utc_now()).node_id
+      row = row(ctx, :ada, %{node_id: gone, name: "ada-old", enrollment_id: nil})
+      control(%{"waiting" => {200, %{waiting: [row]}}})
+      page = page(ctx.ada_conn, 503)
+      refute page =~ "ada-old"
       refute page =~ "is waiting."
     end
 

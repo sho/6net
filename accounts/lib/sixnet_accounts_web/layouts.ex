@@ -7,7 +7,9 @@ defmodule SixnetAccountsWeb.Layouts do
   # in, approving a device, an invitation, a problem) is one focused card.
   @console [
     {SixnetAccountsWeb.HomeHTML, "show.html"},
+    {SixnetAccountsWeb.DevicesHTML, "show.html"},
     {SixnetAccountsWeb.OrgHTML, "show.html"},
+    {SixnetAccountsWeb.ApprovalHTML, "show.html"},
     {SixnetAccountsWeb.PolicyHTML, "show.html"},
     {SixnetAccountsWeb.InspectionHTML, "check.html"},
     {SixnetAccountsWeb.InspectionHTML, "refusals.html"},
@@ -42,5 +44,6 @@ defmodule SixnetAccountsWeb.Layouts do
   def section(%{conn: %Plug.Conn{request_path: "/account" <> _rest}}), do: :account
   def section(%{conn: %Plug.Conn{request_path: "/"}}), do: :overview
   def section(%{conn: %Plug.Conn{request_path: "/orgs/" <> _rest}}), do: :overview
+  def section(%{conn: %Plug.Conn{request_path: "/devices/" <> _rest}}), do: :overview
   def section(_assigns), do: nil
 end
