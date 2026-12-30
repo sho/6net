@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/sho/6net/client/internal/undelivered"
 )
 
 // callersEnd is the gateway's connection to a lease's caller, as the lease
@@ -140,6 +142,9 @@ func (c *callersEnd) SetWriteDeadline(at time.Time) error {
 	c.until = at
 	return c.Conn.SetWriteDeadline(at)
 }
+
+// Queued is what the connection under it answers (package undelivered).
+func (c *callersEnd) Queued() (int64, bool) { return undelivered.Bytes(c.Conn) }
 
 // CloseWrite tells the caller that its answer has ended.
 func (c *callersEnd) CloseWrite() error {

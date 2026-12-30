@@ -2315,8 +2315,15 @@ a device removed.
 - **A lease one of whose ends breaks.** The gateway tells an end of a lease
   that the stream has ended only where its connection to the other end said
   so. Where that connection broke instead (it was reset, or it stopped
-  answering), the end reads what had arrived and then a reset, and the lease
-  is over: the gateway does not pass on as whole what it saw cut. A program that
+  answering), the end reads all that had come from the other and then a reset,
+  and the lease is over: the gateway does not pass on as whole what it saw cut.
+  A service that answers and hangs up with its request unread is reset by its
+  own system, and its caller reads the answer that way. The end is reset once
+  its system has all of it. The lease keeps its slot until then, for as long as
+  the end goes on taking it: one that takes nothing for 30 seconds, or has not
+  taken it all in ten minutes (`OVERLAY_LEASE_SILENCE`), is reset with what it
+  has. What the end says meanwhile is thrown away. What the broken end's own
+  system had not passed on is lost there. A program that
   reads and writes at once has to heed the error of either, as below. What an
   end had sent before it ended its side is whole, whatever becomes of its
   connection afterwards. A service may answer without reading all of its
@@ -2728,7 +2735,9 @@ which is Docker's default, is enough.
 
 The leases that are open are closed first, as the stop begins, at both ends:
 the service at the far end is told its connection has ended, and the caller is
-reset, so that an answer that was cut does not read as a whole one. A caller
+reset, so that an answer that was cut does not read as a whole one. That is so
+too for a caller that is still being given what a service that broke had sent: the
+stop does not wait for it. A caller
 whose answer had ended is not reset. It has until the end of the stop, two
 seconds after the stop began, to take what is left of the answer, though it is
 still sending, and the gateway stays up for it that long and no longer. If its

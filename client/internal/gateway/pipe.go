@@ -9,6 +9,9 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/undelivered"
 )
 
 // A lease's connection is copied both ways until both directions are done,
@@ -72,6 +75,17 @@ import (
 // finished first, so what the end had sent is read to its last byte before
 // anything is made of it.
 //
+// **What an end sent before its connection broke is delivered first.** A reset
+// drops what is queued, so the other end is reset once its system has all that
+// the broken one had sent. It has to go on taking it: an end that takes nothing
+// for owedQuiet, or has not taken it all in Silence, is reset with what it has.
+// What the other end says meanwhile is read and thrown away, because an end can
+// have to say all it has before it reads. The lease holds its slot until then.
+// An end whose access was withdrawn is not one that broke, and nothing is
+// delivered for it: the other end is reset at once, as it is where the gateway
+// closes the lease itself (sever, in open.go), which also ends a delivery that
+// is under way.
+//
 // **An answer that ended is not cut.** Once the caller has been told that its
 // answer has ended, nothing that becomes of the service or of the lease
 // resets the caller (callersEnd). And a caller that is still sending when its
@@ -113,6 +127,12 @@ const (
 	callerWentOn
 )
 
+// owedQuiet is how long an end may take nothing of what it is owed, once the
+// other end's connection has broken. Silence is the most it has for all of it,
+// and is less than this only in a test. It is what a node gives the two sides of
+// a connection it carries (carry.Linger).
+const owedQuiet = 30 * time.Second
+
 // pipeBuffer is how much one direction reads at a time, which is what
 // io.Copy reads.
 const pipeBuffer = 32 << 10
@@ -137,6 +157,20 @@ type piped struct {
 	// are closed by whoever said so first, and nothing more is told to
 	// either.
 	over atomic.Bool
+
+	// owed is owedQuiet, and due is when an end has had all the time there is for
+	// what it is owed: Silence after it was first waited for.
+	owed    time.Duration
+	due     time.Time
+	dueOnce sync.Once
+	// heard is closed when the caller's direction is done with: what the caller
+	// sent has been given to the service, or will not be.
+	heard chan struct{}
+	// thrown says what the service says is thrown away.
+	thrown atomic.Bool
+	// callerGone and serviceGone are closed when a read says that the end's
+	// connection is over.
+	callerGone, serviceGone chan struct{}
 }
 
 // pipe copies both ways until both directions are done.
@@ -145,26 +179,31 @@ type piped struct {
 // so a protocol that half-closes is not cut short in the direction that is
 // still talking. Nothing here reads what it copies.
 //
-// Where its source broke instead, or was closed by the gateway's node for a
-// withdrawal, nothing more goes either way: the other end is reset and the
-// lease is over, so it does not go on holding its slot for an end that never
-// hangs up.
+// Where its source broke instead, the other end has what the source had sent
+// and is then reset, and the lease is over. Where the gateway's node closed the
+// source for a withdrawal the other end is reset at once. Either way the lease
+// does not go on holding its slot for an end that never hangs up.
 //
 // quiet is the limit the comment at the top of this file is about, and
 // giveUp is called when it is passed. giveUp closes both connections.
 func pipe(caller, service net.Conn, quiet time.Duration, giveUp func(stall)) {
-	p := &piped{caller: callers(caller), service: service, quiet: quiet, giveUp: giveUp}
+	p := &piped{caller: callers(caller), service: service, quiet: quiet, giveUp: giveUp, owed: owedQuiet}
+	p.copy()
+}
+
+func (p *piped) copy() {
+	p.heard, p.callerGone, p.serviceGone = make(chan struct{}), make(chan struct{}), make(chan struct{})
 
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		p.fromCaller()
-	}()
-	go func() {
-		defer wg.Done()
-		p.fromService()
-	}()
+		close(p.heard)
+		if p.thrown.Load() {
+			// Nothing is waited for on the service any more (throw).
+			_ = p.service.SetReadDeadline(time.Unix(1, 0))
+		}
+	})
+	wg.Go(p.fromService)
 	wg.Wait()
 }
 
@@ -183,6 +222,10 @@ func (p *piped) fromCaller() {
 		}
 	}
 
+	if err != nil && !errors.Is(err, io.EOF) {
+		close(p.callerGone)
+	}
+
 	// From here the service is listened to against the clock. A read of it
 	// that is waiting already is given the whole of the limit, from now.
 	p.ended.Store(true)
@@ -194,14 +237,14 @@ func (p *piped) fromCaller() {
 	case refused != nil:
 		// What is made of it is for the copy that reads the service.
 		if miswrote(refused) {
-			p.broke(p.caller, p.service)
+			p.cut(p.caller, p.service)
 		}
 		p.discard(err)
 	case errors.Is(err, io.EOF):
 		p.finished(p.service)
 	case !errors.Is(err, net.ErrClosed):
 		// Closed is what the gateway did itself, to both ends (open.go).
-		p.broke(p.service, p.caller)
+		p.broke(p.service, p.caller, p.serviceGone)
 	}
 }
 
@@ -211,8 +254,12 @@ func (p *piped) discard(err error) {
 	p.refused.Store(true)
 	p.lastly()
 	buf := make([]byte, pipeBuffer)
+	was := err
 	for err == nil {
 		_, err = p.caller.Read(buf)
+	}
+	if was == nil && !errors.Is(err, io.EOF) {
+		close(p.callerGone)
 	}
 	if timedOut(err) {
 		p.stalled(callerWentOn)
@@ -244,22 +291,75 @@ func (p *piped) fromService() {
 		}
 	}
 
+	if err != nil && !errors.Is(err, io.EOF) && !timedOut(err) {
+		close(p.serviceGone)
+	}
+
 	switch {
+	case miswrote(refused):
+		p.cut(p.service, p.caller)
 	case refused != nil:
-		// The caller is gone, or the gateway closed it. A caller that broke
-		// without ending its side is known by the error, and its service is
-		// reset. Where it had ended its side, or may have, it is for the copy
-		// that reads the caller, which reads what had come from it first.
+		// The caller is gone, or the gateway closed it. What the caller had sent
+		// is still being read, and how it ended with it, by the copy that reads
+		// the caller. That copy may be waiting for the service to take some of
+		// it. Where the caller is known by the error to have broken without
+		// ending its side, the service has as long for that as for the rest of
+		// what it is owed.
+		var delivered sync.WaitGroup
 		unknown := p.ended.Load() || errors.Is(refused, syscall.EPIPE) || errors.Is(refused, net.ErrClosed)
-		if miswrote(refused) || !unknown {
-			p.broke(p.service, p.caller)
+		if !unknown {
+			delivered.Go(func() {
+				p.deliver(p.service, p.serviceGone, p.heard)
+				select {
+				case <-p.heard:
+					// It has been made something of already.
+				default:
+					p.cut(p.service, p.caller)
+				}
+			})
 		}
+		if err == nil {
+			p.throw()
+		}
+		delivered.Wait()
 	case errors.Is(err, io.EOF):
 		p.finished(p.caller)
 		p.answered.Store(true)
 		p.lastly()
+	case errors.Is(err, net.ErrClosed), errors.Is(err, tsnode.ErrWithdrawn), timedOut(err):
+		// The gateway closed it, or its node did for a withdrawal, or it was
+		// given up.
+		p.cut(p.caller, p.service)
 	default:
-		p.broke(p.caller, p.service)
+		p.broke(p.caller, p.service, p.callerGone)
+	}
+}
+
+// throw reads what the service says and throws it away, until its direction
+// ends or the caller's is done with.
+func (p *piped) throw() {
+	p.thrown.Store(true)
+	buf := make([]byte, pipeBuffer)
+	for {
+		select {
+		case <-p.heard:
+			return
+		default:
+		}
+		_, err := p.service.Read(buf)
+		switch {
+		case err == nil:
+		case timedOut(err):
+			// The limit on a service whose caller has ended its side. Its
+			// answer is nobody's now, and the limits are those on what it
+			// takes.
+			_ = p.service.SetReadDeadline(time.Time{})
+		default:
+			if !errors.Is(err, io.EOF) {
+				close(p.serviceGone)
+			}
+			return
+		}
 	}
 }
 
@@ -367,14 +467,59 @@ func (p *piped) finished(dst net.Conn) {
 }
 
 // broke ends the lease because the connection to one of its ends, gone, is
-// no more. The other is reset: what it was being sent has been cut short, and
-// must not read as the whole of it.
-func (p *piped) broke(other, gone net.Conn) {
+// no more. The other is given what gone had sent, and is then reset: what it was
+// being sent has been cut short, and must not read as the whole of it. over is
+// closed when the other is gone too.
+//
+// The copy that calls it is the one that writes to other.
+func (p *piped) broke(other, gone net.Conn, over <-chan struct{}) {
+	if p.over.CompareAndSwap(false, true) {
+		p.deliver(other, over, nil)
+		reset(other)
+		_ = gone.Close()
+	}
+}
+
+// cut is broke with nothing delivered.
+func (p *piped) cut(other, gone net.Conn) {
 	if p.over.CompareAndSwap(false, true) {
 		reset(other)
 		_ = gone.Close()
 	}
 }
+
+// deliver waits until to has all it is owed, or has had the time there is for
+// it, or is gone. written is closed once all of it has been written, and is nil
+// where it has been.
+func (p *piped) deliver(to net.Conn, gone, written <-chan struct{}) {
+	quiet := p.owed
+	if p.quiet > 0 {
+		quiet = min(quiet, p.quiet)
+		p.dueOnce.Do(func() { p.due = time.Now().Add(p.quiet) })
+	}
+	until := p.due
+	for written != nil {
+		if !undelivered.Wait(to, quiet, until, gone) {
+			return
+		}
+		// It has all that was written, and more may be on its way.
+		select {
+		case <-written:
+			written = nil
+		case <-gone:
+			return
+		case <-time.After(deliverLook):
+			if !until.IsZero() && !time.Now().Before(until) {
+				return
+			}
+		}
+	}
+	undelivered.Wait(to, quiet, until, gone)
+}
+
+// deliverLook is the time between two looks at an end that has all that was
+// written to it while more is being written.
+const deliverLook = 10 * time.Millisecond
 
 func (p *piped) stalled(why stall) {
 	if p.over.CompareAndSwap(false, true) && p.giveUp != nil {
