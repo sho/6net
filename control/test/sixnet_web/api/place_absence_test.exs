@@ -218,6 +218,7 @@ defmodule SixnetWeb.Api.PlaceAbsenceTest do
       place(ctx, :delete, work, 200)
       told = story(ctx, work)
       keep_out!(ctx, work)
+      assert %{"status" => "removed"} = place(ctx, :delete, work, 200)
       let_back!(ctx, work)
       reconciled!(ctx, [work])
       refute in?(ctx, work)

@@ -1750,8 +1750,10 @@ know who is asking on whose behalf: send it only for that person.
   before `PUT /networks/:id/members/:person_id`, the device is never in. Nor need
   the network be open.
 - **It outranks the network's decisions.** While it lasts, `PUT` of the device's
-  place is 409 `absent` and `DELETE` of it 404, and the device does not
-  [wait for approval](#devices-that-wait-for-approval).
+  place is 409 `absent`, and the device does not
+  [wait for approval](#devices-that-wait-for-approval). `DELETE` of its place is
+  404, as for any device with none to end, or `removed` still where such a call
+  ended it before.
 - **It lasts** through the person's leaving and coming back, a close and a
   reopening, and a lapse of the tenant's claim and its renewal. It is of the claim
   the tenant has on the device now, and goes with it: a device the tenant lets go
