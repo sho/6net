@@ -6,6 +6,7 @@ defmodule Sixnet.Overlay.Grants do
   `node_grant_events` and lets the ledger's projection write the row. Nothing
   here updates a projection column directly: a repair is
   `mix ledger.rebuild --ledger overlay_node_grants`, never an `UPDATE`.
+  `put_names_right/1` says why it has the one exception.
 
   ## Host index allocation
 
@@ -47,11 +48,9 @@ defmodule Sixnet.Overlay.Grants do
 
   `dns_label` is the node's name as it stood at grant time, slugified and made
   unique within the organization. **A rename does not relabel**: `renamed` is
-  an event on the node's own stream, and this stream never hears it. Making a
-  rename propagate would be a new `relabelled` kind here — a future amendment,
-  not something a reader should assume is already true.
+  an event on the node's own stream, and this stream never hears it.
 
-  A place that changes hands is the one exception, because its name says whose
+  A place that changes hands is one exception, because its name says whose
   it is: a link's is `<name>.<provider-slug>`, with the slug exactly as the
   provider has it (`NodeGrant.provider_part/1`), and the device's own `<name>`.
   One that passes to a link of another provider's has that provider's slug in
@@ -61,6 +60,11 @@ defmodule Sixnet.Overlay.Grants do
   A name a device has had as its own in an organization is not given to another
   device there, and the device has it again when its place is its own again. The
   place's events are what say it had it.
+
+  The other exception is a place whose events give it a name that another
+  device's place shows. It is given a new one, `<name>-2` or the next number that
+  is free, by a `relabeled` of its own: at the next write to the place
+  (`renamed_first/3`), or by `Sixnet.Release.misnamed_places/1`.
 
   ## A place is its device's own or a link's, and may change hands
 
@@ -96,6 +100,7 @@ defmodule Sixnet.Overlay.Grants do
   import Ecto.Query
 
   alias Sixnet.Subjects.Subject
+  alias Sixnet.Actor
   alias Sixnet.Overlay.Network
   alias Sixnet.Slug
   alias Sixnet.Ledger
@@ -1468,74 +1473,255 @@ defmodule Sixnet.Overlay.Grants do
   @typedoc "What a link's place is named from: the device's name with the provider, and its slug."
   @type link_name :: {source_label :: String.t(), provider_slug :: String.t()}
 
-  @typedoc "A place whose row has another name (`label`) than its events give it (`named`)."
+  @typedoc """
+  A place whose row has another name (`label`) than its events give it
+  (`named`). `holder` is the node that keeps that name in the network, or nil
+  where it is this place's to have.
+  """
   @type misnamed :: %{
           id: Ecto.UUID.t(),
           network: Network.t(),
           node_id: Ecto.UUID.t(),
           label: String.t(),
-          named: String.t()
+          named: String.t(),
+          holder: Ecto.UUID.t() | nil
         }
 
   @doc """
-  The places, active and ended, whose row has another name than their events
-  give them: the one the last event that carries a name has
-  (`Sixnet.Overlay.NodeGrantReducer`). For `Sixnet.Release.misnamed_places/1`.
-  Reads only, in one statement. In the order of the network's slug, then the
-  name in the row.
+  The places, active and ended, of this network or of all, whose row has another
+  name than their events give them: the one the last event that carries a name
+  has (`Sixnet.Overlay.NodeGrantReducer`). For
+  `Sixnet.Release.misnamed_places/1`. Reads only, in two statements. In the
+  order of the network's slug, then the name in the row.
+
+  Where the events of several places give one name, one of them keeps it: the
+  one whose row shows it, and otherwise the one that was given it first. It is
+  the `holder` of the others. A row that shows a name its own events do not
+  give it holds nothing.
   """
-  @spec misnamed() :: [misnamed()]
-  def misnamed do
-    names =
-      from(event in NodeGrantEvent,
-        where: event.kind in ["granted", "reactivated"],
-        where: fragment("?->>'dns_label' IS NOT NULL", event.payload),
+  @spec misnamed(Ecto.UUID.t() | :all) :: [misnamed()]
+  def misnamed(network_id \\ :all) do
+    places =
+      Repo.all(
+        from([place, name] in placed_names(network_id),
+          join: network in assoc(place, :organization),
+          where: place.dns_label != name.label,
+          select: %{
+            id: place.id,
+            network: network,
+            node_id: place.node_id,
+            label: place.dns_label,
+            named: name.label
+          }
+        )
+      )
+
+    holders = holders(places, network_id)
+
+    places
+    |> Enum.map(fn place ->
+      # Its own where the second statement no longer finds the name.
+      {holder_id, holder} =
+        Map.get(holders, {place.network.id, place.named}, {place.id, place.node_id})
+
+      Map.put(place, :holder, if(holder_id != place.id, do: holder))
+    end)
+    # Sorted here and not by the database, whose collation is not this order.
+    |> Enum.sort_by(&{&1.network.slug, &1.label, &1.node_id})
+  end
+
+  # Of each name these places' events give, the place that keeps it and its node.
+  defp holders([], _network_id), do: %{}
+
+  defp holders(places, network_id) do
+    names = places |> Enum.map(& &1.named) |> Enum.uniq()
+    networks = places |> Enum.map(& &1.network.id) |> Enum.uniq()
+
+    from([place, name] in placed_names(network_id),
+      where: place.organization_id in ^networks and name.label in ^names,
+      order_by: [desc: place.dns_label == name.label, asc: name.org_seq],
+      select: {{place.organization_id, name.label}, {place.id, place.node_id}}
+    )
+    |> Repo.all()
+    # The first of each name is the one that keeps it.
+    |> Enum.reverse()
+    |> Map.new()
+  end
+
+  # Each place with the name its events give it.
+  defp placed_names(network_id) do
+    given =
+      from(event in naming_events(),
         distinct: event.node_grant_id,
         order_by: [desc: event.seq],
         select: %{
           node_grant_id: event.node_grant_id,
           organization_id: event.organization_id,
+          org_seq: event.org_seq,
           label: fragment("?->>'dns_label'", event.payload)
         }
       )
 
+    given = if network_id == :all, do: given, else: where(given, organization_id: ^network_id)
+
     from(place in NodeGrant,
-      join: name in subquery(names),
-      on: name.node_grant_id == place.id and name.organization_id == place.organization_id,
-      join: network in assoc(place, :organization),
-      where: place.dns_label != name.label,
-      select: %{
-        id: place.id,
-        network: network,
-        node_id: place.node_id,
-        label: place.dns_label,
-        named: name.label
-      }
+      join: name in subquery(given),
+      on: name.node_grant_id == place.id and name.organization_id == place.organization_id
     )
-    |> Repo.all()
-    # Sorted here and not by the database, whose collation is not this order.
-    |> Enum.sort_by(&{&1.network.slug, &1.label, &1.node_id})
+  end
+
+  # The events that give a place its name, as `NodeGrantReducer` reads them.
+  defp naming_events do
+    from(event in NodeGrantEvent,
+      where: event.kind in ["granted", "reactivated", "relabeled"],
+      where: fragment("?->>'dns_label' IS NOT NULL", event.payload)
+    )
   end
 
   @doc """
-  Writes a place's row again from its events, and queues the renders a change of
-  its name owes, in one transaction. It appends no event.
+  Gives each place of a network that `misnamed/1` lists the name its events give
+  it, or a new one where another device keeps that name, and queues the renders
+  it owes. All of them, or none: one transaction under the network's grant lock,
+  which every writer of a place takes first, and the places are read again under
+  it.
 
-  It waits for the organization's grant lock, which every writer of the place
-  takes first, so `Sixnet.Ledger.rebuild/3` finds nobody at work under it.
+  A place that has its name to itself has its row written again, and no event. A
+  place whose name another keeps has a `relabeled` appended, as in a write to it
+  (`renamed_first/3`).
+
+  The rows are first set aside under a name that is no device's, the place's own
+  id, so that places with each other's names can each have their own: the
+  database refuses two rows of one name at any moment. It is the one update of
+  the projection outside the ledger. No other transaction sees it, since each of
+  those rows is written from its events before this one commits.
+
+  Answers the places as they were, each with the name it has now as `now`. A
+  refusal, or a statement the database did not answer in time, is an
+  `{:error, _}`, so that a caller with several networks can go on.
   """
-  @spec rewrite_from_events(misnamed()) :: {:ok, NodeGrant.t()} | {:error, term()}
-  def rewrite_from_events(%{id: grant_id, network: %Network{id: org_id}}) do
+  @spec put_names_right(Network.ref()) ::
+          {:ok, [%{required(:now) => String.t(), optional(atom()) => term()}]} | {:error, term()}
+  def put_names_right(%{id: org_id}) do
     AfterCommit.transact(fn ->
-      with :ok <- lock_org(NodeGrantEvent, org_id),
-           {:ok, %NodeGrant{} = grant} <-
-             Ledger.rebuild(NodeGrantEvent.ledger_spec(), grant_id, organization_id: org_id),
-           {:ok, _renders} <- enqueue_after_grant_change(grant) do
-        ResourceChanges.announce(org_id, "node_grants", grant.node_id)
-        ResourceChanges.refusals_changed(org_id)
-        {:ok, grant}
+      with :ok <- lock_org(NodeGrantEvent, org_id) do
+        places = misnamed(org_id)
+        set_aside(places)
+        {renamed, kept} = Enum.split_with(places, & &1.holder)
+
+        with {:ok, written} <- each_named(kept, &written_again(&1, org_id)),
+             {:ok, relabeled} <- each_named(renamed, &relabel(&1, org_id)),
+             do: {:ok, written ++ relabeled}
       end
     end)
+  rescue
+    refusal in [
+      Postgrex.Error,
+      DBConnection.ConnectionError,
+      Ecto.ConstraintError,
+      Ecto.StaleEntryError
+    ] ->
+      {:error, refusal}
+  end
+
+  defp set_aside(places) do
+    ids = Enum.map(places, & &1.id)
+
+    Repo.update_all(
+      from(place in NodeGrant,
+        where: place.id in ^ids,
+        update: [set: [dns_label: fragment("?::text", place.id)]]
+      ),
+      []
+    )
+  end
+
+  defp each_named(places, write) do
+    Enum.reduce_while(places, {:ok, []}, fn place, {:ok, done} ->
+      case write.(place) do
+        {:ok, %NodeGrant{dns_label: now}} -> {:cont, {:ok, [Map.put(place, :now, now) | done]}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  defp written_again(%{id: grant_id}, org_id) do
+    with {:ok, %NodeGrant{} = grant} <-
+           Ledger.rebuild(NodeGrantEvent.ledger_spec(), grant_id, organization_id: org_id),
+         {:ok, _renders} <- enqueue_after_grant_change(grant) do
+      ResourceChanges.announce(org_id, "node_grants", grant.node_id)
+      ResourceChanges.refusals_changed(org_id)
+      {:ok, grant}
+    end
+  end
+
+  defp relabel(%{id: grant_id, named: named}, org_id) do
+    actor = Actor.system(:misnamed_places, network_id: org_id)
+    append(actor, grant_id, org_id, [relabeled(grant_id, org_id, named)])
+  end
+
+  # A new name for a place, from the one its events give it, as an event. The
+  # link it is by, if any, is in the event so that a link's name is not read as
+  # one the device has had as its own (`own_labels/0`).
+  defp relabeled(grant_id, org_id, named) do
+    %{link_id: link_id} =
+      Ledger.replay(NodeGrantEvent.ledger_spec(), grant_id, organization_id: org_id)
+
+    # Nor a name that is another place's by its events and not in its row.
+    given =
+      Repo.all(from([place, name] in placed_names(org_id), select: {place.id, name.label}))
+
+    label = named |> String.split(".") |> mint_dns_label(org_id, grant_id, given)
+    %{kind: "relabeled", payload: %{"dns_label" => label, "link_id" => link_id}}
+  end
+
+  # The events of a write to a place that is there already, begun with a
+  # `relabeled` where the row is about to be given a name that another place's
+  # row has. Every write folds the whole stream into the row, so whichever write
+  # comes first gives it.
+  #
+  # It costs a write one statement: the place's row by its id and the last of
+  # its own events that has a name. Where the two agree, as they do but for a
+  # place `misnamed/1` lists, that is all. An event that carries a name is given
+  # one nobody has where it is made, and nothing is asked.
+  #
+  # The caller holds the organization's grant lock.
+  defp renamed_first([_ | _] = events, grant_id, org_id) do
+    with false <- Enum.any?(events, &is_binary(&1.payload["dns_label"])),
+         named when is_binary(named) <- owed_name(grant_id, org_id),
+         true <- shown_by_another?(named, grant_id, org_id) do
+      [relabeled(grant_id, org_id, named) | events]
+    else
+      _its_own -> events
+    end
+  end
+
+  # The name the place's events give it where its row has another, or nil.
+  defp owed_name(grant_id, org_id) do
+    last =
+      from(event in naming_events(),
+        where: event.node_grant_id == ^grant_id and event.organization_id == ^org_id,
+        order_by: [desc: event.seq],
+        limit: 1,
+        select: %{label: fragment("?->>'dns_label'", event.payload)}
+      )
+
+    Repo.one(
+      from(place in NodeGrant,
+        join: name in subquery(last),
+        on: name.label != place.dns_label,
+        where: place.id == ^grant_id,
+        select: name.label
+      )
+    )
+  end
+
+  defp shown_by_another?(name, grant_id, org_id) do
+    Repo.exists?(
+      from(place in NodeGrant,
+        where: place.organization_id == ^org_id and place.dns_label == ^name,
+        where: place.id != ^grant_id
+      )
+    )
   end
 
   @doc """
@@ -1688,9 +1874,10 @@ defmodule Sixnet.Overlay.Grants do
   a guest's node is no longer one of the consumer's once its grant is ended,
   so it has to be named.
 
-  About eleven statements a guest: the savepoint and its release, the
-  stream's two locks, two sequence reads, the event, the fold's read of the
-  stream, the grant's row read and written, and the change feed's row.
+  About twelve statements a guest: the savepoint and its release, the question
+  about its name, the stream's two locks, two sequence reads, the event, the
+  fold's read of the stream, the grant's row read and written, and the change
+  feed's row.
   """
   @spec deactivate_link_guest_under_savepoint(term(), NodeGrant.t(), String.t()) ::
           :ok | {:error, term()}
@@ -1742,7 +1929,11 @@ defmodule Sixnet.Overlay.Grants do
         NodeGrantEvent.ledger_spec(),
         grant_id,
         actor,
-        [%{kind: "deactivated", payload: %{"reason" => reason}}],
+        renamed_first(
+          [%{kind: "deactivated", payload: %{"reason" => reason}}],
+          grant_id,
+          org_id
+        ),
         organization_id: org_id
       )
 
@@ -1889,8 +2080,9 @@ defmodule Sixnet.Overlay.Grants do
   # link's now and shows the link's name: the place's events have it. A place
   # that is its device's own shows its own name, so its events are not read.
   #
-  # `but` is the place being named, whose own label is not taken from it.
-  defp mint_dns_label([head | rest], org_id, but \\ nil) do
+  # `but` is the place being named, whose own label is not taken from it, and
+  # `given` is any other names that are used, each with its place.
+  defp mint_dns_label([head | rest], org_id, but \\ nil, given \\ []) do
     shown =
       Repo.all(
         from(grant in NodeGrant,
@@ -1908,7 +2100,7 @@ defmodule Sixnet.Overlay.Grants do
       )
 
     taken =
-      (shown ++ kept)
+      (shown ++ kept ++ given)
       |> Enum.reject(fn {id, _label} -> id == but end)
       |> MapSet.new(fn {_id, label} -> label end)
 
@@ -1951,8 +2143,12 @@ defmodule Sixnet.Overlay.Grants do
   # publishes, the paths that end on it — is withdrawn by `deactivate/3`
   # through the writers that own those streams, and each of those queues the
   # far ends from the stream it lands on.
+  #
+  # The caller holds the organization's grant lock, for `renamed_first/3`.
   defp append_projected(actor, grant_id, org_id, events, opts \\ []) do
     AfterCommit.transact(fn ->
+      events = renamed_first(events, grant_id, org_id)
+
       with {:ok, appended, grant} <-
              Ledger.append_now_projected(
                Repo,

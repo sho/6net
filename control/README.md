@@ -472,12 +472,29 @@ release runs:
 It writes nothing. A name the sweep changes in step 2 is not listed beforehand:
 the sweep changes it, and the command lists what is still wrong afterwards.
 Where its one line says `0 places` there is nothing to do. Where it lists one,
-have each written again from its events, and its renders queued:
+have each put right, and its renders queued:
 
     bin/sixnet eval 'Sixnet.Release.misnamed_places(rewrite: true)'
 
-A place whose name another device has is listed as `REFUSED` and is left as it
-is. Each run asks again for every place it lists.
+A place whose name no other device has is written again from its events. One
+whose name another device has, which the list says, is given a new name: the
+next number that is free after it, as in `phone-2`, or `phone-2.partner` for a
+place by a link. It keeps its address, and its timeline has a `relabeled`. Each
+is told in a line, and a rule written for the name it had needs the new one:
+
+    RENAMED: node <id> in network <id>: phone.partner is now phone-2
+    rewrote 0, renamed 1, refused 0
+
+Run it again: it says `0 places`. A write to such a place puts its name right in
+the same way, so a place may be right before the command comes to it.
+
+**`REFUSED`** is a network where a write itself failed, with the kind of error.
+All of its places are left as they were. Each run asks again for every place it
+lists. A place's name being another device's is not refused.
+
+Run the command only once this release alone serves. After a `relabeled` has been
+written, do not roll back past this release: an earlier one does not read the
+new name.
 
 ### A reopen gives each machine and runtime its place, at the deploy that first has that rule
 

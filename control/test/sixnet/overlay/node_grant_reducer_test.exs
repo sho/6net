@@ -110,6 +110,33 @@ defmodule Sixnet.Overlay.NodeGrantReducerTest do
     end
   end
 
+  describe "a `relabeled`" do
+    @placed %{
+      "node_id" => "n-1",
+      "organization_id" => "org-1",
+      "host_index" => 7,
+      "dns_label" => "phone",
+      "link_id" => "link-1"
+    }
+
+    test "changes the label and nothing else, of a place that is active and of one that has ended" do
+      stood = [event("granted", @placed), event("tags_set", %{"tags" => ["tag:db"]})]
+      relabeled = event("relabeled", %{"dns_label" => "phone-2", "link_id" => nil})
+
+      for events <- [stood, stood ++ [event("deactivated", %{"reason" => "left"})]] do
+        assert NodeGrantReducer.reduce(events ++ [relabeled]) ==
+                 %{NodeGrantReducer.reduce(events) | dns_label: "phone-2"}
+      end
+    end
+
+    # The rule in the README that a release which does not have the kind is not
+    # run once one is written: a kind the fold does not know leaves the label.
+    test "is not read by a fold that does not have the kind, which gives the name before it" do
+      events = [event("granted", @placed), event("not_known", %{"dns_label" => "phone-2"})]
+      assert NodeGrantReducer.reduce(events).dns_label == "phone"
+    end
+  end
+
   test "a grant taken up again returns on the very same host index" do
     state =
       NodeGrantReducer.reduce([

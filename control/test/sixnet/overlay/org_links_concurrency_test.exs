@@ -17,8 +17,9 @@ defmodule Sixnet.Overlay.OrgLinksConcurrencyTest do
       the transaction that closes it: none when the close does not commit,
       and all of them by its commit, with no moment between at which the
       network is closed and they are owed nothing.
-    * that a place's name is written again from its events once whoever
-      holds the network's grant lock is done, and is not refused for it.
+    * that a network's places are given the names their events have, or a new
+      one, all at once or not at all: beside another writer and beside a
+      second command, with no other name seen on the way.
 
   So this runs unsandboxed and deletes what it committed.
   """
@@ -256,12 +257,10 @@ defmodule Sixnet.Overlay.OrgLinksConcurrencyTest do
     end
   end
 
-  describe "a place's name written again from its events" do
-    test "waits for a writer that holds the network's grant lock, and is then written", ctx do
-      place = unboxed(fn -> Repo.get_by!(NodeGrant, node_id: ctx.db.id, link_id: ctx.link.id) end)
-      row = from(g in NodeGrant, where: g.id == ^place.id)
-      unboxed(fn -> Repo.update_all(row, set: [dns_label: "another"]) end)
-      assert [misnamed] = Enum.filter(unboxed(&Grants.misnamed/0), &(&1.id == place.id))
+  describe "a network's places given the names their events have" do
+    test "wait for a writer that holds the network's grant lock, and are then written", ctx do
+      place = place_of(ctx, ctx.db)
+      show!(place, "another")
 
       # Another writer of the network's places, with its lock and nothing else.
       holding =
@@ -269,13 +268,118 @@ defmodule Sixnet.Overlay.OrgLinksConcurrencyTest do
           Repo.transaction(fn -> Grants.lock_org(NodeGrantEvent, ctx.consumer.id) end)
         end)
 
-      writing = Task.async(fn -> unboxed(fn -> Grants.rewrite_from_events(misnamed) end) end)
+      writing = Task.async(fn -> put_right(ctx) end)
       assert eventually(fn -> waiting_for_advisory_lock() == 1 end)
 
       assert {:ok, :ok} = resume(holding)
-      assert {:ok, %NodeGrant{dns_label: name}} = Task.await(writing, 20_000)
+      assert {:ok, [%{now: name, holder: nil}]} = Task.await(writing, 20_000)
       assert name == place.dns_label
-      assert unboxed(fn -> Repo.one!(row) end).dns_label == place.dns_label
+      assert shown(place) == place.dns_label
+    end
+
+    test "are given a new one once by two commands at the same moment", ctx do
+      place = name_taken!(ctx)
+      first = paused_after(&set_aside?/1, fn -> Grants.put_names_right(ctx.consumer) end)
+      second = Task.async(fn -> put_right(ctx) end)
+      assert eventually(fn -> waiting_for_advisory_lock() == 1 end)
+
+      assert {:ok, [%{now: new}]} = resume(first)
+      assert {:ok, []} = Task.await(second, 20_000)
+      assert shown(place) == new
+      assert kinds(place) == ["granted", "relabeled"]
+    end
+
+    test "are given a new one once by the command and a write after it", ctx do
+      place = name_taken!(ctx)
+      command = paused_after(&set_aside?/1, fn -> Grants.put_names_right(ctx.consumer) end)
+      write = Task.async(fn -> unboxed(fn -> Grants.deactivate(actor(), place, "ended") end) end)
+      assert eventually(fn -> waiting_for_advisory_lock() == 1 end)
+
+      assert {:ok, [%{now: new}]} = resume(command)
+      assert {:ok, %NodeGrant{status: :inactive, dns_label: ^new}} = Task.await(write, 20_000)
+      assert kinds(place) == ["granted", "relabeled", "deactivated"]
+    end
+
+    test "are given a new one once by a write and the command after it", ctx do
+      place = name_taken!(ctx)
+
+      write =
+        paused_after(&(&1.query =~ ~s(INSERT INTO "node_grant_events")), fn ->
+          Grants.deactivate(actor(), place, "ended")
+        end)
+
+      command = Task.async(fn -> put_right(ctx) end)
+      assert eventually(fn -> waiting_for_advisory_lock() == 1 end)
+
+      assert {:ok, %NodeGrant{status: :inactive, dns_label: new}} = resume(write)
+      assert new != place.dns_label
+      assert {:ok, []} = Task.await(command, 20_000)
+      assert shown(place) == new
+      assert kinds(place) == ["granted", "relabeled", "deactivated"]
+    end
+
+    test "are seen by nobody else under any other name, in a ring of three", ctx do
+      ring = for node <- [ctx.db, ctx.cache, ctx.member], do: place_of(ctx, node)
+      for place <- ring, do: show!(place, "aside-#{place.host_index}")
+      wrong = tl(Enum.map(ring, & &1.dns_label)) ++ [hd(ring).dns_label]
+      for {place, name} <- Enum.zip(ring, wrong), do: show!(place, name)
+
+      command = paused_after(&set_aside?/1, fn -> Grants.put_names_right(ctx.consumer) end)
+      assert Enum.map(ring, &shown/1) == wrong
+
+      assert {:ok, [_, _, _]} = resume(command)
+      assert Enum.map(ring, &shown/1) == Enum.map(ring, & &1.dns_label)
+      for place <- ring, do: assert(kinds(place) == ["granted"])
+    end
+
+    test "are as they were where it is stopped before it commits", ctx do
+      place = name_taken!(ctx)
+      jobs = renders()
+
+      for stop? <- [&set_aside?/1, &(&1.query =~ "oban_jobs")] do
+        killed_at(stop?, fn -> Grants.put_names_right(ctx.consumer) end)
+        assert shown(place) == "another"
+        assert kinds(place) == ["granted"]
+        assert renders() == jobs
+      end
+    end
+
+    defp put_right(ctx), do: unboxed(fn -> Grants.put_names_right(ctx.consumer) end)
+    defp set_aside?(meta), do: meta.query =~ ~s(UPDATE "node_grants") and meta.query =~ "::text"
+
+    defp place_of(ctx, node) do
+      unboxed(fn ->
+        Repo.get_by!(NodeGrant, node_id: node.id, organization_id: ctx.consumer.id)
+      end)
+    end
+
+    defp show!(%NodeGrant{id: id}, name) do
+      row = from(g in NodeGrant, where: g.id == ^id)
+      {1, _} = unboxed(fn -> Repo.update_all(row, set: [dns_label: name]) end)
+    end
+
+    defp shown(%NodeGrant{id: id}), do: unboxed(fn -> Repo.get!(NodeGrant, id).dns_label end)
+
+    defp kinds(%NodeGrant{id: id}) do
+      events =
+        from(e in NodeGrantEvent, where: e.node_grant_id == ^id, order_by: e.seq, select: e.kind)
+
+      unboxed(fn -> Repo.all(events) end)
+    end
+
+    # The database's place shows another name than its events give it, and
+    # another device in the network has that one.
+    defp name_taken!(ctx) do
+      place = place_of(ctx, ctx.db)
+      show!(place, "another")
+
+      unboxed(fn ->
+        scope = Actor.system(:test, network_id: ctx.consumer.id)
+        {_node, grant} = machine_node_fixture(scope, name: place.dns_label)
+        assert grant.dns_label == place.dns_label
+      end)
+
+      place
     end
   end
 
