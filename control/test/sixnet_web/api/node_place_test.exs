@@ -437,8 +437,13 @@ defmodule SixnetWeb.Api.NodePlaceTest do
 
       for seconds <- [-60, -2, 2, 60] do
         assert in?(ctx, ctx.network) and in?(ctx, second)
+        %{id: claim} = NodeClaims.live_for(ctx.laptop, NodeClaims.tenant_of(ctx.network))
         call!(ctx.cred, :delete, "/nodes/#{ctx.laptop}", 200)
-        for network <- [ctx.network, second], do: refute(row(ctx, network).status == :active)
+
+        for network <- [ctx.network, second] do
+          refute row(ctx, network).status == :active
+          assert last_end(ctx, network)["claim_id"] == claim
+        end
 
         # Of one tenant, so of both its networks.
         claimed!(ctx, ctx.network, ctx.person)
@@ -471,6 +476,20 @@ defmodule SixnetWeb.Api.NodePlaceTest do
       place(stranger, :put, ctx.network, 404)
       assert %{"status" => "removed"} = place(%{stranger | enrollment: nil}, :delete, theirs, 200)
     end
+  end
+
+  # What the last end of the device's place says.
+  defp last_end(ctx, network) do
+    %{id: id} = row(ctx, network)
+
+    Repo.one!(
+      from(e in NodeGrantEvent,
+        where: e.node_grant_id == ^id and e.kind == "deactivated",
+        order_by: [desc: e.seq],
+        limit: 1,
+        select: e.payload
+      )
+    )
   end
 
   # Claimed for the person by the network's tenant, with no enrolment.
