@@ -22,7 +22,9 @@ defmodule SixnetAccounts.ControlContractTest do
   alias SixnetAccounts.Control.Lanes
   alias SixnetAccounts.Control.Reconcile
   alias SixnetAccounts.Control.State
+  alias SixnetAccounts.Orgs.Inspection
   alias SixnetAccounts.Orgs.Org
+  alias SixnetAccounts.Orgs.Policies
 
   @moduletag :contract
 
@@ -86,6 +88,32 @@ defmodule SixnetAccounts.ControlContractTest do
     call = %{method: :put, path: "/networks/#{org.id}", body: %{"name" => "Other"}, key: key}
     assert {:ok, %{status: 422, error: "idempotency_key_reused"}} = Client.call(call)
     assert account
+  end
+
+  test "a network says what was refused, what was done and what may be reached", %{
+    account: account,
+    org: org
+  } do
+    assert Lanes.deliver(org.id) == :done
+    slug = Repo.reload!(org).slug
+
+    assert {:ok, _org, _saved} = Policies.set(account, slug, ~s({"grants": []}))
+
+    assert {:ok, _org, []} = Inspection.refusals(account, slug)
+    assert {:ok, _org, %{events: events, older: nil}} = Inspection.activity(account, slug)
+    saved = Enum.find(events, &(&1.what == {"network_policy_events", "policy_set"}))
+    assert %{by: by, at: %DateTime{} = at, device: nil} = saved
+    assert by == account.label
+
+    # What was done at that time or later is not on the page before it.
+    before = DateTime.to_iso8601(at)
+    assert {:ok, _org, %{events: earlier}} = Inspection.activity(account, slug, before)
+    assert earlier == Enum.filter(events, &DateTime.before?(&1.at, at))
+
+    question = %{from: UUIDv7.generate(), to: UUIDv7.generate(), port: 22, proto: "tcp"}
+
+    assert Inspection.check(account, slug, question) ==
+             {:ok, %{allowed: false, why: :not_in_network}}
   end
 
   test "a slug that is taken is replaced", %{org: org} do

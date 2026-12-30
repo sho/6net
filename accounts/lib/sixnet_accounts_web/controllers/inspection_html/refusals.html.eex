@@ -1,0 +1,39 @@
+<nav class="crumbs" aria-label="Breadcrumb">
+  <a href="<%= ~p"/orgs/#{@org.slug}" %>"><%= icon(:back) %>Back to <%= @org.name %></a>
+</nav>
+<header class="page-head">
+  <div class="page-title">
+    <h1>Refused connections</h1>
+  </div>
+</header>
+
+<p class="measure dim">Connections between devices here that the network did not let through. One that has been allowed since is not listed.</p>
+
+<%= if @refusals == [] do %>
+<div class="box">
+  <p class="empty">Nothing was refused lately.</p>
+</div>
+<% else %>
+<div class="box">
+  <table class="table">
+    <thead>
+      <tr><th scope="col">From</th><th scope="col">To</th><th scope="col">Port</th><th scope="col">Last</th><th scope="col">Why</th></tr>
+    </thead>
+    <tbody>
+<%= for refusal <- @refusals do %>
+      <tr>
+<%= for {label, device} <- [{"From", refusal.from}, {"To", refusal.to}] do %>
+        <td data-label="<%= label %>"><div><strong><%= called(device) %></strong><%= if device.owner do %> <span class="dim small"><%= device.owner %></span><% end %></div></td>
+<% end %>
+        <td data-label="Port"><code><%= refusal.port %></code></td>
+        <td data-label="Last"><div><%= at(refusal.last_seen_at) %><%= if refusal.count > 1 do %> <span class="dim small"><%= refusal.count %> times since <%= at(refusal.first_seen_at) %></span><% end %></div></td>
+        <td data-label="Why"><div><%= refused_for(refusal.why) %></div></td>
+      </tr>
+<% end %>
+    </tbody>
+  </table>
+</div>
+<%= if @more? do %>
+<p class="measure dim">The newest <%= length(@refusals) %> are shown. There are more.</p>
+<% end %>
+<% end %>

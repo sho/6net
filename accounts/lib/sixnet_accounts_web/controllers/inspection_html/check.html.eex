@@ -1,0 +1,63 @@
+<nav class="crumbs" aria-label="Breadcrumb">
+  <a href="<%= ~p"/orgs/#{@org.slug}" %>"><%= icon(:back) %>Back to <%= @org.name %></a>
+</nav>
+<header class="page-head">
+  <div class="page-title">
+    <h1>Check access</h1>
+  </div>
+</header>
+
+<p class="measure dim">Ask whether one device may open a connection to another. The answer is about what is allowed now, and not about whether either device is on.<%= if @role != :owner do %> One of the two has to be yours.<% end %></p>
+
+<%= case @result do %>
+<% {:ok, result} -> %>
+<section class="callout <%= if result.allowed, do: "callout-info", else: "callout-warn" %> callout-block" aria-labelledby="answer-title">
+  <h2 id="answer-title"><%= icon(if(result.allowed, do: :check, else: :alert)) %><%= if result.allowed, do: "Allowed", else: "Not allowed" %></h2>
+  <p class="break"><strong><%= chosen(@devices, result.from) %></strong> to <strong><%= chosen(@devices, result.to) %></strong> on <%= String.upcase(result.proto) %> port <%= result.port %>. <%= if result.allowed, do: allowed_by(result.why), else: refused_for(result.why) %></p>
+</section>
+<% {:error, reason} -> %>
+<div class="callout callout-error" role="alert"><%= icon(:alert) %><span><%= problem(reason) %></span></div>
+<% nil -> %>
+<% end %>
+
+<%= if not @may_ask? do %>
+<div class="box">
+  <p class="empty"><%= if length(@devices) < 2, do: "There have to be two devices with an address here to ask about.", else: "You have no device with an address here to ask about." %></p>
+</div>
+<% else %>
+<div class="box">
+  <form class="box-body inline-form" method="get" action="<%= ~p"/orgs/#{@org.slug}/check" %>">
+    <div class="field grow">
+      <label for="from">From</label>
+        <select id="from" name="from" required>
+          <option value="">Choose a device</option>
+<%= for device <- @devices do %>
+          <option value="<%= device.node_id %>"<%= if device.node_id == @asked["from"] do %> selected<% end %>><%= listed(device, @devices) %> (<%= device.owner %>)</option>
+<% end %>
+        </select>
+    </div>
+    <div class="field grow">
+      <label for="to">To</label>
+        <select id="to" name="to" required>
+          <option value="">Choose a device</option>
+<%= for device <- @devices do %>
+          <option value="<%= device.node_id %>"<%= if device.node_id == @asked["to"] do %> selected<% end %>><%= listed(device, @devices) %> (<%= device.owner %>)</option>
+<% end %>
+        </select>
+    </div>
+    <div class="field">
+      <label for="proto">Protocol</label>
+      <select id="proto" name="proto">
+<%= for {proto, name} <- [{"tcp", "TCP"}, {"udp", "UDP"}] do %>
+        <option value="<%= proto %>"<%= if proto == @asked["proto"] do %> selected<% end %>><%= name %></option>
+<% end %>
+      </select>
+    </div>
+    <div class="field">
+      <label for="port">Port</label>
+      <input id="port" name="port" type="text" inputmode="numeric" maxlength="5" autocomplete="off" value="<%= @asked["port"] %>" required>
+    </div>
+    <button type="submit">Check</button>
+  </form>
+</div>
+<% end %>

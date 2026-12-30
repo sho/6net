@@ -32,6 +32,11 @@
 <%= if @org.prefix do %>
   <div class="page-actions">
     <a class="btn<%= if @role != :owner do %> secondary<% end %> sm" href="<%= ~p"/orgs/#{@org.slug}/policy" %>"><%= if @role == :owner, do: "Edit access policy", else: "View access policy" %></a>
+    <a class="btn secondary sm" href="<%= ~p"/orgs/#{@org.slug}/check" %>">Check access</a>
+<%= if @role == :owner do %>
+    <a class="btn secondary sm" href="<%= ~p"/orgs/#{@org.slug}/refusals" %>">Refused connections</a>
+    <a class="btn secondary sm" href="<%= ~p"/orgs/#{@org.slug}/activity" %>">Activity</a>
+<% end %>
   </div>
 <% end %>
 </header>

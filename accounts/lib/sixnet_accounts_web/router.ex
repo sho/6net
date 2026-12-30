@@ -157,6 +157,9 @@ defmodule SixnetAccountsWeb.Router do
 
     post "/orgs", OrgController, :create
     get "/orgs/:slug", OrgController, :show
+    get "/orgs/:slug/check", InspectionController, :check
+    get "/orgs/:slug/refusals", InspectionController, :refusals
+    get "/orgs/:slug/activity", InspectionController, :activity
     get "/orgs/:slug/policy", PolicyController, :show
     post "/orgs/:slug/policy", PolicyController, :save
     post "/orgs/:slug/policy/validate", PolicyController, :validate

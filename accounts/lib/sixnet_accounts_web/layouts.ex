@@ -9,6 +9,9 @@ defmodule SixnetAccountsWeb.Layouts do
     {SixnetAccountsWeb.HomeHTML, "show.html"},
     {SixnetAccountsWeb.OrgHTML, "show.html"},
     {SixnetAccountsWeb.PolicyHTML, "show.html"},
+    {SixnetAccountsWeb.InspectionHTML, "check.html"},
+    {SixnetAccountsWeb.InspectionHTML, "refusals.html"},
+    {SixnetAccountsWeb.InspectionHTML, "activity.html"},
     {SixnetAccountsWeb.AccountHTML, "show.html"}
   ]
 
