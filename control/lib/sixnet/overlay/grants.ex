@@ -113,7 +113,6 @@ defmodule Sixnet.Overlay.Grants do
   alias Sixnet.Overlay.Grants.Slot
   alias Sixnet.Overlay.Kinds
   alias Sixnet.Overlay.Node
-  alias Sixnet.Overlay.ClaimExpiry
   alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeEvent
@@ -710,8 +709,9 @@ defmodule Sixnet.Overlay.Grants do
   `Sixnet.Overlay.Render` draws none of them ("A default path to a service is
   the gateway's"). These are the ones that nothing else keeps out of a World:
   active, to an approved service that is not a gateway's listener and that
-  others may reach, with both ends holding a place in an open organization
-  that no lapsed claim takes them out of (`Sixnet.Overlay.ClaimExpiry`). For
+  others may reach, with both ends holding a place in an open organization. An
+  end whose claim has lapsed counts as there (`Sixnet.Overlay.ClaimExpiry`):
+  the path is not drawn after the renewal either. For
   `Sixnet.Release.policy_platform_machine_report/0`. Reads only.
   """
   @spec default_paths_beside_the_gateway() :: [
@@ -753,7 +753,6 @@ defmodule Sixnet.Overlay.Grants do
       Map.get(gateways, network.id) == holder.node_id or
         Kinds.reach(service) in [:gateway, :closed]
     end)
-    |> without_lapsed_places()
     |> Enum.map(fn {network, service, holder, host} ->
       cidr = fn %NodeGrant{host_index: host_index} ->
         %Postgrex.INET{address: address} = Prefix.address(network.overlay_prefix, host_index)
@@ -767,24 +766,6 @@ defmodule Sixnet.Overlay.Grants do
         from: cidr.(holder),
         to: cidr.(host)
       }
-    end)
-  end
-
-  # A place whose claim has lapsed is inactive to a render, so a path with
-  # such an end is drawn for nobody.
-  defp without_lapsed_places(paths) do
-    places =
-      for {network, _service, holder, host} <- paths,
-          place <- [holder, host],
-          do: %{place | organization: network}
-
-    live =
-      for %NodeGrant{status: :active, id: id} <- ClaimExpiry.view(places, ClaimExpiry.clock()),
-          into: MapSet.new(),
-          do: id
-
-    Enum.filter(paths, fn {_network, _service, holder, host} ->
-      holder.id in live and host.id in live
     end)
   end
 

@@ -605,6 +605,9 @@ defmodule Sixnet.Release do
   The gateway's own listener is a path the platform grants, and is untouched:
   a range that is lost with that port inside it is lost but for that port.
 
+  A device whose claim has lapsed is reported on as if it had not. What it loses
+  does not come back when the claim is renewed.
+
   Three lines are not losses. `the gateway's listener here is declared and not
   approved` is a network no node of which is rendered until it is: what is
   listed under it is what its first render would have opened, and nobody has
@@ -756,6 +759,9 @@ defmodule Sixnet.Release do
   path at neither end. Tell the tenant before the deploy: a rule written for
   its gateway should name the gateway the network has now.
 
+  A device whose claim has lapsed is reported on as if it had not. What it loses
+  does not come back when the claim is renewed.
+
   `UNREAD` is a stored policy the compiler could not take: the report says
   nothing of that organization, so read its policy by hand before the deploy,
   and report it. `FAULT` is a path the rule would open, or one it would close
@@ -808,8 +814,8 @@ defmodule Sixnet.Release do
   so nothing is lost there: an entry under that heading opens nothing today
   and goes on naming the old node. A path lost from the gateway's node is one
   a rule from the gateway gives it, which the node it moves to is not given
-  until the rule names it. `UNREAD` and `FAULT` are as in
-  `policy_platform_machine_report/0`.
+  until the rule names it. A device whose claim has lapsed, and `UNREAD` and
+  `FAULT`, are as in `policy_platform_machine_report/0`.
   """
   def gateway_move_report do
     report = with_services(fn -> Policies.platform_machine_report(moved: true) end)

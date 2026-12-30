@@ -255,6 +255,9 @@ What to do with the answer:
   path, and the paths listed are what its first render would have opened
   under the release before. Nobody loses them. Tell the tenant only if the
   entry was meant to do something.
+- **A device whose claim has lapsed** is reported on as if it had not. It
+  reaches nothing until the claim is renewed, and what this release takes from
+  it does not come back then.
 - **`names the gateway as a source`** is listed for the record and changes
   nothing: a rule from the gateway to a tenant's own device is the tenant's to
   write, and is compiled as it was.
@@ -346,7 +349,8 @@ the end of that line when there are any:
   placed there, and every such path is listed. Either way nothing is asked of
   the tenant. A holder that was never that network's gateway is not expected:
   report the line.
-- **`UNREAD`** is as in the other report.
+- **A device whose claim has lapsed**, at either end of a path, and
+  **`UNREAD`** are as in the other report.
 - **A line beginning `FAULT`**, or `FAULTS` in the last line, is a path this
   release would open, or one it would close that is neither at such a machine
   nor from one. The rule does neither: do not deploy, and report the line.
@@ -2225,6 +2229,9 @@ nothing has ended:
   and a `deny` passes. The policy in force stays as it is, whatever its tests
   would say now, and the next one validated or saved is asked. One validation or
   save reads once which claims have lapsed, and answers from that throughout.
+- The operator's reports of what a deploy or a move of the gateway ends
+  (`Sixnet.Release`) read the device as there. What ends while a claim is
+  lapsed does not come back when it is renewed, so its tenant is to be told.
 - Its grants, addresses, names, services and paths are the rows they were, each
   path with the expiry of its own it had. It is still in `GET /nodes`, with
   `claim_lapsed` true.
