@@ -1124,7 +1124,8 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
       `slug`, the enrolment's own first. For a person these are the ones they
       belong to now, the platform's own left out as it is when the device is
       granted, whether or not a gateway stands there yet: a registration
-      places one where there is none.
+      places one where there is none. One that asks for approval is among them,
+      and there the device waits (`Sixnet.Overlay.DeviceApproval`).
 
   It changes nothing: the enrolment is not spent, nothing is claimed,
   and a nonce another device has used is not recorded as taken until it is

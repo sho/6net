@@ -76,6 +76,16 @@ defmodule SixnetWeb.Api.IsolationTest do
 
     call!(owner, :put, "/service-kinds/printer", 200, %{reach: "open"})
 
+    # It asks for approval, with a person's device that waits: there is a
+    # setting to leave as it is, and a list to keep.
+    call!(owner, :put, "/networks/#{network}/device-approval", 200)
+    phone = node!(network, %{user_id: person})
+    out = "/networks/#{network}/nodes/#{phone}/place"
+    call!(owner, :delete, out, 200, %{enrollment_id: nil}, acting(person))
+
+    assert %{"waiting" => [%{"node_id" => ^phone}]} =
+             call!(owner, :get, "/networks/#{network}/waiting", 200)
+
     stranger = credential!()
     own_network = network!(stranger)
     place_gateway!(stranger, own_network)
@@ -121,15 +131,15 @@ defmodule SixnetWeb.Api.IsolationTest do
   # Everything the owner can read of its network, and what the feed holds.
   defp seen_by_owner(ctx) do
     reads =
-      for path <- ~w(nodes services reach exits map) do
-        call!(ctx.owner, :get, "/networks/#{ctx.ids["network_id"]}/#{path}", 200)
+      for path <- ["" | ~w(/nodes /waiting /services /reach /exits /map)] do
+        call!(ctx.owner, :get, "/networks/#{ctx.ids["network_id"]}#{path}", 200)
       end
 
     {reads, call!(ctx.owner, :get, "/service-kinds", 200), Repo.aggregate(Event, :count)}
   end
 
   test "the routes are all here" do
-    assert length(@routes) == 66
+    assert length(@routes) == 69
 
     assert Enum.all?(@routes, fn {_verb, path} ->
              path =~ ~r/\A\/(networks|people|nodes|enrollments|service-kinds)\/:/

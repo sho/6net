@@ -107,6 +107,7 @@ defmodule Sixnet.Overlay.Grants do
 
   alias Sixnet.Subjects.Subject
   alias Sixnet.Actor
+  alias Sixnet.Overlay.DeviceApproval
   alias Sixnet.Overlay.Network
   alias Sixnet.Slug
   alias Sixnet.Ledger
@@ -269,6 +270,15 @@ defmodule Sixnet.Overlay.Grants do
   this for. A node that is somebody else's in this organization by the time the
   locks are held is `:obsolete`, as is one its tenant has no claim on at all.
 
+  ## A network that asks for approval
+
+  A person's device that waits there (`Sixnet.Overlay.DeviceApproval.waiting?/2`)
+  is `:obsolete`: no place is made, none is brought back and a link's is not
+  taken over. It is asked under the locks, which the setting is written under too.
+  `:approved` in `opts` says that somebody decided about this device in this
+  network, and is `Sixnet.Overlay.UserGrants.put_place/4`'s alone. A place of its
+  own that is active is answered as it stands, whatever the network asks.
+
   ## A place that is a link's
 
   A place a link made (`NodeGrant.link_id`) is the link's to make and to end:
@@ -368,18 +378,23 @@ defmodule Sixnet.Overlay.Grants do
 
     case owned_node(node_id, org_id, opts[:owner_id]) do
       %Node{status: :active} = node ->
-        case existing_grant(node_id, org_id) do
-          %NodeGrant{link_id: link_id} = place when not is_nil(link_id) ->
-            take_from_link(actor, place, node, causation)
+        place = existing_grant(node_id, org_id)
 
-          %NodeGrant{status: :active} = grant ->
-            {:ok, grant}
+        cond do
+          match?(%NodeGrant{status: :active, link_id: nil}, place) ->
+            {:ok, place}
 
-          %NodeGrant{} = grant ->
-            reactivate(actor, grant, causation)
+          opts[:approved] != true and DeviceApproval.waiting?(node_id, org_id) ->
+            {:error, :obsolete}
 
-          nil ->
+          is_nil(place) ->
             place_grant(actor, grant_id, node, org_id, causation)
+
+          is_nil(place.link_id) ->
+            reactivate(actor, place, causation)
+
+          true ->
+            take_from_link(actor, place, node, causation)
         end
 
       _revoked_or_gone ->

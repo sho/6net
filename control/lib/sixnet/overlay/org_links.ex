@@ -77,6 +77,7 @@ defmodule Sixnet.Overlay.OrgLinks do
   import Ecto.Query
 
   alias Sixnet.AfterCommit
+  alias Sixnet.Overlay.DeviceApproval
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.NetworkPolicy
@@ -663,15 +664,24 @@ defmodule Sixnet.Overlay.OrgLinks do
   @doc """
   The places that are a link's, active or ended, of a person's device whose
   owner is a live member of the network: the owner's next
-  `Sixnet.Overlay.UserGrants.reconcile/1` makes each the device's own.
+  `Sixnet.Overlay.UserGrants.reconcile/1` makes each the device's own. Not one of
+  a device that waits for approval there, which no reconcile does
+  (`Sixnet.Overlay.DeviceApproval`): it is the link's until it is approved.
 
   In an open network with a gateway: a reconcile places a device in no other.
   Reads only. In the order of the network's slug, then the device's label.
   """
   @spec link_places_of_members() :: [link_place_of_member()]
   def link_places_of_members do
+    waiting =
+      from([claim: claim, network: network] in DeviceApproval.waiting(),
+        where: claim.node_id == parent_as(:place).node_id,
+        where: network.id == parent_as(:place).organization_id
+      )
+
     places =
       from(place in NodeGrant,
+        as: :place,
         join: network in assoc(place, :organization),
         join: node in Node,
         on: node.id == place.node_id and node.status == :active,
@@ -684,6 +694,7 @@ defmodule Sixnet.Overlay.OrgLinks do
           membership.organization_id == network.id and membership.user_id == claim.user_id and
             is_nil(membership.ended_at),
         where: not is_nil(place.link_id) and is_nil(network.closed_at),
+        where: not exists(waiting),
         select: %{
           network: network,
           node_id: place.node_id,

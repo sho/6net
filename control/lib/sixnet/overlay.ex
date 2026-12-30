@@ -280,6 +280,7 @@ defmodule Sixnet.Overlay do
   alias Sixnet.Overlay.Capver
   alias Sixnet.Overlay.Config
   alias Sixnet.Overlay.DerpPlane
+  alias Sixnet.Overlay.DeviceApproval
   alias Sixnet.Overlay.Credentials
   alias Sixnet.Overlay.Egress
   alias Sixnet.Overlay.EgressPicture
@@ -489,6 +490,12 @@ defmodule Sixnet.Overlay do
 
   @doc "Reopens a closed network: `Sixnet.Overlay.Roster.reopen_network/1`."
   defdelegate reopen_network(network), to: Sixnet.Overlay.Roster
+
+  @doc "Has a network ask for approval of people's devices, or stop: `Sixnet.Overlay.DeviceApproval.put/2`."
+  defdelegate put_device_approval(network, asks?), to: DeviceApproval, as: :put
+
+  @doc "The devices that wait for approval in a network: `Sixnet.Overlay.DeviceApproval.list/1`."
+  defdelegate waiting_devices(network), to: DeviceApproval, as: :list
 
   @doc "Queues a render of every node with an address in the network: `Sixnet.Overlay.RenderWorker.enqueue_organization/1`."
   defdelegate enqueue_network_render(network_id), to: RenderWorker, as: :enqueue_organization

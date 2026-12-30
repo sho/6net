@@ -102,6 +102,8 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
       {:put, "/networks/:network_id"} => {%{name: "Renamed", slug: slug}, 200, 200},
       {:put, "/networks/:network_id/closure"} => {%{}, 200, 200},
       {:delete, "/networks/:network_id/closure"} => {%{}, 200, 200},
+      {:put, "/networks/:network_id/device-approval"} => {%{}, 200, 200},
+      {:delete, "/networks/:network_id/device-approval"} => {%{}, 200, 200},
       {:put, "/people/:person_id"} => {%{label: "Renamed"}, 200, 200},
       {:delete, "/people/:person_id"} => {%{}, 200, 200},
       {:put, "/networks/:network_id/members/:person_id"} => {%{}, 200, 200},

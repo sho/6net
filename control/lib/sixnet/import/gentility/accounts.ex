@@ -78,6 +78,8 @@ defmodule Sixnet.Import.Gentility.Accounts do
 
   defp counted(counts), do: for({count, said} <- counts, count > 0, do: "#{count} #{said}")
 
+  # Gentility has no approval of devices: every device was in, and a network
+  # that is imported does not ask.
   defp organizations(source) do
     source
     |> Source.rows("""
@@ -91,6 +93,7 @@ defmodule Sixnet.Import.Gentility.Accounts do
         slug: slug,
         overlay_prefix: rehomed(prefix),
         closed_at: closed_at,
+        device_approval: false,
         tenant_id: nil,
         inserted_at: inserted_at,
         updated_at: updated_at

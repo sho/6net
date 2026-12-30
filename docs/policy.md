@@ -356,6 +356,10 @@ changes hands:
 - **They leave.** If a link's export names the device it is there by the link
   again, as `<name>.<provider-slug>`, and `link:` rules match it. If none
   does, it has no place there.
+- **They join, and the consumer asks for approval** of its members' devices
+  (`control/README.md`, "Devices that wait for approval"). The place stays the
+  link's until the device is let in, and is then theirs. A device that has no
+  place there waits, and no link brings it in while they are a member.
 - **The consumer takes it out** while they are a member
   (`DELETE …/nodes/:node_id/place`). It has no place there, and none by a link
   either, until the consumer gives it back or it is joined anew.

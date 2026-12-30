@@ -65,6 +65,13 @@ defmodule SixnetWeb.Router do
     get "/networks/:network_id", RosterController, :show_network
     put "/networks/:network_id/closure", RosterController, :close_network
     delete "/networks/:network_id/closure", RosterController, :reopen_network
+    put "/networks/:network_id/device-approval", RosterController, :ask_for_approval
+
+    delete "/networks/:network_id/device-approval",
+           RosterController,
+           :stop_asking_for_approval
+
+    get "/networks/:network_id/waiting", RosterController, :list_waiting
 
     put "/people/:person_id", RosterController, :put_person
     delete "/people/:person_id", RosterController, :remove_person

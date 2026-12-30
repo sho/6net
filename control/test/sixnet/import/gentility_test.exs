@@ -788,6 +788,39 @@ defmodule Sixnet.Import.GentilityTest do
       assert printed =~ "node #{there.server} world.filters"
     end
 
+    test "finds a network that asks for approval, which no network of the source does", ctx do
+      %{tenant: tenant, there: there} = ctx
+
+      assert %{rows: [[0]]} =
+               GentilitySource.query!("""
+               SELECT count(*) FROM information_schema.columns
+               WHERE table_name = 'organizations' AND column_name = 'device_approval'
+               """)
+
+      # The platform's row was here before the import, which says it of that too.
+      Repo.query!("UPDATE networks SET device_approval = true")
+      import!(tenant)
+      assert %{rows: [[false]]} = Repo.query!("SELECT DISTINCT device_approval FROM networks")
+      assert unequal(verify!(tenant)) == []
+
+      for id <- [there.one, @platform] do
+        asks = fn asks ->
+          Repo.query!("UPDATE networks SET device_approval = $1 WHERE id = $2", [
+            asks,
+            Ecto.UUID.dump!(id)
+          ])
+        end
+
+        asks.(true)
+        report = verify!(tenant)
+        refute report.ok?
+        assert [%{table: "networks", changed: 1, missing: 0, extra: 0}] = unequal(report)
+
+        asks.(false)
+        assert verify!(tenant).ok?
+      end
+    end
+
     test "finds a claim that names another enrollment", %{tenant: tenant, there: there} do
       import!(tenant)
       %{id: enrollment} = Repo.get_by!(Enrollment, node_id: there.server)

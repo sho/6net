@@ -39,6 +39,14 @@ defmodule SixnetWeb.Api.RosterController do
     answer(Api.reopen_network(conn.assigns.tenant, id), &network/1)
   end
 
+  def ask_for_approval(conn, %{"network_id" => id}) do
+    answer(Api.put_device_approval(conn.assigns.tenant, id, true), &network/1)
+  end
+
+  def stop_asking_for_approval(conn, %{"network_id" => id}) do
+    answer(Api.put_device_approval(conn.assigns.tenant, id, false), &network/1)
+  end
+
   def put_person(conn, %{"person_id" => id} = params) do
     answer(Api.put_person(conn.assigns.tenant, id, params), &subject/1)
   end
@@ -106,6 +114,10 @@ defmodule SixnetWeb.Api.RosterController do
     answer(Nodes.list(conn.assigns.tenant, network_id), &%{nodes: &1})
   end
 
+  def list_waiting(conn, %{"network_id" => network_id}) do
+    answer(Nodes.waiting(conn.assigns.tenant, network_id), &%{waiting: &1})
+  end
+
   def revoke_node(conn, %{"network_id" => network_id, "node_id" => id} = params) do
     %{tenant: tenant, actor: actor} = conn.assigns
     answer(Api.revoke_node(tenant, actor, network_id, id, params), &node_view/1)
@@ -128,6 +140,7 @@ defmodule SixnetWeb.Api.RosterController do
       slug: network.slug,
       prefix: network.overlay_prefix && to_string(network.overlay_prefix),
       closed_at: network.closed_at,
+      device_approval: network.device_approval,
       gateway: Api.gateway(network)
     }
   end
