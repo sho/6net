@@ -20,7 +20,9 @@ defmodule Sixnet.Overlay.PlaceAbsence do
     * `Sixnet.Overlay.Grants`, before it makes or brings back a place;
     * `Sixnet.Overlay.DeviceApproval.waiting/0`: a device that is absent does
       not wait for approval, which could not let it in;
-    * `Sixnet.Overlay.OrgLinks`, which asks for no place on behalf of one.
+    * `Sixnet.Overlay.OrgLinks`, which asks for no place on behalf of one;
+    * `of_person/2`, for the person whose devices they are, and nobody else
+      (`Sixnet.Api.Nodes.absences/3`).
 
   It says nothing of what the network would have for the device, and ends without
   changing that: `Sixnet.Overlay.PlaceStanding` does.
@@ -67,6 +69,35 @@ defmodule Sixnet.Overlay.PlaceAbsence do
         where: absence.organization_id == ^network_id,
         where: claim.node_id in ^node_ids and is_nil(claim.ended_at),
         select: claim.node_id
+      )
+    )
+  end
+
+  @typedoc "One absence, with the enrolment that made the claim it is of, if one did."
+  @type kept_out :: %{
+          network_id: Ecto.UUID.t(),
+          node_id: Ecto.UUID.t(),
+          enrollment_id: Ecto.UUID.t() | nil
+        }
+
+  @doc """
+  What the person keeps out of the tenant's networks, closed ones among them,
+  by network and then device. Of claims that have not ended, a lapsed one's
+  included: the absence outlasts the lapse.
+  """
+  @spec of_person(Ecto.UUID.t(), Ecto.UUID.t()) :: [kept_out()]
+  def of_person(tenant_id, person_id) do
+    Repo.all(
+      from(absence in __MODULE__,
+        join: claim in assoc(absence, :claim),
+        where: claim.user_id == ^person_id and claim.tenant_id == ^tenant_id,
+        where: is_nil(claim.ended_at),
+        order_by: [absence.organization_id, claim.node_id],
+        select: %{
+          network_id: absence.organization_id,
+          node_id: claim.node_id,
+          enrollment_id: claim.enrollment_id
+        }
       )
     )
   end

@@ -1585,6 +1585,7 @@ do everything the tenant may.
 | `GET /api/v1/networks/:id/waiting` | Lists the devices that wait |
 | `PUT /api/v1/people/:id` | Creates a person, or changes their `label` |
 | `DELETE /api/v1/people/:id` | Ends their memberships and removes them. No network that was closed meanwhile brings them back when it reopens |
+| `GET /api/v1/people/:id/absences` | Lists what the person [keeps out](#a-device-its-person-keeps-out), for that person alone |
 | `PUT /api/v1/networks/:id/members/:person_id` | Adds the person to the network |
 | `DELETE /api/v1/networks/:id/members/:person_id` | Ends the membership and withdraws the addresses their nodes had there by it. A device of theirs that is there by a [link](../docs/policy.md#links-between-organisations) keeps its address: that is the link's. A member removed while the network is closed is not restored when it reopens |
 | `PUT /api/v1/networks/:id/subjects/:subject_id` | Creates a `machine`, `runtime` or `computer` (`kind`), or changes its `label`. A `computer` may have a `purpose`, set when it is made: `site_runtime`, for the one that runs the network's [Sites](#a-networks-sites-computer). Naming another later is 409 `purpose_fixed` |
@@ -1788,12 +1789,29 @@ know who is asking on whose behalf: send it only for that person.
   | the network asks for approval and has not let it in, or they have left since and come back | It waits |
 
   Where its person is no member and a link's export names it, it is there by the
-  link again within a minute or two, unless a `DELETE` has taken it out.
+  link again within a minute or two, or once the provider's network reopens where
+  that is closed, unless a `DELETE` has taken it out.
 
-No reading says that a device is absent, to anybody: it is only not there. Two
-answers do tell the tenant, beside those of these two calls: `absent` to a `PUT` of
-its place, and `removed` to a `DELETE` for a device that is not among the network's
-nodes. A client that shows an absence keeps its own record.
+**Only the person reads their own absences.** `GET /people/:id/absences` answers
+`absences`, a list by network and then device, empty where there are none. Each has
+`network_id`, `node_id` and `enrollment_id`, which is null where no enrolment made
+the claim. These are what the two calls above take to end it. It is of every
+network of the tenant's, a closed one and one the person is no member of among
+them, and of the claims the tenant has now, a lapsed one included. It says
+nothing of what a network has decided. All of them come in one answer: there are
+no more than this person has set.
+
+The acting person, `x-sixnet-actor-id`, must be the `:id`, a person of the
+tenant's who has not been removed, with a kind of `user` or none given. With any
+other, or with none named, it is 404 `not_found`, the same whether or not there is
+such a person as the `:id`. Name the person who is signed in, and never the one
+whose list is wanted. An actor that [only reads](#an-actor-that-only-reads) may ask
+for their own.
+
+No other reading says that a device is absent: it is only not there. Two answers
+do tell the tenant, beside those of the two calls that set and end it: `absent` to
+a `PUT` of its place, and `removed` to a `DELETE` for a device that is not among
+the network's nodes.
 
 | Status | `error` | Why |
 |---|---|---|
@@ -1815,7 +1833,8 @@ that such an instance is running. So:
 
 - deploy every instance of this service, and see that no older one is left,
   before a tenant calls these. If one was, send the `PUT` again: it ends a place
-  the device was given meanwhile;
+  the device was given meanwhile. One without `GET /people/:id/absences` answers
+  it 404 to no route, which is never to be read as a list with nothing in it;
 - before going back to a release that does not know one of them, see whether it has
   any rows: `SELECT count(*) FROM place_absences`, and the same of
   `place_standings`. Without the first, a device whose own place an absence ended

@@ -75,6 +75,7 @@ defmodule SixnetWeb.Router do
 
     put "/people/:person_id", RosterController, :put_person
     delete "/people/:person_id", RosterController, :remove_person
+    get "/people/:person_id/absences", RosterController, :list_absences
 
     put "/networks/:network_id/members/:person_id", RosterController, :add_member
     delete "/networks/:network_id/members/:person_id", RosterController, :end_member

@@ -143,6 +143,11 @@ defmodule SixnetWeb.Api.RosterController do
     answer(Nodes.end_absence(tenant, actor, network_id, id, params), & &1)
   end
 
+  def list_absences(conn, %{"person_id" => id}) do
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Nodes.absences(tenant, actor, id), &%{absences: &1})
+  end
+
   defp network(network) do
     %{
       id: network.id,

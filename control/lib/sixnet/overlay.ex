@@ -498,6 +498,11 @@ defmodule Sixnet.Overlay do
   @doc "The devices that wait for approval in a network: `Sixnet.Overlay.DeviceApproval.list/1`."
   defdelegate waiting_devices(network), to: DeviceApproval, as: :list
 
+  @doc "What a person keeps out of a tenant's networks: `Sixnet.Overlay.PlaceAbsence.of_person/2`."
+  defdelegate absences_of_person(tenant_id, person_id),
+    to: Sixnet.Overlay.PlaceAbsence,
+    as: :of_person
+
   @doc "Queues a render of every node with an address in the network: `Sixnet.Overlay.RenderWorker.enqueue_organization/1`."
   defdelegate enqueue_network_render(network_id), to: RenderWorker, as: :enqueue_organization
 
