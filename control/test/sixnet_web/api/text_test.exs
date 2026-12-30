@@ -153,6 +153,13 @@ defmodule SixnetWeb.Api.TextTest do
     unknown = fn _conn -> Repo.query!("SELECT * FROM no_such_table") end
     assert_raise Postgrex.Error, ~r/undefined_table/, fn -> Reply.run(conn, [], unknown) end
 
+    # Of the same class as text it does not hold.
+    unread = fn _conn -> Repo.query!("SELECT 'x'::integer") end
+
+    assert_raise Postgrex.Error, ~r/invalid_text_representation/, fn ->
+      Reply.run(conn, [], unread)
+    end
+
     # An error with no code of the database's.
     bare = fn _conn -> raise %Postgrex.Error{message: "no"} end
     assert_raise Postgrex.Error, "no", fn -> Reply.run(conn, [], bare) end
