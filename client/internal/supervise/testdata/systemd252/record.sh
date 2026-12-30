@@ -42,7 +42,7 @@ clean; show not-installed
 clean; unit "ExecStart=$A\n" > $E/$U; mkdir -p $E/$U.d; printf '[Service]\nLimitNOFILE=4096\n' > $E/$U.d/limits.conf; show dropin-harmless
 clean; unit "ExecStart=$A\n" > $E/$U; dropin $E/$U.d; show dropin-unit
 clean; unit "ExecStart=$A\nDescription=x\rExecStart=\rExecStart=$B\n" > $E/$U; show bare-cr
-clean; unit "ExecStart=$A\nDescription=x\0ExecStart=\0ExecStart=$B\n" > $E/$U; show nul
+clean; unit "ExecStart=$A\nDescription=x\0ExecStart=\0ExecStart=$B\n" > $E/$U; show nul-byte
 clean; unit "ExecStart=$A\n\0357\0273\0277ExecStart=$B\n" > $E/$U; show bom-mid-file
 clean; unit "ExecStart=$A\n" | sed 's/^WantedBy=.*/&\nAlias=sixnet.service/' > $E/$U; systemctl enable $U >/dev/null 2>&1; dropin $E/sixnet.service.d; show dropin-alias-name
 clean; unit "ExecStart=$A\n" > $E/real.service; ln -s real.service $E/$U; dropin $E/real.service.d; show dropin-link-target-name
