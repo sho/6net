@@ -209,6 +209,12 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
       refute page =~ "answer-title"
     end
 
+    test "tells a member, and no owner, that one of the two has to be theirs", ctx do
+      said = "One of the two has to be yours."
+      assert read(ctx.ada_conn, "check") =~ said
+      refute read(ctx.bob_conn, "check") =~ said
+    end
+
     test "says whether, and why, and keeps what was asked", ctx do
       for {answer, said} <- [
             {%{allowed: true, basis: "acl_policy"}, "The access policy allows it."},
@@ -373,7 +379,9 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
     end
 
     test "tells devices of one name apart by their addresses", ctx do
-      for last <- [6, 7], do: placed!(ctx.org, ctx.ada, nil, "fd06:6e7:0:3::#{last}")
+      [sixth, seventh] =
+        for last <- [6, 7], do: placed!(ctx.org, ctx.ada, nil, "fd06:6e7:0:3::#{last}")
+
       page = read(ctx.bob_conn, "check")
 
       options =
@@ -383,6 +391,11 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
       assert "a device at fd06:6e7:0:3::6 (#{ada})" in options
       assert "a device at fd06:6e7:0:3::7 (#{ada})" in options
       assert "laptop.ada (#{ada})" in options
+
+      control("check", {200, %{allowed: true, basis: "acl_policy"}})
+      page = read(ctx.bob_conn, ask(ctx, %{"from" => sixth, "to" => seventh}))
+      assert page =~ "<strong>a device at fd06:6e7:0:3::6</strong>"
+      assert page =~ "<strong>a device at fd06:6e7:0:3::7</strong>"
     end
 
     test "shows no more of the answer than that", ctx do
@@ -559,6 +572,10 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
           type: "deactivated"
         }),
         event(%{
+          subject: %{kind: "node_grant", id: gone, node_id: gone, name: "phone.ada"},
+          type: "reactivated"
+        }),
+        event(%{
           ledger: "node_service_events",
           type: "approved",
           subject: %{kind: "node_service", id: gone, node_id: ctx.server, name: nil}
@@ -588,6 +605,7 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
 
       assert told(read(ctx.bob_conn, "activity")) == [
                "phone.ada lost its address here",
+               "phone.ada was given its address here back",
                "A port of server.bob was shared",
                "The tags of a device were changed",
                "Access to a device ran out",
@@ -688,10 +706,13 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
 
     test "sends on a time as it writes one itself", ctx do
       now = DateTime.utc_now()
+      ahead = DateTime.add(now, 23, :hour)
 
       for {given, sent} <- [
             {"2026-12-30T16:00:00.5+07:00", "2026-12-30T09:00:00.5Z"},
-            {DateTime.to_iso8601(now), DateTime.to_iso8601(now)}
+            {DateTime.to_iso8601(now), DateTime.to_iso8601(now)},
+            {DateTime.to_iso8601(ahead), DateTime.to_iso8601(ahead)},
+            {"2000-01-01T00:00:00Z", "2000-01-01T00:00:00Z"}
           ] do
         page = read(ctx.bob_conn, "activity?" <> URI.encode_query(before: given))
         assert page =~ "There is nothing older."
