@@ -13,7 +13,8 @@
 // holds for the far side, so an end whose other side broke is reset once its
 // system has everything the other side said. It has to go on taking it: an end
 // that takes nothing for Linger, or has not got it all in Silence, is reset
-// with what it has. Stopping the carrying waits for nobody.
+// with what it has. One that is gone is owed nothing, though it had ended its
+// stream and nobody reads it any more. Stopping the carrying waits for nobody.
 //
 // **Nothing is carried for ever once a side is done.** While both sides are
 // open a connection may be as quiet as it likes. When one has ended its stream,

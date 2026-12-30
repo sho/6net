@@ -79,6 +79,9 @@ import (
 // drops what is queued, so the other end is reset once its system has all that
 // the broken one had sent. It has to go on taking it: an end that takes nothing
 // for owedQuiet, or has not taken it all in Silence, is reset with what it has.
+// One that is gone is owed nothing. A read of it says so, and where it had ended
+// its side, so that nobody reads it any more, its connection does (package
+// undelivered).
 // What the other end says meanwhile is read and thrown away, because an end can
 // have to say all it has before it reads. The lease holds its slot until then.
 // An end whose access was withdrawn is not one that broke, and nothing is

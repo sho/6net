@@ -473,6 +473,26 @@ func TestOverARealNodeALeaseIsNotHeldOpenByAnEndThatHasStopped(t *testing.T) {
 		back(t)
 	})
 
+	// The caller had ended its side, so nobody reads it, and it is gone with its
+	// answer unread when the service breaks.
+	t.Run("a caller that is gone when its service breaks", func(t *testing.T) {
+		o.lease.Silence = time.Minute
+		defer func() { o.lease.Silence = engineSilence }()
+		caller, far, _ := open(t)
+		_ = caller.(*net.TCPConn).SetReadBuffer(32 << 10)
+		toCaller := c.held().Conn.(*net.TCPConn)
+		_ = toCaller.SetWriteBuffer(1 << 20)
+		callerEnds(t, caller)
+		_ = far.SetWriteDeadline(time.Now().Add(20 * time.Second))
+		sends(t, far, tooLong())
+		if !undelivered.Wait(far, 20*time.Second, time.Time{}, nil) {
+			t.Fatal("the answer never left the service")
+		}
+		_ = caller.Close()
+		reset(far)
+		back(t)
+	})
+
 	t.Run("a caller that breaks with its request still queued", func(t *testing.T) {
 		o.lease.Silence = time.Minute
 		defer func() { o.lease.Silence = engineSilence }()

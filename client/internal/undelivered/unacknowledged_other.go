@@ -6,3 +6,6 @@ import "errors"
 
 // unacknowledged cannot tell here, and nothing is then waited for.
 func unacknowledged(int) (int, error) { return 0, errors.ErrUnsupported }
+
+// isOver cannot tell here.
+func isOver(int) bool { return false }

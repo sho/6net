@@ -1668,7 +1668,8 @@ neither is a connection from this device to itself.
   reads all of the answer that reached this client, and what the peer goes on
   sending is thrown away. That holds both ways, for as long as the side that is
   owed goes on taking it: one that takes nothing for 30 seconds, or has not
-  taken it all in ten minutes, is reset with what it has. Delivered means that
+  taken it all in ten minutes, is reset with what it has. A side whose own
+  connection is over is owed nothing, and is not waited for. Delivered means that
   the side's system has it. What a program's own system had not passed on when
   the program hung up is lost there.
 - At most 1024 connections are carried at once, over every shared port
@@ -2322,8 +2323,10 @@ a device removed.
   its system has all of it. The lease keeps its slot until then, for as long as
   the end goes on taking it: one that takes nothing for 30 seconds, or has not
   taken it all in ten minutes (`OVERLAY_LEASE_SILENCE`), is reset with what it
-  has. What the end says meanwhile is thrown away. What the broken end's own
-  system had not passed on is lost there. A program that
+  has. An end whose own connection is over is owed nothing, also where it had
+  ended its side before, and the slot comes back at once. What the end says
+  meanwhile is thrown away. What the broken end's own system had not passed on
+  is lost there. A program that
   reads and writes at once has to heed the error of either, as below. What an
   end had sent before it ended its side is whole, whatever becomes of its
   connection afterwards. A service may answer without reading all of its
