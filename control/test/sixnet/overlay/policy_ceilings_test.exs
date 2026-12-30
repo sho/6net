@@ -450,6 +450,56 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
     end
   end
 
+  # The validator takes no `link:` as a source, of a rule or of a test, so both
+  # are put in the policy past it.
+  test "a `link:` as a stored rule's source opens nothing" do
+    [own | guests] = devices = [device(1), device(500, @link), device(501, @link)]
+
+    ceilings = Map.new(guests, &{{@link, &1.node_id}, [{nil, {0, 65_535}}]})
+    opts = opts(devices, ceilings)
+    target = &%{"raw" => "#{&1}:22", "target" => &1, "port" => 22}
+
+    for {section, rule} <- [
+          {"grants", %{"src" => ["*"], "dst" => ["*", "link:prov/*"], "ip" => ["*"]}},
+          {"acls", %{"action" => "accept", "src" => ["*"], "dst" => ["*:*", "link:prov/*:*"]}}
+        ] do
+      policy = parsed!(%{section => [rule]})
+      from = fn srcs -> put_in(policy, [section, Access.at(0), "src"], srcs) end
+
+      # What each reader says is open from one device to another.
+      read = fn policy, src, dst ->
+        test = %{"src" => src, "proto" => 6, "accept" => [target.(dst)], "deny" => []}
+
+        %{
+          edges: length(Compiler.compile(policy, opts)),
+          count: Compiler.count(policy, opts),
+          rules: length(rendered(policy, devices, ceilings, nil)),
+          open?: match?({:ok, 1}, Tester.run(%{policy | "tests" => [test]}, @network, opts))
+        }
+      end
+
+      # From the organization's own device, to the two that the link brings.
+      assert read.(policy, "d1", "link:prov/d500") == %{edges: 2, count: 2, rules: 2, open?: true}
+
+      for src <- ["link:prov/*", "link:prov/d500"] do
+        for dst <- [cidr(own), "link:prov/d501"] do
+          assert read.(from.([src]), "link:prov/d500", dst) ==
+                   %{edges: 0, count: 0, rules: 0, open?: false}
+        end
+
+        beside = from.([src, "*"])
+        assert Compiler.compile(beside, opts) == Compiler.compile(policy, opts)
+
+        for node <- devices do
+          assert rendered(from.([src]), devices, ceilings, node) == []
+
+          assert rendered(beside, devices, ceilings, node) ==
+                   rendered(policy, devices, ceilings, node)
+        end
+      end
+    end
+  end
+
   # TCP comes through three ways here: as TCP of every protocol exported, as
   # one of every protocol opened, and as itself.
   test "a guest is opened its ports in as few ranges as hold them, or is not there" do
