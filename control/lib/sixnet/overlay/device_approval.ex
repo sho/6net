@@ -35,9 +35,9 @@ defmodule Sixnet.Overlay.DeviceApproval do
   decided by the new setting.
 
   When a network stops asking, the devices that waited have their places from the
-  next reconcile of each person's, which `put/2` queues in its own transaction. A
-  device whose place a decision ended stays out, as in any network
-  (`Sixnet.Overlay.UserGrants.ended_by_an_administrator?/1`).
+  next reconcile of each person's, which `put/2` queues in its own transaction,
+  beside any that waits already. A device whose place a decision ended stays out,
+  as in any network (`Sixnet.Overlay.UserGrants.ended_by_an_administrator?/1`).
   """
 
   import Ecto.Query
@@ -54,6 +54,9 @@ defmodule Sixnet.Overlay.DeviceApproval do
   alias Sixnet.Repo
   alias Sixnet.Subjects.Membership
   alias Sixnet.Subjects.Subject
+
+  # How many jobs are written at once.
+  @insert_batch 500
 
   @type device :: %{
           node_id: Ecto.UUID.t(),
@@ -157,9 +160,10 @@ defmodule Sixnet.Overlay.DeviceApproval do
     waited = if asks?, do: [], else: people(network_id)
 
     with {:ok, changed} <-
-           network |> Ecto.Changeset.change(device_approval: asks?) |> Repo.update(),
-         :ok <- reconcile_each(waited),
-         do: {:ok, changed}
+           network |> Ecto.Changeset.change(device_approval: asks?) |> Repo.update() do
+      :ok = reconcile_each(waited)
+      {:ok, changed}
+    end
   end
 
   defp people(network_id) do
@@ -172,15 +176,19 @@ defmodule Sixnet.Overlay.DeviceApproval do
     )
   end
 
-  # A person's run that waits already is not joined by another, and may start
-  # before this commits. It takes the network's grant lock before it decides
-  # anything there, so it waits for this and reads the setting as it is after.
+  # A run of its own for each person, whether or not one waits already, as at a
+  # reopen (`Sixnet.Overlay.GrantWorker`, "At a reopen"). A run that another
+  # transaction has queued and not committed may never be there to join. This
+  # one is there once the change is, and is started by nobody before. Where two
+  # run, the second finds the places there and writes nothing. They are queued
+  # together, because the network's locks are held meanwhile.
   defp reconcile_each(user_ids) do
-    Enum.reduce_while(user_ids, :ok, fn user_id, :ok ->
-      case UserGrantWorker.enqueue(user_id) do
-        {:ok, _job} -> {:cont, :ok}
-        {:error, reason} -> {:halt, {:error, reason}}
-      end
-    end)
+    for batch <- Enum.chunk_every(user_ids, @insert_batch) do
+      batch
+      |> Enum.map(&UserGrantWorker.new(%{user_id: &1}, unique: false))
+      |> Oban.insert_all()
+    end
+
+    :ok
   end
 end

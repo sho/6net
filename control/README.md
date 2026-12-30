@@ -1674,7 +1674,13 @@ tenant has had longest first. Each has `node_id`, `name`, `owner`,
 `registered_at`, `enrollment_id`, `claim_expires_at` and `claim_lapsed`, which
 are what `GET /networks/:id/nodes` has for a device. `enrollment_id` is what the
 `PUT` takes. The list is empty in a network that does not ask, and in a closed
-one, which has no members.
+one, which has no members. It is answered whole: there are no pages.
+
+A device is on the list until it is let in, the tenant lets it go, its person
+leaves the network, or the network closes or stops asking. There is no call
+that refuses one and takes it off: `DELETE
+/networks/:id/nodes/:node_id/place` is 404 `not_found` for a device that never
+had a place there, and one it takes out is on the list from then.
 
 - **While it waits**, a device has no address, name, service or path in that
   network and is not among its nodes. In its person's other networks it is as
@@ -1691,8 +1697,9 @@ one, which has no members.
   waits. Let in, its place is its own.
 - **Machines, runtimes, computers and the gateway** never wait.
 - **When the network stops asking**, the devices that waited are let in, by a
-  job, moments after. One that was taken out with `DELETE
-  /networks/:id/nodes/:node_id/place` stays out, as in any network.
+  job for each person that is queued with the change, moments after. One that
+  was taken out with `DELETE /networks/:id/nodes/:node_id/place` stays out, as
+  in any network.
 
 A change of the setting and a device's place there are made one after the other.
 A device that was given its place before the change is in, and one that asks for
@@ -1708,7 +1715,7 @@ this one does not know the setting and gives a waiting device its place, and
 this service cannot tell that such an instance is running. So:
 
 - deploy every instance of this service, and see that no older one is left,
-  before a tenant's that calls these;
+  before a tenant calls these;
 - before going back to an earlier release, see which networks ask, `SELECT id,
   slug FROM networks WHERE device_approval`. The earlier release lets in the
   devices that wait there as their people's memberships or devices change, and

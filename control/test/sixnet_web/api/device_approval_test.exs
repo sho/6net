@@ -13,6 +13,7 @@ defmodule SixnetWeb.Api.DeviceApprovalTest do
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Actor
+  alias Sixnet.Overlay.ClaimExpirySweeper
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.GrantWorker
   alias Sixnet.Overlay.Network
@@ -139,6 +140,10 @@ defmodule SixnetWeb.Api.DeviceApprovalTest do
 
       assert waiting(cred, home) == []
 
+      # It has no place to be taken out of, and waits on.
+      place(cred, :delete, work, laptop, ctx.enrollment, 404, ctx.person)
+      assert waiting(cred, work) == [device]
+
       # Its World and its networks are those it is in, and nobody is told of it
       # where it is not.
       settle()
@@ -262,6 +267,49 @@ defmodule SixnetWeb.Api.DeviceApprovalTest do
       reconciled!([person], [{home, tablet}])
       refute in?(cred, home, tablet)
       assert waiting_ids(cred, home) == [tablet]
+    end
+
+    test "is behind one the tenant has had longer, and both are let in when nothing asks", ctx do
+      %{cred: cred, work: work, person: person, laptop: laptop} = ctx
+
+      # Another tenant had this one first, and has another name for it.
+      other = credential!()
+      theirs = network!(other)
+      tablet = node!(theirs, %{user_id: member!(other, theirs)})
+      colleague = member!(cred, work)
+      claimed!(tablet, work, colleague)
+      expires_at = "2999-01-01T00:00:00.000000Z"
+
+      call!(cred, :put, "/nodes/#{tablet}/claim-expiry", 200, %{
+        expires_at: expires_at,
+        shorten: true
+      })
+
+      assert [%{"node_id" => ^laptop, "claim_expires_at" => nil}, second] = waiting(cred, work)
+      assert %{"node_id" => ^tablet, "name" => "work laptop"} = second
+      assert %{"claim_expires_at" => ^expires_at, "claim_lapsed" => false} = second
+      refute Repo.get!(Node, tablet).name == "work laptop"
+
+      emptied_queue()
+      stops!(cred, work)
+      assert Enum.sort(run_queued()) == Enum.sort([person, colleague])
+      assert Enum.all?([laptop, tablet], &in?(cred, work, &1))
+    end
+
+    test "waits on when its claim lapses and when the claim is renewed", ctx do
+      %{cred: cred, work: work, person: person, laptop: laptop} = ctx
+      expiry = "/nodes/#{laptop}/claim-expiry"
+      at = DateTime.utc_now() |> DateTime.add(-60) |> DateTime.to_iso8601()
+      call!(cred, :put, expiry, 200, %{expires_at: at, shorten: true})
+      {:ok, _swept} = ClaimExpirySweeper.sweep()
+      reconciled!([person], [{work, laptop}])
+      refute in?(cred, work, laptop)
+      assert [%{"claim_lapsed" => true}] = waiting(cred, work)
+
+      call!(cred, :put, expiry, 200, %{expires_at: nil})
+      reconciled!([person], [{work, laptop}])
+      refute in?(cred, work, laptop)
+      assert [%{"claim_lapsed" => false}] = waiting(cred, work)
     end
 
     test "in no network at all has no World, and one once it is let in", ctx do
@@ -481,6 +529,13 @@ defmodule SixnetWeb.Api.DeviceApprovalTest do
       %{cred: cred, acme: acme, phone: phone, ops_id: ops} = ctx
       member(cred, :put, acme, ops)
       reconciled!([ops])
+
+      # It waits in another network too, which is nothing to this one.
+      elsewhere = network!(cred)
+      asks!(cred, elsewhere)
+      member(cred, :put, elsewhere, ops)
+      assert waiting_ids(cred, elsewhere) == [phone]
+
       stops!(cred, acme)
       assert [%{node_id: ^phone, owner_id: ^ops}] = OrgLinks.link_places_of_members()
       emptied_queue()

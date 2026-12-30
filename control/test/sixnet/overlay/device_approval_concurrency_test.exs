@@ -11,6 +11,8 @@ defmodule Sixnet.Overlay.DeviceApprovalConcurrencyTest do
       the device is then in;
     * that a run which was queued before the network stopped asking, and starts
       before that commits, still gives the device its place;
+    * that a network which stops asking queues a run for each person even beside
+      a transaction that queued one and does not commit;
     * that the setting and a close of the network wait for each other and are
       both done.
 
@@ -122,9 +124,32 @@ defmodule Sixnet.Overlay.DeviceApprovalConcurrencyTest do
     assert {:ok, %Network{device_approval: false}} = resume(stopping)
     assert :ok = Task.await(running, 20_000)
 
-    # It was joined, and no other queued: this is all there will be.
-    jobs = from(j in Oban.Job, where: j.worker == ^inspect(UserGrantWorker), select: j.id)
-    assert unboxed(fn -> Repo.all(jobs) end) == [queued]
+    assert %NodeGrant{status: :active, id: id, updated_at: at} = place(ctx)
+
+    # The setting queued one of its own beside it, which finds the place there.
+    assert [^queued, _own] = runs()
+    assert :ok = unboxed(fn -> perform_job(UserGrantWorker, %{user_id: ctx.person}) end)
+    assert %NodeGrant{status: :active, id: ^id, updated_at: ^at} = place(ctx)
+  end
+
+  test "a run queued beside the setting by a transaction that does not commit leaves its own",
+       ctx do
+    # Under `testing: :manual` a unique insert takes no lock.
+    oban_as_deployed!()
+    {:ok, _asks} = unboxed(fn -> DeviceApproval.put(ctx.network, true) end)
+
+    given_up =
+      held_after(fn ->
+        {:ok, %{conflict?: false}} = UserGrantWorker.enqueue(ctx.person)
+        {:error, :given_up}
+      end)
+
+    assert {:ok, %Network{device_approval: false}} =
+             unboxed(fn -> DeviceApproval.put(ctx.network, false) end)
+
+    assert {:error, :given_up} = resume(given_up)
+    assert [_own] = runs()
+    assert :ok = unboxed(fn -> perform_job(UserGrantWorker, %{user_id: ctx.person}) end)
     assert %NodeGrant{status: :active} = place(ctx)
   end
 
@@ -144,6 +169,32 @@ defmodule Sixnet.Overlay.DeviceApprovalConcurrencyTest do
 
     assert {:ok, %Network{closed_at: nil, device_approval: false}} =
              Task.await(stopping, 20_000)
+  end
+
+  # The runs of a person's that are queued, the oldest first.
+  defp runs do
+    worker = inspect(UserGrantWorker)
+    jobs = from(j in Oban.Job, where: j.worker == ^worker, order_by: j.id, select: j.id)
+    unboxed(fn -> Repo.all(jobs) end)
+  end
+
+  # Oban's engine as a deployment has it, with nothing that fetches or stages.
+  defp oban_as_deployed! do
+    settings = Application.fetch_env!(:sixnet, Oban)
+    :ok = Supervisor.terminate_child(Sixnet.Supervisor, Oban)
+    on_exit(fn -> {:ok, _pid} = Supervisor.restart_child(Sixnet.Supervisor, Oban) end)
+
+    start_supervised!(
+      {Oban,
+       Keyword.merge(settings,
+         testing: :disabled,
+         queues: false,
+         plugins: false,
+         peer: false,
+         stage_interval: :infinity,
+         notifier: Oban.Notifiers.Isolated
+       )}
+    )
   end
 
   defp grant(ctx) do

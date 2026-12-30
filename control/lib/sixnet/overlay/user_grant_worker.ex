@@ -19,6 +19,10 @@ defmodule Sixnet.Overlay.UserGrantWorker do
   up together are serialised by the same lock, so the later one reads what
   the earlier wrote and changes nothing.
 
+  A network that stops asking for approval does not hold the persons' locks,
+  and queues a run for each whether or not one waits
+  (`Sixnet.Overlay.DeviceApproval.put/2`).
+
   ## How long a failed run is retried
 
   A run that answers `{:error, reason}`, or raises, is tried ten times in
