@@ -1,6 +1,7 @@
 package tsnode
 
 import (
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -332,6 +333,28 @@ func TestAFarEndThatTheStackGivesUpIsGivenUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	finished(t, finishing(near, time.Minute), 30*time.Second, true)
+}
+
+// A connection the stack gave up while it was in use, and that whoever used it
+// has closed, is over already: Finish did not give its far end up, and a lease
+// whose service's host died is not said to be one whose service took nothing.
+func TestAConnectionThatBrokeAndWasClosedIsNotGivenUpByFinish(t *testing.T) {
+	m := newInMemory(t)
+	few := tcpip.TCPMaxRetriesOption(2)
+	if err := m.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &few); err != nil {
+		t.Fatal(err)
+	}
+	near, _ := m.dial()
+	m.link.lost.Store(true)
+	if _, err := near.Write([]byte("lost")); err != nil {
+		t.Fatal(err)
+	}
+	_ = near.SetReadDeadline(time.Now().Add(30 * time.Second))
+	if _, err := near.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("the read of a connection whose far end is gone ended with %v, want the stack's giving it up", err)
+	}
+	_ = near.Close()
+	finished(t, finishing(near, time.Minute), 5*time.Second, false)
 }
 
 // A connection closed for another reason while its far end is waited for is

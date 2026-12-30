@@ -2270,6 +2270,15 @@ a device removed.
   caller at once too, and gives up its slot, whether or not the caller hangs
   up. One whose answer had ended already keeps its slot until the caller ends
   its side or, if the caller goes on sending, for the ten minutes below.
+- **A lease that reaches no service.** A caller whose lease could not be
+  dialled is reset: the service refused the connection, or it did not answer
+  in the time a lease is dialled for. So is a caller the gateway takes as it
+  stops, or whose lease is closed before there is a connection to the
+  service. It reads an error and not the end of a stream, because no service
+  ended one. The reset can come before the caller's own connect has returned,
+  which then fails with it. The gateway's line for a dial that failed is
+  `gateway: a lease to [address]:port in org could not be dialled in N
+  attempt(s)`, and the error.
 - **A lease one of whose ends breaks.** The gateway tells an end of a lease
   that the stream has ended only where its connection to the other end said
   so. Where that connection broke instead (it was reset, or it stopped
@@ -2352,7 +2361,8 @@ a device removed.
 
   Where the node's own rules withdraw a service whose answer had ended, the
   caller is not cut off. The lease ends when the caller ends its side, or when
-  the service leaves the gateway's directory.
+  the service leaves the gateway's directory. A caller that goes on sending has
+  ten minutes, as above.
 
   `OVERLAY_LEASE_SILENCE` sets another time, of a minute or more.
 

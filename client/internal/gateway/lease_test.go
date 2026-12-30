@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -205,6 +206,10 @@ type dialRecorder struct {
 	open  func() (net.Conn, error)
 }
 
+// newDialRecorder is a recorder whose dials are answered by open. With none
+// every dial fails, and a caller that connects to the lease is reset, which can
+// be before its connect has returned: a test whose caller connects gives it
+// aService, or expects the reset (isReset).
 func newDialRecorder(open func() (net.Conn, error)) *dialRecorder {
 	return &dialRecorder{calls: make(chan dialled, 8), open: open}
 }
@@ -217,6 +222,15 @@ func (d *dialRecorder) dial(_ context.Context, src netip.Addr, dst netip.AddrPor
 	}
 
 	return d.open()
+}
+
+// aService is an onward dial that reaches a service, once: one that says
+// nothing and stays until the test is over.
+func aService(t *testing.T) func() (net.Conn, error) {
+	t.Helper()
+
+	near, _ := pair(t)
+	return func() (net.Conn, error) { return near, nil }
 }
 
 func (d *dialRecorder) waitForOne(t *testing.T) dialled {
@@ -424,7 +438,7 @@ func TestLeaseRefusesBeforeTheFirstConfigDocument(t *testing.T) {
 }
 
 func TestLeaseReturnsHostPortAndTTL(t *testing.T) {
-	lease := NewLease([][]byte{testSecret}, reachable(), newDialRecorder(nil).dial, nil)
+	lease := NewLease([][]byte{testSecret}, reachable(), newDialRecorder(aService(t)).dial, nil)
 	server := leaseAPI(t, lease)
 
 	answer := granted(t, askForLease(t, server, leasedService))
@@ -457,7 +471,7 @@ func TestLeaseReturnsHostPortAndTTL(t *testing.T) {
 // that did not pin its source would leave from the primary address and be
 // dropped by every other organization's packet filter.
 func TestLeaseDialsTheTargetWithTheOrgsSourceAddressPinned(t *testing.T) {
-	recorder := newDialRecorder(nil)
+	recorder := newDialRecorder(aService(t))
 	lease := NewLease([][]byte{testSecret}, reachable(), recorder.dial, nil)
 	server := leaseAPI(t, lease)
 
@@ -480,7 +494,7 @@ func TestLeaseDialsTheTargetWithTheOrgsSourceAddressPinned(t *testing.T) {
 // One lease, one connection. The listener is gone the moment the requester's
 // connection is taken, so a second connection has nothing to reach.
 func TestLeaseListenerClosesOnFirstAccept(t *testing.T) {
-	recorder := newDialRecorder(nil)
+	recorder := newDialRecorder(aService(t))
 	lease := NewLease([][]byte{testSecret}, reachable(), recorder.dial, nil)
 	server := leaseAPI(t, lease)
 
@@ -509,9 +523,16 @@ func TestLeaseListenerClosesOnTTLExpiry(t *testing.T) {
 	lease.TTL = 100 * time.Millisecond
 	server := leaseAPI(t, lease)
 
+	asked := time.Now()
 	answer := granted(t, askForLease(t, server, leasedService))
 	address := net.JoinHostPort(answer.Host, strconv.Itoa(answer.Port))
 
+	// Nobody connects until the lease is over: a connection would end it
+	// before its time did.
+	settled(t, "a lease nobody connected to is over when its time is up", func() bool { return lease.slotsTaken() == 0 })
+	if took := time.Since(asked); took > 5*time.Second {
+		t.Errorf("the lease was over %s after it was asked for, want its TTL of %s", took.Round(time.Millisecond), lease.TTL)
+	}
 	if !refusesConnections(t, address) {
 		t.Fatal("the leased listener was still there well past its TTL")
 	}
@@ -519,17 +540,19 @@ func TestLeaseListenerClosesOnTTLExpiry(t *testing.T) {
 
 // refusesConnections waits for an address to stop accepting, and says whether
 // it did within a bound. Polled rather than slept at: what is being proved is
-// that the listener goes, not how many milliseconds it takes.
+// that the listener goes, not how many milliseconds it takes. A connection that
+// is reset was taken, so it is not a refusal.
 func refusesConnections(t *testing.T, address string) bool {
 	t.Helper()
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		conn, err := net.DialTimeout("tcp", address, 200*time.Millisecond)
-		if err != nil {
+		if err == nil {
+			conn.Close()
+		} else if !errors.Is(err, syscall.ECONNRESET) {
 			return true
 		}
-		conn.Close()
 		time.Sleep(10 * time.Millisecond)
 	}
 
@@ -915,6 +938,23 @@ func throughLease(t *testing.T, lease *Lease) net.Conn {
 	return conn
 }
 
+// isReset connects to a lease that reaches no service, and fails unless the
+// caller is reset. The reset can come before the caller's connect has
+// returned, and the connect then fails with it.
+func isReset(t *testing.T, answer leaseGranted) {
+	t.Helper()
+
+	caller, err := net.DialTimeout("tcp", net.JoinHostPort(answer.Host, strconv.Itoa(answer.Port)), 2*time.Second)
+	if errors.Is(err, syscall.ECONNRESET) {
+		return
+	}
+	if err != nil {
+		t.Fatalf("dialling the lease: %v", err)
+	}
+	defer caller.Close()
+	readsPart(t, "caller", caller, "")
+}
+
 // unanswered is a dial the far end never answers: it ends when its context
 // does, with that context's error, as the netstack's own dial does.
 func unanswered(ctx context.Context) (net.Conn, error) {
@@ -970,13 +1010,7 @@ func TestLeaseDoesNotDialAgainAfterARefusal(t *testing.T) {
 	}, log.logf)
 	lease.DialAttempt = 50 * time.Millisecond
 
-	conn := throughLease(t, lease)
-
-	// The gateway closes the caller's socket when the dial fails.
-	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if _, err := conn.Read(make([]byte, 1)); err == nil {
-		t.Fatal("the lease answered over a connection that was refused")
-	}
+	isReset(t, granted(t, askForLease(t, leaseAPI(t, lease), leasedService)))
 
 	// Long enough for three more attempts, had it been trying again.
 	time.Sleep(200 * time.Millisecond)
@@ -1000,13 +1034,9 @@ func TestLeaseStopsDiallingAtItsBudget(t *testing.T) {
 	lease.DialAttempt = 50 * time.Millisecond
 	lease.DialTimeout = 220 * time.Millisecond
 
-	conn := throughLease(t, lease)
+	answer := granted(t, askForLease(t, leaseAPI(t, lease), leasedService))
 	began := time.Now()
-
-	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if _, err := conn.Read(make([]byte, 1)); err == nil {
-		t.Fatal("the lease answered over a connection that never opened")
-	}
+	isReset(t, answer)
 
 	if spent := time.Since(began); spent > time.Second {
 		t.Errorf("the lease went on dialling for %s past a 220ms budget", spent)

@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -895,17 +894,7 @@ func TestACallerThatComesAfterTheGraceAndBeforeTheNextLookIsNotDialled(t *testin
 	}
 	lease.mu.Unlock()
 
-	// It is reset, and that can be before the caller's connect has returned.
-	caller, err := net.DialTimeout("tcp", net.JoinHostPort(answer.Host, strconv.Itoa(answer.Port)), 2*time.Second)
-	switch {
-	case err == nil:
-		defer caller.Close()
-		if took, did := ends(caller, 5*time.Second); !did {
-			t.Fatalf("the caller's connection was still open %s on", took.Round(time.Millisecond))
-		}
-	case !errors.Is(err, syscall.ECONNRESET):
-		t.Fatalf("dialling the lease: %v", err)
-	}
+	isReset(t, answer)
 	settled(t, "the slot is given back", func() bool { return lease.slotsTaken() == 0 })
 	select {
 	case <-dialled:
@@ -1227,6 +1216,101 @@ func TestALeaseThatBeginsAfterTheStopIsNotCarried(t *testing.T) {
 	}
 	if took, did := ends(near, 5*time.Second); !did {
 		t.Fatalf("its caller's connection was still open %s on", took.Round(time.Millisecond))
+	}
+}
+
+// A caller whose lease reaches no service reads a reset, and not the end of a
+// stream that no service ended: whether the dial failed or the gateway closed
+// the lease first, and whether or not the caller had ended its own side.
+func TestACallerWhoseLeaseReachesNoServiceIsReset(t *testing.T) {
+	// closes is what the gateway does first when it closes a lease (sever),
+	// and all it has done where the dial comes back before the rest.
+	closes := func(lease *Lease, held *carried) {
+		lease.mu.Lock()
+		defer lease.mu.Unlock()
+		held.closed = true
+	}
+	refused := errors.New("connection was refused")
+
+	for name, c := range map[string]struct {
+		before func(*Lease, *carried)
+		dial   func(*testing.T, context.Context, *Lease, *carried) (net.Conn, error)
+		says   string
+	}{
+		"the service refuses it": {
+			dial: func(*testing.T, context.Context, *Lease, *carried) (net.Conn, error) { return nil, refused },
+			says: "could not be dialled in 1 attempt(s): connection was refused",
+		},
+		"the service does not answer": {
+			dial: func(_ *testing.T, ctx context.Context, _ *Lease, _ *carried) (net.Conn, error) {
+				return unanswered(ctx)
+			},
+			says: "could not be dialled in",
+		},
+		"the gateway is stopping": {
+			before: func(lease *Lease, _ *carried) {
+				lease.mu.Lock()
+				defer lease.mu.Unlock()
+				lease.stopped = true
+			},
+		},
+		"the lease was closed before its caller came": {before: closes},
+		"the lease is closed and its dial given up": {
+			dial: func(_ *testing.T, _ context.Context, lease *Lease, held *carried) (net.Conn, error) {
+				closes(lease, held)
+				return nil, context.Canceled
+			},
+		},
+		"the lease is closed and its dial answered": {
+			dial: func(t *testing.T, _ context.Context, lease *Lease, held *carried) (net.Conn, error) {
+				closes(lease, held)
+				near, far := pair(t)
+				t.Cleanup(func() {
+					if _, did := ends(far, 5*time.Second); !did {
+						t.Error("the connection the dial came back with was left open")
+					}
+				})
+				return near, nil
+			},
+		},
+	} {
+		for how, ended := range map[string]bool{"": false, ", the caller having ended its side": true} {
+			t.Run(name+how, func(t *testing.T) {
+				var held *carried
+				var lease *Lease
+				dialled := false
+				log := &leaseLog{}
+				lease = NewLease([][]byte{testSecret}, documented(t, approvedService()), func(ctx context.Context, _ netip.Addr, _ netip.AddrPort) (net.Conn, error) {
+					dialled = true
+					if c.dial == nil {
+						return nil, errors.New("nothing to dial")
+					}
+					return c.dial(t, ctx, lease, held)
+				}, log.logf)
+				lease.DialAttempt = 50 * time.Millisecond
+				lease.DialTimeout = 120 * time.Millisecond
+				held = heldLease(t, lease)
+				if c.before != nil {
+					c.before(lease, held)
+				}
+
+				caller, client := pair(t)
+				if ended {
+					if err := caller.(*net.TCPConn).CloseWrite(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				lease.forward(t.Context(), held, client)
+
+				readsPart(t, "caller", caller, "")
+				if dialled != (c.dial != nil) {
+					t.Errorf("whether the lease was dialled onward is %t, want %t", dialled, c.dial != nil)
+				}
+				if said := log.String(); c.says == "" && said != "" || !strings.Contains(said, c.says) {
+					t.Errorf("the gateway said %q, want %q in it, and nothing where that is empty", said, c.says)
+				}
+			})
+		}
 	}
 }
 

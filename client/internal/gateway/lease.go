@@ -767,9 +767,15 @@ func keptAlive(conn net.Conn) {
 // The gateway has held the lease since it was asked for (open.go): it is
 // closed when its service leaves the directory, and when the gateway stops,
 // and a lease closed before its caller connected is not dialled.
+//
+// **A caller whose lease reaches no service is reset.** The end of a stream is
+// what a service says when it has said everything, and here none said it: the
+// dial failed, or the gateway closed the lease before there was a connection.
 func (l *Lease) forward(ctx context.Context, held *carried, conn net.Conn) {
 	client := callers(conn)
-	defer client.Close()
+	// Every way out before the copy. After it the caller's connection is
+	// closed already, and this does nothing.
+	defer reset(client)
 	target := held.target
 
 	// Its own deadline, and not the process's: a dial either answers or is
