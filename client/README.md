@@ -2156,9 +2156,10 @@ a device removed.
 
 **A connection closed for a withdrawal is closed with a reset, unless the
 program that holds it had ended its side already: then what it said is whole,
-and it is delivered, with its end, within the limits below.** The node keeps
+and it is delivered, with its end, to a far end that takes it.** The node keeps
 that rule for the connections it holds, and a gateway for the service's end of
-a lease.
+a lease, where what is delivered has the limits of a lease ("A gateway's
+leases", below).
 
 - **How soon.** Within ten seconds of the control plane recording the
   withdrawal, at each end that runs this client. On the stack it took between
@@ -2193,8 +2194,9 @@ a lease.
   The program on the device is told, as above, when its own node closes
   first. When the gateway or its node is first, that program reads a reset and
   nothing more, or the whole request and its end if the caller had ended its
-  side. The gateway's log says why, in one of two lines: `gateway: closed the lease to [address]:port from address in org
-  (node service id): the service was withdrawn, and has been out of this
+  side and the gateway had passed all of it on. The gateway's log says why, in
+  one of two lines: `gateway: closed the lease to [address]:port from address
+  in org (node service id): the service was withdrawn, and has been out of this
   gateway's directory for 3s` when the directory closed it, or `closed the
   connection from <the gateway's address> to <the device's address> port
   <port>: access to it was withdrawn` when the gateway's node did.
@@ -2221,11 +2223,12 @@ a lease.
   breaks the other is given what the first had said and then reset: it reads
   an error and not the end of the stream. A relay that is closed resets both
   ends of its tunnels at once, and a caller whose request has no answer yet. A
-  request it had refused is answered whole. A listener is closed, with every tunnel open
-  through it, when the node's document no longer names it: the service's
-  approval was withdrawn, the service was removed, or it moved to another port
-  or address. The node says one line for each: `egress: closed <organization>
-  [<address>]:<port> and the tunnels open through it: this node's document no
+  request it had refused is answered whole. A listener is closed, with every
+  tunnel open through it, when the node's document no longer names it: the
+  service's approval was withdrawn, the service was removed, or it moved to
+  another port or address. The node says one line for each: `egress: closed
+  <organization> [<address>]:<port> and the tunnels open through it: this
+  node's document no
   longer names it`. Another organization's listener on the same node is left
   alone, with its tunnels. A listener that cannot be bound leaves the others
   serving, and the document is applied. The node says once, and again when the
@@ -2292,11 +2295,15 @@ a lease.
   is dialled for it, and the gateway's line says `closed a lease nobody had
   connected to yet, to [address]:port` and the rest as below. The
   service reads a reset, and what was queued for it is dropped. If its caller
-  had ended its side already, the service is given the rest of the request and
-  the end of the stream. The caller reads a reset or, if its answer had ended
-  already, the rest of it and the end of the stream. Neither is told why: whoever consumes a lease cannot
-  tell this close from the service's connection breaking. The reason is in the gateway's log,
-  one line for each lease: `gateway: closed the lease to [address]:port
+  had ended its side already and the gateway had passed all of the request on,
+  the service is given the rest of it and the end of the stream. If the gateway
+  still held a part that it could not pass on yet, because the service was slow
+  to take it, the service reads a part of the request and then the reset, and
+  never an end. The caller reads a reset or, if its answer had ended already,
+  the rest of it and the end of the stream. Neither is told why: whoever
+  consumes a lease cannot tell this close from the service's connection
+  breaking. The reason is in the gateway's log, one line for each lease:
+  `gateway: closed the lease to [address]:port
   from address in org (node service id): the service was withdrawn, and has
   been out of this gateway's directory for 3s`. A caller whose answer had
   ended may not have all of it yet, and may still be sending. The gateway
@@ -2402,16 +2409,16 @@ a lease.
 
   A lease closed because its service was withdrawn, or because the gateway
   stops, does not keep its slot for its service. For a withdrawal, what is held
-  for a service whose caller had not ended its side is dropped. Otherwise it
-  is delivered if the service reads it, for as long as the gateway is up. If the service
-  takes none of it for ten minutes it is dropped, and there that can be up to
-  two minutes late: nothing waits for the service any more, and the limit is
-  looked at only when the gateway's node next asks it for room. Over a link
-  that loses packets it can be dropped there though it is still taking some. A
-  service that was still answering can be reset by what it goes on to say, and
-  then reads what had reached it and an error. The lease keeps its slot only
-  for a caller that is still to have the rest of an answer that ended, as
-  above.
+  is dropped, unless all of a request that had ended was passed on. Otherwise
+  it is delivered if the service reads it, for as long as the gateway is up. If
+  the service takes none of it for ten minutes it is dropped, and there that can
+  be up to two minutes late: nothing waits for the service any more, and the
+  limit is looked at only when the gateway's node next asks it for room. Over a
+  link that loses packets it can be dropped there though it is still taking
+  some. A service that was still answering can be reset by what it goes on to
+  say, and then reads what had reached it and an error. The lease keeps its
+  slot only for a caller that is still to have the rest of an answer that
+  ended, as above.
 
   Where the node's own rules withdraw a service whose answer had ended, the
   caller is not cut off. The lease ends when the caller ends its side, or when

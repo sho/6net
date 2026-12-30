@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -219,6 +220,31 @@ func TestWhatEndsAnEndsSide(t *testing.T) {
 			}
 			if s.count() != 0 {
 				t.Error("a connection that was cut is still in the record")
+			}
+		})
+	}
+}
+
+// A cut and what ends an end's side can come at once, from the node's sweep and
+// from the program. What says that the side has ended is read and written under
+// one lock, which is for the race detector to see.
+func TestACutBesideTheEndOfAnEndsSide(t *testing.T) {
+	for name, ends := range map[string]func(conn halfHeld){
+		"its sending half is closed": func(conn halfHeld) { _ = conn.CloseWrite() },
+		"it is finished with":        func(conn halfHeld) { conn.Finish(time.Second) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			for range 100 {
+				s, _ := record()
+				under := &howClosed{}
+				conn := s.hold(under, fl(device, peer, 9301)).(halfHeld)
+				var both sync.WaitGroup
+				both.Go(func() { ends(conn) })
+				both.Go(func() { _ = conn.Cut() })
+				both.Wait()
+				if !under.isClosed() {
+					t.Fatal("a connection that was cut is open")
+				}
 			}
 		})
 	}
