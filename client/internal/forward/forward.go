@@ -610,7 +610,7 @@ func (f *Forwarder) carry(ctx context.Context, b *binding, peer net.Conn) {
 	defer b.done(peer)
 
 	if err := f.admit(ctx, b.target.gateway, peer); err != nil {
-		f.logf("forward %s: closed %s: %v", f.Spec, peer.RemoteAddr(), err)
+		f.logf("forward %s: closed %v: %v", f.Spec, peer.RemoteAddr(), err)
 		return
 	}
 
@@ -618,7 +618,7 @@ func (f *Forwarder) carry(ctx context.Context, b *binding, peer net.Conn) {
 	if err != nil {
 		// No retry: the gateway's caller asks again, and a runner that is
 		// down should be seen to be down.
-		f.logf("forward %s: closed %s: the socket did not answer: %v", f.Spec, peer.RemoteAddr(), err)
+		f.logf("forward %s: closed %v: the socket did not answer: %v", f.Spec, peer.RemoteAddr(), err)
 		return
 	}
 	b.both(ctx, local, peer, lingerOr(f.linger))
@@ -659,13 +659,13 @@ func (b *binding) both(ctx context.Context, local, peer net.Conn, linger time.Du
 // the door's organization, as the document the door was bound on names it.
 // The gateway of another organization this node has a place in is not it.
 func (f *Forwarder) admit(ctx context.Context, gateway netip.Addr, peer net.Conn) error {
-	remote, err := netip.ParseAddrPort(peer.RemoteAddr().String())
+	remote, err := tsnode.AddrPort(peer.RemoteAddr())
 	if err != nil {
-		return fmt.Errorf("the peer %q is not an overlay address and port", peer.RemoteAddr())
+		return fmt.Errorf("the peer %q is not an overlay address and port", fmt.Sprint(peer.RemoteAddr()))
 	}
-	local, err := netip.ParseAddrPort(peer.LocalAddr().String())
+	local, err := tsnode.AddrPort(peer.LocalAddr())
 	if err != nil {
-		return fmt.Errorf("the listener %q is not an overlay address and port", peer.LocalAddr())
+		return fmt.Errorf("the listener %q is not an overlay address and port", fmt.Sprint(peer.LocalAddr()))
 	}
 
 	attributed, err := f.Attribute(ctx, remote, local.Addr())

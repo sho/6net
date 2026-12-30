@@ -704,7 +704,7 @@ func (l *Lease) hold(ctx context.Context, held *carried, requester netip.Addr, e
 			return
 		}
 
-		from, err := netip.ParseAddrPort(conn.RemoteAddr().String())
+		from, err := tsnode.AddrPort(conn.RemoteAddr())
 		if err != nil || from.Addr().Unmap() != requester.Unmap() {
 			refusedCount++
 			_ = conn.Close()
