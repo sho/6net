@@ -4,9 +4,10 @@ defmodule Sixnet.Overlay.ClosedNetworkEnrolmentConcurrencyTest do
   close's transaction and the enrolment's comes second waits for the first and
   decides by what it left. In a sandboxed test nothing ever waits.
 
-  Each test but the last holds a close that has not committed, starts one step
-  of an enrolment, sees it wait, and lets the close commit. The last closes a
-  network that machines are being enrolled into without a pause.
+  Most hold a close that has not committed, start one step of an enrolment, see
+  it wait, and let the close commit. The others close a network that machines and
+  computers are being enrolled into without a pause, and see that an enrolment
+  that comes after a close has its turn after it.
 
   It runs unsandboxed and deletes what it committed.
   """
@@ -15,18 +16,26 @@ defmodule Sixnet.Overlay.ClosedNetworkEnrolmentConcurrencyTest do
 
   import Ecto.Query
   import Sixnet.AccountsFixtures
-  import Sixnet.OverlayFixtures, only: [case_runtime_fixture: 2]
+
+  import Sixnet.OverlayFixtures,
+    only: [case_runtime_fixture: 2, enrollment_fixture: 2, gateway_fixture: 1]
 
   alias Ecto.Adapters.SQL.Sandbox
   alias Sixnet.Actor
+  alias Sixnet.ActorHelpers
   alias Sixnet.AfterCommit
+  alias Sixnet.Overlay
   alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.EnrollmentFlow
   alias Sixnet.Overlay.Head.Client
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.Roster
   alias Sixnet.Repo
+  alias Sixnet.Subjects
+  alias Sixnet.Subjects.Subject
 
   setup do
     Sixnet.Unboxed.discard_commits_on_exit()
@@ -154,31 +163,92 @@ defmodule Sixnet.Overlay.ClosedNetworkEnrolmentConcurrencyTest do
 
   test "a close does not wait for enrolments to stop", ctx do
     %{network: network, actor: actor} = ctx
-    counter = :counters.new(1, [])
-
-    Req.Test.stub(Client, fn
-      %{method: "POST"} = conn ->
-        Process.sleep(20)
-        id = "pak-#{ctx.unique}-#{System.unique_integer([:positive])}"
-        Req.Test.json(conn, %{"preAuthKey" => %{"id" => id, "key" => id}})
-
-      conn ->
-        Plug.Conn.send_resp(conn, 200, "{}")
-    end)
-
-    # Fewer than the pool has connections, so that what the close waits for is
-    # a lock and not a connection.
-    at_once = min(8, Repo.config()[:pool_size] - 2)
+    slow_head(ctx)
 
     machines =
-      unboxed(fn -> for _ <- 1..at_once, do: machine_fixture(%{organization: network}) end)
+      unboxed(fn -> for _ <- 1..at_once(), do: machine_fixture(%{organization: network}) end)
+
+    closes_beside(network, machines, fn machine ->
+      EnrollmentFlow.create_for_machine(actor, machine)
+    end)
+  end
+
+  describe "a computer's join" do
+    setup ctx do
+      on_exit(fn -> forget_nodes(ctx.network) end)
+
+      unboxed(fn ->
+        gateway_fixture(ActorHelpers.actor_for(user_fixture(), ctx.network, :manage))
+      end)
+
+      :ok
+    end
+
+    test "that finds a close under way waits for it, and writes nothing", ctx do
+      guest = computer!(ctx)
+      close = closing(ctx)
+      join = start(fn -> enrol(ctx, guest) end)
+      await_blocked(join)
+      commit(close)
+
+      assert answer(join) == {:error, :organization_closed}
+      assert enrollments(ctx, guest.machine) == []
+      refute_received :asked_for_a_key
+    end
+
+    test "that would keep its node waits for a close under way too, and keeps the node", ctx do
+      guest = computer!(ctx)
+      node = joined!(ctx, guest)
+      key = [node_key: node.node_key]
+      assert unboxed(fn -> enrol(ctx, guest, key) end) == {:ok, {:kept, node.node_id}}
+
+      close = closing(ctx)
+      join = start(fn -> enrol(ctx, guest, key) end)
+      await_blocked(join)
+      commit(close)
+
+      assert answer(join) == {:error, :organization_closed}
+      assert unboxed(fn -> Repo.get!(Node, node.node_id) end).status == :active
+    end
+
+    test "that comes after a close has its turn after it", ctx do
+      [first, second] = for _ <- 1..2, do: computer!(ctx)
+
+      # The first has the enrollment lock, and the close is behind it.
+      held = held_at_the_lock(fn -> enrol(ctx, first) end)
+      close = start(fn -> Roster.close_network(ctx.network) end)
+      await_blocked(close)
+      later = start(fn -> enrol(ctx, second) end)
+      await_blocked(later)
+
+      send(held.pid, :go_on)
+      assert {:ok, %Network{closed_at: %DateTime{}}} = answer(close)
+      assert answer(later) == {:error, :organization_closed}
+      assert enrollments(ctx, second.machine) == []
+      Task.await(held, 20_000)
+    end
+
+    test "is not what a close waits for the last of", ctx do
+      slow_head(ctx)
+      guests = for _ <- 1..at_once(), do: computer!(ctx)
+      closes_beside(ctx.network, guests, &enrol(ctx, &1))
+    end
+  end
+
+  # Fewer than the pool has connections, so that what a close waits for is a
+  # lock and not a connection.
+  defp at_once, do: min(8, Repo.config()[:pool_size] - 2)
+
+  # Closes the network while each of `subjects` is enrolled again and again.
+  defp closes_beside(network, subjects, enrol) do
+    counter = :counters.new(1, [])
 
     enrolling =
-      for machine <- machines do
-        Task.async(fn -> enrol_until_refused(actor, machine, counter) end)
+      for subject <- subjects do
+        Task.async(fn -> enrol_until_refused(fn -> enrol.(subject) end, counter) end)
       end
 
-    await_count(counter, 5 * at_once)
+    await_count(counter, 5 * length(subjects))
     close = Task.async(fn -> unboxed(fn -> Roster.close_network(network) end) end)
 
     # A close takes some milliseconds here, and the database gives a statement
@@ -189,12 +259,90 @@ defmodule Sixnet.Overlay.ClosedNetworkEnrolmentConcurrencyTest do
     assert enrolling |> Task.await_many(20_000) |> Enum.uniq() == [{:error, :organization_closed}]
   end
 
-  defp enrol_until_refused(actor, machine, counter) do
-    with {:ok, _minted} <-
-           unboxed(fn -> EnrollmentFlow.create_for_machine(actor, machine) end) do
+  defp enrol_until_refused(enrol, counter) do
+    with {:ok, _minted} <- unboxed(enrol) do
       :counters.add(counter, 1, 1)
-      enrol_until_refused(actor, machine, counter)
+      enrol_until_refused(enrol, counter)
     end
+  end
+
+  # A computer and the machine made for it.
+  defp computer!(%{network: %Network{id: network_id}}) do
+    unboxed(fn ->
+      {:ok, computer} =
+        Subjects.put(%{
+          id: UUIDv7.generate(),
+          kind: "computer",
+          label: "guest",
+          runner: "test-runner",
+          organization_id: network_id
+        })
+
+      machine = machine_fixture(%{organization_id: network_id, computer_id: computer.id})
+      %{computer: computer, machine: machine}
+    end)
+  end
+
+  defp enrol(ctx, %{computer: computer, machine: machine}, opts \\ []),
+    do: Overlay.enroll_computer(ctx.actor, ctx.network, computer, machine, opts)
+
+  # The enrolment of a node that has joined as this computer's.
+  defp joined!(ctx, %{computer: computer, machine: machine}) do
+    unboxed(fn ->
+      enrollment_fixture(ctx.actor,
+        machine_id: machine.id,
+        computer_id: computer.id,
+        state: :exchanged
+      )
+    end)
+  end
+
+  # The nodes with a place in the network or an enrolment for it, and the
+  # gateway's machine.
+  defp forget_nodes(%Network{id: network_id}) do
+    unboxed(fn ->
+      places = from(g in NodeGrant, where: g.organization_id == ^network_id, select: g.node_id)
+      bound = from(e in Enrollment, where: e.organization_id == ^network_id, select: e.node_id)
+      nodes = Enum.reject(Repo.all(places) ++ Repo.all(bound), &is_nil/1)
+
+      claims = from(c in NodeClaim, where: c.node_id in ^nodes and not is_nil(c.machine_id))
+      machines = Repo.all(from(c in claims, select: c.machine_id))
+      Repo.delete_all(from(n in Node, where: n.id in ^nodes))
+      Repo.delete_all(from(s in Subject, where: s.id in ^machines))
+    end)
+  end
+
+  # `fun` on a connection of its own, held once it has its first advisory lock
+  # until it is told to go on.
+  defp held_at_the_lock(fun) do
+    test = self()
+    handler = {__MODULE__, make_ref()}
+
+    hold = fn _event, _measurements, meta, _config ->
+      if Process.get(handler) == :armed and meta.query =~ "pg_advisory_xact_lock" do
+        Process.delete(handler)
+        send(test, {:held, self()})
+
+        receive do
+          :go_on -> :ok
+        after
+          20_000 -> raise "never told to go on"
+        end
+      end
+    end
+
+    :ok = :telemetry.attach(handler, [:sixnet, :repo, :query], hold, nil)
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    task =
+      Task.async(fn ->
+        Process.put(handler, :armed)
+        unboxed(fun)
+      end)
+
+    pid = task.pid
+    assert_receive {:held, ^pid}, 10_000
+    task
   end
 
   defp await_count(counter, count, left \\ 4_000) do
@@ -238,9 +386,24 @@ defmodule Sixnet.Overlay.ClosedNetworkEnrolmentConcurrencyTest do
     end)
   end
 
-  defp enrollments(ctx) do
+  # A head that takes its time, and gives each enrolment a key of its own.
+  defp slow_head(ctx) do
+    Req.Test.stub(Client, fn
+      %{method: "POST"} = conn ->
+        Process.sleep(20)
+        id = "pak-#{ctx.unique}-#{System.unique_integer([:positive])}"
+        Req.Test.json(conn, %{"preAuthKey" => %{"id" => id, "key" => id}})
+
+      conn ->
+        Plug.Conn.send_resp(conn, 200, "{}")
+    end)
+  end
+
+  defp enrollments(ctx, machine \\ nil) do
+    %{id: machine_id} = machine || ctx.machine
+
     unboxed(fn ->
-      Repo.all(from(e in Enrollment, where: e.machine_id == ^ctx.machine.id, select: e.state))
+      Repo.all(from(e in Enrollment, where: e.machine_id == ^machine_id, select: e.state))
     end)
   end
 
