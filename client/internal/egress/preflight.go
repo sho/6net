@@ -157,7 +157,8 @@ const batch = 16
 // not arrive, and for the relay it is then as if this machine had vanished.
 //
 // Where the relay's node no longer has this one as a peer, nothing sent from
-// here arrives. The relay ends those tunnels by its own rules.
+// here arrives. The relay ends those tunnels once its rules no longer admit
+// them.
 func (p *Preflight) Drain(within time.Duration) {
 	p.mu.Lock()
 	p.draining = true

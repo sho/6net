@@ -227,6 +227,30 @@ func TestADrainAsksTheRelayBetweenBatchesAndOnceMoreAfterTheLast(t *testing.T) {
 	}
 }
 
+// A drain resets the connections that have been open the longest first.
+func TestADrainResetsTheOldestFirst(t *testing.T) {
+	var proxy Preflight
+	var all []*carriage
+	for range batch + 1 {
+		c := proxy.begin()
+		all = append(all, c)
+		go func() { <-c.life.Done(); proxy.end(c) }()
+	}
+	dials := 0
+	proxy.DialRelay = func(context.Context) (net.Conn, error) {
+		if dials++; dials == 2 {
+			for i, c := range all {
+				if reset := c.life.Err() != nil; reset != (i < batch) {
+					t.Errorf("after the first batch, connection %d of %d is reset: %v", i+1, len(all), reset)
+				}
+			}
+		}
+		conn, _ := net.Pipe()
+		return conn, nil
+	}
+	proxy.Drain(20 * time.Second)
+}
+
 // A proxy whose connections were over before it was stopped asks the relay
 // once: what it said last may not have left yet.
 func TestADrainWithNothingOpenAsksTheRelayOnce(t *testing.T) {
