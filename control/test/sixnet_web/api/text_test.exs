@@ -1,7 +1,7 @@
 defmodule SixnetWeb.Api.TextTest do
   @moduledoc """
   Text with a NUL byte in it, which the database does not hold: 422 `invalid`
-  wherever it would be stored or looked for, with nothing changed. Where it
+  wherever it would be stored or looked for, with the key left free. Where it
   gets no further than being read, the call is answered as for any other text.
   """
 

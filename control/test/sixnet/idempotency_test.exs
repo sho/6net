@@ -209,6 +209,25 @@ defmodule Sixnet.IdempotencyTest do
       assert {:ok, {409, "no"}} = Idempotency.run(tenant, "k", "f", :recorded, no)
       refute Repo.get_by(Key, key: "k")
     end
+
+    # What it wrote is kept, so a call sent again must not write it again.
+    test "keeps the answer it has recorded where it is refused after", %{tenant: tenant} do
+      assert {:ok, {422, "no"}} =
+               Idempotency.run(tenant, "k", "f", :recorded, fn record ->
+                 {:ok, :ok} = writes("kept", record, {200, "written"})
+                 {:error, {422, "no"}}
+               end)
+
+      assert written?("kept")
+
+      again = fn record ->
+        {:ok, :ok} = writes("written again", record, {200, "again"})
+        {:ok, {200, "again"}}
+      end
+
+      assert {:replayed, {200, "written"}} = Idempotency.run(tenant, "k", "f", :recorded, again)
+      refute written?("written again")
+    end
   end
 
   # A change that is there or not, and its answer in the same transaction.

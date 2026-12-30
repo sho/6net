@@ -2471,10 +2471,12 @@ days.
 
 The database holds no text with a NUL byte in it. Such text is 422 `invalid`
 where it would be stored or looked for, in the query, the body or a header that
-names the actor. Nothing is changed, and an `Idempotency-Key` is not spent. What
-is refused before that has its own answer, as an id that is not one is 404. A
-`reason` is kept with U+FFFD in the place of each NUL, and the name a device is
-given at its enrolment leaves it out.
+names the actor. The transaction that met it is rolled back. A call that works in
+several, as an enrolment and a revocation do, keeps what an earlier one
+committed, as with any other refusal of it. The `Idempotency-Key` is not spent,
+and the call can be sent again. What is refused before that has its own answer,
+as an id that is not one is 404. A `reason` is kept with U+FFFD in the place of
+each NUL, and the name a device is given at its enrolment leaves it out.
 
 ### Times
 

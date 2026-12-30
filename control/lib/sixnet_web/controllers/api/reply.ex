@@ -35,10 +35,11 @@ defmodule SixnetWeb.Api.Reply do
 
   ## Text the database does not hold
 
-  Postgres holds no text with a NUL byte in it, nor any that is not UTF-8. A
-  call whose text it turns down for that is 422 `invalid`, whichever text it
-  was: what the call wrote is rolled back, and its key is left free. Text that
-  never gets there is answered as it is for its own sake.
+  Postgres holds no text with a NUL byte in it. A call that has a text turned
+  down by the database is refused, 422 `invalid`, whichever text it was. The
+  transaction that met it is rolled back. A call that works in several keeps
+  what an earlier one committed, as with any other refusal of it, and can be
+  sent again. Text that never gets there is answered as it is for its own sake.
   """
 
   import Plug.Conn
