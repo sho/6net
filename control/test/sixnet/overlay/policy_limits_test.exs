@@ -59,6 +59,16 @@ defmodule Sixnet.Overlay.PolicyLimitsTest do
       }
     end
 
+    # A hundred members, as a destination of each of the three.
+    aimed = fn srcs ->
+      %{
+        "groups" => %{"group:all" => members(100)},
+        "acls" => [acl(List.duplicate("group:all:22", 97), srcs)],
+        "grants" => [grant(["group:all"], ips(1)), grant(List.duplicate("*", 97), ips(1))],
+        "exports" => [%{"to" => "other", "dst" => ["group:all"], "ip" => ips(1)}]
+      }
+    end
+
     shapes = [
       {"openings of one acl", %{"acls" => [acl(["*:#{ports(@openings)}"])]},
        %{"acls" => [acl(["*:#{ports(@openings + 1)}"])]}, "$",
@@ -82,6 +92,8 @@ defmodule Sixnet.Overlay.PolicyLimitsTest do
        }, %{"exports" => [exported.(@half), exported.(@openings - @half + 1)]}, "$.exports",
        "#{@openings} openings in exports", @openings + 1},
       {"look-ups", named.([]), named.(["*"]), "$", "10000 sources and destinations", 10_001},
+      {"look-ups of destinations", aimed.(["*"]), aimed.(["*", "*"]), "$",
+       "10000 sources and destinations", 10_001},
       {"entries of a group", %{"groups" => %{"group:all" => members(10_000)}},
        %{"groups" => %{"group:all" => members(10_001)}}, "$", "10000 entries", 10_001},
       {"entries of every list",
@@ -305,7 +317,10 @@ defmodule Sixnet.Overlay.PolicyLimitsTest do
     all = %{
       "groups" => groups,
       "tagOwners" => %{"tag:a" => ["*", "x"]},
-      "acls" => [acl.(3, ["group:none", "group:all", "x"])],
+      "acls" => [
+        acl.(3, ["group:none", "group:all", "x"]),
+        %{acl.(1, ["*"]) | "dst" => [%{"target" => "group:all", "port_ranges" => ranges(2)}]}
+      ],
       "grants" => [Map.put(rule.(["group:all", "*"], 4), "src", ["*"])],
       "exports" => [Map.put(rule.(["*", "x", "tag:a"], 5), "to", "other")],
       "tests" => [%{"src" => "a", "proto" => 6, "accept" => [%{}, %{}], "deny" => [%{}]}]

@@ -126,12 +126,18 @@ defmodule Sixnet.Overlay.Policy.Limits do
 
   defp lookups(rule, %{"groups" => groups}) do
     sum(Map.get(rule, "src", []) ++ rule["dst"], fn entry ->
+      entry = named(entry)
+
       case groups do
         %{^entry => members} -> max(length(members), 1)
         _no_group -> 1
       end
     end)
   end
+
+  # A destination of an `acls` rule holds its ports beside what it names.
+  defp named(%{"target" => target}), do: target
+  defp named(selector), do: selector
 
   defp sum(list, count), do: Enum.reduce(list, 0, &(count.(&1) + &2))
 end
