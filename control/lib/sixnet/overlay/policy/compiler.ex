@@ -89,6 +89,11 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   the whole compile gives: the same edges, as many times each. Their order
   differs. Nothing is promised of the order of the edges either way.
 
+  The edges to a device that is there by a link are the exception to how many.
+  They open the same ports for the same protocols, in as few ranges of each as
+  hold them, however many openings of the policy and entries of the provider's
+  `exports` those ports are in.
+
   Without `:touching` every edge is compiled, as before.
   """
   @spec compile(map() | nil, map()) :: [edge()]
@@ -117,13 +122,20 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   taken for the same edge written twice, as nothing is in `compile/2`. A
   device two entries name, or two rules open on one port, is counted for each.
   A device that a rule's `src` names twice is one source, there and here.
+
+  A device that is there by a link is given a range for each range the entry
+  asks for and each its provider exports that have a port in common. Those are
+  counted from the ends of the ranges (`how_many/3`).
   """
   @spec count(map() | nil, map()) :: non_neg_integer()
   def count(nil, _opts), do: 0
 
   def count(%{} = policy, opts) do
-    each_opening(policy, build_ctx(policy, opts), 0, fn _destination, sources, caps, count ->
-      count + sources * length(caps)
+    ctx = %{build_ctx(policy, opts) | ceilings_last?: true}
+    ceilings = Map.new(ctx.link_ceilings, fn {guest, caps} -> {guest, ends_by_proto(caps)} end)
+
+    each_opening(policy, ctx, 0, fn destination, sources, caps, count ->
+      count + sources * how_many(caps, destination, ceilings)
     end)
   end
 
@@ -195,6 +207,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
 
     ctx =
       Map.merge(ctx, %{
+        ceilings_last?: true,
         endpoints: added ++ ctx.endpoints,
         step: step,
         asked: %{asked | ports: asked.ports |> Enum.map(&{&1, &1}) |> merge_port_ranges()}
@@ -202,19 +215,34 @@ defmodule Sixnet.Overlay.Policy.Compiler do
 
     policy
     |> each_opening(ctx, %{}, fn destination, _sources, caps, opened ->
-      case for {proto, range} <- caps, stands_for?(proto, asked.proto), do: range do
-        [] -> opened
-        ranges -> Map.update(opened, destination.cidr, [ranges], &[ranges | &1])
+      case ranges_for(caps, asked.proto) do
+        [] ->
+          opened
+
+        ranges ->
+          Map.update(opened, {destination.cidr, guest(destination)}, [ranges], &[ranges | &1])
       end
     end)
     |> Enum.group_by(
-      fn {_cidr, ranges} ->
+      fn {{_cidr, guest}, ranges} ->
         step.()
-        ranges |> Enum.concat() |> merge_port_ranges()
+        ranges |> Enum.concat() |> merge_port_ranges() |> let_through(guest, asked.proto, ctx)
       end,
-      fn {cidr, _ranges} -> cidr end
+      fn {{cidr, _guest}, _ranges} -> cidr end
     )
-    |> Enum.to_list()
+    |> Enum.reject(&match?({[], _cidrs}, &1))
+  end
+
+  defp ranges_for(caps, asked),
+    do: for({proto, range} <- caps, stands_for?(proto, asked), do: range)
+
+  # What a link guest's provider exports to it of the ranges its rules open,
+  # in the one protocol asked about. Both are merged before they meet.
+  defp let_through(ranges, nil, _asked, _ctx), do: ranges
+
+  defp let_through(ranges, guest, asked, ctx) do
+    exported = ctx.link_ceilings |> Map.get(guest, []) |> ranges_for(asked)
+    overlaps(ranges, merge_port_ranges(exported))
   end
 
   # What a rule's destination entries open, a destination at a time: `fun` is
@@ -225,6 +253,9 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   # Its edges are each of those sources with each of those caps. What a source
   # is given does not hang on which it is but for that (`effective_caps/4`), so
   # the pairs are not made to be counted, or to be asked whether there is one.
+  #
+  # A link guest's caps are those the entry asks for. What its provider exports
+  # of them is for the caller to say (`ceilings_last?`).
   #
   # With `:asked`, only what could answer it: the rules and the caps on its
   # ports, from its sources to its destinations.
@@ -321,8 +352,11 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     acls = Map.get(policy, "acls", [])
     grants = Map.get(policy, "grants", [])
 
-    Enum.flat_map(acls, &compile_acl_rule(&1, ctx)) ++
-      Enum.flat_map(grants, &compile_grant_rule(&1, ctx))
+    edges =
+      Enum.flat_map(acls, &compile_acl_rule(&1, ctx)) ++
+        Enum.flat_map(grants, &compile_grant_rule(&1, ctx))
+
+    if ctx.ceilings_last?, do: within_ceilings(edges, ctx), else: edges
   end
 
   # The context of a narrowed compile: the set, and the devices in it that
@@ -335,7 +369,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       |> Enum.filter(&MapSet.member?(touching, &1.cidr))
       |> Enum.group_by(& &1.user_id)
 
-    ctx |> Map.put(:touching, touching) |> Map.put(:held_by_user, held_by_user)
+    Map.merge(ctx, %{touching: touching, held_by_user: held_by_user, ceilings_last?: true})
   end
 
   @typedoc """
@@ -838,6 +872,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       closed_ports: closed_ports,
       link_ceilings: link_ceilings,
       gateway_as_named?: as_named?,
+      ceilings_last?: false,
       facts: facts,
       step: fn -> :ok end
     }
@@ -1009,6 +1044,12 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     end
   end
 
+  # A link guest's ceiling, where it is met after the rules are read: every
+  # opening of them at once, or as a number.
+  defp effective_caps(_src, %{link_id: link_id}, caps, %{ceilings_last?: true})
+       when not is_nil(link_id),
+       do: caps
+
   # For link-guest destinations, intersect with the provider's export ceiling.
   # For local destinations, strip gateway-only ports for non-gateway sources,
   # and from the gateway the ports of services nobody reaches.
@@ -1032,6 +1073,125 @@ defmodule Sixnet.Overlay.Policy.Compiler do
         [range] |> subtract_ports(forbidden) |> Enum.map(&{proto, &1})
       end)
     end
+  end
+
+  # ── Ceilings ──────────────────────────────────────────────────────────────
+
+  # What a provider's ceiling is found by, or `nil` for a device of the
+  # organization's own.
+  defp guest(%{link_id: nil}), do: nil
+  defp guest(%{link_id: link_id, node_id: node_id}), do: {link_id, node_id}
+
+  # The edges to link guests, held to what their providers export. The rules
+  # write one for each opening, whatever its provider exports of it, and here
+  # those of a pair are one set of ranges a protocol, as the provider's are,
+  # before the two meet. So a pair costs what the two hold together and not
+  # the one times the other.
+  defp within_ceilings(edges, ctx) do
+    guests =
+      for endpoint <- ctx.endpoints,
+          guest = guest(endpoint),
+          into: %{},
+          do: {endpoint.cidr, guest}
+
+    {to_guests, others} =
+      Enum.split_with(edges, fn {_src, dst, _proto, _range} -> is_map_key(guests, dst) end)
+
+    ceilings =
+      for dst <- to_guests |> Enum.map(&elem(&1, 1)) |> Enum.uniq(), into: %{} do
+        {dst, ctx.link_ceilings |> Map.get(guests[dst], []) |> ranges_by_proto()}
+      end
+
+    met =
+      for {{src, dst}, opened} <- Enum.group_by(to_guests, &{elem(&1, 0), elem(&1, 1)}, &cap/1),
+          {proto, ranges} <- opened |> ranges_by_proto() |> meet(ceilings[dst]),
+          range <- ranges do
+        {src, dst, proto, range}
+      end
+
+    others ++ met
+  end
+
+  defp cap({_src, _dst, proto, range}), do: {proto, range}
+
+  defp by_proto(caps),
+    do: Enum.group_by(caps, fn {proto, _range} -> proto end, fn {_proto, range} -> range end)
+
+  defp ranges_by_proto(caps),
+    do:
+      caps |> by_proto() |> Map.new(fn {proto, ranges} -> {proto, merge_port_ranges(ranges)} end)
+
+  # What is in both, each by protocol: `intersect_cap/2` of two sets. One
+  # protocol may be met by two of the other's, so it is merged again.
+  defp meet(opened, ceiling) do
+    met =
+      for {proto, ranges} <- opened,
+          theirs <- met_by(proto),
+          range <- overlaps(ranges, Map.get(ceiling, theirs, [])) do
+        {proto || theirs, range}
+      end
+
+    ranges_by_proto(met)
+  end
+
+  # The protocols of a ceiling that `intersect_proto/2` has an answer for.
+  defp met_by(nil), do: [nil | @default_protos]
+  defp met_by(proto) when proto in @default_protos, do: [proto, nil]
+  defp met_by(proto), do: [proto]
+
+  # The ranges in both of two lists, each in order and with none that touch.
+  defp overlaps([{a1, a2} | a], [{b1, b2} | b]) do
+    rest = if a2 < b2, do: overlaps(a, [{b1, b2} | b]), else: overlaps([{a1, a2} | a], b)
+    first = max(a1, b1)
+    last = min(a2, b2)
+    if first <= last, do: [{first, last} | rest], else: rest
+  end
+
+  defp overlaps(_one, _other), do: []
+
+  # How many ranges `effective_caps/4` would give of an entry's: the entry's
+  # own, or at a link guest each of them once for every range of the ceiling
+  # it has a port in common with.
+  defp how_many(caps, destination, ceilings) do
+    case guest(destination) do
+      nil ->
+        length(caps)
+
+      guest ->
+        ends = Map.get(ceilings, guest, %{})
+
+        Enum.sum(
+          for {proto, range} <- caps,
+              {firsts, lasts} <- met_by(proto) |> Enum.map(&ends[&1]) |> Enum.reject(&is_nil/1),
+              do: overlapping(range, firsts, lasts)
+        )
+    end
+  end
+
+  # The first ports of a ceiling's ranges, and the last ones, each in order.
+  defp ends_by_proto(caps) do
+    caps
+    |> by_proto()
+    |> Map.new(fn {proto, ranges} -> {proto, {ends(ranges, 0), ends(ranges, 1)}} end)
+  end
+
+  defp ends(ranges, at), do: ranges |> Enum.map(&elem(&1, at)) |> Enum.sort() |> List.to_tuple()
+
+  # Every range overlaps another but one that starts past its end, or ends
+  # before its start.
+  defp overlapping({first, last}, firsts, lasts),
+    do: below(firsts, last + 1) - below(lasts, first)
+
+  # How many of a tuple's numbers, which are in order, are less than one.
+  defp below(numbers, than), do: below(numbers, than, 0, tuple_size(numbers))
+  defp below(_numbers, _than, at, at), do: at
+
+  defp below(numbers, than, from, to) do
+    middle = div(from + to, 2)
+
+    if elem(numbers, middle) < than,
+      do: below(numbers, than, middle + 1, to),
+      else: below(numbers, than, from, middle)
   end
 
   # ── Selector resolution ───────────────────────────────────────────────────

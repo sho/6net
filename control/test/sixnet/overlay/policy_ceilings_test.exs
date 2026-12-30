@@ -1,0 +1,409 @@
+defmodule Sixnet.Overlay.PolicyCeilingsTest do
+  @moduledoc """
+  What a link lets through: of the ports a policy opens at a device that is
+  there by a link, those the device's own organization exports.
+
+  The comparison is the long way: every opening of the rules met with every
+  entry of what is exported. On random policies the renderer's rules are the
+  long way's, entry for entry and in the same order; the count is how many
+  edges the long way has; and a test is answered as they answer it.
+
+  The renderer and the tests of a policy merge the ranges of each side before
+  the two meet, and the count is worked out from the ranges' ends, so the last
+  test counts work: it goes with what the two sides hold and not with the one
+  times the other.
+  """
+
+  use ExUnit.Case, async: true
+
+  import Bitwise
+
+  alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.Policy.Compiler
+  alias Sixnet.Overlay.Policy.Tester
+  alias Sixnet.Overlay.Policy.Validator
+  alias Sixnet.Overlay.Prefix
+  alias Sixnet.Overlay.Render
+
+  @prefix Prefix.for_index(2 * 0x10000)
+  @network %Network{id: UUIDv7.generate(), slug: "acme", name: "a", overlay_prefix: @prefix}
+  @link UUIDv7.generate()
+
+  @indices [1, 2, 7, 8, 255, 256, 0x10000]
+
+  defp device(index, link_id \\ nil) do
+    %NodeGrant{
+      id: UUIDv7.generate(),
+      node_id: UUIDv7.generate(),
+      organization_id: @network.id,
+      organization: @network,
+      host_index: index,
+      dns_label: if(link_id, do: "d#{index}.prov", else: "d#{index}"),
+      tags: [],
+      link_id: link_id,
+      status: :active
+    }
+  end
+
+  defp tuple(%{host_index: index}) do
+    %Postgrex.INET{address: address} = Prefix.address(@prefix, index)
+    address
+  end
+
+  defp cidr(device), do: "#{:inet.ntoa(tuple(device))}/128"
+
+  defp parsed!(document) do
+    {:ok, policy} = Validator.validate(document, @prefix)
+    policy
+  end
+
+  defp rendered(policy, devices, ceilings, node) do
+    Render.filters_v2_for(%{
+      reach_grants: [],
+      grants: devices,
+      services: [],
+      policies: %{@network.id => policy},
+      claims: %{@network.id => %{}},
+      platform_machines: %{@network.id => MapSet.new()},
+      links_by_org: %{@network.id => %{@link => %{provider_slug: "prov"}}},
+      link_ceilings_by_org: %{@network.id => ceilings},
+      node_id: node.node_id,
+      now: DateTime.utc_now()
+    })
+  end
+
+  defp opts(devices, ceilings) do
+    %{
+      grants: devices,
+      claims: %{},
+      services: [],
+      platform_machines: MapSet.new(),
+      links_by_id: %{@link => %{provider_slug: "prov"}},
+      link_ceilings: ceilings
+    }
+  end
+
+  # ── The long way ──────────────────────────────────────────────────────────
+
+  # Every edge, as often as the rules and the exports give it.
+  defp the_long_way(policy, devices, ceilings) do
+    for rule <- policy["acls"] ++ policy["grants"],
+        src <- rule["src"] |> Enum.flat_map(&named(&1, policy, devices)) |> Enum.uniq(),
+        {target, caps} <- openings(rule),
+        dst <- target |> named(policy, devices) |> Enum.uniq(),
+        src != dst,
+        cap <- caps,
+        {proto, range} <- let_through(cap, dst, ceilings),
+        do: {{cidr(src), cidr(dst), proto}, range}
+  end
+
+  # A node's rules of them, as a render writes them.
+  defp rules(edges, node) do
+    edges
+    |> Enum.filter(fn {{src, dst, _proto}, _range} -> cidr(node) in [src, dst] end)
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    |> Enum.map(fn {{src, dst, proto}, ranges} ->
+      ports = for {first, last} <- Compiler.merge_port_ranges(ranges), do: [first, last]
+      rule = %{"src" => src, "dst" => dst, "port_ranges" => ports}
+      if proto, do: Map.put(rule, "protos", [proto]), else: rule
+    end)
+    |> Enum.sort_by(&{&1["src"], &1["dst"], &1["protos"] || [], &1["port_ranges"]})
+  end
+
+  defp openings(%{"ip" => ips, "dst" => dsts}) do
+    caps =
+      for %{"proto" => proto, "port_ranges" => ranges} <- ips,
+          [a, b] <- ranges,
+          do: {proto, {a, b}}
+
+    for dst <- dsts, do: {dst, caps}
+  end
+
+  defp openings(%{"proto" => proto, "dst" => dsts}) do
+    for %{"target" => target, "port_ranges" => ranges} <- dsts,
+        do: {target, for([a, b] <- ranges, do: {proto, {a, b}})}
+  end
+
+  defp named("*", _policy, devices), do: Enum.filter(devices, &is_nil(&1.link_id))
+  defp named("link:prov/*", _policy, devices), do: Enum.filter(devices, & &1.link_id)
+
+  defp named("group:" <> _ = group, policy, devices),
+    do: Enum.flat_map(policy["groups"][group], &named(&1, policy, devices))
+
+  defp named(prefix, policy, devices) do
+    {:ok, network, mask} = Validator.parse_ipv6_cidr(policy["hosts"][prefix] || prefix)
+    Enum.filter(devices, &(is_nil(&1.link_id) and covers?(network, mask, tuple(&1))))
+  end
+
+  # A prefix covers an address where their first `mask` bits are the same.
+  defp covers?(network, mask, address),
+    do: bxor(number(network), number(address)) >>> (128 - mask) == 0
+
+  defp number(address),
+    do: address |> Tuple.to_list() |> Enum.reduce(0, &(&2 <<< 16 ||| &1))
+
+  # Every opening with every entry of the ceiling.
+  defp let_through(cap, %{link_id: nil}, _ceilings), do: [cap]
+
+  defp let_through({proto, {a1, a2}}, dst, ceilings) do
+    for {theirs, {b1, b2}} <- Map.get(ceilings, {@link, dst.node_id}, []),
+        max(a1, b1) <= min(a2, b2),
+        out <- both(proto, theirs),
+        do: {out, {max(a1, b1), min(a2, b2)}}
+  end
+
+  # No protocol is TCP, UDP and ICMPv6.
+  defp both(proto, proto), do: [proto]
+  defp both(nil, proto) when proto in [6, 17, 58], do: [proto]
+  defp both(proto, nil) when proto in [6, 17, 58], do: [proto]
+  defp both(_one, _other), do: []
+
+  # ── Random policies ───────────────────────────────────────────────────────
+
+  defp prefix do
+    address = :inet.ntoa(tuple(%{host_index: Enum.random(@indices)}))
+    Enum.random(["#{address}", "#{address}/#{Enum.random(108..128)}"])
+  end
+
+  defp source, do: Enum.random(["*", "group:g", "h1", "h2", prefix(), prefix()])
+  defp target, do: Enum.random(["link:prov/*", "link:prov/*", source()])
+
+  # Ports close together, so that ranges overlap, touch and repeat.
+  defp ports do
+    Enum.random([
+      "*",
+      "#{Enum.random(1..12)}",
+      "#{Enum.random(1..6)}-#{Enum.random(6..12)}",
+      "#{Enum.random(1..12)},#{Enum.random(1..12)}"
+    ])
+  end
+
+  defp ip, do: Enum.random(["", "tcp:", "udp:", "6:", "132:", "99:"]) <> ports()
+  defp some(range, make), do: for(_ <- 1..Enum.random(range), do: make.())
+
+  defp ipv6?(target), do: target |> String.graphemes() |> Enum.count(&(&1 == ":")) > 1
+
+  defp document do
+    grant = fn ->
+      %{"src" => some(1..3, &source/0), "dst" => some(1..3, &target/0), "ip" => some(1..5, &ip/0)}
+    end
+
+    dst = fn ->
+      target = target()
+      if ipv6?(target), do: "[#{target}]:#{ports()}", else: "#{target}:#{ports()}"
+    end
+
+    acl = fn ->
+      %{
+        "action" => "accept",
+        "proto" => Enum.random([nil, "tcp", "udp", "sctp"]),
+        "src" => some(1..3, &source/0),
+        "dst" => some(1..3, dst)
+      }
+    end
+
+    %{
+      # A group's members are kept as they are written, bits past the mask too.
+      "groups" => %{"group:g" => some(1..3, &prefix/0)},
+      "hosts" => %{"h1" => prefix(), "h2" => prefix()},
+      "acls" => some(1..3, acl),
+      "grants" => some(1..3, grant)
+    }
+  end
+
+  defp exported!(guest) do
+    ips = %{
+      "exports" => [
+        %{"to" => "acme", "dst" => ["*"], "ip" => some(1..6, &ip/0)},
+        %{"to" => "acme", "dst" => ["*"], "ip" => some(1..6, &ip/0)}
+      ]
+    }
+
+    opts = opts([%{guest | link_id: nil}], %{})
+
+    %{caps: caps} =
+      ips |> parsed!() |> Compiler.compile_exports("acme", opts) |> Map.fetch!(guest.node_id)
+
+    caps
+  end
+
+  # A policy, the organization's own devices, and three guests: two with
+  # something exported and one with nothing.
+  defp random do
+    own = Enum.map(@indices, &device/1)
+    guests = [one, two, _unexported] = Enum.map([500, 501, 502], &device(&1, @link))
+
+    ceilings = %{
+      {@link, one.node_id} => exported!(one),
+      {@link, two.node_id} => exported!(two)
+    }
+
+    {document(), own, guests, ceilings}
+  end
+
+  for seed <- 1..4 do
+    test "a render's rules and the count are the long way's (seed #{seed})" do
+      :rand.seed(:exsss, {unquote(seed), 0, 0})
+
+      seen =
+        for _ <- 1..150 do
+          {document, own, guests, ceilings} = random()
+          policy = parsed!(document)
+          devices = own ++ guests
+          edges = the_long_way(policy, devices, ceilings)
+
+          assert Compiler.count(policy, opts(devices, ceilings)) == length(edges), inspect(policy)
+
+          for node <- [Enum.random(own) | guests] do
+            rules = rendered(policy, devices, ceilings, node)
+            assert rules == rules(edges, node), inspect(policy)
+            {is_nil(node.link_id), rules != []}
+          end
+        end
+
+      # Not an empty agreement, at either kind of device.
+      for own? <- [true, false] do
+        some = seen |> List.flatten() |> Enum.count(&(&1 == {own?, true}))
+        assert some > 50
+      end
+    end
+  end
+
+  test "a test of a policy is answered as the long way answers it" do
+    :rand.seed(:exsss, {5, 0, 0})
+
+    answers =
+      for _ <- 1..600 do
+        {document, own, guests, ceilings} = random()
+        devices = own ++ guests
+        src = Enum.random(own)
+        guest = Enum.random(guests)
+        {name, proto} = Enum.random([{"tcp", 6}, {"udp", 17}, {"sctp", 132}, {"99", 99}])
+        port = Enum.random(1..13)
+        [label, _slug] = String.split(guest.dns_label, ".")
+
+        tests = [
+          %{"src" => cidr(src), "proto" => name, "accept" => ["link:prov/#{label}:#{port}"]}
+        ]
+
+        policy = document |> Map.put("tests", tests) |> parsed!()
+
+        open? =
+          policy
+          |> the_long_way(devices, ceilings)
+          |> Enum.any?(fn {{from, to, opened}, {first, last}} ->
+            from == cidr(src) and to == cidr(guest) and port in first..last and
+              (opened == proto or (is_nil(opened) and proto in [6, 17, 58]))
+          end)
+
+        assert match?({:ok, 1}, Tester.run(policy, @network, opts(devices, ceilings))) == open?,
+               inspect(policy)
+
+        open?
+      end
+
+    assert Enum.count(answers, & &1) > 50
+    assert Enum.count(answers, &(not &1)) > 50
+  end
+
+  # TCP comes through three ways here: as TCP of every protocol exported, as
+  # one of every protocol opened, and as itself.
+  test "a guest is opened its ports in as few ranges as hold them, or is not there" do
+    [source, guest] = devices = [device(1), device(500, @link)]
+    any = [cidr(source), cidr(guest)]
+
+    policy =
+      parsed!(%{
+        "grants" => [
+          %{"src" => ["*"], "dst" => ["link:prov/*"], "ip" => ["tcp:1-5", "tcp:4-9", "20-30"]}
+        ]
+      })
+
+    ceilings = %{{@link, guest.node_id} => [{nil, {3, 6}}, {6, {5, 25}}]}
+    opts = opts(devices, ceilings)
+
+    edges = Compiler.compile(policy, Map.put(opts, :touching, MapSet.new(any)))
+
+    assert Enum.sort(edges) ==
+             for(ports <- [{3, 9}, {20, 25}], do: List.to_tuple(any ++ [6, ports]))
+
+    opened = fn ceilings ->
+      %{opts | link_ceilings: ceilings}
+      |> then(&Compiler.prepare(policy, &1))
+      |> Compiler.opened_from(
+        %{grants: [], claims: %{}},
+        %{from: MapSet.new(any), to: MapSet.new(any), proto: 6, ports: [22]},
+        fn -> :ok end
+      )
+    end
+
+    assert opened.(ceilings) == [{[{20, 25}], [cidr(guest)]}]
+    assert opened.(%{}) == []
+    assert opened.(%{{@link, guest.node_id} => [{6, {40, 50}}, {17, {22, 22}}]}) == []
+  end
+
+  # ── What it costs ─────────────────────────────────────────────────────────
+
+  # Four times the openings and four times the exports are four times the
+  # work. Each opening met with each export makes it sixteen.
+  test "the work of a link goes with what the two policies hold, not with their product" do
+    [source, guest] = devices = [device(1), device(500, @link)]
+    [label, _slug] = String.split(guest.dns_label, ".")
+    apart = fn count -> for at <- 1..count, do: "tcp:#{at * 2}" end
+
+    shapes = %{
+      "the same range each time" => {&List.duplicate("tcp:*", &1), &List.duplicate("tcp:*", &1)},
+      "ranges apart" => {apart, apart},
+      "everything, of ranges apart" => {&List.duplicate("*", &1), apart}
+    }
+
+    # In one rule, or a rule each.
+    written = %{
+      "one rule" => &[%{"src" => ["*"], "dst" => ["link:prov/*"], "ip" => &1}],
+      "a rule each" =>
+        &for(ip <- &1, do: %{"src" => ["*"], "dst" => ["link:prov/*"], "ip" => [ip]})
+    }
+
+    for {name, {opened, exported}} <- shapes, {as, rules} <- written do
+      work = fn count ->
+        exports =
+          parsed!(%{"exports" => [%{"to" => "acme", "dst" => ["*"], "ip" => exported.(count)}]})
+
+        caps =
+          for %{"ip" => ips} <- exports["exports"],
+              %{"proto" => p, "port_ranges" => [[a, b]]} <- ips,
+              do: {p, {a, b}}
+
+        policy =
+          parsed!(%{
+            "grants" => rules.(opened.(count)),
+            "tests" => [%{"src" => cidr(source), "accept" => ["link:prov/#{label}:2"]}]
+          })
+
+        ceilings = %{{@link, guest.node_id} => caps}
+        opts = opts(devices, ceilings)
+
+        %{
+          "a render" => fn -> [_rule] = rendered(policy, devices, ceilings, guest) end,
+          "the count" => fn -> assert Compiler.count(policy, opts) >= count end,
+          "a test" => fn -> assert Tester.run(policy, @network, opts) == {:ok, 1} end
+        }
+        |> Map.new(fn {part, run} -> {part, reductions(run)} end)
+      end
+
+      once = work.(60)
+
+      for {part, more} <- work.(240) do
+        assert more < 6 * once[part], "#{part}, #{name}, #{as}: #{once[part]}, then #{more}"
+      end
+    end
+  end
+
+  defp reductions(run) do
+    {:reductions, before} = Process.info(self(), :reductions)
+    run.()
+    {:reductions, later} = Process.info(self(), :reductions)
+    later - before
+  end
+end

@@ -18,6 +18,11 @@ defmodule Sixnet.Overlay.RenderTouchingTest do
   so that the comparison is of something: each kind of selector has a device
   it covers and one it does not, and the gateway is named every way it can be
   and, as a destination, opened by none of them.
+
+  The edges themselves are compared too, as many times each. Those to a device
+  that is there by a link are a pair's ranges for a protocol merged, as the
+  renderer, the one reader of a narrowed compile, merges every edge's
+  (`narrowed/3`).
   """
 
   use SixnetWeb.ConnCase, async: false
@@ -83,7 +88,7 @@ defmodule Sixnet.Overlay.RenderTouchingTest do
     end
   end
 
-  test "a narrowed compile gives the edges that touch the set, as many times each, and no more" do
+  test "a narrowed compile gives the edges that touch the set, and no more" do
     installation = GeneratedInstallation.build(3)
     input = GeneratedInstallation.policy_input()
 
@@ -102,12 +107,8 @@ defmodule Sixnet.Overlay.RenderTouchingTest do
       all = Enum.reduce(sets, MapSet.new(), &MapSet.union/2)
 
       for set <- sets ++ pairs ++ [all] do
-        narrowed = Compiler.compile(policy, Map.put(opts, :touching, set))
-
-        assert Enum.sort(narrowed) ==
-                 every
-                 |> Enum.filter(fn {src, dst, _proto, _range} -> src in set or dst in set end)
-                 |> Enum.sort()
+        assert Enum.sort(Compiler.compile(policy, Map.put(opts, :touching, set))) ==
+                 narrowed(every, set, opts)
       end
 
       # Nothing named, nothing compiled; and no set at all is every edge.
@@ -228,6 +229,30 @@ defmodule Sixnet.Overlay.RenderTouchingTest do
     policy
   end
 
+  # The whole compile's edges with an end in the set, in order: each to one of
+  # the organization's own devices as many times as it is there, and those to a
+  # link guest with a pair's ranges for a protocol merged.
+  defp narrowed(edges, set, opts) do
+    guests =
+      for grant <- opts.grants,
+          grant.link_id,
+          into: MapSet.new(),
+          do: "#{Render.address(grant)}/128"
+
+    {to_guests, own} =
+      edges
+      |> Enum.filter(fn {src, dst, _proto, _range} -> src in set or dst in set end)
+      |> Enum.split_with(fn {_src, dst, _proto, _range} -> dst in guests end)
+
+    merged =
+      for {{src, dst, proto}, ranges} <-
+            Enum.group_by(to_guests, &Tuple.delete_at(&1, 3), &elem(&1, 3)),
+          range <- Compiler.merge_port_ranges(ranges),
+          do: {src, dst, proto, range}
+
+    Enum.sort(own ++ merged)
+  end
+
   # Every node's rules by the narrowed compile are the whole compile's rules
   # that touch it. Answers the nodes that have any, with the addresses of
   # theirs the rules are at.
@@ -246,13 +271,11 @@ defmodule Sixnet.Overlay.RenderTouchingTest do
         assert Render.filters_v2_for(Map.put(input, :node_id, node)) == kept
 
         # The compiler's own answer is already that, before the renderer's
-        # filter: every edge of the whole compile with an end at the node, as
-        # many times each, and no other. The filter would hide one too many.
+        # filter: every edge of the whole compile with an end at the node, and
+        # no other. The filter would hide one too many.
         for {policy, opts, edges} <- every do
           assert Enum.sort(Compiler.compile(policy, Map.put(opts, :touching, own))) ==
-                   edges
-                   |> Enum.filter(fn {src, dst, _proto, _range} -> src in own or dst in own end)
-                   |> Enum.sort()
+                   narrowed(edges, own, opts)
         end
 
         ends =
