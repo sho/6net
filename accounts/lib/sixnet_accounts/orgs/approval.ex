@@ -6,8 +6,8 @@ defmodule SixnetAccounts.Orgs.Approval do
 
   The control API keeps all of it (`control/README.md`, "Devices that wait for
   approval"), and nothing is copied here. So each change is one call made while
-  the owner waits, and not a command in the organisation's lane: a refusal is
-  the owner's to read, and holds up nothing else.
+  the owner waits (`SixnetAccounts.Control.Direct`), and not a command in the
+  organisation's lane.
 
   ## Who may do what
 
@@ -41,16 +41,11 @@ defmodule SixnetAccounts.Orgs.Approval do
   require Logger
 
   alias SixnetAccounts.Accounts.Account
-  alias SixnetAccounts.Control.Answer
-  alias SixnetAccounts.Control.Client
-  alias SixnetAccounts.Control.Commands
+  alias SixnetAccounts.Control.Direct
   alias SixnetAccounts.Orgs
   alias SixnetAccounts.Orgs.Device
   alias SixnetAccounts.Orgs.Org
   alias SixnetAccounts.Repo
-
-  # A change may take two tries of this.
-  @call_ms 5_000
 
   @typedoc "A device that waits. `owner` is its person's label here."
   @type waiting :: %{
@@ -62,28 +57,7 @@ defmodule SixnetAccounts.Orgs.Approval do
 
   @type error :: :not_found | :forbidden | :personal | :org_not_ready
 
-  @typedoc """
-  Why a change was not made, or `:unsure`: there was no answer, and it may have
-  been made.
-  """
-  @type refusal ::
-          :not_ready
-          | :no_such_device
-          | :claim_changed
-          | :not_a_member
-          | :not_a_persons_device
-          | :network_closed
-          | :no_gateway
-          | :refused
-          | :unsure
-
-  @refusals %{
-    "claim_changed" => :claim_changed,
-    "not_a_member" => :not_a_member,
-    "not_a_persons_device" => :not_a_persons_device,
-    "network_closed" => :network_closed,
-    "no_gateway" => :no_gateway
-  }
+  @type refusal :: :no_such_device | Direct.refusal()
 
   ## Reading
 
@@ -103,7 +77,7 @@ defmodule SixnetAccounts.Orgs.Approval do
   end
 
   defp standing(account, org, role) do
-    case ask(account, "/networks/#{org.id}") do
+    case Direct.read(account, "/networks/#{org.id}") do
       {:ok, %{"device_approval" => true}} ->
         %{asks: true, waiting: waiting(account, org, role)}
 
@@ -117,11 +91,28 @@ defmodule SixnetAccounts.Orgs.Approval do
   end
 
   defp waiting(account, org, role) do
-    with {:ok, %{"waiting" => rows}} when is_list(rows) <-
-           ask(account, "/networks/#{org.id}/waiting"),
-         {:ok, rows} <- readable(rows) do
+    with rows when is_list(rows) <- everybodys(account, org) do
       labels = Map.new(Orgs.members(org), &{&1.account_id, &1.label})
       shown(role, account, Enum.filter(rows, &is_map_key(labels, &1.owner)), labels)
+    end
+  end
+
+  @doc """
+  Whether a device of the account's waits in the organisation, which the caller
+  knows them to be a member of. No other device is told of.
+  """
+  @spec waits?(Account.t(), Org.t(), Ecto.UUID.t()) :: boolean() | :unknown
+  def waits?(%Account{id: id} = account, %Org{} = org, node_id) do
+    with rows when is_list(rows) <- everybodys(account, org),
+         do: Enum.any?(rows, &(&1.node_id == node_id and &1.owner == id))
+  end
+
+  # The whole list, `owner` still an account's id.
+  defp everybodys(account, org) do
+    with {:ok, %{"waiting" => rows}} when is_list(rows) <-
+           Direct.read(account, "/networks/#{org.id}/waiting"),
+         {:ok, rows} <- readable(rows) do
+      rows
     else
       _not_said -> :unknown
     end
@@ -152,35 +143,31 @@ defmodule SixnetAccounts.Orgs.Approval do
 
   defp shown(_member, %Account{id: id}, rows, labels) do
     said = Enum.filter(rows, &(&1.owner == id))
-    holders = holders(said)
+    held = held(said)
+    whose = Enum.map(said, &theirs?(held[&1.node_id], &1, id))
 
     # One that no row here knows yet has just joined, and is not theirs to be
     # shown until one does. Nor is it to be told as not waiting.
-    if Enum.all?(said, &is_map_key(holders, &1.node_id)),
-      do: said |> Enum.filter(&(holders[&1.node_id] == id)) |> labelled(labels),
-      else: :unknown
+    if :unknown in whose,
+      do: :unknown,
+      else: labelled(for({row, true} <- Enum.zip(said, whose), do: row), labels)
   end
+
+  # Whether a listed device is the account's, by the row here. A row marked
+  # removed still says whose the claim it was written for is.
+  defp theirs?(%Device{removed_at: nil, account_id: owner}, _row, id), do: owner == id
+
+  defp theirs?(%Device{account_id: id, enrollment_id: claim}, %{enrollment_id: claim}, id)
+       when is_binary(claim),
+       do: true
+
+  defp theirs?(_no_row_or_another_claims, _row, _id), do: :unknown
 
   defp labelled(rows, labels), do: Enum.map(rows, &%{&1 | owner: labels[&1.owner]})
 
-  defp holders(rows) do
+  defp held(rows) do
     ids = Enum.map(rows, & &1.node_id)
-
-    from(d in Device,
-      where: d.node_id in ^ids and is_nil(d.removed_at),
-      select: {d.node_id, d.account_id}
-    )
-    |> Repo.all()
-    |> Map.new()
-  end
-
-  defp ask(account, path) do
-    call = %{method: :get, path: path, actor: Commands.actor(account), role: :read}
-
-    case Client.call(call, timeout_ms: @call_ms) do
-      {:ok, %Answer{status: 200, body: %{} = body}} -> {:ok, body}
-      _no_answer_to_it -> :unknown
-    end
+    Map.new(Repo.all(from(d in Device, where: d.node_id in ^ids)), &{&1.node_id, &1})
   end
 
   ## Changing
@@ -204,10 +191,9 @@ defmodule SixnetAccounts.Orgs.Approval do
 
   defp turn(org, account, asks?) do
     with {:ok, body} <-
-           change(account, %{
+           Direct.change(account, "apr", %{
              method: if(asks?, do: :put, else: :delete),
-             path: "/networks/#{org.id}/device-approval",
-             key: "apr:#{UUIDv7.generate()}"
+             path: "/networks/#{org.id}/device-approval"
            }) do
       if body["device_approval"] == asks?, do: {:ok, org}, else: {:error, :unsure}
     end
@@ -243,11 +229,10 @@ defmodule SixnetAccounts.Orgs.Approval do
          {:ok, node_id} <- members_device(org, node_id),
          {:ok, claim} <- said_claim(claim),
          {:ok, body} <-
-           change(account, %{
+           Direct.change(account, "plc", %{
              method: :put,
              path: "/networks/#{org.id}/nodes/#{node_id}/place",
-             body: %{"enrollment_id" => claim},
-             key: "plc:#{UUIDv7.generate()}"
+             body: %{"enrollment_id" => claim}
            }) do
       if body["status"] in ["active", "absent"], do: {:ok, org}, else: {:error, :unsure}
     end
@@ -278,41 +263,6 @@ defmodule SixnetAccounts.Orgs.Approval do
 
   defp claim(nil), do: {:ok, nil}
   defp claim(id), do: Ecto.UUID.cast(id)
-
-  # Sent once more, with its key, where the first had no answer or was told to
-  # try again. Each of these calls may be repeated, and a repeat that finds the
-  # first done is given that one's answer.
-  defp change(account, call) do
-    call = Map.merge(call, %{actor: Commands.actor(account), role: :manage})
-
-    case Client.call(call, timeout_ms: @call_ms) do
-      {:error, :no_answer} -> call |> again() |> decided(:unsure)
-      {:ok, %Answer{status: 503, error: "retry"}} -> call |> again() |> decided(:not_ready)
-      answer -> decided(answer, :not_ready)
-    end
-  end
-
-  defp again(call), do: Client.call(call, timeout_ms: @call_ms)
-
-  # `held_back` is what it is when the call was not taken up: it could not be
-  # sent, or was refused by something before the route that would have read it.
-  # Nothing was changed then, unless a try before this one may have changed it.
-  defp decided(answer, held_back) do
-    case answer do
-      {:ok, %Answer{status: 200, body: %{} = body}} -> {:ok, body}
-      {:ok, %Answer{status: 503, error: "retry"}} -> {:error, :refused}
-      {:ok, %Answer{error: "idempotency_key_in_use"}} -> {:error, :unsure}
-      {:ok, %Answer{status: 409, error: why}} -> {:error, Map.get(@refusals, why, :refused)}
-      {:ok, %Answer{status: 404, error: "not_found"}} -> {:error, :refused}
-      {:ok, %Answer{status: 422, error: "invalid"}} -> {:error, :refused}
-      {:ok, %Answer{status: status}} when status in 400..499 -> {:error, unread(held_back)}
-      {:error, {:paused, _reason}} -> {:error, held_back}
-      _no_answer_to_it -> {:error, :unsure}
-    end
-  end
-
-  defp unread(:unsure), do: :unsure
-  defp unread(_nothing_sent_before), do: :refused
 
   ## Who asks
 

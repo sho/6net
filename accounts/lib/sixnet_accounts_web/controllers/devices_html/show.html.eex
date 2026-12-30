@@ -1,0 +1,61 @@
+<nav class="crumbs" aria-label="Breadcrumb">
+  <a href="<%= ~p"/" %>"><%= icon(:back) %>Overview</a>
+</nav>
+<header class="page-head">
+  <div class="page-title">
+    <h1 class="break"><%= @device.name || "A device" %></h1>
+  </div>
+</header>
+
+<section class="section" aria-labelledby="orgs-title">
+  <div class="section-head">
+    <h2 id="orgs-title">Shared organisations</h2>
+  </div>
+<%= case @device.changeable do %>
+<% :being_removed -> %>
+  <p class="dim small">This device is being removed, from every organisation.</p>
+<% :not_joined_yet -> %>
+  <p class="dim small">This device has not finished joining 6net. Once it has, you can keep it out of an organisation here.</p>
+<% :yes -> %>
+  <p class="dim small">You can keep this device out of an organisation and stay a member of it. What the device shares there is closed, and is not shared again when you let it back in. The organisation sees that the device is not there. 6net does not say why.</p>
+<% end %>
+<%= cond do %>
+<% @device.orgs == :unknown -> %>
+  <div class="box">
+    <p class="empty">6net could not show right now which organisations you keep this device out of. Please try again.</p>
+  </div>
+<% @device.orgs == [] -> %>
+  <div class="box">
+    <p class="empty">You are in no shared organisation.</p>
+  </div>
+<% true -> %>
+  <ul class="box rows">
+<%= for %{org: org, standing: standing} <- @device.orgs do %>
+    <li>
+      <div class="row-main">
+        <strong class="break"><%= org.name %></strong>
+        <span class="dim small break"><%= standing(standing) %></span>
+      </div>
+<%= case offered(@device, standing) do %>
+<% nil -> %>
+<% :keep_out -> %>
+      <form class="row-action" method="post" action="<%= ~p"/devices/#{@device.node_id}/orgs/#{org.slug}/keep-out" %>">
+        <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+        <input type="hidden" name="enrollment_id" value="<%= @device.claim %>">
+        <button type="submit" class="secondary sm" aria-label="Keep it out of <%= org.name %>">Keep it out</button>
+      </form>
+<% :let_back -> %>
+      <form class="row-action" method="post" action="<%= ~p"/devices/#{@device.node_id}/orgs/#{org.slug}/let-back" %>">
+        <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+        <input type="hidden" name="enrollment_id" value="<%= @device.claim %>">
+        <button type="submit" class="secondary sm" aria-label="Let it back into <%= org.name %>">Let it back in</button>
+      </form>
+<% end %>
+    </li>
+<% end %>
+  </ul>
+<% end %>
+<%= if @device.elsewhere > 0 do %>
+  <p class="section-note"><%= elsewhere(@device.elsewhere) %></p>
+<% end %>
+</section>

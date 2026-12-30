@@ -46,7 +46,7 @@
 <%= for device <- @devices do %>
     <li class="device">
       <div class="device-id">
-        <strong class="device-name"><%= device.name || "A device" %></strong>
+        <a class="device-name" href="<%= ~p"/devices/#{device.node_id}" %>"><%= device.name || "A device" %></a>
         <span class="status status-<%= seen_tone(device) %> small"><span class="dot"></span><%= cond do %><% device.removing -> %>being removed<% device.needs_attention -> %>needs attention<% true -> %><%= seen(device.last_seen_at) %><% end %></span>
       </div>
       <div class="device-detail">
@@ -83,7 +83,7 @@
     </li>
 <% end %>
   </ul>
-  <p class="section-note">Removing a device takes it out of every organisation here at once. A machine that is also on 6net through another service stays there. Only you can remove your devices.</p>
+  <p class="section-note">Removing a device takes it out of every organisation here at once. A machine that is also on 6net through another service stays there. Only you can remove your devices. To keep one out of a single organisation, open the device.</p>
 <% end %>
 </section>
 

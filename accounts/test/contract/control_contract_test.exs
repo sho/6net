@@ -16,14 +16,17 @@ defmodule SixnetAccounts.ControlContractTest do
 
   import ExUnit.CaptureLog
 
+  alias SixnetAccounts.Cli.Absences
   alias SixnetAccounts.Control.Client
   alias SixnetAccounts.Control.Command
   alias SixnetAccounts.Control.Commands
+  alias SixnetAccounts.Control.Direct
   alias SixnetAccounts.Control.Lanes
   alias SixnetAccounts.Control.Reconcile
   alias SixnetAccounts.Control.State
   alias SixnetAccounts.Orgs
   alias SixnetAccounts.Orgs.Approval
+  alias SixnetAccounts.Orgs.DeviceAddress
   alias SixnetAccounts.Orgs.Inspection
   alias SixnetAccounts.Orgs.Org
   alias SixnetAccounts.Orgs.Policies
@@ -136,6 +139,34 @@ defmodule SixnetAccounts.ControlContractTest do
     unknown = device!(bob).node_id
     assert Approval.let_in(bob, slug, unknown, "") == {:error, :refused}
     refute State.paused?()
+  end
+
+  test "what a person keeps out is theirs alone to read", %{account: ada, org: personal} do
+    assert Lanes.deliver(personal.id) == :done
+    {bob, bobs} = networked!()
+    assert Lanes.deliver(bobs.id) == :done
+    path = "/people/#{ada.id}/absences"
+    assert Direct.read(ada, path) == {:ok, %{"absences" => []}}
+    assert Direct.read(bob, path) == :not_found
+
+    # A device that the control API has never had.
+    {:ok, org} = Orgs.create(ada, "Den")
+    assert Lanes.deliver(org.id) == :done
+    device = device!(ada, enrollment_id: UUIDv7.generate())
+    addressed!(device, personal)
+    slug = Repo.reload!(org).slug
+
+    for change <- [&Absences.keep_out/4, &Absences.let_back/4],
+        do: assert(change.(ada, device.node_id, slug, device.enrollment_id) == {:error, :refused})
+
+    assert {:ok, %{orgs: [%{standing: :out}], elsewhere: 0}} = Absences.read(ada, device.node_id)
+    refute State.paused?()
+  end
+
+  defp addressed!(device, org) do
+    now = DateTime.utc_now()
+    row = %{node_id: device.node_id, org_id: org.id, address: "fd06::1"}
+    Repo.insert_all(DeviceAddress, [Map.merge(row, %{inserted_at: now, updated_at: now})])
   end
 
   test "a slug that is taken is replaced", %{org: org} do

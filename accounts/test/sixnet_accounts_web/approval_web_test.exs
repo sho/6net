@@ -255,14 +255,42 @@ defmodule SixnetAccountsWeb.ApprovalWebTest do
       refute page =~ "is waiting."
     end
 
-    test "leaves nothing out of a member's list for a row here that is marked removed", ctx do
-      {1, _rows} =
-        Repo.update_all(from(d in Device, where: d.node_id == ^ctx.devices.ada),
-          set: [removed_at: DateTime.utc_now()]
-        )
+    test "shows a member their device though its row here is marked removed, by its claim", ctx do
+      spare = device!(ctx.ada, name: "spare", enrollment_id: UUIDv7.generate())
 
+      waits = fn claim ->
+        spare_row =
+          row(ctx, :ada, %{node_id: spare.node_id, name: "ada-spare", enrollment_id: claim})
+
+        control(%{"waiting" => {200, %{waiting: [row(ctx, :ada), spare_row]}}})
+      end
+
+      from(d in Device, where: d.node_id == ^spare.node_id)
+      |> Repo.update_all(set: [removed_at: DateTime.utc_now()])
+
+      waits.(spare.enrollment_id)
+      page = page(ctx.ada_conn)
+      assert page =~ "ada-laptop"
+      assert page =~ "ada-spare"
+
+      # By another claim, or by none, the row does not say whose it is. Nor is
+      # it left out, as if it did not wait.
+      for claim <- [UUIDv7.generate(), nil] do
+        waits.(claim)
+        page = page(ctx.ada_conn, 503)
+        assert page =~ "could not show the devices that are waiting"
+        refute page =~ "is waiting."
+      end
+    end
+
+    test "does not go by a row marked removed that was another account's", ctx do
+      claim = UUIDv7.generate()
+
+      gone = device!(ctx.cy, enrollment_id: claim, removed_at: DateTime.utc_now()).node_id
+      row = row(ctx, :ada, %{node_id: gone, name: "no-longer-cys", enrollment_id: claim})
+      control(%{"waiting" => {200, %{waiting: [row]}}})
       page = page(ctx.ada_conn, 503)
-      assert page =~ "could not show the devices that are waiting"
+      refute page =~ "no-longer-cys"
       refute page =~ "is waiting."
     end
 

@@ -114,6 +114,12 @@ defmodule SixnetAccounts.ControlStub do
       {"PUT", ["networks", id, "nodes", node, "place"]} ->
         {200, %{network_id: id, node_id: node, status: "active"}}
 
+      {"GET", ["people", _id, "absences"]} ->
+        {200, %{absences: []}}
+
+      {change, ["networks", id, "nodes", node, "absence"]} ->
+        {200, %{network_id: id, node_id: node, absent: change == "PUT"}}
+
       {"PUT", ["networks", id, "closure"]} ->
         {200, %{id: id, closed_at: DateTime.utc_now()}}
 
