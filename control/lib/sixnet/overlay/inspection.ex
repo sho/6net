@@ -635,8 +635,11 @@ defmodule Sixnet.Overlay.Inspection do
       if policy.parsed_policy do
         link_ctx = OrgLinks.consumer_link_context(org.id)
 
+        # The source's own rules and no other device's: the pair asked about
+        # has one end there.
         filters =
           Render.filters_v2_for(%{
+            node_id: src_grant.node_id,
             reach_grants: from_reach,
             grants: grants,
             services: services,

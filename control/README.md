@@ -2149,7 +2149,8 @@ every tenant and are not settings.
   it. A group of 200 people named in 50 rules is 10,000.
 - **The time its tests take: 8 seconds**, all together, at a check and at a
   save (`Sixnet.Overlay.Policy.Tester.budget_ms/0`). A save holds the network's
-  policy lock while they run. Waiting for that lock is not counted. The one
+  policy lock while they run. Waiting for that lock is not counted, and reading
+  the document is. The one
   diagnostic, at `$.tests`, says how many tests finished. How long they take
   depends on how busy the server is, so the same policy may pass when it is
   sent again; one with fewer tests, or fewer targets in a test, finishes

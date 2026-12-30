@@ -7,22 +7,17 @@ defmodule Sixnet.Overlay.Policy.Tester do
   named in a test that do not yet have an enrolled device. A `link:` target is
   answered by the devices the link brings, and is given none.
 
-  A test is a question about one source: is there an edge from one of its
-  addresses to one of a target's, on this port. So each test's compile is
-  asked for the edges from its source's addresses and no other
-  (`Sixnet.Overlay.Policy.Compiler.compile_from/3`). The addresses are the
-  strings an edge is written with: both are made from the same places, the
-  devices a test synthesises among them, by the same call. The compiler reads
-  the policy and the places once a run (`prepare/2`). A test's compile is its
-  own because its synthesised devices are its own, and what it costs grows
-  with the devices there are, not with the pairs of them.
-
-  A target a test denies is read to the last edge when the test holds. So a
-  test that denies two or more reads its edges once, for those from its
-  source to an address one of its targets names, and looks for each target's
-  answer among those: a test may have many targets, and one more does not
-  cost another pass over every edge. The question asked of an edge is the
-  same either way.
+  A test is a question about one source: does a rule open this port from one of
+  its addresses to one of a target's. It is asked of the rules, and no edge is
+  built to answer it (`Sixnet.Overlay.Policy.Compiler.opened_from/4`). What
+  comes back is the ports that are open at each address the test's targets
+  name, and each target is answered from those. The addresses are the strings
+  an edge is written with: both are made from the same places, the devices a
+  test synthesises among them, by the same call. The compiler reads the policy
+  and the places once a run (`prepare/2`), and is asked once a test, since a
+  test's synthesised devices are its own. What a test costs grows with the
+  selectors of the rules on its ports and the devices there are, not with the
+  pairs of devices, whatever its source names.
 
   A device synthesised for the source is found by every target that covers
   it, as the source. One synthesised for a target is found by no other target,
@@ -41,7 +36,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
   policy opens nothing at such a device but by a `link:` rule, within what the
   other side exports, and nothing from it. So its address, a `hosts` alias of
   that address and its own name there are answered as the device itself is: by
-  the edges compiled at it, and there are none once its place has ended. An
+  what is opened at it, and that is nothing once its place has ended. An
   ended place keeps its address and its name, and neither is another device's,
   so they stay that device's then. A place that becomes the device's own, as its
   person joins, is a device of the organization's own from then on, under its own
@@ -54,20 +49,24 @@ defmodule Sixnet.Overlay.Policy.Tester do
   A run has eight seconds (`budget_ms/0`). What it costs grows with the tests,
   their targets, the rules and the devices, and a save runs it with the
   organization's policy lock held and inside a transaction that ends at
-  fifteen. The time is counted from when the run starts, so none of it is spent
-  waiting for that lock.
+  fifteen. The time is counted from when the policy starts to be read
+  (`:started_at`), so none of it is spent waiting for that lock.
 
   Whoever sent the policy has to be there still when the answer comes. 6net's
   sign-in service waits ten seconds for it, so eight leaves two for the rest of
   the call (`Sixnet.Overlay.PolicyTestsTimeTest` holds the two together).
 
-  The clock is asked before each test and before each of a test's targets is
-  looked up and answered, since one test may have thousands. So a run goes over
-  by what one test's compile costs, or one target, and no more. A run that has
-  finished is answered as it came out, however long it took. One that has not
-  says how many of its tests did, and nothing of those: neither that they
-  passed nor what failed. It is a limit on time and finds no fault in the
-  policy, which may finish when the machine has less to do.
+  The clock is asked wherever a run's work is repeated: before each test, each
+  look-up of a selector among the devices, a test's or a rule's, each range of
+  ports a rule asks for, each destination it opens, and each target's answer.
+  So a run goes over by one of those and no more, or by the one reading of the
+  network's places it starts with. Each is one look at every device, whatever
+  the policy holds and whatever a test's source names
+  (`Sixnet.Overlay.PolicyWithoutEdgesTest`). A run that has finished is
+  answered as it came out, however long it took. One that has not says how many
+  of its tests did, and nothing of those: neither that they passed nor what
+  failed. It is a limit on time and finds no fault in the policy, which may
+  finish when the machine has less to do.
 
   All of it is done in the process that asked, so nothing is left running once
   it has answered.
@@ -87,15 +86,21 @@ defmodule Sixnet.Overlay.Policy.Tester do
   @spec budget_ms() :: pos_integer()
   def budget_ms, do: @budget_ms
 
+  @doc "What tells the time where a caller hands in nothing that does."
+  @spec clock() :: integer()
+  def clock, do: System.monotonic_time(:millisecond)
+
   @doc """
   Runs every entry in `parsed_policy["tests"]`.
 
-  `opts` are `Sixnet.Overlay.Policy.Compiler.compile/2`'s, and with them:
+  `opts` are `Sixnet.Overlay.Policy.Compiler.prepare/2`'s, and with them:
     * `:subjects_by_handle` — `%{lowercased_handle => subject}` for live members.
     * `:link_places` — the `:host_index` and `:dns_label` of every place a link
       has made here, those that have ended among them.
     * `:clock` — what tells the time, in milliseconds: a function of no
       arguments. The monotonic clock unless one is given.
+    * `:started_at` — when the policy started to be read, by that clock. Now
+      unless it is given.
 
   Returns `{:ok, passed_count}` or `{:error, [diagnostic]}`. Tests that did not
   finish in `budget_ms/0` are one diagnostic, at `$.tests`.
@@ -104,8 +109,8 @@ defmodule Sixnet.Overlay.Policy.Tester do
   def run(%{"tests" => []}, _network, _opts), do: {:ok, 0}
 
   def run(%{"tests" => tests} = policy, %Network{} = network, opts) when is_list(tests) do
-    clock = Map.get(opts, :clock, fn -> System.monotonic_time(:millisecond) end)
-    ends_at = clock.() + @budget_ms
+    clock = Map.get(opts, :clock, &clock/0)
+    ends_at = Map.get_lazy(opts, :started_at, clock) + @budget_ms
     in_time! = fn -> if clock.() >= ends_at, do: throw(:out_of_time) end
 
     places = places(policy, network, opts)
@@ -161,36 +166,28 @@ defmodule Sixnet.Overlay.Policy.Tester do
     {made, src_cidrs, target_map} =
       augment_for_test(src_sel, accepts ++ denies, places, in_time!)
 
-    # A test reads the edges whose source is one of `src_cidrs`, by the same
-    # string, and no other edge: those are the ones built.
-    edges = Compiler.compile_from(prepared, made, MapSet.new(src_cidrs))
+    # What the source is opened at each address a target names, by the strings
+    # an edge is written with.
+    opened =
+      Compiler.opened_from(
+        prepared,
+        made,
+        %{
+          from: MapSet.new(src_cidrs),
+          to: addresses(target_map, in_time!),
+          proto: proto,
+          ports: Enum.map(accepts ++ denies, & &1["port"])
+        },
+        in_time!
+      )
 
-    # A target is asked of the edges one at a time, to the first that answers
-    # it: a denied one, where the test holds, to the last. There are as many
-    # edges as the source's rules reach devices, so a test that denies two or
-    # more keeps, in one pass, the edges to an address one of its targets
-    # names, and asks each target of those. No edge a target could be answered
-    # by is left out, so `allowed?/5` says of the kept ones what it says of
-    # them all. The pass costs about what one denied target does, so a test
-    # that denies fewer is asked of the edges as they are.
-    asked =
-      case denies do
-        [_, _ | _] ->
-          named = target_map |> Map.values() |> Enum.concat() |> MapSet.new()
-
-          Enum.filter(edges, fn {_src, dst, _proto, _range} -> MapSet.member?(named, dst) end)
-
-        _fewer ->
-          edges
-      end
+    open = open_by_target(opened, target_map, in_time!)
 
     accept_failures =
       Enum.flat_map(accepts, fn %{"raw" => raw, "target" => target, "port" => port} ->
         in_time!.()
-        dst_cidrs = Map.fetch!(target_map, target)
 
-        if src_cidrs != [] and dst_cidrs != [] and
-             allowed?(asked, src_cidrs, dst_cidrs, proto, port) do
+        if open?(open, target, port) do
           []
         else
           [
@@ -207,10 +204,8 @@ defmodule Sixnet.Overlay.Policy.Tester do
     deny_failures =
       Enum.flat_map(denies, fn %{"raw" => raw, "target" => target, "port" => port} ->
         in_time!.()
-        dst_cidrs = Map.fetch!(target_map, target)
 
-        if src_cidrs != [] and dst_cidrs != [] and
-             allowed?(asked, src_cidrs, dst_cidrs, proto, port) do
+        if open?(open, target, port) do
           [
             %{
               path: "$.tests[#{idx}].deny",
@@ -232,20 +227,40 @@ defmodule Sixnet.Overlay.Policy.Tester do
   defp shown(selector) when byte_size(selector) <= 200, do: selector
   defp shown(selector), do: String.slice(selector, 0, 100) <> "…"
 
-  defp allowed?(edges, src_cidrs, dst_cidrs, proto, port) do
-    src_set = MapSet.new(src_cidrs)
-    dst_set = MapSet.new(dst_cidrs)
+  # Every address a target names, once.
+  defp addresses(target_map, in_time!) do
+    for {_target, cidrs} <- target_map, reduce: MapSet.new() do
+      addresses ->
+        in_time!.()
+        Enum.into(cidrs, addresses)
+    end
+  end
 
-    Enum.any?(edges, fn {e_src, e_dst, e_proto, {first, last}} ->
-      MapSet.member?(src_set, e_src) and
-        MapSet.member?(dst_set, e_dst) and
-        proto_matches?(e_proto, proto) and
-        port >= first and port <= last
+  # The ports open at any of the addresses each target names. Many addresses
+  # are opened the same ports, so each opening is read once for a target
+  # however many of its addresses have it.
+  defp open_by_target(opened, target_map, in_time!) do
+    by_number = opened |> Enum.with_index() |> Map.new(fn {{ranges, _at}, n} -> {n, ranges} end)
+
+    numbers =
+      for {{_ranges, at}, n} <- Enum.with_index(opened), cidr <- at, into: %{}, do: {cidr, n}
+
+    Map.new(target_map, fn {target, cidrs} ->
+      in_time!.()
+
+      ranges =
+        for n <- cidrs |> Enum.map(&numbers[&1]) |> Enum.uniq(), n != nil, reduce: [] do
+          ranges ->
+            in_time!.()
+            Compiler.merge_port_ranges(by_number[n] ++ ranges)
+        end
+
+      {target, ranges}
     end)
   end
 
-  defp proto_matches?(nil, proto), do: proto in [6, 17, 58]
-  defp proto_matches?(e_proto, proto), do: e_proto == proto
+  defp open?(open, target, port),
+    do: open |> Map.fetch!(target) |> Enum.any?(fn {first, last} -> port in first..last//1 end)
 
   # What every test starts from: the organization's places, each as a test's
   # selectors read it. It is the same for every test of a run, so it is made

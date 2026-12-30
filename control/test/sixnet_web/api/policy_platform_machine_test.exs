@@ -247,7 +247,7 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
 
   # The functions of the compiler's that read which nodes are the platform's
   # machines.
-  @readers ~w(compile prepare compile_exports naming_the_gateway naming_platform_machines
+  @readers ~w(compile count prepare compile_exports naming_the_gateway naming_platform_machines
               machines_beside_the_gateway)a
 
   # Every call of one of them in `lib`, outside the compiler: the module and
@@ -255,7 +255,7 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
   # calls one twice is here twice.
   @calls [
     {Render, :compile_policy_edges, :compile},
-    {Policies, :validate, :compile},
+    {Policies, :validate, :count},
     {Tester, :run, :prepare},
     {Warnings, :check_platform_machines, :naming_platform_machines},
     {Warnings, :check_gateway, :naming_the_gateway},
@@ -773,6 +773,7 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
 
       for compile <- [
             fn -> Compiler.compile(policy, none) end,
+            fn -> Compiler.count(policy, none) end,
             fn -> Compiler.prepare(policy, none) end,
             fn -> Compiler.compile_exports(policy, "consumer", none) end,
             fn -> Compiler.naming_the_gateway(policy, none) end,
@@ -842,11 +843,10 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
          ], fn -> policy!(one, old, written) end,
          &(Enum.sort(&1) ==
              [naming_platform_machines: :known, naming_the_gateway: :known, prepare: :known])},
-        # Asked whether it would be taken, it is compiled whole as well, for
-        # the count of its edges.
+        # Asked whether it would be taken, its edges are counted as well.
         {"a policy validated, with a test of its own",
          [
-           {Policies, :validate, :compile},
+           {Policies, :validate, :count},
            {Tester, :run, :prepare},
            {Warnings, :check_platform_machines, :naming_platform_machines},
            {Warnings, :check_gateway, :naming_the_gateway}
@@ -860,7 +860,7 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
          end,
          &(Enum.sort(&1) ==
              [
-               compile: :known,
+               count: :known,
                naming_platform_machines: :known,
                naming_the_gateway: :known,
                prepare: :known

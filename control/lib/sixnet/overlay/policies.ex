@@ -391,24 +391,27 @@ defmodule Sixnet.Overlay.Policies do
 
   def validate(%Network{} = network, raw_policy, opts) do
     with {:ok, checked, eval_opts} <- check(network, raw_policy, opts) do
-      # The one place every edge of a policy is built to be counted.
-      edges = Compiler.compile(checked.parsed, eval_opts)
-      {:ok, Map.put(checked, :compiled_rules, length(edges))}
+      {:ok, Map.put(checked, :compiled_rules, Compiler.count(checked.parsed, eval_opts))}
     end
   end
 
   # Whether a policy can be saved, and what a save answers with: it parses, it
   # is valid, its tests pass, and these are its warnings. A save needs this
-  # and no count of its edges, which is every pair of devices its rules name:
-  # `validate/2` counts them, for whoever asks without saving.
+  # and no count of its edges: `validate/3` counts them, for whoever asks
+  # without saving. Neither builds one.
+  #
+  # The tests' time starts here, before the document is read.
   defp check(%Network{} = network, raw_policy, opts) do
+    clock = Keyword.get(opts, :clock, &Tester.clock/0)
+    started_at = clock.()
+
     with {:ok, decoded} <- wrap_diagnostics(HuJSON.parse(raw_policy)),
          {:ok, parsed} <- wrap_diagnostics(Validator.validate(decoded, network.overlay_prefix)),
          eval_opts = load_eval_opts(network),
          test_opts =
            eval_opts
            |> Map.put(:link_places, link_places(network, parsed))
-           |> Map.merge(Map.new(Keyword.take(opts, [:clock]))),
+           |> Map.merge(%{clock: clock, started_at: started_at}),
          {:ok, tests_passed} <- wrap_diagnostics(Tester.run(parsed, network, test_opts)) do
       warnings = Warnings.check(parsed, eval_opts)
       {:ok, %{parsed: parsed, tests_passed: tests_passed, warnings: warnings}, eval_opts}

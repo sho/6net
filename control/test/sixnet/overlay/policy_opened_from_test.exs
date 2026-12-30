@@ -1,13 +1,13 @@
-defmodule Sixnet.Overlay.PolicyCompileFromTest do
+defmodule Sixnet.Overlay.PolicyOpenedFromTest do
   @moduledoc """
-  `Sixnet.Overlay.Policy.Compiler.compile_from/3` against `compile/2`.
+  `Sixnet.Overlay.Policy.Compiler.opened_from/4` against `compile/2`.
 
-  The first compiles from a reading made once, for a few devices more each time
-  and the edges from a few addresses alone. What it gives is what the second
-  gives with those devices among its grants and claims, once the edges from
-  every other address are taken out. So the second is the comparison, over a
-  generated installation (`Sixnet.GeneratedInstallation`), and nothing here says
-  what a selector covers.
+  The first answers which ports a policy opens from some addresses to others,
+  from a reading made once, for a few devices more each time, and builds no
+  edge. What it answers is what the edges of the second say, compiled with
+  those devices among its grants and claims. So the second is the comparison,
+  over a generated installation (`Sixnet.GeneratedInstallation`), and nothing
+  here says what a selector covers.
 
   The devices added are the ones that could change what a rule names: one of a
   person who has devices already, one that carries a tag others carry, one at a
@@ -28,7 +28,7 @@ defmodule Sixnet.Overlay.PolicyCompileFromTest do
   @moduletag timeout: 300_000
 
   for seed <- [1, 2] do
-    test "the edges from a set of addresses are the whole compile's from it (seed #{seed})" do
+    test "what is open from a set of addresses is what the whole compile opens (seed #{seed})" do
       GeneratedInstallation.build(unquote(seed))
       input = GeneratedInstallation.policy_input()
 
@@ -45,9 +45,11 @@ defmodule Sixnet.Overlay.PolicyCompileFromTest do
                 claims: Map.merge(opts.claims, added.claims)
             })
 
-          for set <- sets(added.grants ++ opts.grants) do
-            from = Compiler.compile_from(prepared, added, set)
-            assert {kind, Enum.sort(from)} == {kind, every |> from(set) |> Enum.sort()}
+          to = MapSet.new(added.grants ++ opts.grants, &cidr/1)
+
+          for from <- sets(added.grants ++ opts.grants), proto <- [6, 17, 1] do
+            asked = %{from: from, to: to, proto: proto, ports: ports(every)}
+            assert {kind, open(prepared, added, asked)} == {kind, expected(every, asked)}
           end
 
           {organization, kind, length(every)}
@@ -79,31 +81,81 @@ defmodule Sixnet.Overlay.PolicyCompileFromTest do
 
     policy = parsed!(organization, [rule([named.dns_label], ["*:41000"])])
     prepared = Compiler.prepare(policy, opts)
-    set = MapSet.new([cidr(named)])
     none = %{grants: [], claims: %{}}
 
-    edges = Compiler.compile_from(prepared, none, set)
-    assert {cidr(named), cidr(other), 6, {41_000, 41_000}} in edges
+    asked = %{
+      from: MapSet.new([cidr(named)]),
+      to: MapSet.new([cidr(other)]),
+      proto: 6,
+      ports: [41_000]
+    }
+
+    assert open(prepared, none, asked) == MapSet.new([{cidr(other), 41_000}])
 
     person = person(opts, organization, %{user_id: UUIDv7.generate(), handle: named.dns_label})
-    assert Compiler.compile_from(prepared, person, set) == []
+    assert open(prepared, person, asked) == MapSet.new()
 
-    # And the reading is as it was: a device added to one compile is in no
+    # And the reading is as it was: a device added to one question is in no
     # other.
-    assert Compiler.compile_from(prepared, none, set) == edges
+    assert open(prepared, none, asked) == MapSet.new([{cidr(other), 41_000}])
   end
 
-  test "no address asked for is no edge" do
+  test "where nothing is asked, nothing is open" do
     installation = GeneratedInstallation.build(4)
     input = GeneratedInstallation.policy_input()
     organization = installation.organizations.acme
     prepared = Compiler.prepare(input.policies[organization], opts(input, organization))
-    assert Compiler.compile_from(prepared, %{grants: [], claims: %{}}, MapSet.new()) == []
+    every = Compiler.compile(input.policies[organization], opts(input, organization))
+    all = MapSet.new(opts(input, organization).grants, &cidr/1)
+    asked = %{from: all, to: all, proto: 6, ports: ports(every)}
+    none = %{grants: [], claims: %{}}
+
+    assert MapSet.size(open(prepared, none, asked)) > 0
+
+    for nothing <- [%{from: MapSet.new()}, %{to: MapSet.new()}, %{ports: []}] do
+      assert Compiler.opened_from(prepared, none, Map.merge(asked, nothing), fn -> :ok end) == []
+    end
   end
 
   # ── What is asked ─────────────────────────────────────────────────────────
 
-  defp from(edges, set), do: Enum.filter(edges, fn {src, _dst, _proto, _range} -> src in set end)
+  # Each address and port that is answered open, of the ports asked about.
+  defp open(prepared, added, asked) do
+    opened = Compiler.opened_from(prepared, added, asked, fn -> :ok end)
+
+    # An address is answered once, and only one that was asked about.
+    at = Enum.flat_map(opened, &elem(&1, 1))
+    assert at == Enum.uniq(at)
+    assert MapSet.subset?(MapSet.new(at), asked.to)
+
+    for {ranges, at} <- opened,
+        port <- asked.ports,
+        within?(ranges, port),
+        to <- at,
+        into: MapSet.new() do
+      {to, port}
+    end
+  end
+
+  # The same, of the edges.
+  defp expected(edges, asked) do
+    for {src, dst, proto, range} <- edges,
+        src in asked.from and dst in asked.to,
+        proto == asked.proto or (is_nil(proto) and asked.proto in [6, 17, 58]),
+        port <- asked.ports,
+        within?([range], port),
+        into: MapSet.new(),
+        do: {dst, port}
+  end
+
+  defp within?(ranges, port), do: Enum.any?(ranges, fn {a, b} -> a <= port and port <= b end)
+
+  # Both ends of every range there is, and the ports beside them.
+  defp ports(edges) do
+    for({_src, _dst, _proto, {a, b}} <- edges, port <- [a - 1, a, b, b + 1], do: port)
+    |> Enum.uniq()
+    |> Enum.filter(&(&1 in 0..65_535))
+  end
 
   # Each device's address, two at once, and every one at once.
   defp sets(grants) do

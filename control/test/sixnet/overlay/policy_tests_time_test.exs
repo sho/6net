@@ -5,8 +5,9 @@ defmodule Sixnet.Overlay.PolicyTestsTimeTest do
 
   The time is told here by a clock the test hands in, so nothing waits. It
   stands still but where a test moves it, and it counts how often it is asked:
-  a run asks before each test and before each of its targets, and cannot stop
-  anywhere else.
+  a run asks wherever its work is repeated, and cannot stop anywhere else. How
+  much it does between two readings is `Sixnet.Overlay.PolicyWithoutEdgesTest`'s
+  to hold.
   """
 
   use SixnetWeb.ConnCase, async: false
@@ -17,6 +18,7 @@ defmodule Sixnet.Overlay.PolicyTestsTimeTest do
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.NetworkPolicyEvent
   alias Sixnet.Overlay.Policies
+  alias Sixnet.Overlay.Policy.HuJSON
   alias Sixnet.Overlay.Policy.Tester
   alias Sixnet.Repo
   alias Sixnet.TracedCalls
@@ -67,6 +69,9 @@ defmodule Sixnet.Overlay.PolicyTestsTimeTest do
   defp passing, do: %{"src" => "tag:from", "accept" => ["tag:to:443"], "deny" => ["tag:to:22"]}
   defp failing, do: %{"src" => "tag:from", "accept" => ["tag:to:22"]}
 
+  # A reading in the second of two tests like it.
+  @second 1 + 12 + 3
+
   defp out_of_time(finished, count) do
     {:error,
      {:invalid_policy,
@@ -96,21 +101,26 @@ defmodule Sixnet.Overlay.PolicyTestsTimeTest do
     held
   end
 
-  # Three tests, one after another. Each asks the clock once for itself, once
-  # for its one target's place, and once for each of its two answers; and the
-  # run asks once to begin.
+  # What `passing/0` asks the clock: once for itself, once for its one target's
+  # place and once for the addresses that has, once for the one range of its rule, once for the look-up of
+  # that rule's source and once for its destination's, once for the one device
+  # it opens something at, once for what is opened there and twice for its
+  # target's share of that, and once for each of its two answers.
+  @a_test 12
+
+  # Three tests, one after another. The run asks once to begin.
   test "a run is stopped at whichever reading finds the time gone, and at none before", ctx do
     document = policy([passing(), passing(), passing()])
 
     assert {:ok, %{tests_passed: 3}} = Policies.validate(ctx.network, document, clock: clock())
     readings = asked()
-    assert readings == 1 + 3 * (1 + 1 + 2)
+    assert readings == 1 + 3 * @a_test
 
     for at <- 2..readings do
       start_clock()
 
       assert Policies.validate(ctx.network, document, clock: jumps(at, @budget)) ==
-               out_of_time(div(at - 2, 4), 3),
+               out_of_time(div(at - 2, @a_test), 3),
              "at reading #{at}"
 
       # It was the last thing the run did.
@@ -138,9 +148,9 @@ defmodule Sixnet.Overlay.PolicyTestsTimeTest do
       document = policy([test])
       assert {:ok, %{tests_passed: 1}} = Policies.validate(ctx.network, document, clock: clock())
 
-      written = accept ++ deny
-      places = written |> Enum.uniq_by(&String.replace(&1, ~r/:\d+$/, "")) |> length()
-      assert asked() == 1 + 1 + places + length(written)
+      # At least once for each target, beside once to begin and once for the
+      # test.
+      assert asked() >= 1 + 1 + length(accept ++ deny)
 
       # At its last target it has still not finished.
       last = asked()
@@ -166,12 +176,30 @@ defmodule Sixnet.Overlay.PolicyTestsTimeTest do
              out_of_time(1, 2)
   end
 
-  test "a policy with no tests asks for no time", ctx do
+  test "a policy with no tests is told the time when it is read, and not again", ctx do
     assert {:ok, %{tests_passed: 0}} =
              Policies.validate(ctx.network, policy([]), clock: clock())
 
-    assert asked() == 0
+    assert asked() == 1
   end
+
+  # The time is the whole answer's, so reading the document is in it: a clock
+  # that is asked again only once the tests start finds what reading took.
+  test "the time starts before the document is read", ctx do
+    test = self()
+
+    calls =
+      TracedCalls.during([{HuJSON, :parse, 1}, {__MODULE__, :read_clock, 1}], fn ->
+        clock = fn -> __MODULE__.read_clock(test) end
+        assert {:ok, _checked} = Policies.validate(ctx.network, policy([passing()]), clock: clock)
+      end)
+
+    assert [{__MODULE__, :read_clock, 1}, {HuJSON, :parse, 1}, {__MODULE__, :read_clock, 1} | _] =
+             Enum.map(calls, & &1.function)
+  end
+
+  @doc false
+  def read_clock(test) when test == self(), do: 0
 
   test "a save that ran out of time writes nothing", ctx do
     assert {:ok, before, _meta} = save(ctx.network, policy([passing()]), clock())
@@ -180,7 +208,7 @@ defmodule Sixnet.Overlay.PolicyTestsTimeTest do
 
     start_clock()
     document = policy([passing(), passing()])
-    assert save(ctx.network, document, jumps(6, @budget)) == out_of_time(1, 2)
+    assert save(ctx.network, document, jumps(@second, @budget)) == out_of_time(1, 2)
 
     assert Policies.get(ctx.network.id) == before
     assert Repo.aggregate(NetworkPolicyEvent, :count) == events
@@ -202,11 +230,11 @@ defmodule Sixnet.Overlay.PolicyTestsTimeTest do
       clock(fn asked ->
         # It is held while the tests run, or its being free after says nothing.
         assert locks() > free
-        if asked == 6, do: Process.put(:now, @budget)
+        if asked == @second, do: Process.put(:now, @budget)
       end)
 
     assert save(network, policy([passing(), passing()]), late) == out_of_time(1, 2)
-    assert asked() == 6
+    assert asked() == @second
     assert locks() == free
   end
 
@@ -221,10 +249,10 @@ defmodule Sixnet.Overlay.PolicyTestsTimeTest do
       start_clock()
 
       assert spawned(fn ->
-               assert ask.(ctx.network, document, jumps(6, @budget)) == out_of_time(1, 2)
+               assert ask.(ctx.network, document, jumps(@second, @budget)) == out_of_time(1, 2)
              end) == 0
 
-      assert asked() == 6
+      assert asked() == @second
     end
   end
 
@@ -267,7 +295,7 @@ defmodule Sixnet.Overlay.PolicyTestsTimeTest do
 
     assert {:ok, _policy, %{tests_passed: 1}} = save(ctx.network, policy([passing()]), clock())
     assert Process.get(:now) >= 60_000
-    assert asked() == 5
+    assert asked() == 1 + @a_test
   end
 
   @doc false
@@ -285,12 +313,13 @@ defmodule Sixnet.Overlay.PolicyTestsTimeTest do
           fn -> Policies.validate(ctx.network, document) end,
           fn -> Policies.set(Actor.system(:test), ctx.network, document, []) end
         ] do
-      calls = TracedCalls.during([{System, :monotonic_time, 1}], ask)
-
       readings =
-        for %{caller: {Tester, _, _}, arguments: [unit], returned: at} <- calls, do: {unit, at}
+        for call <- TracedCalls.during([{Tester, :clock, 0}], ask), do: call.returned
 
-      assert [{:millisecond, first}, _, _, _, {:millisecond, last}] = readings
+      assert length(readings) == 1 + @a_test
+      [first | _] = readings
+      last = List.last(readings)
+      assert first <= System.monotonic_time(:millisecond)
       assert last in first..(first + @budget)
     end
   end
