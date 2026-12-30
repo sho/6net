@@ -32,7 +32,7 @@ func TestPlacesAskedForTogetherAreNeverOneTooMany(t *testing.T) {
 					done.Go(func() {
 						together.Done()
 						together.Wait()
-						if relay.take(c.from(i)) == "" {
+						if place(relay, c.from(i)) == "" {
 							given.Add(1)
 						}
 					})
@@ -90,6 +90,10 @@ func TestARefusalIsWrittenOnlyOnceThePlaceIsGivenBack(t *testing.T) {
 		e.nothingTaken("the refusal is being written")
 	}}
 	say(t, client, asks)
+	if !e.accept(conn) {
+		t.Fatal("the only connection there is was not accepted")
+	}
+	defer e.unaccept(conn)
 	e.handle(conn)
 	if got := answer(client); !strings.Contains(got, " 502 ") || written == 0 {
 		t.Errorf("the client was answered %q in %d writes, want a 502", got, written)

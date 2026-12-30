@@ -2281,9 +2281,16 @@ leases", below).
   literal that is not allowed, or whose sender the relay cannot name, takes
   none. A connection waits until its request is read and has a place or a
   refusal. At most 1024 wait at once for each organization, and at most 256 of
-  them from one client address, beside the places. One more is reset before
-  anything on it is read, and the log says so in the same line. One that has
-  sent no request after ten seconds is closed. A tunnel is not closed for
+  them from one client address, beside the places. One more from an address
+  that has 256 waiting is reset before anything on it is read. Where 1024
+  wait, the address that has the most of them gives way to one that has at
+  least two fewer: its oldest waiting connection is reset, and the new one
+  waits. Where no address has that many more, the new one is reset. The log
+  says `refused <client> before its request: <reason>`, about the address
+  whose connection was reset, as often as it says the line above and counted
+  apart from it. A connection that has sent no request after ten seconds is
+  closed. A request may be 64 KiB long, at the relay and at the loopback
+  proxy; a longer one is ended. A tunnel is not closed for
   being quiet while neither end has finished, so a client can keep all 256 of
   its places for as long as it likes, and an address that has none left is
   refused while others are not. A client whose machine is gone without a word

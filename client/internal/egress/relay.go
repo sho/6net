@@ -2,6 +2,7 @@ package egress
 
 import (
 	"bufio"
+	"container/list"
 	"context"
 	"fmt"
 	"io"
@@ -114,10 +115,11 @@ type Relay struct {
 	shutdown bool
 
 	// waiting has each accepted connection whose request has neither a place
-	// nor a refusal yet, with the address it came from, and waitingFrom how many
-	// of them each address has.
-	waiting     map[net.Conn]netip.Addr
-	waitingFrom map[netip.Addr]int
+	// nor a refusal yet, and waitingFrom has them by the address they came from,
+	// the oldest first. came is how many there have been.
+	waiting     map[net.Conn]*list.Element
+	waitingFrom map[netip.Addr]*list.List
+	came        uint64
 
 	// places is how many are taken, and from how many of them each client
 	// address has.
@@ -137,6 +139,10 @@ type Relay struct {
 // relayed path — but finite, so a peer that connects and then says nothing is
 // dropped rather than holding a goroutine for as long as it likes.
 const defaultHeaderDeadline = 10 * time.Second
+
+// maxRequest is how long a request may be, at a relay and at the loopback
+// proxy: many times what a CONNECT with credentials in its header takes.
+const maxRequest = 64 << 10
 
 // defaultDialTimeout bounds the dial of one resolved address.
 //
@@ -167,9 +173,10 @@ const MaxClientTunnels = 256
 // not read and given a place or refused, and MaxClientWaiting how many of them
 // one client address may have.
 //
-// They are counted beside the places and are as many. A client that opens every
-// tunnel it may have in one moment is not refused, and one that has more
-// waiting than that asks for more than it could be given.
+// They are counted beside the places and are as many, so a client's own
+// connections do not keep it from opening every tunnel it may have at once. One
+// that has more waiting than that asks for more than it could be given. Where
+// every one is taken, roomLocked says who gives way.
 const (
 	MaxWaiting       = MaxTunnels
 	MaxClientWaiting = MaxClientTunnels
@@ -314,70 +321,114 @@ func (r *Relay) lifeLocked() context.Context {
 
 // accept registers a freshly accepted connection and increments the in-flight
 // counter under r.mu so WaitIdle and Shutdown cannot race against Serve.
-// Returns false if Shutdown has already begun, or as many connections wait as
-// may, and resets c then: nothing on it has been read, so there is no answer.
+// Returns false if Shutdown has already begun, or there is no room for c to
+// wait, and resets c then: nothing on it has been read, so there is no answer.
 func (r *Relay) accept(c net.Conn) bool {
 	// One with no address is counted with the others that have none.
 	at, _ := tsnode.AddrPort(c.RemoteAddr())
 	client := at.Addr()
 
 	r.mu.Lock()
-	full := r.waitsLocked(client)
-	if r.shutdown || full != "" {
-		shut := r.shutdown
+	if r.shutdown {
 		r.mu.Unlock()
-		if !shut {
-			r.logf("refused %s: %s", client, full)
-		}
 		carry.Reset(c)
 		return false
 	}
-	defer r.mu.Unlock()
-	if r.accepted == nil {
-		r.accepted = make(map[net.Conn]struct{})
-		r.waiting = make(map[net.Conn]netip.Addr)
-		r.waitingFrom = make(map[netip.Addr]int)
+	out, whose, why := r.roomLocked(c, client)
+	if out != c {
+		if r.accepted == nil {
+			r.accepted = make(map[net.Conn]struct{})
+		}
+		r.accepted[c] = struct{}{}
+		r.waitLocked(c, client)
+		r.active++
 	}
-	r.accepted[c] = struct{}{}
-	r.waiting[c] = client
-	r.waitingFrom[client]++
-	r.active++
-	return true
+	r.mu.Unlock()
+	if out != nil {
+		// A format of its own has a limit of its own, so these lines do not
+		// use up those of the tunnels that are refused.
+		r.logf("refused %s before its request: %s", whose, why)
+		carry.Reset(out)
+	}
+	return out != c
 }
 
-// waitsLocked says why one more connection from client may not wait, if it may
-// not.
-func (r *Relay) waitsLocked(client netip.Addr) (full string) {
-	most, each := r.maxWaiting, r.eachWaiting
-	if most == 0 {
-		most = MaxWaiting
+// roomLocked makes room for c, which is client's, to wait. out is the
+// connection that is not to wait, whose it is and why: nil where there is room
+// as it is, one that waited until now and gives way to c, or c.
+//
+// Where as many wait as may, the address that has the most of them gives way,
+// with its oldest, to one that has at least two fewer. So an address that has
+// many waiting does not keep out one that has few, and two that have as many as
+// each other do not take turns.
+func (r *Relay) roomLocked(c net.Conn, client netip.Addr) (out net.Conn, whose netip.Addr, why string) {
+	limit, each := r.maxWaiting, r.eachWaiting
+	if limit == 0 {
+		limit = MaxWaiting
 	}
 	if each == 0 {
 		each = MaxClientWaiting
 	}
-	if r.waitingFrom[client] >= each {
-		return fmt.Sprintf("this address has %d connections waiting already, which is the most one has at once", each)
+	has := 0
+	if from := r.waitingFrom[client]; from != nil {
+		has = from.Len()
 	}
-	if len(r.waiting) >= most {
-		return fmt.Sprintf("this exit has %d connections waiting already, which is the most at once", most)
+	if has >= each {
+		return c, client, fmt.Sprintf("this address has %d connections waiting already, which is the most one has at once", each)
 	}
-	return ""
+	if len(r.waiting) < limit {
+		return nil, client, ""
+	}
+	full := fmt.Sprintf("this exit has %d connections waiting already, which is the most at once", limit)
+
+	// Of two addresses that have as many, the one whose oldest is older.
+	most, oldest := 0, waiting{}
+	for _, from := range r.waitingFrom {
+		first := from.Front().Value.(waiting)
+		if n := from.Len(); n > most || n == most && first.came < oldest.came {
+			most, oldest = n, first
+		}
+	}
+	if most < has+2 {
+		return c, client, full
+	}
+	r.waitedLocked(oldest.conn)
+	return oldest.conn, oldest.client, fmt.Sprintf("%s, and this address has the most of them, %d: its oldest gave way to one from %s",
+		full, most, client)
 }
 
-// waited says that c waits no more. It can be said again.
-func (r *Relay) waited(c net.Conn) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.waitedLocked(c)
+// waiting is a connection that waits, and came is how many had come before it.
+type waiting struct {
+	conn   net.Conn
+	client netip.Addr
+	came   uint64
 }
 
+func (r *Relay) waitLocked(c net.Conn, client netip.Addr) {
+	if r.waiting == nil {
+		r.waiting = make(map[net.Conn]*list.Element)
+		r.waitingFrom = make(map[netip.Addr]*list.List)
+	}
+	from := r.waitingFrom[client]
+	if from == nil {
+		from = list.New()
+		r.waitingFrom[client] = from
+	}
+	r.waiting[c] = from.PushBack(waiting{c, client, r.came})
+	r.came++
+}
+
+// waitedLocked says that c waits no more. It can be said again.
 func (r *Relay) waitedLocked(c net.Conn) {
-	client, ok := r.waiting[c]
+	at, ok := r.waiting[c]
 	if !ok {
 		return
 	}
 	delete(r.waiting, c)
-	if r.waitingFrom[client]--; r.waitingFrom[client] == 0 {
+	client := at.Value.(waiting).client
+	from := r.waitingFrom[client]
+	from.Remove(at)
+	if from.Len() == 0 {
 		delete(r.waitingFrom, client)
 	}
 }
@@ -396,10 +447,12 @@ func (r *Relay) refuse(c net.Conn, code int, reason string) {
 	}
 }
 
-// take gives client a place, or says why there is none for it. It looks and
-// takes under one lock, so requests that arrive together cannot pass the limit
-// between them.
-func (r *Relay) take(client netip.Addr) (full string) {
+// take gives client a place for c, which then waits no more, or says why there
+// is none for it. It looks and takes under one lock, so requests that arrive
+// together cannot pass the limit between them, and c is counted as one or the
+// other throughout. waits is false for a connection that has given way to
+// another: it is reset already, and is to have nothing.
+func (r *Relay) take(c net.Conn, client netip.Addr) (full string, waits bool) {
 	most, each := r.max, r.each
 	if most == 0 {
 		most = MaxTunnels
@@ -410,18 +463,22 @@ func (r *Relay) take(client netip.Addr) (full string) {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if _, waits := r.waiting[c]; !waits {
+		return "", false
+	}
 	if r.from[client] >= each {
-		return fmt.Sprintf("this address has %d tunnels already, which is the most one has at once", each)
+		return fmt.Sprintf("this address has %d tunnels already, which is the most one has at once", each), true
 	}
 	if r.places >= most {
-		return fmt.Sprintf("this exit has %d tunnels already, which is the most at once", most)
+		return fmt.Sprintf("this exit has %d tunnels already, which is the most at once", most), true
 	}
 	if r.from == nil {
 		r.from = make(map[netip.Addr]int)
 	}
 	r.from[client]++
 	r.places++
-	return ""
+	r.waitedLocked(c)
+	return "", true
 }
 
 func (r *Relay) give(client netip.Addr) {
@@ -490,7 +547,9 @@ func (r *Relay) handle(client net.Conn) {
 	}
 	_ = client.SetReadDeadline(time.Now().Add(deadline))
 
-	br := bufio.NewReader(client)
+	// Only the request is read within the limit. A tunnel has what br holds by
+	// then, and reads the client itself after it.
+	br := bufio.NewReader(io.LimitReader(client, maxRequest))
 	req, err := http.ReadRequest(br)
 	if err != nil {
 		return
@@ -534,12 +593,15 @@ func (r *Relay) handle(client net.Conn) {
 	// for costs no question and leaves no record of an admission that carried
 	// nothing. It is given back before a refusal is written: a client that has
 	// read its refusal can ask again at once.
-	if full := r.take(src); full != "" {
+	full, waits := r.take(client, src)
+	if !waits {
+		return
+	}
+	if full != "" {
 		r.logf("refused %s: %s", src, full)
 		r.refuse(client, http.StatusTooManyRequests, full)
 		return
 	}
-	r.waited(client)
 	give := sync.OnceFunc(func() { r.give(src) })
 	defer give()
 	refuse := func(code int, reason string) {

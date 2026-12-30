@@ -3,6 +3,7 @@ package egress
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -55,7 +56,7 @@ func newDoor(t *testing.T, most, each int) *door {
 	d.Log = func(format string, args ...any) {
 		d.mu.Lock()
 		defer d.mu.Unlock()
-		d.lines = append(d.lines, format)
+		d.lines = append(d.lines, fmt.Sprintf(format, args...))
 	}
 	t.Cleanup(func() { close(d.hands) })
 	return d
@@ -91,8 +92,8 @@ func (d *door) waits() (all int, from map[netip.Addr]int) {
 	d.Relay.mu.Lock()
 	defer d.Relay.mu.Unlock()
 	from = map[netip.Addr]int{}
-	for client, n := range d.waitingFrom {
-		from[client] = n
+	for client, waiting := range d.waitingFrom {
+		from[client] = waiting.Len()
 	}
 	return len(d.waiting), from
 }
@@ -124,8 +125,8 @@ func TestAClientMayHaveAllItsTunnelsWaitAtOnceAndNoMore(t *testing.T) {
 	}
 	wasReset(t, d.client(clientAt(0)), "a 257th connection that waits")
 	d.mu.Lock()
-	if want := []string{"refused %s: %s"}; !slices.Equal(d.lines, want) {
-		t.Errorf("the node said %q, want the line of a refused tunnel, once", d.lines)
+	if want := []string{"refused " + clientAt(0).String() + " before its request: this address has 256 connections waiting already, which is the most one has at once"}; !slices.Equal(d.lines, want) {
+		t.Errorf("the node said %q, want %q", d.lines, want)
 	}
 	d.mu.Unlock()
 	if asked := d.admits.Load(); asked != 0 {
@@ -145,26 +146,22 @@ func TestAClientMayHaveAllItsTunnelsWaitAtOnceAndNoMore(t *testing.T) {
 	}
 }
 
-// An address that has all it may have waiting is refused one more, and the
-// others are not, until as many wait as may at all.
+// An address that has all it may have waiting is refused one more. Where as many
+// wait as may at all, it gives way to one that has none, with its oldest.
 func TestAnAddressWithAllItMayHaveWaitingLeavesTheRestToOthers(t *testing.T) {
 	d := newDoor(t, 3, 2)
 	go d.Serve(d.hands)
 	a, b, c := clientAt(0), clientAt(1), clientAt(2)
-	first := d.client(a)
-	d.client(a)
+	oldest, next := d.client(a), d.client(a)
 	wasReset(t, d.client(a), "a third connection from an address that may have two wait")
-	d.client(b)
-	wasReset(t, d.client(c), "a fourth connection where three may wait")
-
-	say(t, first, asks)
-	if got := answer(first); !strings.HasPrefix(got, "HTTP/1.1 200 ") {
-		t.Fatalf("a connection that waited was answered %q, want 200", got)
-	}
+	other := d.client(b)
 	last := d.client(c)
-	say(t, last, asks)
-	if got := answer(last); !strings.HasPrefix(got, "HTTP/1.1 200 ") {
-		t.Errorf("a connection that had room to wait was answered %q, want 200", got)
+	wasReset(t, oldest, "the oldest of the address that had the most waiting")
+	for _, client := range []*net.TCPConn{next, other, last} {
+		say(t, client, asks)
+		if got := answer(client); !strings.HasPrefix(got, "HTTP/1.1 200 ") {
+			t.Errorf("a connection that waited was answered %q, want 200", got)
+		}
 	}
 }
 
@@ -181,7 +178,7 @@ func TestAConnectionWaitsNoMoreHoweverItsWaitEnds(t *testing.T) {
 		"it asks for no host":      {connect + "nowhere HTTP/1.1\r\nHost: nowhere\r\n\r\n", " 400 ", nil},
 		"it asks for a literal":    {connect + "192.0.2.1:443 HTTP/1.1\r\nHost: 192.0.2.1:443\r\n\r\n", " 403 ", nil},
 		"it is nobody's":           {asks, " 403 ", func(d *door) { d.Peers = invalidPeers{} }},
-		"there is no place for it": {asks, " 429 ", func(d *door) { d.max = 1; d.take(clientAt(9)) }},
+		"there is no place for it": {asks, " 429 ", func(d *door) { d.max = 1; place(d.Relay, clientAt(9)) }},
 		"its host has no address":  {asks, " 502 ", func(d *door) { d.Lookup = noLookup }},
 	}
 	for name, c := range answered {
