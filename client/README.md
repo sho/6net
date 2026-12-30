@@ -2237,12 +2237,13 @@ a device removed.
   and an entry whose address cannot be read all leave every lease open. A
   lease the gateway's node closes by its own rules is closed towards its
   caller at once too, and gives up its slot, whether or not the caller hangs
-  up.
-- **A lease one of whose ends breaks.** Each end of a lease reads the end of
-  the stream only where the other end ended its side. Where the other end's
-  connection broke instead (it was reset, or it stopped answering), the end
-  reads what had arrived and then a reset, and the lease is over. So neither a
-  request nor an answer that was cut reads as a whole one. A program that
+  up. One whose answer had ended already keeps its slot until the caller ends
+  its side or, if the caller goes on sending, for the ten minutes below.
+- **A lease one of whose ends breaks.** The gateway tells an end of a lease
+  that the stream has ended only where its connection to the other end said
+  so. Where that connection broke instead (it was reset, or it stopped
+  answering), the end reads what had arrived and then a reset, and the lease
+  is over: the gateway does not pass on as whole what it saw cut. A program that
   reads and writes at once has to heed the error of either, as below. What an
   end had sent before it ended its side is whole, whatever becomes of its
   connection afterwards. A service may answer without reading all of its
