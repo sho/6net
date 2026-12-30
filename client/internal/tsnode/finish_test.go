@@ -3,6 +3,7 @@ package tsnode
 import (
 	"io"
 	"net"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -10,6 +11,8 @@ import (
 
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+
+	"github.com/sho/6net/client/internal/version"
 )
 
 // finishLimit is the limit these tests give a far end that takes nothing. The
@@ -31,7 +34,8 @@ func queuedOn(t *testing.T, near *resettable) func() int {
 	}
 }
 
-// fills writes to conn until it takes no more, and answers how much it took.
+// fills writes to conn until it takes nothing for a while, and answers how
+// much it took.
 func fills(t *testing.T, conn net.Conn) int {
 	t.Helper()
 	took := 0
@@ -39,7 +43,7 @@ func fills(t *testing.T, conn net.Conn) int {
 		_ = conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
 		n, err := conn.Write(make([]byte, 64<<10))
 		took += n
-		if err != nil {
+		if err != nil && n == 0 {
 			_ = conn.SetWriteDeadline(time.Time{})
 			return took
 		}
@@ -100,15 +104,24 @@ func TestAFarEndThatTakesNothingIsGivenUpAndItsQueueWithIt(t *testing.T) {
 	}
 }
 
-// One that is only slow has all of it, though it needs many times the limit.
-func TestAFarEndThatTakesSlowlyIsGivenAllOfIt(t *testing.T) {
+// withLittleRoom is a stack that holds little for the end that reads, so nearly
+// all that is sent is waited for, and is taken in small steps.
+func withLittleRoom(t *testing.T) *inMemory {
+	t.Helper()
 	m := newInMemory(t)
-	// The far end's system holds little, so nearly all of it is waited for.
 	room := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4 << 10, Default: 64 << 10, Max: 64 << 10}
 	if err := m.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &room); err != nil {
 		t.Fatal(err)
 	}
-	near, far := m.dial()
+	// A connection that is accepted has the room its listener was made with.
+	_ = m.listener.Close()
+	m.listener = m.listen(servicePort)
+	return m
+}
+
+// One that is only slow has all of it, though it needs many times the limit.
+func TestAFarEndThatTakesSlowlyIsGivenAllOfIt(t *testing.T) {
+	near, far := withLittleRoom(t).dial()
 	sent := fills(t, near)
 	const limit = 3 * finishLimit
 	done, waited := make(chan bool, 1), make(chan time.Duration, 1)
@@ -250,16 +263,20 @@ func TestAFarEndThatIsGoneIsGivenUp(t *testing.T) {
 // A connection closed for another reason while its far end is waited for is
 // not waited for any more: its access was withdrawn, or the gateway stops.
 func TestAConnectionThatIsClosedMeanwhileIsNotWaitedFor(t *testing.T) {
-	near, _ := newInMemory(t).dial()
-	fills(t, near)
-	done := finishing(near, time.Minute)
-	select {
-	case <-done:
-		t.Fatal("the far end, which has not taken all of it, was not waited for")
-	case <-time.After(5 * finishLook):
+	for name, limit := range map[string]time.Duration{"a long limit": time.Minute, "no limit": 0} {
+		t.Run(name, func(t *testing.T) {
+			near, _ := newInMemory(t).dial()
+			fills(t, near)
+			done := finishing(near, limit)
+			select {
+			case <-done:
+				t.Fatal("the far end, which has not taken all of it, was not waited for")
+			case <-time.After(5 * finishLook):
+			}
+			_ = near.Close()
+			finished(t, done, 5*time.Second, false)
+		})
 	}
-	_ = near.Close()
-	finished(t, done, 5*time.Second, false)
 }
 
 // canFinish is a connection that keeps the limit it was finished with.
@@ -307,4 +324,138 @@ func TestAHeldConnectionIsHeldUntilItIsFinishedWith(t *testing.T) {
 	if gaveUp := c.Finish(time.Minute); gaveUp || len(cannot.how) != 1 || cannot.how[0] != "closed" || kept() != 0 {
 		t.Errorf("finishing answered %t and the connection was %v, want it closed and out of the record", gaveUp, cannot.how)
 	}
+}
+
+// saysOften has far say a little every so often, until it cannot.
+func saysOften(far net.Conn) {
+	go func() {
+		for {
+			time.Sleep(finishLimit / 10)
+			if _, err := far.Write([]byte("still here")); err != nil {
+				return
+			}
+		}
+	}()
+}
+
+// A far end that takes nothing and says a little every so often is given up
+// at the limit like any other: it is what it takes that counts.
+func TestAFarEndThatTakesNothingAndTalksIsGivenUp(t *testing.T) {
+	near, far := newInMemory(t).dial()
+	queued := queuedOn(t, near)
+	fills(t, near)
+	saysOften(far)
+	finished(t, finishing(near, finishLimit), 3*finishLimit, true)
+	if left := queued(); left != 0 || !near.closed.Load() {
+		t.Errorf("%d bytes are still queued for it, and the connection is closed: %t", left, near.closed.Load())
+	}
+}
+
+// One that takes a little inside each limit is not given up, whether or not it
+// talks, however many limits it goes on for.
+func TestAFarEndThatTakesALittleInsideEachLimitIsNotGivenUp(t *testing.T) {
+	const limit = 3 * finishLimit
+	for name, talks := range map[string]bool{"and says nothing": false, "and talks": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			near, far := withLittleRoom(t).dial()
+			queued := queuedOn(t, near)
+			fills(t, near)
+			if talks {
+				saysOften(far)
+			}
+			done := finishing(near, limit)
+			for range 4 {
+				time.Sleep(limit / 2)
+				// Its system makes room in steps, so it reads until that is
+				// seen here.
+				before := queued()
+				for end := time.Now().Add(limit); queued() == before; {
+					if time.Now().After(end) {
+						t.Fatal("what the far end read made no room")
+					}
+					_ = far.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+					if _, err := far.Read(make([]byte, 16<<10)); err != nil && !os.IsTimeout(err) {
+						t.Fatalf("the far end's reading ended with %v, with %d bytes queued for it", err, queued())
+					}
+				}
+			}
+			select {
+			case <-done:
+				t.Fatalf("the far end was not waited for, with %d bytes queued for it", queued())
+			default:
+			}
+			_ = near.Close()
+			finished(t, done, 5*time.Second, false)
+		})
+	}
+}
+
+// Where the count of what is queued cannot be read, a far end is given up at
+// the limit from when the connection was finished with: the place it holds
+// comes back.
+func TestAFarEndIsGivenUpWhereItsQueueCannotBeRead(t *testing.T) {
+	near, far := newInMemory(t).dial()
+	fills(t, near)
+	saysOften(far)
+
+	pinned := queueCount
+	t.Cleanup(func() { queueCount = pinned })
+	queueCount[1] = "notThere"
+	finished(t, finishing(near, finishLimit), 3*finishLimit, true)
+}
+
+// The pinned gVisor counts what is queued where queueCountIn looks, and one
+// that counts it elsewhere or as something else is refused by the field's name
+// and the pinned version.
+func TestTheQueueIsCountedWhereTheNodeLooks(t *testing.T) {
+	if _, err := queueCountIn(reflect.TypeFor[tcp.Endpoint]()); err != nil {
+		t.Error(err)
+	}
+
+	type queue struct{ SndBufUsed int }
+	type wide struct{ SndBufUsed uint64 }
+	for name, of := range map[string]reflect.Type{
+		"the queue has another name":    reflect.TypeFor[struct{ sndQueue queue }](),
+		"the queue is behind a pointer": reflect.TypeFor[struct{ sndQueueInfo *queue }](),
+		"the count has another name":    reflect.TypeFor[struct{ sndQueueInfo struct{ used int } }](),
+		"the count is no int":           reflect.TypeFor[struct{ sndQueueInfo wide }](),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := queueCountIn(of)
+			if err == nil {
+				t.Fatal("it was accepted")
+			}
+			for _, want := range []string{queueCount[0], queueCount[1], version.Genscale} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the refusal does not name %q: %v", want, err)
+				}
+			}
+		})
+	}
+}
+
+// A far end that has ended its side is asked for its state ever less often,
+// and not without a pause: a read of it answers at once. The pauses are one
+// millisecond and then double, so the ninth read is no sooner than the eight
+// before it take. gVisor counts the reads.
+func TestAFarEndThatHasEndedItsSideIsNotWaitedForWithoutAPause(t *testing.T) {
+	near, far := newInMemory(t).dial()
+	fills(t, near)
+	reads := &near.own.Stats().(*tcp.Stats).ReadErrors.ReadClosed
+	_ = far.(interface{ CloseWrite() error }).CloseWrite()
+
+	began := time.Now()
+	done := finishing(near, time.Minute)
+	for reads.Value() < 9 {
+		if time.Since(began) > 10*time.Second {
+			t.Fatalf("%d reads found that the far end had ended its side", reads.Value())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if took := time.Since(began); took < 100*time.Millisecond {
+		t.Errorf("nine reads took %s", took)
+	}
+	_ = near.Close()
+	finished(t, done, 5*time.Second, false)
 }

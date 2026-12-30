@@ -2321,7 +2321,8 @@ a device removed.
   which that one packet is lost, learns of it at its next write or by its
   own keep-alive. A lease closed for a withdrawal, or because the gateway
   stops, is reset towards its caller in the same way, and its service reads
-  the end of the stream, as above.
+  the end of the stream, as above, or it can be an error if the service was
+  still answering (below).
 
   A lease whose two ends have ended their sides is over when its service's
   system has everything the caller sent. The gateway delivers what it still
@@ -2329,14 +2330,24 @@ a device removed.
   is held. That is so too where the caller's connection breaks after the
   caller ended its side: the service is given the whole request, and what it
   goes on answering is thrown away. A service whose system takes none of it for
-  ten minutes is given up, with the line `the service took nothing of what its
-  caller sent`, and what was held is dropped. If it reads again, it reads what
-  had reached it and then an error. The gateway looks at this limit when it
-  next asks the service for room, so it can be up to two minutes late. A lease
-  closed for a withdrawal does not keep its slot for its service: what is held
-  for the service is delivered if it reads it, and dropped by the same limit
-  if it does not. It keeps its slot only for a caller that is still to have
-  the rest of an answer that ended, as above.
+  ten minutes is given up, whatever it says meanwhile, with the line `the
+  service took nothing of what its caller sent`, and what was held is dropped.
+  If it reads again, it reads what had reached it and then an error.
+
+  A lease closed because its service was withdrawn, or because the gateway
+  stops, does not keep its slot for its service. What is held for the service
+  is delivered if it reads it, for as long as the gateway is up. If the service
+  takes none of it for ten minutes it is dropped, and there that can be up to
+  two minutes late: nothing waits for the service any more, and the limit is
+  looked at only when the gateway's node next asks it for room. A service that
+  was still answering can be reset by what it goes on to say, and then reads
+  what had reached it and an error. The lease keeps its slot only for a caller
+  that is still to have the rest of an answer that ended, as above.
+
+  Where it is the node's own rules that withdraw the service, and the service
+  had ended its answer, a lease whose caller says nothing stays until the
+  caller ends its side. It keeps its slot until then, and what is held for the
+  service with it. Only then is the ten minutes' limit on that looked at.
 
   `OVERLAY_LEASE_SILENCE` sets another time, of a minute or more.
 
@@ -2681,10 +2692,11 @@ asked for from then on is answered 503, and a lease whose caller has not
 connected yet has no listener any more. Where a lease was open the node stays
 up at least 300 milliseconds for those closes to leave, inside the time the
 stop already takes; on the stack the far end heard within 3 milliseconds of the
-caller, directly and through the relay. A service that is behind is given what
-it takes in that time, and the rest goes with the gateway. A stop with no
-lease open, or none whose caller is still taking its answer, is as long as it
-was. `OVERLAY_LEAVE_WITHDRAWN_OPEN` does not change this: a gateway that
+caller, directly and through the relay. A lease whose two ends have ended and
+that waits for its service is open too: the stop closes it and counts it in
+the line it logs. A service that is behind is given what it takes while the
+gateway is up, and the rest goes with the gateway, which does not stay up
+longer for it. A stop with no lease open is as long as it was. `OVERLAY_LEAVE_WITHDRAWN_OPEN` does not change this: a gateway that
 stops takes its leases with it either way.
 
 ## Embed the client

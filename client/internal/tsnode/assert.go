@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"reflect"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -28,13 +29,17 @@ var _ func(*netstack.Impl, context.Context, netip.Addr, netip.AddrPort) (*gonet.
 // cross-org dial.
 //
 // It asks the same of the gVisor stack under the netstack, which is how a
-// connection the node dialled is reset (reset.go).
+// connection the node dialled is reset (reset.go), and of the count gVisor
+// keeps of what is queued on one (finish.go).
 func AssertNetstack(srv *tsnet.Server) error {
 	impl, err := netstackImpl(srv)
 	if err != nil {
 		return err
 	}
-	_, err = gvisorStack(impl)
+	if _, err := gvisorStack(impl); err != nil {
+		return err
+	}
+	_, err = queueCountIn(reflect.TypeFor[tcp.Endpoint]())
 	return err
 }
 

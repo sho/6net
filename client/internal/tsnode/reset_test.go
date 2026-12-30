@@ -64,9 +64,9 @@ func TestANetstackWithoutItsStackIsRefused(t *testing.T) {
 	}
 }
 
-// A node on a library without the field is refused as it starts, and not when
+// A node on a library without a field it reads is refused as it starts, and not when
 // a connection has to be reset. The engine is a real one: the same server is
-// taken once the field is where the node looks.
+// taken once each field is where the node looks.
 func TestANodeDoesNotStartOnALibraryWithoutTheField(t *testing.T) {
 	quietLibrary()
 	control := &testcontrol.Server{Logf: t.Logf}
@@ -78,22 +78,27 @@ func TestANodeDoesNotStartOnALibraryWithoutTheField(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pinned := stackField
-	t.Cleanup(func() { stackField = pinned })
-	stackField = "notThere"
-	node, err := New(srv)
-	if err == nil || node != nil {
-		t.Fatalf("New answered %v and %v on a library without the field, want a refusal", node, err)
-	}
-	for _, want := range []string{"notThere", version.Genscale} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("the refusal does not name %q: %v", want, err)
+	for name, field := range map[string]*string{
+		"the stack":         &stackField,
+		"the queue":         &queueCount[0],
+		"the queue's count": &queueCount[1],
+	} {
+		pinned := *field
+		*field = "notThere"
+		node, err := New(srv)
+		*field = pinned
+		if err == nil || node != nil {
+			t.Fatalf("New answered %v and %v on a library without the field of %s, want a refusal", node, err, name)
+		}
+		for _, want := range []string{"notThere", version.Genscale} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the refusal for %s does not name %q: %v", name, want, err)
+			}
 		}
 	}
 
-	stackField = pinned
 	if _, err := New(srv); err != nil {
-		t.Errorf("the same server, with the field where the node looks: %v", err)
+		t.Errorf("the same server, with the fields where the node looks: %v", err)
 	}
 }
 
