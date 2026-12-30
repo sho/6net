@@ -2006,7 +2006,7 @@ network tells of these:
   on. Nothing of the time between is told;
 - **the end of the device**, `revoked`, where its place in the network ended with it.
   Letting go of a device is told in each network it was in then. A network it had
-  left before tells that it left, and not that it was let go later;
+  left well before tells that it left, and not that it was let go later;
 - **its joining**, `enrolled` and `claimed`, in the network its enrolment was of,
   once it has had a place there. A claim that no enrolment made has none told.
 

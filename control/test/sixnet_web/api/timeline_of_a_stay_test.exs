@@ -12,7 +12,10 @@ defmodule SixnetWeb.Api.TimelineOfAStayTest do
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Actor
+  alias Sixnet.Overlay.EnrollmentFlow
+  alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
@@ -332,14 +335,98 @@ defmodule SixnetWeb.Api.TimelineOfAStayTest do
       act.()
       %{"events" => events} = call!(ctx.cred, :get, "/events?after=#{cursor}&limit=500", 200)
 
-      for %{"record_id" => id} = event <- events,
-          id == ctx.laptop,
-          do: {names[event["network_id"]], event["resource"]}
+      # One change to a device is told to its networks in no set order.
+      told =
+        for %{"record_id" => id} = event <- events,
+            id == ctx.laptop,
+            do: {names[event["network_id"]], event["resource"]}
+
+      Enum.sort(told)
     end
 
     assert fed.(fn -> dated!(ctx) end) == [home: "nodes", work: "nodes"]
     assert fed.(fn -> member(ctx, :delete, ctx.work) end) == [work: "nodes"]
     assert fed.(fn -> dated!(ctx) end) == [home: "nodes"]
     assert fed.(fn -> let_go!(ctx) end) == [home: "nodes", home: "nodes"]
+  end
+
+  test "a new label or new tags are not the end of a stay", ctx do
+    call!(
+      ctx.cred,
+      :put,
+      "/networks/#{ctx.work}/policy",
+      200,
+      %{policy: ~s({"tagOwners": {"tag:desk": ["*"]}})}
+    )
+
+    dated!(ctx)
+    tags = "/networks/#{ctx.work}/nodes/#{ctx.laptop}/tags"
+    call!(ctx.cred, :put, tags, 200, %{tags: ["tag:desk"]}, acting(ctx.person))
+    dated!(ctx)
+    assert Enum.any?(rest(ctx, ctx.work), &(&1["type"] == "tags_set"))
+    assert told(ctx, ctx.work) == ["claim_expiry_set", "claim_expiry_set"]
+  end
+
+  # A second enrolment of the same device, made by the other network of the two.
+  test "each enrolment's joining is told in its own network alone", ctx do
+    other = credential!()
+    theirs = network!(other)
+    place_gateway!(other, theirs)
+    person = member!(other, theirs)
+    attrs = %{name: "work laptop", user_id: person}
+    actor = Actor.system(:test, network_id: theirs)
+    {:ok, _node} = Nodes.claim(actor, Repo.get!(Node, ctx.laptop), attrs)
+    let_go!(ctx)
+
+    path = "/networks/#{ctx.work}/members/#{ctx.person}/enrollments"
+    %{"enrollment" => material} = call!(ctx.cred, :post, path, 201, %{label: "laptop"})
+    proof = %{enrollment_id: material["enrollment_id"], nonce: material["nonce"]}
+    {:ok, _joined} = EnrollmentFlow.attach(Repo.get!(Node, ctx.laptop), proof)
+    placed!(ctx)
+
+    assert told(ctx, ctx.home) == ~w(enrolled claimed revoked)
+    assert told(ctx, ctx.work) == ~w(revoked claimed)
+  end
+
+  test "of the instant of its joining, only the joining is told before its place", ctx do
+    dated!(ctx)
+    %NodeClaim{claimed_at: at} = Repo.get_by!(NodeClaim, node_id: ctx.laptop)
+    dated = from(e in NodeEvent, where: e.node_id == ^ctx.laptop and e.kind == "claim_expiry_set")
+    Repo.query!("SET LOCAL session_replication_role = replica")
+    {1, _rows} = Repo.update_all(dated, set: [occurred_at: at])
+    Repo.query!("SET LOCAL session_replication_role = origin")
+    rewritten!(ctx, "granted", ctx.home, set: [occurred_at: DateTime.add(at, 1, :microsecond)])
+    assert told(ctx, ctx.home) == ["enrolled", "claimed"]
+  end
+
+  # The networks' places end in the order of their ids. The one the device is in
+  # by a link is the later here, so its place ends with the provider's.
+  test "the end is told where the device was by a link from an older network", ctx do
+    club = network!(ctx.cred)
+    place_gateway!(ctx.cred, club)
+    slug = Repo.get!(Network, club).slug
+    links = "/networks/#{ctx.home}/links"
+    %{"token" => token} = call!(ctx.cred, :post, links, 201, %{consumer_slug: slug})
+    call!(ctx.cred, :post, "/networks/#{club}/links/accept", 200, %{token: token})
+    policy = ~s({"exports": [{"to": "#{slug}", "dst": ["*"], "ip": ["*"]}]})
+    call!(ctx.cred, :put, "/networks/#{ctx.home}/policy", 200, %{policy: policy})
+    assert %NodeGrant{status: :active, link_id: <<_::binary>>} = place_of(ctx, club)
+    let_go!(ctx)
+    an_hour_ago = DateTime.add(DateTime.utc_now(), -3600)
+    rewritten!(ctx, "deactivated", club, set: [occurred_at: an_hour_ago])
+    assert told(ctx, club) == ["revoked"]
+  end
+
+  test "a page is full of what is told, however much came after it left", ctx do
+    dated!(ctx)
+    member(ctx, :delete, ctx.work)
+
+    for filter <- ["", "&node_id=#{ctx.laptop}"] do
+      whole = timeline(ctx, ctx.work, filter)
+      size = 1 + Enum.find_index(whole, &(&1["type"] == "claim_expiry_set"))
+      for _ <- 1..size, do: dated!(ctx)
+      path = "/networks/#{ctx.work}/timeline?limit=#{size}" <> filter
+      assert call!(ctx.cred, :get, path, 200)["events"] == Enum.take(whole, size)
+    end
   end
 end
