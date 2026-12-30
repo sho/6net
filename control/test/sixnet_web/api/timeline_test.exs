@@ -172,6 +172,14 @@ defmodule SixnetWeb.Api.TimelineTest do
       path = "#{ctx.base}/subjects/#{box}/enrollments"
       %{"enrollment" => for_box} = call!(ctx.credential, :post, path, 201)
 
+      # No call of this API enrols a runtime.
+      runtime = UUIDv7.generate()
+      body = %{kind: "runtime", label: "run one"}
+      call!(ctx.credential, :put, "#{ctx.base}/subjects/#{runtime}", 200, body)
+      actor = Actor.system(:test, network_id: ctx.network)
+      %{id: run} = enrollment_fixture(actor, case_runtime_id: runtime, state: :issued)
+      for_run = %{"enrollment_id" => run}
+
       told = fn material ->
         for %{"subject" => %{"kind" => "enrollment"} = subject} <-
               read(ctx, "limit=200")["events"],
@@ -182,6 +190,7 @@ defmodule SixnetWeb.Api.TimelineTest do
 
       assert told.(for_person) == [{nil, "Ada's laptop"}]
       assert told.(for_box) == [{nil, "box"}]
+      assert told.(for_run) == [{nil, "run one"}]
 
       %{id: laptop} = register!(for_person)
       name = NodeClaims.names_in([laptop], ctx.network)[laptop]
