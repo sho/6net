@@ -1559,6 +1559,10 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 `x-sixnet-actor-id`, and optionally `x-sixnet-actor-kind` and
 `x-sixnet-actor-display`.
 
+`x-sixnet-actor-role` says what the actor may do, and is not recorded: see
+[an actor that only reads](#an-actor-that-only-reads). Without it the actor may
+do everything the tenant may.
+
 | Call | What it does |
 |---|---|
 | `PUT /api/v1/networks/:id` | Creates the network with a `name` and `slug`, or renames it. The slug is fixed once made. 422 `invalid` with `fields.slug`: a new slug is not one (lower-case letters, digits and hyphens, 63 at most, begun and ended by a letter or a digit), or has the form of an id (32 hexadecimal digits in groups of 8, 4, 4, 4 and 12), which a device reads as an id; only a new slug is asked. 409 `network_limit`: the tenant has made all the networks it may, closed ones included. 503 `prefix_space_exhausted`: no prefix is left for any tenant, and sending it again will not help. Neither makes a network, and renaming still works |
@@ -1582,6 +1586,31 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 
 The client chooses these ids, so it can use its own. An id that belongs to
 another tenant answers 404, the same as one that does not exist.
+
+### An actor that only reads
+
+A client that knows an actor may look and not change can say so with
+`x-sixnet-actor-role: read`, on any call. `manage` is the other role, and is
+what a call without the header has. Anything else, an empty value or a second
+such header included, is 422 `invalid_actor_role`, whatever the call.
+
+For an actor that reads:
+
+- Every call that changes something is 403 `read_only`. That is every `PUT`,
+  `POST` and `DELETE` but two, `POST /nodes/:node_id/verify-credential` and
+  `POST /networks/:id/policy/validate`, which change nothing. The call is
+  refused before what it names is looked up, nothing is written, and an
+  `Idempotency-Key` is neither used nor answered from.
+- `GET /services/:service_id/lease-request` is 403 `read_only` too. What it
+  answers opens a connection.
+- `GET /refusals` lists only the connections that a device the acting person
+  holds now is an end of, and of those only what was refused since they have
+  held it. `GET /refusals/:refusal_id` is 404 `not_found` for any other, and
+  `can_allow` is false.
+- Every other `GET` answers as it does without the header.
+
+The role is the client's to say, as the actor is. This service does not know
+who is an owner of a network and who is a member.
 
 ### The gateway of each network a device is in
 
@@ -1663,7 +1692,7 @@ How a network is doing, under the same path:
 | `GET /health` | Whether the head answers and is keeping up, which nodes need attention, and whether the network has its gateway |
 | `GET /traffic?machine=&peer=&window=&top=` | Bytes for a node, or between two, over `15m`, `1h`, `24h`, `7d` or `30d`. `top` is 1 to 50 |
 | `GET /traffic/live` | [The same as it is measured](#live-traffic), until the caller leaves |
-| `GET /timeline?limit=&before=&node_id=` | What was done in the network and by whom, newest first: `events`, 50 of them or `limit`, up to 200. For the next page send the last one's `at` as `before`, which leaves out any other event of that same instant. `node_id` is a node the tenant has, or had, in this network, and letting one go is `revoked` whether or not another tenant still has it |
+| `GET /timeline?limit=&before=&node_id=` | What was done in the network and by whom, newest first: `events`, 50 of them or `limit`, up to 200. For the next page send the last one's `at` as `before`, which leaves out any other event of that same instant. `node_id` is a node the tenant has, or had, in this network, and letting one go is `revoked` whether or not another tenant still has it. An event's `subject` is a `kind`, an `id`, and the `node_id` and `name` of the device it is about, as the tenant calls that device now: for a path, the device it leads to. An enrolment no device has joined with has a null `node_id`, and a label for a `name`: a person's has the one it was made with, and a machine's or a runtime's has the label the machine or runtime has now, also once it has been removed. The exit and the policy have a null `node_id` and the network's name |
 
 `world` answers a `world` and a `config`, each with its own `revision`. The two
 are separate counts, so a config's number, from `config.revision` or from

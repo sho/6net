@@ -4,7 +4,11 @@ defmodule SixnetWeb.Api.PolicyController do
   services, reach, refusals and the exit.
   """
 
-  use SixnetWeb.Api.Reply, claimed: [:put_policy], unkeyed: [:validate_policy]
+  # A lease request is a grant of one connection, and not a reading of it.
+  use SixnetWeb.Api.Reply,
+    claimed: [:put_policy],
+    unkeyed: [:validate_policy],
+    manage: [:lease_request]
 
   alias Sixnet.Api.Policy
   alias SixnetWeb.Api.Reply

@@ -19,6 +19,17 @@ defmodule SixnetWeb.Api.Reply do
   `unkeyed:` names the actions that change nothing though they are not a `GET`.
   Their key is ignored and nothing is stored for it, not even a hash of what
   was sent.
+
+  ## An actor that only reads
+
+  Only an actor whose role is `:manage` (`SixnetWeb.Plugs.TenantAuth`) changes
+  anything. For any other, every action that is not a `GET` is 403
+  `read_only`, before the action or its key is looked at, so an action added
+  later is refused without saying so. The `unkeyed:` ones change nothing and
+  are answered. A connection with no actor at all raises, and no action is run.
+
+  `manage:` names the `GET`s that are more than a reading, and are refused a
+  reader too.
   """
 
   import Plug.Conn
@@ -84,6 +95,8 @@ defmodule SixnetWeb.Api.Reply do
     no_prefix: {409, "no_prefix"},
     invalid_tag: {422, "invalid_tag"},
     tag_not_allowed: {403, "tag_not_allowed"},
+    # An actor that only reads, asking for more.
+    read_only: {403, "read_only"},
     self_link: {422, "self_link"},
     already_linked: {409, "already_linked"},
     unknown_cursor: {410, "unknown_cursor"},
@@ -157,9 +170,24 @@ defmodule SixnetWeb.Api.Reply do
 
   @doc false
   @spec run(Plug.Conn.t(), keyword([atom()]), (Plug.Conn.t() -> t())) :: Plug.Conn.t()
-  def run(%Plug.Conn{method: "GET"} = conn, _opts, fun), do: reply(conn, encode(fun.(conn)))
-
   def run(conn, opts, fun) do
+    if conn.assigns.actor.role == :manage or reading?(conn, opts),
+      do: carry_out(conn, opts, fun),
+      else: reply(conn, encode(refuse(:read_only)))
+  end
+
+  defp reading?(conn, opts) do
+    action = Phoenix.Controller.action_name(conn)
+
+    if conn.method == "GET",
+      do: action not in Keyword.get(opts, :manage, []),
+      else: action in Keyword.get(opts, :unkeyed, [])
+  end
+
+  defp carry_out(%Plug.Conn{method: "GET"} = conn, _opts, fun),
+    do: reply(conn, encode(fun.(conn)))
+
+  defp carry_out(conn, opts, fun) do
     action = Phoenix.Controller.action_name(conn)
 
     case {action in Keyword.get(opts, :unkeyed, []), get_req_header(conn, "idempotency-key")} do

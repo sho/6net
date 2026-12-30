@@ -9,6 +9,14 @@ defmodule SixnetWeb.Plugs.TenantAuth do
   The tenant says who is acting in three optional headers, which are
   recorded and not interpreted: `x-sixnet-actor-kind`, `x-sixnet-actor-id`
   and `x-sixnet-actor-display`. Without them the actor is the tenant itself.
+
+  A fourth, `x-sixnet-actor-role`, is what the tenant says the actor may do:
+  `read` or `manage`, and `manage` where it is absent. It is read, and not
+  recorded: `SixnetWeb.Api.Reply` refuses a reader every call that changes
+  something, and the reads that depend on who asks are given the role
+  (`Sixnet.Access`). Any other value, an empty one or a second header is 422
+  `invalid_actor_role`, so that a word this does not know is never taken for
+  the wider of the two.
   """
 
   @behaviour Plug
@@ -26,24 +34,39 @@ defmodule SixnetWeb.Plugs.TenantAuth do
   def call(conn, _opts) do
     with ["Bearer " <> credential] <- get_req_header(conn, "authorization"),
          {:ok, tenant} <- Tenants.authenticate(credential) do
-      conn
-      |> assign(:tenant, tenant)
-      |> assign(:actor, actor(conn, tenant))
+      case role(conn) do
+        {:ok, role} ->
+          conn
+          |> assign(:tenant, tenant)
+          |> assign(:actor, actor(conn, tenant, role))
+
+        :error ->
+          answer(conn, 422, "invalid_actor_role")
+      end
     else
       _refused -> refuse(conn)
     end
   end
 
-  defp actor(conn, tenant) do
+  defp role(conn) do
+    case get_req_header(conn, "x-sixnet-actor-role") do
+      [] -> {:ok, :manage}
+      ["manage"] -> {:ok, :manage}
+      ["read"] -> {:ok, :read}
+      _any_other -> :error
+    end
+  end
+
+  defp actor(conn, tenant, role) do
     case header(conn, "x-sixnet-actor-id") do
       nil ->
-        Actor.new("tenant", id: tenant.id, display: tenant.name, role: :manage)
+        Actor.new("tenant", id: tenant.id, display: tenant.name, role: role)
 
       id ->
         Actor.new(header(conn, "x-sixnet-actor-kind") || "user",
           id: id,
           display: header(conn, "x-sixnet-actor-display"),
-          role: :manage
+          role: role
         )
     end
   end
@@ -56,12 +79,13 @@ defmodule SixnetWeb.Plugs.TenantAuth do
   end
 
   defp refuse(conn) do
-    {status, error} =
-      case ApiRateLimiter.allow?(peer_address(conn)) do
-        :allow -> {401, "unauthorized"}
-        :deny -> {429, "rate_limited"}
-      end
+    case ApiRateLimiter.allow?(peer_address(conn)) do
+      :allow -> answer(conn, 401, "unauthorized")
+      :deny -> answer(conn, 429, "rate_limited")
+    end
+  end
 
+  defp answer(conn, status, error) do
     conn
     |> put_resp_content_type("application/json")
     |> send_resp(status, Jason.encode!(%{error: error}))

@@ -18,9 +18,10 @@ defmodule Sixnet.Overlay.Refusals do
   filter had not caught up.
 
   **Reading** (`edges/1`) groups rows by (source, destination, protocol,
-  port) for a viewer: edges they own an end of, or every edge for a manager
-  of the organization, minus their mutes, and only while both machines still
-  hold active grants and no live path opens the edge now. An allowed edge
+  port) for a viewer: every row for a manager of the organization, and for
+  anybody else those of a device they hold, since they have held it
+  (`rows/1`). Their mutes are left out, and an edge is listed only while both
+  machines still hold active grants and no live path opens it now. An allowed edge
   leaves the list; a revoked path brings it back, for as long as its rows are
   retained.
 
@@ -278,8 +279,8 @@ defmodule Sixnet.Overlay.Refusals do
   (source, destination, protocol, port), the attempts summed over what is
   retained, the reason and the id the latest row's. Only edges whose two
   machines still hold active grants, that no live path opens now
-  (`open_paths/1`), that the viewer owns an end of (or every one, for a
-  manager), and that the viewer has not muted.
+  (`open_paths/1`) and that the viewer has not muted, of the rows that are
+  the viewer's to see (`rows/1`).
   """
   @spec edges(viewer()) :: [edge()]
   def edges(%{organization: %{id: org_id}} = viewer) do
@@ -287,9 +288,8 @@ defmodule Sixnet.Overlay.Refusals do
     open = open_paths(org_id)
     doors = never_allowed(org_id)
 
-    org_id
+    viewer
     |> grouped(nil)
-    |> Enum.filter(&visible?(&1, viewer))
     |> Enum.reject(&MapSet.member?(muted, &1.key))
     |> Enum.reject(&Map.has_key?(open, open_key(&1)))
     # Newest first; ties on `last_seen_at` by id (UUIDv7), the newer row first.
@@ -319,7 +319,7 @@ defmodule Sixnet.Overlay.Refusals do
     door? = MapSet.member?(doors, {edge.destination_node_id, edge.port})
 
     edge
-    |> Map.drop([:source_owner_id, :destination_owner_id, :by_a_link?])
+    |> Map.drop([:destination_owner_id, :by_a_link?])
     |> Map.put(:can_allow, not door? and not edge.by_a_link? and may_allow?(viewer, edge))
     |> Map.put(:organization_slug, viewer.organization.slug)
   end
@@ -347,9 +347,9 @@ defmodule Sixnet.Overlay.Refusals do
     |> MapSet.new()
   end
 
-  defp fetch(org_id, refusal_id) do
+  defp fetch(viewer, refusal_id) do
     with {:ok, id} <- Ecto.UUID.cast(refusal_id),
-         %ReachRefusal{} = refusal <- Repo.get_by(ReachRefusal, id: id, organization_id: org_id) do
+         %ReachRefusal{} = refusal <- viewer |> rows() |> where(id: ^id) |> Repo.one() do
       {:ok, refusal}
     else
       _unknown -> {:error, :not_found}
@@ -577,10 +577,10 @@ defmodule Sixnet.Overlay.Refusals do
   @doc """
   The one path from a refusal id to the edge the viewer may see, with its
   two ends, each as its active grant with `:node` and `:organization`
-  loaded. Visibility is settled from the row's two
-  nodes, whatever their status, before anything else is said: an edge the
-  viewer may not see is `{:error, :not_found}` whether or not its machines
-  are gone, and only a viewer who may see it hears `{:error, :machine_gone}`.
+  loaded. Visibility is settled from the row (`rows/1`) before anything else
+  is said: one the viewer may not see is `{:error, :not_found}` whether or not
+  its machines are gone, and only a viewer who may see it hears
+  `{:error, :machine_gone}`.
   Mutes are not applied, so muting and unmuting a muted edge both answer.
   Every door that acts on one refusal comes through here.
   """
@@ -589,10 +589,9 @@ defmodule Sixnet.Overlay.Refusals do
            %{refusal: ReachRefusal.t(), source: NodeGrant.t(), destination: NodeGrant.t()}}
           | {:error, :not_found | :machine_gone}
   def visible_edge(viewer, refusal_id) do
-    with {:ok, refusal} <- fetch(viewer.organization.id, refusal_id),
-         true <- visible?(owners(refusal), viewer),
+    with {:ok, refusal} <- fetch(viewer, refusal_id),
          {:ok, ends} <- ends_of(refusal),
-         [edge] <- grouped(viewer.organization.id, refusal) do
+         [edge] <- grouped(viewer, refusal) do
       {:ok, view(edge, viewer, never_allowed(viewer.organization.id)), ends}
     else
       {:error, reason} -> {:error, reason}
@@ -600,24 +599,34 @@ defmodule Sixnet.Overlay.Refusals do
     end
   end
 
-  defp owners(%ReachRefusal{
-         organization_id: org_id,
-         source_node_id: source,
-         destination_node_id: destination
-       }) do
-    nodes = NodeClaims.nodes_in([source, destination], org_id)
-    owner = fn id -> nodes[id] && nodes[id].user_id end
+  # The rows a viewer may see: an organization's, for a manager of it. For
+  # anybody else, those with an end they hold now, from when they came to hold
+  # it: a device keeps its rows when it changes hands. A row is of that time if
+  # it was recorded in it and its first attempt was too. The first is this
+  # service's clock and the second the device's, and a report that crosses the
+  # change is of both people's attempts.
+  defp rows(%{organization: %{id: org_id}} = viewer) do
+    rows = from(r in ReachRefusal, as: :refusal, where: r.organization_id == ^org_id)
+    if viewer.admin?, do: rows, else: where(rows, exists(held(viewer.user, org_id)))
+  end
 
-    %{source_owner_id: owner.(source), destination_owner_id: owner.(destination)}
+  defp held(%Subject{kind: "user", id: user_id}, org_id) do
+    from(claim in NodeClaims.live_in(org_id),
+      where: claim.user_id == ^user_id,
+      where:
+        claim.node_id == parent_as(:refusal).source_node_id or
+          claim.node_id == parent_as(:refusal).destination_node_id,
+      where: claim.claimed_at <= parent_as(:refusal).inserted_at,
+      where: claim.claimed_at <= parent_as(:refusal).first_seen_at
+    )
   end
 
   # Rows grouped into edges, in SQL: totals per edge, and the latest row of
   # each for its id and reason. `only` narrows to one row's edge. An edge
   # either of whose machines no longer holds an active grant is left out.
-  defp grouped(org_id, only) do
+  defp grouped(%{organization: %{id: org_id}} = viewer, only) do
     totals =
-      from(r in ReachRefusal,
-        where: r.organization_id == ^org_id,
+      from(r in rows(viewer),
         where: not is_nil(r.source_node_id) and not is_nil(r.destination_node_id),
         group_by: [r.source_node_id, r.destination_node_id, r.protocol, r.port],
         select: %{
@@ -634,8 +643,7 @@ defmodule Sixnet.Overlay.Refusals do
       |> Repo.all()
 
     latest =
-      from(r in ReachRefusal,
-        where: r.organization_id == ^org_id,
+      from(r in rows(viewer),
         where: not is_nil(r.source_node_id) and not is_nil(r.destination_node_id),
         distinct: [r.source_node_id, r.destination_node_id, r.protocol, r.port],
         order_by: [desc: r.last_seen_at, desc: r.id],
@@ -662,7 +670,6 @@ defmodule Sixnet.Overlay.Refusals do
           "#{total.source_node_id}/#{total.destination_node_id}/#{total.protocol}/#{total.port}",
         source: source.dns_label,
         source_node_id: source.node_id,
-        source_owner_id: source.node.user_id,
         destination: destination.dns_label,
         destination_node_id: destination.node_id,
         destination_owner_id: destination.node.user_id,
@@ -746,11 +753,6 @@ defmodule Sixnet.Overlay.Refusals do
   defp later(a, b), do: if(DateTime.after?(a, b), do: a, else: b)
 
   defp open_key(edge), do: {edge.source_node_id, edge.destination_node_id, edge.port}
-
-  defp visible?(_edge, %{admin?: true}), do: true
-
-  defp visible?(edge, %{user: %Subject{kind: "user", id: id}}),
-    do: id in [edge.source_owner_id, edge.destination_owner_id]
 
   defp muted_keys(%{user: %Subject{kind: "user", id: user_id}, organization: %{id: org_id}}) do
     from(mute in ReachRefusalMute,

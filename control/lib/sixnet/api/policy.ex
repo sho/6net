@@ -397,12 +397,21 @@ defmodule Sixnet.Api.Policy do
   # These are a person's: which are listed and which are muted depend on who
   # asks. So the actor must be a live person of this tenant.
 
-  @doc "The refused connections the acting person should hear about."
+  @doc """
+  The refused connections the acting person should hear about
+  (`Sixnet.Overlay.Refusals.edges/1`). An actor that reads may allow none.
+  """
   @spec list_refusals(Tenant.t(), Actor.t(), term()) :: {:ok, [map()]} | error()
   def list_refusals(tenant, actor, network_id) do
     with {:ok, actor} <- acting_person(tenant, actor, network_id),
-         do: Overlay.refused_edges(actor)
+         {:ok, edges} <- Overlay.refused_edges(actor),
+         do: {:ok, Enum.map(edges, &offered(&1, actor))}
   end
+
+  # `can_allow` is whether `allow_refusal/5` is this caller's to make, and an
+  # actor that reads makes no call that changes anything.
+  defp offered(edge, %Actor{role: :read}), do: %{edge | can_allow: false}
+  defp offered(edge, %Actor{}), do: edge
 
   @doc """
   One refusal with what allowing it needs: what listens on the port, or did,
@@ -413,7 +422,8 @@ defmodule Sixnet.Api.Policy do
   @spec get_refusal(Tenant.t(), Actor.t(), term(), term()) :: {:ok, map()} | error()
   def get_refusal(tenant, actor, network_id, id) do
     with {:ok, actor} <- acting_person(tenant, actor, network_id),
-         do: Overlay.refusal_page(actor, id)
+         {:ok, page} <- Overlay.refusal_page(actor, id),
+         do: {:ok, %{page | edge: offered(page.edge, actor)}}
   end
 
   @doc "Stops listing a refusal to the acting person."

@@ -850,6 +850,13 @@ defmodule Sixnet.Overlay.Inspection do
   its ledger, its event id and its subject, and `net_world` / `net_reach` answer
   the detail.
 
+  A subject has the `node_id` of the device it is about and the `name` this
+  organization has for that device now, in its own claim. A path is about the
+  device it leads to. An enrollment is about the device that joined with it,
+  and until one has it has no `node_id`: a person's is named as it was
+  labelled, and a machine's or runtime's as that is labelled now. The
+  exit and the policy are the organization's: no `node_id`, and its name.
+
   Under a node filter, `org_egress_events` is excluded: its subject is the
   organization, not a node.
 
@@ -878,7 +885,68 @@ defmodule Sixnet.Overlay.Inspection do
     |> Enum.concat()
     |> Enum.sort_by(& &1.at, {:desc, DateTime})
     |> Enum.take(q_opts.limit)
+    |> about_devices(org)
   end
+
+  # The device each subject is about, looked up once for the entries that are
+  # told and not for each ledger's page of them.
+  defp about_devices(entries, org) do
+    ids = Enum.group_by(entries, & &1.subject.kind, & &1.subject.id)
+
+    devices =
+      for {kind, ids} <- ids, {id, device} <- devices_of(kind, Enum.uniq(ids)), into: %{} do
+        {{kind, id}, device}
+      end
+
+    names =
+      devices
+      |> Enum.flat_map(fn {_subject, {node_id, _label}} -> List.wrap(node_id) end)
+      |> NodeClaims.names_in(org.id)
+
+    Enum.map(entries, fn %{subject: subject} = entry ->
+      {node_id, label} = Map.get(devices, {subject.kind, subject.id}, {nil, nil})
+      name = Map.get(names, node_id) || label
+      %{entry | subject: Map.merge(%{node_id: node_id, name: name}, subject)}
+    end)
+  end
+
+  # `{node_id, label}` by the subject's id.
+  defp devices_of(:node, ids), do: Map.new(ids, &{&1, {&1, nil}})
+
+  defp devices_of(:node_grant, ids) do
+    Repo.all(from(grant in NodeGrant, where: grant.id in ^ids, select: {grant.id, grant.node_id}))
+    |> Map.new(fn {id, node_id} -> {id, {node_id, nil}} end)
+  end
+
+  defp devices_of(:node_service, ids) do
+    from(service in NodeService, where: service.id in ^ids, select: {service.id, service.node_id})
+    |> Repo.all()
+    |> Map.new(fn {id, node_id} -> {id, {node_id, nil}} end)
+  end
+
+  defp devices_of(:reach_grant, ids) do
+    from(reach in ReachGrant,
+      join: service in assoc(reach, :service),
+      where: reach.id in ^ids,
+      select: {reach.id, service.node_id}
+    )
+    |> Repo.all()
+    |> Map.new(fn {id, node_id} -> {id, {node_id, nil}} end)
+  end
+
+  defp devices_of(:enrollment, ids) do
+    from(enrollment in Enrollment,
+      left_join: owner in Subject,
+      on: owner.id == coalesce(enrollment.machine_id, enrollment.case_runtime_id),
+      where: enrollment.id in ^ids,
+      select:
+        {enrollment.id, {enrollment.node_id, coalesce(enrollment.machine_label, owner.label)}}
+    )
+    |> Repo.all()
+    |> Map.new()
+  end
+
+  defp devices_of(:organization, _ids), do: %{}
 
   defp enrollment_entries(org, %{node: node_id} = q_opts) do
     base = where(EnrollmentEvent, [event], event.organization_id == ^org.id)
@@ -899,9 +967,7 @@ defmodule Sixnet.Overlay.Inspection do
     base
     |> scope_recent(q_opts)
     |> Repo.all()
-    |> Enum.map(
-      &entry(:enrollment_events, &1, %{kind: :enrollment, id: &1.enrollment_id, name: nil})
-    )
+    |> Enum.map(&entry(:enrollment_events, &1, %{kind: :enrollment, id: &1.enrollment_id}))
   end
 
   defp node_entries(org, %{node: node_id} = q_opts) do
@@ -918,21 +984,11 @@ defmodule Sixnet.Overlay.Inspection do
         where(NodeEvent, [event], event.node_id in subquery(node_ids))
       end
 
-    events =
-      base
-      |> told_to(org.id, q_opts.platform_nodes)
-      |> scope_recent(q_opts)
-      |> Repo.all()
-
-    names = events |> Enum.map(& &1.node_id) |> NodeClaims.names_in(org.id)
-
-    Enum.map(events, fn event ->
-      entry(:node_events, event, %{
-        kind: :node,
-        id: event.node_id,
-        name: Map.get(names, event.node_id)
-      })
-    end)
+    base
+    |> told_to(org.id, q_opts.platform_nodes)
+    |> scope_recent(q_opts)
+    |> Repo.all()
+    |> Enum.map(&entry(:node_events, &1, %{kind: :node, id: &1.node_id}))
   end
 
   defp node_grant_entries(org, %{node: node_id} = q_opts) do
@@ -954,9 +1010,7 @@ defmodule Sixnet.Overlay.Inspection do
     base
     |> scope_recent(q_opts)
     |> Repo.all()
-    |> Enum.map(
-      &entry(:node_grant_events, &1, %{kind: :node_grant, id: &1.node_grant_id, name: nil})
-    )
+    |> Enum.map(&entry(:node_grant_events, &1, %{kind: :node_grant, id: &1.node_grant_id}))
   end
 
   defp node_service_entries(org, %{node: node_id} = q_opts) do
@@ -978,9 +1032,7 @@ defmodule Sixnet.Overlay.Inspection do
     base
     |> scope_recent(q_opts)
     |> Repo.all()
-    |> Enum.map(
-      &entry(:node_service_events, &1, %{kind: :node_service, id: &1.node_service_id, name: nil})
-    )
+    |> Enum.map(&entry(:node_service_events, &1, %{kind: :node_service, id: &1.node_service_id}))
   end
 
   defp reach_grant_entries(org, %{node: node_id} = q_opts) do
@@ -1006,9 +1058,7 @@ defmodule Sixnet.Overlay.Inspection do
     base
     |> scope_recent(q_opts)
     |> Repo.all()
-    |> Enum.map(
-      &entry(:reach_grant_events, &1, %{kind: :reach_grant, id: &1.reach_grant_id, name: nil})
-    )
+    |> Enum.map(&entry(:reach_grant_events, &1, %{kind: :reach_grant, id: &1.reach_grant_id}))
   end
 
   # The subject is the organization, not a node, so a node filter excludes it.
