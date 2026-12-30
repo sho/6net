@@ -446,20 +446,38 @@ could not read apart:
 - **`UNREAD`** is a link or a policy the report could not read. Read it by hand
   before the deploy, and report it.
 
-**2. Deploy.** There is no migration, and nothing to run after it. The links'
-sweep runs once a minute. It makes the places of the second list the link's,
-and queues a reconcile of each owner in the other two, 500 people a pass. A
-device that becomes its owner's own while instances of the release before this
-one still serve may be named with a number after its name. There is nothing to
-do about it: that is its name from then on. A place that such an instance
-writes to after it has changed hands may show the name it had before, until
-this release next writes to it. There is nothing to run for that either.
+**2. Deploy.** There is no migration. The links' sweep runs once a minute. It
+makes the places of the second list the link's, and queues a reconcile of each
+owner in the other two, 500 people a pass. A device that becomes its owner's
+own while instances of the release before this one still serve may be named with
+a number after its name. There is nothing to do about it: that is its name from
+then on. A place that such an instance writes to after it has changed hands may
+show the name it had before: step 4 lists those. The sweep also gives a
+place by a link the name of its link's provider, `<name>.<provider-slug>`, where
+it has another provider's, or has the slug written otherwise than the provider
+has it. Its timeline has a `reactivated` for that, and a rule written for the
+other name needs the new one.
 
 **3. Run the report again** when only this release runs, two minutes after the
 deploy and a minute more for each further 500 people in the first and third
 lists. It says `nothing changes hands`. A device it still lists has a write
 that is refused each time, which holds no other device back: the log has an
 error line with its link or its owner's job.
+
+**4. List the places whose name is not what their events say**, when only this
+release runs:
+
+    bin/sixnet eval 'Sixnet.Release.misnamed_places()'
+
+It writes nothing. A name the sweep changes in step 2 is not listed beforehand:
+the sweep changes it, and the command lists what is still wrong afterwards.
+Where its one line says `0 places` there is nothing to do. Where it lists one,
+have each written again from its events, and its renders queued:
+
+    bin/sixnet eval 'Sixnet.Release.misnamed_places(rewrite: true)'
+
+A place whose name another device has is listed as `REFUSED` and is left as it
+is. Each run asks again for every place it lists.
 
 ### A reopen gives each machine and runtime its place, at the deploy that first has that rule
 

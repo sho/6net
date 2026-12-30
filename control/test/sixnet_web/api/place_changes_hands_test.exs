@@ -848,7 +848,13 @@ defmodule SixnetWeb.Api.PlaceChangesHandsTest do
       actor = Actor.system(:test)
 
       assert {:ok, :already_member} =
-               Grants.ensure_link_guest(actor, tablet, consumer(ctx), ctx.link_id, "tablet")
+               Grants.ensure_link_guest(
+                 actor,
+                 tablet,
+                 consumer(ctx),
+                 ctx.link_id,
+                 {"tablet", "partner"}
+               )
     end
 
     test "a closed consumer's is left until it reopens", ctx do
@@ -970,7 +976,13 @@ defmodule SixnetWeb.Api.PlaceChangesHandsTest do
       assert %{made: 0} = sweep()
 
       assert {:ok, :already_member} =
-               Grants.ensure_link_guest(actor, ctx.server, consumer(ctx), ctx.link_id, "server")
+               Grants.ensure_link_guest(
+                 actor,
+                 ctx.server,
+                 consumer(ctx),
+                 ctx.link_id,
+                 {"server", "partner"}
+               )
     end
 
     # No door makes a second place for a device that is in the organisation by
