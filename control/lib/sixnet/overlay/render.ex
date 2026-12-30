@@ -102,9 +102,9 @@ defmodule Sixnet.Overlay.Render do
 
   Two lists, and the separation is the point. `services` means *this node's own
   listeners* in every document, exactly as v1 meant it. `leasable` is the
-  gateway's directory: every approved service on the far end of a live path it
-  holds as grantee, which is the same set `world_for/6` renders as the filters
-  it may open. The gateway's lease API resolves a `node_service_id` to an
+  gateway's directory: every approved service of another node's on the far end
+  of a live path it holds as grantee, which are filters `world_for/6` renders
+  too. The gateway's lease API resolves a `node_service_id` to an
   address and a port (`node/internal/gateway/lease.go`), and a document naming
   only the gateway's own listener resolves every other node to a 404 — which is
   what S4's Task 7 found, and why the fix is here rather than in Go.
@@ -122,13 +122,16 @@ defmodule Sixnet.Overlay.Render do
   `gateways/1` is the test — an approved listener of kind `gateway` on this
   node — because the kind is the identity (design §8).
 
-  Four conditions gate an entry, and `leasable?/4` takes them in that order: the
-  path is live, the service is approved, the node hosting it is `:active`, and
-  both ends hold an active grant in its organization. The first, second and
-  fourth are `edge/4`'s, so the directory cannot name what the filters would
-  drop. The third is redundant against a database nothing has broken — a revoked
+  Five conditions gate an entry: the path is live, the service is approved, the
+  node hosting it is `:active`, both ends hold an active grant in its
+  organization, and the service is not on the gateway's own node. The first,
+  second and fourth are `edge/4`'s, so the directory cannot name what the
+  filters would drop. The third is redundant against a database nothing has broken — a revoked
   node's grants and services go with it in one transaction — and it is here
-  because this list is the one that authorises a connection.
+  because this list is the one that authorises a connection. The fifth is
+  because a lease is a connection to another node: what the gateway hosts is in
+  its `services` and never here, whatever its kind and whatever path is held to
+  it.
 
   ## A default path to a service is the gateway's
 
@@ -703,8 +706,8 @@ defmodule Sixnet.Overlay.Render do
   `leasable` is the far
   end of every live path the GATEWAY holds as grantee — what its lease API may
   resolve — and `[]` in every other node's document. `opts.nodes` is the rows
-  the third of `leasable?/4`'s four conditions is read from, and a service whose
-  node was not loaded raises like any other missing row.
+  `leasable?/4` reads the host's status from, and a service whose node was not
+  loaded raises like any other missing row.
 
   ## The World is the authority, and this document never argues with it
 
@@ -1222,11 +1225,11 @@ defmodule Sixnet.Overlay.Render do
   end
 
   # `edge/4`'s three conditions, asked of a path this node holds — the listener
-  # is approved and both ends still have an address to be reached at — and the
-  # host's own liveness on top of them. A revoked node's grants are deactivated
-  # and its services removed in the same transaction
-  # (`Sixnet.Overlay.Nodes.revoke/3`), so the fourth condition can only
-  # disagree with the other three where something has gone wrong; a lease is
+  # is approved and both ends still have an address to be reached at — and two
+  # more: the host is another node, and it is live. A revoked node's grants are
+  # deactivated and its services removed in the same transaction
+  # (`Sixnet.Overlay.Nodes.revoke/3`), so its liveness can only disagree with
+  # `edge/4`'s three where something has gone wrong; a lease is
   # what this list authorises, and it is the list to be paranoid on. For the
   # same reason each end's place must be its own and not a link's, which is
   # `edge/4`'s too (the moduledoc, "A device that is there by a link takes no
@@ -1235,7 +1238,7 @@ defmodule Sixnet.Overlay.Render do
     host = fetch_grant!(grants_by_place, service.node_id, service.organization_id)
     holder = fetch_grant!(grants_by_place, node_id, service.organization_id)
 
-    service.status == :approved and
+    service.node_id != node_id and service.status == :approved and
       fetch_node!(nodes_by_id, service.node_id).status == :active and
       host.status == :active and not by_link?(host) and
       holder.status == :active and not by_link?(holder)

@@ -1150,6 +1150,23 @@ defmodule Sixnet.Overlay.RenderTest do
       refute context.gateway_acme.id in Enum.map(config["leasable"], & &1["id"])
     end
 
+    test "a service on the gateway's own node is never leasable, and those on another are",
+         context do
+      own = service("gateway-api", context.gateway, context.acme, :api, 9090)
+
+      config =
+        config(context, %{
+          services: [own | context.services],
+          reach_grants: [
+            reach(context.gateway, own, %{basis: :explicit, expires_at: ~U[2099-01-01 00:00:00Z]})
+            | context.reach_grants
+          ]
+        })
+
+      assert own.id in Enum.map(config["services"], & &1["id"])
+      assert Enum.map(config["leasable"], & &1["id"]) == [context.db.id, context.api.id]
+    end
+
     test "a node that is not the gateway leases nothing", context do
       config = config(context, %{node: context.server})
 
@@ -1189,10 +1206,9 @@ defmodule Sixnet.Overlay.RenderTest do
     end
 
     test "a service whose host was revoked is gone from the directory", context do
-      # The fourth condition, and the one that is redundant against a database
-      # nothing has broken: a revoked node's grants and services go with it in
-      # one transaction. A lease is what this list authorises, so it is asked
-      # anyway.
+      # The condition that is redundant against a database nothing has broken: a
+      # revoked node's grants and services go with it in one transaction. A
+      # lease is what this list authorises, so it is asked anyway.
       revoked = %{context.server | status: :revoked}
 
       assert config(context, %{nodes: [context.gateway, revoked, context.stranger]})["leasable"] ==
