@@ -121,7 +121,9 @@ defmodule SixnetWeb.Api.ServiceKindsSweepTest do
         policy: "{}",
         tags: ["tag:web"],
         consumer_slug: Repo.get!(Network, partner).slug,
-        token: token
+        token: token,
+        # The laptop's claim was made by none.
+        enrollment_id: nil
       },
       ids: %{
         "network_id" => network,
@@ -159,8 +161,13 @@ defmodule SixnetWeb.Api.ServiceKindsSweepTest do
 
   defp body(_verb, _path, base, said), do: Map.merge(base, said)
 
-  # A claim's expiry is a person's device's. Every other call is a machine's.
+  # A claim's expiry and a place are a person's device's. Every other call is a
+  # machine's.
   defp ids(ctx, "/nodes/:node_id/claim-expiry"), do: %{ctx.ids | "node_id" => ctx.laptop}
+
+  defp ids(ctx, "/networks/:network_id/nodes/:node_id/place"),
+    do: %{ctx.ids | "node_id" => ctx.laptop}
+
   defp ids(ctx, _path), do: ctx.ids
 
   # First no word at all, which is the call as its own tests make it. Then
@@ -194,7 +201,7 @@ defmodule SixnetWeb.Api.ServiceKindsSweepTest do
                |> Jason.decode!()
     end
 
-    assert length(@routes) == 62
+    assert length(@routes) == 64
   end
 
   for {verb, path} = route <- @routes do

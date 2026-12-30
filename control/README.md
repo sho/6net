@@ -1583,9 +1583,62 @@ do everything the tenant may.
 | `GET /api/v1/networks/:id/nodes` | Lists the nodes with an address in the network. `presence` is [what the node last reported](#a-node-by-itself), and for the gateway only `last_seen_at`. `registered_at` is when the tenant came to have the node: when it registered, or for a device another tenant enrolled, when it was [attached](#one-device-two-tenants). It is null for the gateway. `enrollment_id` is the enrolment that made that claim, which is the one to [take back](#taking-back-an-enrolment) to let go of the node as the tenant has it now and of no later claim. It is null where no enrolment made the claim, as for the gateway. `claim_expires_at` and `claim_lapsed` are as for [a node by itself](#a-node-by-itself): a device whose claim has lapsed is still listed, with the address it keeps |
 | `GET /api/v1/networks/:id/nodes/:node_id` | Reads one of them |
 | `DELETE /api/v1/networks/:id/nodes/:node_id` | Revokes a node, in every network of the tenant it is in. A device another tenant has too stays in that one's: see [one device, two tenants](#one-device-two-tenants). The platform's gateway is listed too and cannot be revoked |
+| `DELETE /api/v1/networks/:id/nodes/:node_id/place` | Takes a person's device out of this network and no other: see [a device in one network](#a-device-in-one-network) |
+| `PUT /api/v1/networks/:id/nodes/:node_id/place` | Lets it in, or back in |
 
 The client chooses these ids, so it can use its own. An id that belongs to
 another tenant answers 404, the same as one that does not exist.
+
+### A device in one network
+
+A person's device has a place in every network its person is a member of.
+`DELETE /networks/:id/nodes/:node_id/place` ends its place in one of them, and
+`PUT` of the same path gives it back. Both take `enrollment_id` in the body and
+answer `network_id`, `node_id` and `status`, which is `removed` or `active`.
+Both are safe to send again.
+
+`enrollment_id` is the one `GET /networks/:id/nodes` has for the device, null
+where that is null: the claim the decision is about. If the tenant's claim on
+the device is another by then, nothing is changed.
+
+A place that is ended:
+
+- takes with it the device's services in that network, the paths to them and
+  the paths it holds there, and the places it has in other networks by
+  [links](../docs/policy.md#links-between-organisations) from that one. The
+  device keeps its places in the person's other networks, and stays the
+  tenant's: `GET /nodes/:node_id` finds it, with no `network_ids` if that was
+  the last.
+- stays ended. Its person's membership ending and beginning again does not
+  bring it back, nor does a link or a network's reopening. A `PUT` does. So does
+  joining the device anew, once the tenant has let it go.
+
+A place that is given back has the address, the name and the tags it had, and
+the paths any device of its person's is given there: to the gateway, and to what
+the person's other devices serve to their own. No service and no other path of
+before comes back. A `PUT` also makes the place of a device that has none there yet, and makes a
+place that is a link's the device's own. An active place of its own is answered
+as it is.
+
+| Status | `error` | Why |
+|---|---|---|
+| 404 | `not_found` | The network is not the tenant's, or the tenant has no claim on the node. For `DELETE`, also a device with no place there that such a call could have ended: it never had one, or it ended with a membership |
+| 409 | `claim_changed` | The tenant's claim on the device is not the one `enrollment_id` made |
+| 409 | `not_a_persons_device` | The claim is a machine's, a computer's or a runtime's |
+| 409 | `link_place` | `DELETE` only: the device is there by a link. End the link, or the export |
+| 409 | `not_a_member` | `PUT` only: its person is no member of the network |
+| 409 | `network_closed` | `PUT` only. A place in a closed network can be ended |
+| 409 | `no_gateway` | `PUT` only: the network has no gateway yet |
+| 422 | `invalid` | `enrollment_id` is absent, or is not an id or null |
+| 503 | `retry` | The device was joining another network meanwhile. Nothing was written: send the same call again |
+
+The timeline has an ended place as `deactivated` and one given back as
+`reactivated`, or `granted` if it is the first, each by the acting person.
+
+Deploy this service, every instance of it, before a tenant's that calls these.
+An instance without them answers 404 to no route. It reads a place that was
+ended or given back here as it does any other, and does not bring back one
+that was ended.
 
 ### An actor that only reads
 

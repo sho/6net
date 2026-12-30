@@ -93,6 +93,8 @@ defmodule SixnetWeb.Router do
 
     get "/networks/:network_id/nodes", RosterController, :list_nodes
     delete "/networks/:network_id/nodes/:node_id", RosterController, :revoke_node
+    put "/networks/:network_id/nodes/:node_id/place", RosterController, :put_place
+    delete "/networks/:network_id/nodes/:node_id/place", RosterController, :end_place
 
     put "/networks/:network_id/nodes/:node_id/services/:port", PolicyController, :put_service
     get "/networks/:network_id/services", PolicyController, :list_services

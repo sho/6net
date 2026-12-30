@@ -31,6 +31,7 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
     platform!()
     credential = credential!()
     network = network!(credential)
+    place_gateway!(credential, network)
     partner = network!(credential)
     partner_slug = Repo.get!(Sixnet.Overlay.Network, partner).slug
     person = member!(credential, network)
@@ -116,6 +117,9 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
         {%{machine_id: ctx.computer_machine}, 201, 201},
       {:delete, "/networks/:network_id/computers/:computer_id/nodes"} => {%{}, 200, 200},
       {:delete, "/networks/:network_id/nodes/:node_id"} => {%{}, 200, 200},
+      {:put, "/networks/:network_id/nodes/:node_id/place"} => {%{enrollment_id: nil}, 200, 200},
+      {:delete, "/networks/:network_id/nodes/:node_id/place"} =>
+        {%{enrollment_id: nil}, 200, 200},
       {:delete, "/nodes/:node_id"} => {%{reason: "stolen"}, 200, 200},
       {:put, "/nodes/:node_id/claim-expiry"} =>
         {%{expires_at: in_an_hour(), shorten: true}, 200, 200},
@@ -152,8 +156,13 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
     call(ctx.credential, verb, fill(route, ids || ids(ctx, {verb, route})), body, headers)
   end
 
-  # A claim's expiry is a person's device's. Every other call is a machine's.
+  # A claim's expiry and a place are a person's device's. Every other call is a
+  # machine's.
   defp ids(ctx, "/nodes/:node_id/claim-expiry"), do: %{ctx.ids | "node_id" => ctx.laptop}
+
+  defp ids(ctx, "/networks/:network_id/nodes/:node_id/place"),
+    do: %{ctx.ids | "node_id" => ctx.laptop}
+
   defp ids(ctx, {:put, "/service-kinds/:name"}), do: %{ctx.ids | "name" => "scanner"}
   defp ids(ctx, {_verb, route}) when is_binary(route), do: ids(ctx, route)
   defp ids(ctx, _route), do: ctx.ids

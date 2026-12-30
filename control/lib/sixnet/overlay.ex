@@ -197,6 +197,8 @@ defmodule Sixnet.Overlay do
     * `grant_address/3` and `deactivate_address/3` — a node's place in one
       tenant. `grant_address/3` is checked against the organization NAMED, not
       the actor's own, because that is whose address is being spent.
+    * `put_place/4` and `end_place/4` — a person's device in one tenant's
+      organization, checked against the organization named.
     * `create_enrollment_for_machine/3` — putting a machine on the network,
       checked against the machine's own organization.
     * `place_gateway/3` — the one decision here that is not the tenant's at
@@ -694,6 +696,28 @@ defmodule Sixnet.Overlay do
           {:ok, NodeGrant.t()} | {:error, term()}
   def deactivate_address(actor, %NodeGrant{} = grant, reason) do
     with :ok <- manages(actor, grant), do: Grants.deactivate(actor, grant, reason)
+  end
+
+  @doc """
+  Gives a person's device its own place in an organization, if the actor
+  manages that organization. See `Sixnet.Overlay.UserGrants.put_place/4`.
+  """
+  @spec put_place(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
+          {:ok, NodeGrant.t()} | {:error, term()}
+  def put_place(actor, %Node{} = node, %Network{} = organization, enrollment_id) do
+    with :ok <- manages(actor, organization),
+         do: UserGrants.put_place(actor, node, organization, enrollment_id)
+  end
+
+  @doc """
+  Ends a person's device's own place in an organization, if the actor manages
+  that organization. See `Sixnet.Overlay.UserGrants.end_place/4`.
+  """
+  @spec end_place(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
+          {:ok, NodeGrant.t()} | {:error, term()}
+  def end_place(actor, %Node{} = node, %Network{} = organization, enrollment_id) do
+    with :ok <- manages(actor, organization),
+         do: UserGrants.end_place(actor, node, organization, enrollment_id)
   end
 
   @doc """

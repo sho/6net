@@ -66,6 +66,10 @@ defmodule SixnetWeb.Api.Reply do
     kind_limit: {409, "kind_limit"},
     claim_expiry_not_allowed: {422, "claim_expiry_not_allowed"},
     not_a_persons_device: {409, "not_a_persons_device"},
+    # A person's device's place in one network.
+    claim_changed: {409, "claim_changed"},
+    not_a_member: {409, "not_a_member"},
+    link_place: {409, "link_place"},
     node_not_claimed: {404, "not_found"},
     kind_not_allowed_for_owner: {422, "kind_not_allowed"},
     gateway_not_platform_owned: {422, "kind_not_allowed"},
