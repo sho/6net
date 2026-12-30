@@ -199,7 +199,7 @@ defmodule Sixnet.Overlay do
       the actor's own, because that is whose address is being spent.
     * `put_place/4` and `end_place/4` — a person's device in one tenant's
       organization, checked against the organization named. So are
-      `keep_out/4` and `end_absence/4`, which a tenant sends for the person.
+      `keep_out/4` and `end_absence/4`, which are also the person's alone.
     * `create_enrollment_for_machine/3` — putting a machine on the network,
       checked against the machine's own organization.
     * `place_gateway/3` — the one decision here that is not the tenant's at
@@ -735,8 +735,8 @@ defmodule Sixnet.Overlay do
 
   @doc """
   Keeps a person's device out of an organization, for the person, if the actor
-  manages that organization. Whether it is the person who asks is the tenant's
-  to see to. See `Sixnet.Overlay.UserGrants.keep_out/4`.
+  manages that organization and is that person. See
+  `Sixnet.Overlay.UserGrants.keep_out/4`.
   """
   @spec keep_out(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
           {:ok, UserGrants.absence()} | {:error, term()}

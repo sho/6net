@@ -20,6 +20,7 @@ defmodule Sixnet.Overlay.PlaceAbsenceConcurrencyTest do
   use Oban.Testing, repo: Sixnet.Repo
 
   import Ecto.Query
+  import Sixnet.AccountsFixtures, only: [user_fixture: 0]
   import Sixnet.OverlayFixtures
   import Sixnet.Unboxed, only: [discard_commits_on_exit: 0]
 
@@ -184,6 +185,63 @@ defmodule Sixnet.Overlay.PlaceAbsenceConcurrencyTest do
     assert :ok = unboxed(fn -> run(ctx) end)
     assert %NodeGrant{status: :active} = place(ctx)
     refute unboxed(fn -> PlaceAbsence.absent?(ctx.laptop, ctx.network.id) end)
+  end
+
+  test "a claim that is another's by the time the locks are had is not there", ctx do
+    next = unboxed(fn -> user_fixture() end)
+    assert :ok = unboxed(fn -> grant(ctx) end)
+    assert {:ok, %{absent: true}} = unboxed(fn -> keep_out(ctx) end)
+
+    for {ask, from, to} <- [
+          {&keep_out/1, ctx.person, next.id},
+          {&let_back/1, next.id, ctx.person}
+        ] do
+      asking = %{ctx | person: from}
+      handing_on = held_after(fn -> {:ok, hand_on(asking, to)} end)
+      asked = Task.async(fn -> unboxed(fn -> ask.(asking) end) end)
+      assert eventually(fn -> waiting_for_advisory_lock() == 1 end)
+
+      # Neither claim is by an enrolment, so what the call names is the new one too.
+      assert {:ok, claim} = resume(handing_on)
+      assert {:error, :not_found} = Task.await(asked, 20_000)
+      refute unboxed(fn -> Repo.get_by(PlaceAbsence, claim_id: claim) end)
+    end
+  end
+
+  test "a claim that has ended by the time the locks are had is not there", ctx do
+    letting_go = held_after(fn -> {:ok, let_go(ctx)} end)
+    asked = Task.async(fn -> unboxed(fn -> keep_out(ctx) end) end)
+    assert eventually(fn -> waiting_for_advisory_lock() == 1 end)
+    assert {:ok, _claim} = resume(letting_go)
+    assert {:error, :node_not_claimed} = Task.await(asked, 20_000)
+  end
+
+  test "somebody else is answered without waiting for the person", ctx do
+    next = unboxed(fn -> user_fixture() end)
+    handing_on = held_after(fn -> {:ok, hand_on(ctx, next.id)} end)
+
+    for ask <- [&keep_out/1, &let_back/1] do
+      asked = Task.async(fn -> unboxed(fn -> ask.(%{ctx | person: next.id}) end) end)
+      assert {:ok, {:error, :not_found}} = Task.yield(asked, 5_000) || Task.shutdown(asked)
+    end
+
+    assert {:ok, _claim} = resume(handing_on)
+  end
+
+  # Ends the person's claim, under the person's lock.
+  defp let_go(ctx) do
+    :ok = Overlay.lock_user_admission(ctx.person)
+    live = from(c in NodeClaim, where: c.node_id == ^ctx.laptop and is_nil(c.ended_at))
+    claim = Repo.one!(live)
+    {1, _ended} = Repo.update_all(live, set: [ended_at: DateTime.utc_now()])
+    claim
+  end
+
+  # The same, and makes one for `to`.
+  defp hand_on(ctx, to) do
+    now = DateTime.utc_now()
+    claim = %{let_go(ctx) | id: UUIDv7.generate(), user_id: to, claimed_at: now}
+    Repo.insert!(claim).id
   end
 
   defp actor(ctx),

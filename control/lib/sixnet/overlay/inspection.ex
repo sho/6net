@@ -17,6 +17,7 @@ defmodule Sixnet.Overlay.Inspection do
 
   import Ecto.Query
 
+  alias Sixnet.Actor
   alias Sixnet.Subjects.Subject
   alias Sixnet.Overlay.ClaimExpiry
   alias Sixnet.Overlay.Network
@@ -39,6 +40,7 @@ defmodule Sixnet.Overlay.Inspection do
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.OrgEgressEvent
   alias Sixnet.Overlay.OrgLinks
+  alias Sixnet.Overlay.PlaceAbsence
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Policy.Validator
   alias Sixnet.Overlay.ReachGrant
@@ -863,6 +865,10 @@ defmodule Sixnet.Overlay.Inspection do
   `opts[:platform_nodes]` set to false leaves out the platform's own nodes'
   ledger, which says what its operators did to them and not what happened here.
   Their addresses, services and paths in this organization stay.
+
+  What a person's keeping their device out ended is told as the end of a
+  membership is, and not by them (`Sixnet.Overlay.PlaceAbsence`, "What is told of
+  one").
   """
   @spec timeline(Network.ref(), keyword()) :: [map()]
   def timeline(%{id: _} = org, opts \\ []) do
@@ -1093,10 +1099,16 @@ defmodule Sixnet.Overlay.Inspection do
       type: event.kind,
       at: event.occurred_at,
       subject: subject,
-      actor: %{kind: event.actor_kind, display: actor_display(event)},
+      actor: told_actor(event),
       correlation_id: event.correlation_id,
       causation_id: event.causation_id
     }
+  end
+
+  defp told_actor(%{actor_principal: principal} = event) do
+    if PlaceAbsence.by_its_person?(principal),
+      do: Map.take(Actor.system(:overlay_membership), [:kind, :display]),
+      else: %{kind: event.actor_kind, display: actor_display(event)}
   end
 
   defp actor_display(%{actor_principal: principal, actor_subject_id: subject_id}) do

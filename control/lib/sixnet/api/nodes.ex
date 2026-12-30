@@ -206,9 +206,9 @@ defmodule Sixnet.Api.Nodes do
 
   @doc """
   Keeps a person's device out of one of the tenant's networks, for the person,
-  and ends the place it has there. That it is the person who asks is the
-  tenant's to see to. `"enrollment_id"` is as in `put_place/5`. See
-  `Sixnet.Overlay.UserGrants.keep_out/4`.
+  and ends the place it has there. The actor is that person, and to any other it
+  is `{:error, :not_found}`, as `absences/3` is. `"enrollment_id"` is as in
+  `put_place/5`. See `Sixnet.Overlay.UserGrants.keep_out/4`.
   """
   @spec put_absence(Tenant.t(), Actor.t(), term(), term(), map()) :: {:ok, map()} | error()
   def put_absence(tenant, actor, network_id, id, attrs),
