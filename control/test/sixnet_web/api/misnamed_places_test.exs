@@ -339,6 +339,21 @@ defmodule SixnetWeb.Api.MisnamedPlacesTest do
       assert names() == @none
     end
 
+    test "leaves it with the one that was given it first, though its place is the later one",
+         ctx do
+      earlier = grant(ctx.ada_laptop, ctx.acme)
+      later = grant(named!(ctx, "later"), ctx.acme)
+      named_in_the_row!(later, "a-name")
+      event!(earlier, "reactivated", %{"dns_label" => later.dns_label})
+      named_in_the_row!(earlier, "b-name")
+      # Its row is the last written too, so nothing but the order given puts it first.
+      named_in_the_row!(later, "c-name")
+
+      assert names(rewrite: true) =~ "\nrewrote 1, renamed 1, refused 0\n"
+      assert Repo.reload!(later).dns_label == later.dns_label
+      assert Repo.reload!(earlier).dns_label == later.dns_label <> "-2"
+    end
+
     test "leaves it with the one whose row shows it, though it was given it later", ctx do
       first = grant(ctx.ada_laptop, ctx.acme)
       name_taken!(ctx, first)
@@ -472,5 +487,62 @@ defmodule SixnetWeb.Api.MisnamedPlacesTest do
       assert [{"tags_set", _tags}] = appended(place, set)
       assert Repo.reload!(place).dns_label == place.dns_label
     end
+  end
+end
+
+defmodule SixnetWeb.Api.MisnamedPlacesRefusedTest do
+  @moduledoc """
+  A write the database refuses is raised, not answered. The command leaves that
+  network as it was and goes on to the next.
+
+  Not `async`: the test adds a trigger to a table, which holds a lock on that
+  table until the test's transaction ends.
+  """
+
+  use SixnetWeb.ConnCase, async: false
+
+  import Ecto.Query
+  import ExUnit.CaptureIO
+  import Sixnet.OrgLinkFixtures
+
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Release
+  alias Sixnet.Repo
+
+  test "a network whose place the database refuses is told as refused, and the next is put right" do
+    ctx = linked!()
+    [host] = ctx.hosts
+    refused = grant(ctx.ada_laptop, ctx.acme)
+    other = grant(host, ctx.partner)
+
+    for %NodeGrant{id: id} <- [refused, other] do
+      Repo.update_all(from(g in NodeGrant, where: g.id == ^id), set: [dns_label: "another"])
+    end
+
+    refuse_to_write!(refused)
+    said = capture_io(fn -> Release.misnamed_places(rewrite: true) end)
+
+    assert said =~
+             "\nREFUSED: network #{ctx.acme} (#{ctx.acme_org.slug}): Postgrex.Error raise_exception\n"
+
+    assert said =~ "\nrewrote 1, renamed 0, refused 1\n"
+    assert Repo.reload!(refused).dns_label == "another"
+    assert Repo.reload!(other).dns_label == other.dns_label
+  end
+
+  # As a guard added later might.
+  defp refuse_to_write!(%NodeGrant{id: id}) do
+    Repo.query!("""
+    CREATE FUNCTION refuse_one_place() RETURNS trigger AS $$
+    BEGIN
+      RAISE EXCEPTION 'this place is refused';
+    END
+    $$ LANGUAGE plpgsql
+    """)
+
+    Repo.query!("""
+    CREATE TRIGGER refuse_one_place BEFORE UPDATE ON node_grants
+    FOR EACH ROW WHEN (NEW.id = '#{id}') EXECUTE FUNCTION refuse_one_place()
+    """)
   end
 end

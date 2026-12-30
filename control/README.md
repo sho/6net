@@ -493,8 +493,8 @@ All of its places are left as they were. Each run asks again for every place it
 lists. A place's name being another device's is not refused.
 
 Run the command only once this release alone serves. After a `relabeled` has been
-written, do not roll back past this release: an earlier one does not read the
-new name.
+written, by the command or by a write to such a place, do not roll back past this
+release: an earlier one does not read the new name.
 
 ### A reopen gives each machine and runtime its place, at the deploy that first has that rule
 
