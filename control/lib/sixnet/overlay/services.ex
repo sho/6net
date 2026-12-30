@@ -821,8 +821,10 @@ defmodule Sixnet.Overlay.Services do
   It is logged when what is left out changes, and not on every beat
   (`Sixnet.Overlay.LeftOut`).
 
-  A port outside 1 to 65535 is refused, whichever organization its entry
-  names and where it names none.
+  A port outside 1 to 65535 is refused wherever the entry could be declared,
+  whichever organization it names and where it names none. Where nothing could
+  be, on a node whose only live places are by a link and for the kind a
+  configured runner advertises, the port is not asked about.
 
   Nothing is withdrawn by it either. A listener an earlier beat declared in
   another organization stays as it is until a person removes it.
