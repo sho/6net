@@ -389,6 +389,22 @@ defmodule Sixnet.Overlay.LockOrderTest do
     assert Repo.reload!(guest).status == :inactive
   end
 
+  # What it writes hangs on what it reads there: that the network is open, and
+  # the version it replaces.
+  test "a policy write reads nothing in its transaction before it has the policy's lock" do
+    %{partner_org: network} = linked!()
+    save = fn -> {:ok, _policy, _checked} = Policies.set(Actor.system(:test), network, "{}") end
+
+    [[first | rest]] =
+      for statements <- save |> capture_queries() |> transactions(),
+          Enum.any?(statements, &org_lock_for?(&1, "network_policy_events", network.id)),
+          do: statements
+
+    assert org_lock_for?(first, "network_policy_events", network.id)
+    assert Enum.any?(rest, &reads_table?(&1, "networks"))
+    assert Enum.any?(rest, &reads_table?(&1, "network_policies"))
+  end
+
   # The key's row, which a call that takes over a stale claim takes as well. It
   # holds no lock that a policy's writer waits for, so what matters is that the
   # writer waits for nothing once it has the row.
