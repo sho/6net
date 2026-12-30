@@ -499,6 +499,57 @@ Run the command only once this release alone serves. After a `relabeled` has bee
 written, by the command or by a write to such a place, do not roll back past this
 release: an earlier one does not read the new name.
 
+### A device that is there by a link takes no service and no path, at the deploy that first has that rule
+
+A device that is in a network by a link takes no service there and is given no
+path there (see [`docs/policy.md`](../docs/policy.md), "Links between
+organisations"). A report lists the services and the paths such devices have in
+the ledger:
+
+    bin/sixnet eval 'Sixnet.Release.link_guest_services_report()'
+
+It writes nothing, queues nothing and starts no listener. Run it before this
+release serves, and again at any time. It prints two lists, by network and
+tenant, each with a line of totals:
+
+    Services on devices that are there by a link:
+    network <id> (<slug>), tenant <id>
+      <label> (node <id>), there by a link from <provider slug>, its place there active
+        api 8080, approved (service <id>): 1 path, 1 drawn today
+          explicit from <label> (node <id>), until 2026-12-30T10:00:00Z, drawn today
+    1 services on devices that are there by a link (1 approved), in 1 networks: 1 paths to them, 1 drawn today
+
+    Paths held by devices that are there by a link:
+    network <id> (<slug>), tenant <id>
+      <label> (node <id>), there by a link from <provider slug>, its place there ended: 1 path, 0 drawn today
+        db_grant to db 5432 on <label> (node <id>, service <id>), until 2026-12-30T10:00:00Z, path <id>, basis_ref <id>
+    1 paths held by devices that are there by a link, in 1 networks: 0 drawn today
+
+- **The first list** is each service on such a device, with the paths to it: at
+  most five under a service, with how many more there are. The tenant removes a
+  service with `DELETE /services/:service_id` in that network, which ends every
+  path to it. A service that is the network's selected exit says so: the tenant
+  selects another or clears the selection.
+- **The second list** is every path such a device holds to a service on a device
+  whose place there is its own, all of them, with each path's id and its
+  `basis_ref` where it has one.
+
+Nothing in either list opens anything under this release, whether the place is
+active or has ended. `drawn today` is a path whose service is approved, whose
+two places are active and which has not lapsed: before the deploy, tell the
+tenant of those. After it the words still say only that much, and none is drawn.
+
+The end of a place by a link ends the place. A path the device held there from
+before stays in the ledger, opens nothing, and is ended in one of these ways:
+
+- by the tenant, with `DELETE /reach/:reach_id` in that network. That is for
+  every basis but `platform_default`, which is 409 `platform_path`;
+- with the service it is to, or with the device's node;
+- when the place becomes the device's own, as its owner is a member. The
+  platform then opens the device's own path to the gateway.
+
+A row that is left does no harm. There is no migration.
+
 ### A reopen gives each machine and runtime its place, at the deploy that first has that rule
 
 When a network is reopened, each machine and runtime registered there is given
