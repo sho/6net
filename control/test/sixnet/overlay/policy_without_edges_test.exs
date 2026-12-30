@@ -21,10 +21,12 @@ defmodule Sixnet.Overlay.PolicyWithoutEdgesTest do
 
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.Policy.Compiler
   alias Sixnet.Overlay.Policy.Limits
   alias Sixnet.Overlay.Policy.Tester
   alias Sixnet.Overlay.Policy.Validator
+  alias Sixnet.Overlay.Policy.Warnings
   alias Sixnet.Overlay.Prefix
   alias Sixnet.RandomPolicy
   alias Sixnet.TracedCalls
@@ -109,6 +111,44 @@ defmodule Sixnet.Overlay.PolicyWithoutEdgesTest do
         end
       end
     end
+  end
+
+  # What `autogroup:self` names beside the gateway, or beside a machine of the
+  # platform's, is what its rule opens something at.
+  test "`autogroup:self` names the devices an edge goes to, on random policies" do
+    seen =
+      for seed <- 1..1_500,
+          %{policy: policy, opts: opts} = RandomPolicy.build(seed),
+          policy = to_self(policy),
+          %{selector: "autogroup:self", side: :dst} = naming <-
+            Compiler.naming_the_gateway(policy, opts) ++
+              Compiler.naming_platform_machines(policy, opts) do
+        [_, at] = Regex.run(~r/^\$\.acls\[(\d+)\]/, naming.path)
+        rule = Enum.at(policy["acls"], String.to_integer(at))
+
+        opened =
+          for {_src, dst, _proto, _range} <- Compiler.compile(%{policy | "acls" => [rule]}, opts),
+              uniq: true,
+              do: dst
+
+        assert naming.others == length(opened), "seed #{seed}: #{inspect(rule)}"
+        naming.others
+      end
+
+    assert Enum.count(seen, &(&1 > 0)) > 50
+    assert Enum.count(seen, &(&1 == 0)) > 50
+  end
+
+  # The policy with each rule of its `acls` to `autogroup:self` on every port,
+  # and no grant.
+  defp to_self(policy) do
+    own = %{"target" => "autogroup:self", "port_ranges" => [[0, 65_535]]}
+
+    %{
+      policy
+      | "acls" => for(rule <- policy["acls"], do: %{rule | "dst" => [own]}),
+        "grants" => []
+    }
   end
 
   # The policy with no `acls` destination but a group, and no grant.
@@ -216,6 +256,45 @@ defmodule Sixnet.Overlay.PolicyWithoutEdgesTest do
         assert twice < edges / 10, "a #{part} #{what}: #{twice}, of #{edges} edges"
       end
     end
+  end
+
+  # A warning says what an entry names, and not each pair it would open.
+  test "the work of the warnings on a person's own devices goes with the devices" do
+    work = fn devices ->
+      network = network()
+      opts = devices(network, devices, fn _at -> "ada@example.com" end)
+
+      policy =
+        policy(network, %{
+          "groups" => %{},
+          "acls" => [acl(["*"], ["autogroup:self:1", "autogroup:self:2"])]
+        })
+
+      # One of them is on the gateway's node, which the entries name too.
+      gateway = %NodeService{
+        id: UUIDv7.generate(),
+        node_id: hd(opts.grants).node_id,
+        kind: :gateway,
+        port: 8443,
+        status: :approved
+      }
+
+      opts =
+        Map.merge(opts, %{
+          services: [gateway],
+          platform_machines: MapSet.new([gateway.node_id]),
+          subjects_by_handle: %{"ada@example.com" => %{}}
+        })
+
+      assert [%{others: others}, %{}] = Compiler.naming_the_gateway(policy, opts)
+      assert others == devices - 1
+
+      reductions(fn -> assert Warnings.check(policy, opts) == [] end)
+    end
+
+    once = work.(200)
+    twice = work.(400)
+    assert twice < 3 * once, "#{once}, then #{twice}"
   end
 
   # And what it holds: a process that is ended when it holds more than a few

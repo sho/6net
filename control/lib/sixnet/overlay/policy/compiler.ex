@@ -306,13 +306,16 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   defp given(alike, destination, caps, ctx) do
     ctx.step.()
 
-    for {one, count, by_node} <- alike,
-        others = count - Map.get(by_node, destination.node_id, 0),
+    for {one, _count, _by_node} = alike <- alike,
+        others = beside(alike, destination),
         others > 0,
         given = effective_caps(one, destination, caps, ctx),
         given != [],
         do: {others, given}
   end
+
+  # How many of the sources `alike/1` put together are not on a device's node.
+  defp beside({_one, count, by_node}, device), do: count - Map.get(by_node, device.node_id, 0)
 
   defp compile_rules(policy, ctx) do
     acls = Map.get(policy, "acls", [])
@@ -463,13 +466,15 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   # Every node an entry names, the gateway among them where it names it.
   # `autogroup:self` as a destination names no node of its own: it is, for
   # each source of its rule, the other devices of that source's person, so
-  # what it names is every device its rule would pair a source with.
+  # what it names is every device its rule would pair a source with. That is
+  # whether there is a source beside the device's own node, so no pair is made.
   defp named_by("autogroup:self", :dst, rule, ctx) do
-    rule
-    |> sources(ctx)
-    |> self_pairs(rule["src"], %{ctx | gateway_as_named?: true})
-    |> Enum.map(fn {_src, dst} -> dst end)
-    |> Enum.uniq_by(& &1.node_id)
+    as_named = %{ctx | gateway_as_named?: true}
+
+    for {alike, own} <- pairings("autogroup:self", rule, sources(rule, ctx), [], as_named),
+        device <- own,
+        Enum.any?(alike, &(beside(&1, device) > 0)),
+        do: device
   end
 
   defp named_by(selector, mode, _rule, ctx), do: resolve_selector(selector, ctx, mode)
@@ -508,11 +513,10 @@ defmodule Sixnet.Overlay.Policy.Compiler do
         []
 
       written(entry) == "autogroup:self" ->
-        at = MapSet.new(gateways, & &1.cidr)
-
         sources
-        |> compile_self_dst(rule["src"], caps, %{ctx | gateway_as_named?: true})
-        |> Enum.filter(fn {_src, dst, _proto, _range} -> MapSet.member?(at, dst) end)
+        |> self_sources(rule["src"], ctx)
+        |> own_pairs(Enum.group_by(gateways, & &1.user_id))
+        |> own_edges(caps, %{ctx | gateway_as_named?: true})
 
       true ->
         emit_pairs(sources, gateways, caps, ctx)
@@ -920,8 +924,11 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   end
 
   defp compile_self_dst(src_endpoints, srcs, caps, ctx) do
-    for {src, dst} <- self_pairs(src_endpoints, srcs, ctx),
-        {proto, range} <- effective_caps(src, dst, caps, ctx) do
+    src_endpoints |> self_pairs(srcs, ctx) |> own_edges(caps, ctx)
+  end
+
+  defp own_edges(pairs, caps, ctx) do
+    for {src, dst} <- pairs, {proto, range} <- effective_caps(src, dst, caps, ctx) do
       {src.cidr, dst.cidr, proto, range}
     end
   end
