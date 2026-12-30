@@ -27,12 +27,15 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
   alias SixnetAccounts.Cli.Devices
   alias SixnetAccounts.Cli.Enrolment
   alias SixnetAccounts.Control.Command
+  alias SixnetAccounts.Control.Direct
   alias SixnetAccounts.Control.Events
   alias SixnetAccounts.Control.Lanes
   alias SixnetAccounts.Control.State
   alias SixnetAccounts.Orgs
   alias SixnetAccounts.Orgs.Device
+  alias SixnetAccounts.Orgs.Inspection
   alias SixnetAccounts.Orgs.Invites
+  alias SixnetAccounts.Orgs.Share
 
   @moduletag :e2e
   @moduletag :unboxed
@@ -1723,6 +1726,152 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
           {"DELETE", "/api/v1/networks/#{gate.id}/device-approval"}
         ],
         do: assert(call in Lossy.lost())
+
+    refute State.paused?()
+  end
+
+  # Everything a person does here is a form on a page as well.
+  test "a person keeps a device of theirs out of an organisation, and lets it back", ctx do
+    native = ctx.native
+    {ada_browser, ada} = signed_up(unique_email())
+    {bob_browser, bob} = signed_up(unique_email())
+    {:ok, den} = Orgs.create(bob, "Den")
+    deliver_all()
+    {:ok, _invite, invite} = Invites.create(bob, den.id, nil)
+    assert {:ok, :joined, _org} = Invites.accept(ada, invite, unique_caller())
+    deliver_all()
+    den = Repo.reload!(den)
+
+    joins = fn label ->
+      token = cli_login!(ctx, ada_browser, label)
+      material = enrol!(ctx, token, label)["enrollment"]
+      node = addressed!(native, Repo.reload!(Orgs.personal(ada)).id, register!(material))
+      assert {200, _bound} = cli(ctx, token, :put, "/device", json: %{node_id: node})
+      read_events_until(fn -> Repo.get(Device, node) end)
+      {token, node}
+    end
+
+    page = fn node -> ada_browser |> get("/devices/#{node}") |> html_response(200) end
+    owners = fn path -> bob_browser |> get("/orgs/#{den.slug}#{path}") |> html_response(200) end
+
+    # Presses what the page offers, with what its form holds.
+    press = fn node, what ->
+      action = "/devices/#{node}/orgs/#{den.slug}/#{what}"
+
+      [_all, claim] =
+        Regex.run(~r{"#{action}".*?name="enrollment_id" value="([^"]+)"}s, page.(node))
+
+      pressed = post(ada_browser, action, %{"enrollment_id" => claim})
+      assert Phoenix.Flash.get(pressed.assigns.flash, :info)
+    end
+
+    here? = fn node ->
+      {status, _body} = api(native, :get, "/networks/#{den.id}/nodes/#{node}")
+      status == 200
+    end
+
+    listed? = fn node -> Enum.any?(Orgs.devices(den), &(&1.node_id == node)) end
+
+    {token, laptop} = joins.("laptop")
+    addressed!(native, den.id, laptop)
+    %{"address" => address} = api!(native, :get, "/networks/#{den.id}/nodes/#{laptop}", 200)
+    read_events_until(fn -> listed?.(laptop) end)
+    share!(ctx, token, den, 22, "ssh")
+    assert [%{"port" => 22}] = shares_of(ctx, token, laptop)
+    assert page.(laptop) =~ "In, at #{address}"
+
+    # Kept out, it is not there, and what it shared there is closed. Closing in
+    # our books what the control plane closed itself holds nothing up.
+    press.(laptop, "keep-out")
+    refute here?.(laptop)
+    deliver_all()
+    refute State.paused?()
+    assert page.(laptop) =~ "You keep it out"
+    assert [%{removed_at: %DateTime{}}] = Repo.all(from(s in Share, where: s.org_id == ^den.id))
+    read_events_until(fn -> not listed?.(laptop) end)
+    assert %Device{removed_at: nil} = Repo.get!(Device, laptop)
+    assert lists?(ctx, token, laptop)
+
+    # Its organisation's owner sees that it lost its address, and not that
+    # Ada did it. The page about it is hers alone.
+    {:ok, _org, %{events: events}} = Inspection.activity(bob, den.slug)
+    ended = Enum.filter(events, &(&1.what == {"node_grant_events", "deactivated"}))
+    assert ended != []
+    refute Enum.any?(ended, &(&1.by == ada.label))
+    assert owners.("/activity") =~ "lost its address here"
+    assert bob_browser |> get("/devices/#{laptop}") |> html_response(404)
+
+    # Let back, it has the address it had, and shares nothing until it is asked.
+    press.(laptop, "let-back")
+    addressed!(native, den.id, laptop)
+    assert page.(laptop) =~ "In, at #{address}"
+    assert shares_of(ctx, token, laptop) == []
+    read_events_until(fn -> listed?.(laptop) end)
+    share!(ctx, token, den, 22, "ssh")
+    assert [%{"port" => 22}] = shares_of(ctx, token, laptop)
+
+    # Kept out with nobody here to hear of it, the reader withdraws the share.
+    %Device{enrollment_id: claim} = Repo.get!(Device, laptop)
+
+    assert {:ok, %{"absent" => true}} =
+             Direct.change(ada, "abs", %{
+               method: :put,
+               path: "/networks/#{den.id}/nodes/#{laptop}/absence",
+               body: %{"enrollment_id" => claim}
+             })
+
+    live = from(s in Share, where: s.org_id == ^den.id and is_nil(s.removed_at))
+    assert Repo.exists?(live)
+    read_events_until(fn -> not Repo.exists?(live) end)
+    deliver_all()
+    refute State.paused?()
+
+    # The organisation begins to ask. A device that waits is off the owner's
+    # list while it is kept out, and on it again after.
+    path = "/orgs/#{den.slug}/devices"
+    post(bob_browser, path <> "/approval", %{"approval" => "on"})
+    {_token, phone} = joins.("phone")
+    assert page.(phone) =~ "Waiting for an owner to let it in"
+    waiting = owners.("/devices")
+    assert waiting =~ phone
+    refute waiting =~ laptop
+    press.(phone, "keep-out")
+    refute owners.("/devices") =~ phone
+    press.(phone, "let-back")
+    assert owners.("/devices") =~ phone
+
+    # Let in while it is kept out, on a page from before, the owner is told what
+    # they always are. It comes in when Ada lets it back.
+    press.(phone, "keep-out")
+
+    [_all, claim] =
+      Regex.run(~r{/#{phone}/let-in".*?name="enrollment_id" value="([^"]+)"}s, waiting)
+
+    done = post(bob_browser, "#{path}/#{phone}/let-in", %{"enrollment_id" => claim})
+    assert Phoenix.Flash.get(done.assigns.flash, :info) =~ "was let in"
+    refute here?.(phone)
+    press.(phone, "let-back")
+    addressed!(native, den.id, phone)
+
+    # The laptop was in before it was kept out, so it need not wait.
+    press.(laptop, "let-back")
+    addressed!(native, den.id, laptop)
+
+    # With its sign-in expired it keeps its address, and is not said to be in.
+    past = DateTime.utc_now() |> DateTime.add(-60) |> DateTime.to_iso8601()
+
+    assert %{"claim_lapsed" => true} =
+             api!(native, :put, "/nodes/#{laptop}/claim-expiry", 200, %{
+               expires_at: past,
+               shorten: true
+             })
+
+    assert here?.(laptop)
+    assert page.(laptop) =~ "sign-in has expired"
+    refute page.(laptop) =~ "In, at"
+
+    for method <- ["PUT", "DELETE"],
+        do: assert({method, "/api/v1/networks/#{den.id}/nodes/#{laptop}/absence"} in Lossy.lost())
 
     refute State.paused?()
   end

@@ -174,6 +174,13 @@ defmodule SixnetAccounts.Architecture.BoundaryTest do
     end
   end
 
+  # What a person keeps out is asked for, and changed, in one place, which does
+  # it for the person who is signed in (`SixnetAccounts.Cli.Absences`).
+  test "what a person keeps out is asked of the control API in one file" do
+    lib = Map.filter(files(), fn {path, _text} -> String.starts_with?(path, "lib/") end)
+    assert offenders(&(&1 =~ ~r{/absences?\b}), lib) == ["lib/sixnet_accounts/cli/absences.ex"]
+  end
+
   test "there is one repository, and every schema's table is one this service's migrations made" do
     assert Application.fetch_env!(:sixnet_accounts, :ecto_repos) == [SixnetAccounts.Repo]
 

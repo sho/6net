@@ -7,6 +7,7 @@ defmodule SixnetAccounts.Control.EventsTest do
   @endpoint SixnetAccountsWeb.Endpoint
 
   alias SixnetAccounts.Control.Anchor
+  alias SixnetAccounts.Control.Command
   alias SixnetAccounts.Control.Events
   alias SixnetAccounts.Control.EventsConsumer
   alias SixnetAccounts.Control.Lanes
@@ -15,6 +16,7 @@ defmodule SixnetAccounts.Control.EventsTest do
   alias SixnetAccounts.Orgs
   alias SixnetAccounts.Orgs.Device
   alias SixnetAccounts.Orgs.DeviceAddress
+  alias SixnetAccounts.Orgs.Share
 
   setup do
     ControlStub.answer_with(fn _call -> :ok end)
@@ -208,6 +210,114 @@ defmodule SixnetAccounts.Control.EventsTest do
     control([event(2, acme.id)], %{personal.id => [node(laptop, ada.id, "fd06::1")]})
     assert Events.poll(wait: 0) == :ok
     assert [%Device{removed_at: nil}] = Repo.all(Device)
+  end
+
+  describe "what a device shares in an organisation" do
+    setup %{ada: ada, personal: personal, acme: acme} do
+      laptop = UUIDv7.generate()
+      control([event(1, personal.id), event(2, acme.id)], everywhere(ada, personal, acme, laptop))
+      assert Events.poll(wait: 0) == :ok
+      %{laptop: laptop, share: share!(acme, ada, node_id: laptop)}
+    end
+
+    defp everywhere(ada, personal, acme, laptop) do
+      %{
+        personal.id => [node(laptop, ada.id, "fd06::1")],
+        acme.id => [node(laptop, ada.id, "fd06::2")]
+      }
+    end
+
+    defp unshares,
+      do: Repo.all(from(c in Command, where: c.kind == :unshare_port, order_by: c.seq))
+
+    defp withdrawn?(share), do: Repo.reload!(share).removed_at != nil
+
+    test "is withdrawn when it is listed there no more, and only there", ctx do
+      %{ada: ada, personal: personal, acme: acme, laptop: laptop} = ctx
+      lists = everywhere(ada, personal, acme, laptop)
+      phone = UUIDv7.generate()
+      phones = node(phone, ada.id, "fd06::3", "phone.ada")
+
+      control([event(3, acme.id)], %{lists | acme.id => [phones | lists[acme.id]]})
+      assert Events.poll(wait: 0) == :ok
+      refute withdrawn?(ctx.share)
+
+      others = [share!(personal, ada, node_id: laptop), share!(acme, ada, node_id: phone)]
+      gone = %{lists | acme.id => [phones]}
+      control([event(4, acme.id)], gone)
+      assert Events.poll(wait: 0) == :ok
+
+      assert withdrawn?(ctx.share)
+      refute Enum.any?(others, &withdrawn?/1)
+      assert [%Command{lane: lane, actor: nil, body: %{"node_id" => ^laptop}}] = unshares()
+      assert lane == acme.id
+      assert Repo.get!(Device, laptop).removed_at == nil
+
+      # Read again from the start, it is done already.
+      Repo.update_all(State, set: [cursor: 0, anchor: nil])
+      control([event(1, personal.id), event(4, acme.id)], gone)
+      assert Events.poll(wait: 0) == :ok
+      assert length(unshares()) == 1
+    end
+
+    test "is withdrawn though the device's place there was never read here", ctx do
+      %{ada: ada, personal: personal, acme: acme, laptop: laptop} = ctx
+
+      Repo.delete_all(
+        from(a in DeviceAddress, where: a.node_id == ^laptop and a.org_id == ^acme.id)
+      )
+
+      gone = %{everywhere(ada, personal, acme, laptop) | acme.id => []}
+      control([event(3, acme.id)], gone)
+      assert Events.poll(wait: 0) == :ok
+      assert withdrawn?(ctx.share)
+    end
+
+    test "stays where it is listed still, with an address or without", ctx do
+      %{ada: ada, personal: personal, acme: acme, laptop: laptop} = ctx
+      lists = everywhere(ada, personal, acme, laptop)
+      control([event(3, acme.id)], %{lists | acme.id => [node(laptop, ada.id, nil)]})
+      assert Events.poll(wait: 0) == :ok
+      refute withdrawn?(ctx.share)
+    end
+
+    test "stays where the list was not given", ctx do
+      ControlStub.answer_with(fn
+        %{path: "/events", query: query} ->
+          if query =~ "&limit=1",
+            do: {200, %{events: [State.get().anchor], cursor: State.get().cursor}},
+            else: {200, %{events: [event(3, ctx.acme.id)], cursor: 3}}
+
+        _list ->
+          :no_answer
+      end)
+
+      assert Events.poll(wait: 0) == :unknown
+      refute withdrawn?(ctx.share)
+    end
+
+    test "stays where it was shared after that list was asked for", ctx do
+      %{ada: ada, acme: acme, laptop: laptop} = ctx
+      Repo.delete!(ctx.share)
+      page = [event(3, acme.id)]
+
+      # The device was let back, and shared again, while the list was on its way.
+      ControlStub.answer_with(fn
+        %{path: "/events", query: query} ->
+          if query =~ "&limit=1",
+            do: {200, %{events: [State.get().anchor], cursor: State.get().cursor}},
+            else: {200, %{events: page, cursor: 3}}
+
+        %{path: "/networks/" <> _rest} ->
+          share!(acme, ada, node_id: laptop)
+          {200, %{nodes: []}}
+      end)
+
+      assert Events.poll(wait: 0) == :ok
+      assert [share] = Repo.all(Share)
+      refute withdrawn?(share)
+      assert unshares() == []
+    end
   end
 
   test "nothing is written when the control API does not answer", %{personal: personal} do

@@ -149,7 +149,10 @@ defmodule SixnetAccountsWeb.Router do
     post "/device", DeviceController, :claim
     post "/device/approve", DeviceController, :approve
     post "/device/deny", DeviceController, :deny
+    get "/devices/:node_id", DevicesController, :show
     post "/devices/:node_id/remove", DevicesController, :remove
+    post "/devices/:node_id/orgs/:slug/keep-out", DevicesController, :keep_out
+    post "/devices/:node_id/orgs/:slug/let-back", DevicesController, :let_back
 
     get "/invites/confirm", InviteController, :confirm
     post "/invites/accept", InviteController, :accept

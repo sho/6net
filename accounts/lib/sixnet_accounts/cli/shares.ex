@@ -16,7 +16,9 @@ defmodule SixnetAccounts.Cli.Shares do
   `not_joined`, as a token bound to no device is.
 
   Leaving the organisation, or being removed from it, withdraws the share
-  (`SixnetAccounts.Orgs`), and coming back does not restore it. The shares in
+  (`SixnetAccounts.Orgs`), and coming back does not restore it. So does keeping
+  the device out of it (`SixnetAccounts.Cli.Absences`), and so does its being
+  listed there no more, for whatever reason. The shares in
   force are read from the control API when asked for (`live/2`), not copied.
   """
 
@@ -163,6 +165,60 @@ defmodule SixnetAccounts.Cli.Shares do
       )
 
     if cancelled == 0, do: Commands.unshare_port(org, share, actor)
+  end
+
+  @doc """
+  Withdraws every live share of the account's device in an organisation it was
+  just kept out of. Each goes as `unshare/3` has it: one that is on its way is
+  followed by its removal, so that none is open once the device is let back.
+
+  Returns the lanes to deliver, none where nothing is to be sent.
+  """
+  @spec withdraw_kept_out(Account.t(), Ecto.UUID.t(), Ecto.UUID.t()) :: [Ecto.UUID.t()]
+  def withdraw_kept_out(%Account{id: account_id} = account, org_id, node_id) do
+    withdraw_live(
+      org_id,
+      from(s in live_in(org_id), where: s.node_id == ^node_id and s.account_id == ^account_id),
+      Commands.actor(account)
+    )
+  end
+
+  @doc """
+  Withdraws every live share of a device that is not among `listed`, the nodes the
+  control API listed in the organisation. A port is shared only where the device
+  has a place, so it had one and lost it, whether or not that was ever read here.
+  Its services there ended with its place, and none comes back with it.
+  A share made after `asked_at`, which is before that list was asked for, is of a
+  place the device has been given since, and is left.
+  """
+  @spec withdraw_unlisted(Ecto.UUID.t(), [Ecto.UUID.t()], DateTime.t()) :: :ok
+  def withdraw_unlisted(org_id, listed, %DateTime{} = asked_at) do
+    withdraw_live(
+      org_id,
+      from(s in live_in(org_id),
+        where: s.node_id not in ^listed and s.inserted_at < ^asked_at
+      ),
+      nil
+    )
+
+    :ok
+  end
+
+  defp live_in(org_id), do: from(s in Share, where: s.org_id == ^org_id and is_nil(s.removed_at))
+
+  # Nothing is locked where there is nothing to withdraw.
+  defp withdraw_live(org_id, shares, actor) do
+    if Repo.exists?(shares) do
+      {:ok, sent} =
+        Repo.transact(fn ->
+          org = Orgs.lock(org_id)
+          {:ok, for(share <- Repo.all(shares), do: withdraw(org, share, actor))}
+        end)
+
+      if Enum.any?(sent), do: [org_id], else: []
+    else
+      []
+    end
   end
 
   @doc """

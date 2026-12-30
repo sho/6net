@@ -622,6 +622,51 @@ credential does not reach: 404. Turning it off lets in the devices that wait
 there, so tell the owners first. Once the page is gone the same is done with
 this service's credential, `DELETE /api/v1/networks/<id>/device-approval`.
 
+## A device its person keeps out
+
+A person can keep a device of theirs out of one shared organisation and stay a
+member of it. The page is the device's, `/devices/<node id>`, linked from the
+first page, and is for that person alone: anybody else is answered 404, an owner
+of the organisation too. It says how the device stands in each shared
+organisation of theirs: they keep it out, it is in, its sign-in has expired, it
+waits for an owner, or none of these. For each it offers to keep the device out
+or to let it back.
+
+The control API keeps the choice
+([`control/README.md`](../control/README.md#a-device-its-person-keeps-out)) and
+nothing of it is kept here, so:
+
+- a page that could not be told what the person keeps out says so, answers 503
+  and offers nothing. It never says that they keep nothing out for want of an
+  answer;
+- each press is one call in the name of the person who is signed in, sent once
+  more with the same key where there was no answer. It is no command in a lane.
+  Where no answer says whether a device was kept out, what the person keeps out
+  is read once. If that does not say so either, the page says that it is not
+  known, and shows how things are now;
+- each names the claim on the device by its enrolment. Where that cannot be
+  told, nothing is sent;
+- what the device shares in an organisation is withdrawn when it is kept out,
+  and is not shared again when it is let back. The events reader withdraws it as
+  well for a device that is not listed in the organisation, for whatever
+  reason;
+- a device is not kept out of its person's own organisation. That is where this
+  service reads that a device is there at all;
+- 6net does not say that a person keeps a device out. An owner sees that the
+  device is not there.
+
+### Deploying the device page
+
+Deploy every instance of `control/` first, at a release where only a device's own
+person may call `PUT` and `DELETE /networks/:id/nodes/:node_id/absence` and `GET
+/people/:id/absences`. There is no migration here. Before a `control/` without
+them the page says that it could not show this, and offers nothing.
+
+**Before going back to a release of this service without the page**, note that a
+device that is kept out stays out, and its person has no page to let it back on.
+Tell those who use it first. After a restore of the control plane's database, see
+[above](#after-the-control-planes-database-is-restored).
+
 ## Disabling an account
 
 For abuse. It is closed as a deletion is, except that an organisation it owns

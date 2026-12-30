@@ -17,7 +17,10 @@ defmodule SixnetAccounts.Control.Events do
   enrolling was held, because a CLI token that may have had join material out
   was ended (`SixnetAccounts.Cli.Tokens`), is removed in the same
   transaction, and the mail says so. One missing from an organisation has only
-  lost that address.
+  lost that address, and with it what it shared there. Its shares there are
+  withdrawn (`SixnetAccounts.Cli.Shares.withdraw_unlisted/3`) before the cursor
+  moves, so that a page read again finds any still to be done, and each
+  organisation's in a transaction that holds nothing else.
 
   ## A claim, not a node
 
@@ -166,6 +169,7 @@ defmodule SixnetAccounts.Control.Events do
   alias SixnetAccounts.Cli.CliToken
   alias SixnetAccounts.Cli.DeviceExpiry
   alias SixnetAccounts.Cli.Devices
+  alias SixnetAccounts.Cli.Shares
   alias SixnetAccounts.Cli.Tokens
   alias SixnetAccounts.Control.Anchor
   alias SixnetAccounts.Control.Answer
@@ -301,11 +305,15 @@ defmodule SixnetAccounts.Control.Events do
 
   defp page(events, from, token) do
     orgs = named_orgs(events)
+    asked_at = DateTime.utc_now()
 
     with {:ok, lists} <- read_lists(orgs),
          {:ok, lists, arrived, late, left} <- confirm(known_owners(lists)),
          {:ok, gone} <- gone_everywhere(lists) do
       held = MapSet.union(held(lists, arrived), late)
+
+      for {org_id, nodes} <- lists,
+          do: Shares.withdraw_unlisted(org_id, Map.keys(nodes), asked_at)
 
       case Repo.transact(fn ->
              write(events, from, token, lists, gone, arrived, held, left)
