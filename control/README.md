@@ -1616,19 +1616,24 @@ A place that is ended:
 A place that is given back has the address, the name and the tags it had, and
 the paths any device of its person's is given there: to the gateway, and to what
 the person's other devices serve to their own. No service and no other path of
-before comes back. A `PUT` also makes the place of a device that has none there yet, and makes a
-place that is a link's the device's own. An active place of its own is answered
-as it is.
+before comes back. A `PUT` also makes the place of a device that has none there
+yet, and makes a place that is a link's the device's own. An active place of its
+own is left as it is, and is answered `active` while the network is open and has
+a gateway. In any other network a `PUT` is refused, for an active place too.
+
+A device gets its first place in a network from a job, moments after it
+registers or its person joins. Until then `DELETE` is 404, and the place still
+comes. Send `DELETE` once `GET /networks/:id/nodes` has the device.
 
 | Status | `error` | Why |
 |---|---|---|
-| 404 | `not_found` | The network is not the tenant's, or the tenant has no claim on the node. For `DELETE`, also a device with no place there that such a call could have ended: it never had one, or it ended with a membership |
+| 404 | `not_found` | The network is not the tenant's, or the tenant has no claim on the node. For `DELETE`, also a device with no place there that such a call could have ended: it has had none yet, it ended with a membership, or it was a link's and has ended |
 | 409 | `claim_changed` | The tenant's claim on the device is not the one `enrollment_id` made |
 | 409 | `not_a_persons_device` | The claim is a machine's, a computer's or a runtime's |
-| 409 | `link_place` | `DELETE` only: the device is there by a link. End the link, or the export |
+| 409 | `link_place` | `DELETE` only: the device is there now by a link. End the link, or the export |
 | 409 | `not_a_member` | `PUT` only: its person is no member of the network |
-| 409 | `network_closed` | `PUT` only. A place in a closed network can be ended |
-| 409 | `no_gateway` | `PUT` only: the network has no gateway yet |
+| 409 | `network_closed` | `PUT` only, for an active place too. A place in a closed network can be ended |
+| 409 | `no_gateway` | `PUT` only, for an active place too: the network has no gateway, or has none while it is being replaced |
 | 422 | `invalid` | `enrollment_id` is absent, or is not an id or null |
 | 503 | `retry` | The device was joining another network meanwhile. Nothing was written: send the same call again |
 

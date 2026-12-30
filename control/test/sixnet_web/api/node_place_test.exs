@@ -18,8 +18,11 @@ defmodule SixnetWeb.Api.NodePlaceTest do
   alias Sixnet.Overlay.GrantWorker
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeClaims
+  alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
+  alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.UserGrantWorker
   alias Sixnet.Overlay.WorldRevision
@@ -81,6 +84,28 @@ defmodule SixnetWeb.Api.NodePlaceTest do
       )
     )
     |> Jason.encode!()
+  end
+
+  # Gives the device a place in the network each time its lock is taken while
+  # `fun` runs, which is after the networks it is in were read and locked.
+  defp joining(ctx, network, fun) do
+    key = NodeEvent.ledger_spec().lock_key.(ctx.laptop)
+
+    place = %NodeGrant{
+      node_id: ctx.laptop,
+      organization_id: network,
+      host_index: 999,
+      dns_label: "laptop",
+      status: :active
+    }
+
+    join = fn _event, _measured, %{params: params}, test ->
+      if self() == test and params == [key], do: Repo.insert!(place, on_conflict: :nothing)
+    end
+
+    :ok = :telemetry.attach(key, [:sixnet, :repo, :query], join, self())
+    fun.()
+    :ok = :telemetry.detach(key)
   end
 
   defp member(ctx, verb, network),
@@ -246,11 +271,36 @@ defmodule SixnetWeb.Api.NodePlaceTest do
       member(ctx, :put, third)
       assert %{"error" => "no_gateway"} = place(ctx, :put, third, 409)
       assert row(ctx, third) == nil
+
+      # Nor is a place it has answered as active while the gateway is away.
+      %{id: gateway} = Repo.one!(gateway_place(ctx.work))
+      away = from(g in NodeGrant, where: g.id == ^gateway)
+      {1, _} = Repo.update_all(away, set: [status: :inactive])
+      assert %{"error" => "no_gateway"} = place(ctx, :put, ctx.work, 409)
+      assert %NodeGrant{status: :active} = row(ctx, ctx.work)
+    end
+
+    @tag :capture_log
+    test "is asked for again where the device joins another network meanwhile", ctx do
+      third = network!(ctx.cred)
+      at_work = row(ctx, ctx.work)
+
+      for verb <- [:put, :delete] do
+        joining(ctx, third, fn ->
+          assert %{"error" => "retry"} = place(ctx, verb, ctx.work, 503)
+        end)
+
+        assert row(ctx, third) == nil
+        assert row(ctx, ctx.work) == at_work
+      end
+
+      assert %{"status" => "removed"} = place(ctx, :delete, ctx.work, 200)
     end
 
     test "is taken out of a closed network, not put in one, and is out when it reopens", ctx do
       call!(ctx.cred, :put, "/networks/#{ctx.work}/closure", 200)
       assert %{"error" => "network_closed"} = place(ctx, :put, ctx.work, 409)
+      assert %NodeGrant{status: :active} = row(ctx, ctx.work)
       assert %{"status" => "removed"} = place(ctx, :delete, ctx.work, 200)
       assert %{"error" => "network_closed"} = place(ctx, :put, ctx.work, 409)
 
@@ -354,6 +404,28 @@ defmodule SixnetWeb.Api.NodePlaceTest do
       assert %NodeGrant{status: :active} = row(server, ctx.network)
     end
 
+    test "is what a removal stands under, whatever the times of the two say", ctx do
+      claimed_at!(ctx, ctx.network, 60)
+
+      for _twice <- 1..2 do
+        assert %{"status" => "removed"} = place(ctx, :delete, ctx.network, 200)
+        reconciled!(ctx, [ctx.network])
+        refute in?(ctx, ctx.network)
+      end
+
+      # Another tenant has the device too, so it is live still when this one
+      # lets it go and claims it anew.
+      other = credential!()
+      theirs = network!(other)
+      claimed!(ctx, theirs, member!(other, theirs))
+      call!(ctx.cred, :delete, "/nodes/#{ctx.laptop}", 200)
+      claimed!(ctx, ctx.network, ctx.person)
+      claimed_at!(ctx, ctx.network, -60)
+
+      reconciled!(ctx, [])
+      assert in?(ctx, ctx.network)
+    end
+
     test "is one tenant's: another's place for the device is not touched", ctx do
       other = credential!()
       theirs = network!(other)
@@ -361,12 +433,7 @@ defmodule SixnetWeb.Api.NodePlaceTest do
       place_gateway!(other, theirs)
 
       # The device is theirs too, by a claim and a place of their own.
-      node = Repo.get!(Node, ctx.laptop)
-      actor = Actor.system(:test, network_id: theirs)
-
-      {:ok, _node} =
-        Sixnet.Overlay.Nodes.claim(actor, node, %{name: "work laptop", user_id: them})
-
+      claimed!(ctx, theirs, them)
       assert :ok = perform_job(UserGrantWorker, %{user_id: them})
       assert %NodeGrant{status: :active} = row(ctx, theirs)
 
@@ -381,6 +448,20 @@ defmodule SixnetWeb.Api.NodePlaceTest do
       place(stranger, :put, ctx.network, 404)
       assert %{"status" => "removed"} = place(%{stranger | enrollment: nil}, :delete, theirs, 200)
     end
+  end
+
+  # Claimed for the person by the network's tenant, with no enrolment.
+  defp claimed!(ctx, network, person) do
+    actor = Actor.system(:test, network_id: network)
+    attrs = %{name: "work laptop", user_id: person}
+    {:ok, _node} = Nodes.claim(actor, Repo.get!(Node, ctx.laptop), attrs)
+  end
+
+  # The tenant's claim made so many seconds from now, by its host's clock.
+  defp claimed_at!(ctx, network, seconds) do
+    %{id: id} = NodeClaims.live_for(ctx.laptop, NodeClaims.tenant_of(network))
+    at = DateTime.add(DateTime.utc_now(), seconds)
+    {1, _} = Repo.update_all(from(c in NodeClaim, where: c.id == ^id), set: [claimed_at: at])
   end
 
   defp gateway_place(network) do
@@ -407,6 +488,17 @@ defmodule SixnetWeb.Api.NodePlaceTest do
       assert %{"error" => "link_place"} = place(ctx, :delete, ctx.acme, 409)
       assert %{"error" => "not_a_member"} = place(ctx, :put, ctx.acme, 409)
       assert [{"granted", nil}] = story(ctx, ctx.acme)
+    end
+
+    test "is no place of the device's once it has ended", ctx do
+      call!(ctx.cred, :delete, "/networks/#{ctx.partner}/links/#{ctx.link_id}", 200)
+      assert %NodeGrant{status: :inactive, link_id: link} = row(ctx, ctx.acme)
+      assert link == ctx.link_id
+      told = story(ctx, ctx.acme)
+
+      assert %{"error" => "not_found"} = place(ctx, :delete, ctx.acme, 404)
+      assert %{"error" => "not_a_member"} = place(ctx, :put, ctx.acme, 409)
+      assert story(ctx, ctx.acme) == told
     end
 
     test "is the device's own by a `PUT`, once its owner is a member", ctx do
