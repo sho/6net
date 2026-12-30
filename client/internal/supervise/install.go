@@ -2195,7 +2195,8 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 // to its end whatever becomes of its caller. It does not end with ctx. It
 // ends finishTime after ctx has, or after the step began when ctx had ended
 // before it, so that a step that hangs does not hold a caller who gave up.
-// For a caller who has not, it has no limit. The function lets go of it, and is called when the step is over.
+// For a caller who has not, it has no limit. The function lets go of it, and
+// is called when the step is over.
 func Finishing(ctx context.Context) (context.Context, context.CancelFunc) {
 	own, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	stop := context.AfterFunc(ctx, func() {

@@ -45,10 +45,19 @@ func TestAnUninstallCalledOffBeforeItBeginsChangesNothing(t *testing.T) {
 // end: every command it runs is run, on a context that has not ended, and
 // the unit is removed.
 func TestAnUninstallThatHasBegunGoesToItsEnd(t *testing.T) {
-	for _, goos := range []string{"linux", "darwin"} {
-		t.Run(goos, func(t *testing.T) {
+	for name, serve := range map[string]func(*testing.T) (Options, *stepped){
+		"linux":  func(t *testing.T) (Options, *stepped) { return served(t, "linux") },
+		"darwin": func(t *testing.T) (Options, *stepped) { return served(t, "darwin") },
+		// systemd is told to drop the failure as well.
+		"linux, a service that had failed": func(t *testing.T) (Options, *stepped) {
+			opts, runner := served(t, "linux")
+			opts.Show = func(string, []string) (string, error) { return "MainPID=0\nActiveState=failed\n", nil }
+			return opts, runner
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
 			// What one that nobody called off runs.
-			opts, runner := served(t, goos)
+			opts, runner := serve(t)
 			if err := Uninstall(t.Context(), opts, runner); err != nil {
 				t.Fatal(err)
 			}
@@ -56,8 +65,11 @@ func TestAnUninstallThatHasBegunGoesToItsEnd(t *testing.T) {
 			if len(want) == 0 {
 				t.Fatal("an uninstall ran nothing: the test set up nothing")
 			}
+			if forgets := strings.Contains(strings.Join(want, "\n"), "reset-failed"); forgets != strings.Contains(name, "failed") {
+				t.Fatalf("an uninstall ran %q: the test set up something else", want)
+			}
 
-			opts, runner = served(t, goos)
+			opts, runner = serve(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var given context.Context
