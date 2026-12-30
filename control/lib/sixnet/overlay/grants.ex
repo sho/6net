@@ -67,6 +67,11 @@ defmodule Sixnet.Overlay.Grants do
   is free, by a `relabeled` of its own: at the next write to the place
   (`renamed_first/3`), or by `Sixnet.Release.misnamed_places/1`.
 
+  No segment of a label given here is longer than 63 characters, its number
+  included. A longer first segment is cut before the number, and the provider's
+  slug at the end never is. A label written before is as it was until the place
+  is next given one.
+
   ## A place is its device's own or a link's, and may change hands
 
   A device has one row in an organization, whichever way it came to be there:
@@ -141,6 +146,9 @@ defmodule Sixnet.Overlay.Grants do
   # locks in — `Sixnet.Overlay`'s moduledoc says why it is this order and
   # what breaks without it. `deactivate/3` takes all five up front; every other
   # writer here reaches them in this order anyway.
+  # The most characters one segment of a DNS name may have.
+  @max_segment 63
+
   @lock_order [
     NodeGrantEvent,
     NodeServiceEvent,
@@ -386,7 +394,7 @@ defmodule Sixnet.Overlay.Grants do
 
   defp take_from_link(actor, %NodeGrant{organization_id: org_id} = place, %Node{} = node, opts) do
     if UserGrants.member_under_lock?(org_id, node.user_id) do
-      own = %{link_id: nil, segments: own_segments(own_label(place) || node.name)}
+      own = %{link_id: nil, segments: returning_segments(own_label(place), node)}
 
       with {:ok, grant, event_id} <- hand_over(actor, place, own, "its owner is a member", opts),
            {:ok, _derived} <- derive_for_grant(actor, grant, event_id) do
@@ -2094,6 +2102,10 @@ defmodule Sixnet.Overlay.Grants do
   #
   # `but` is the place being named, whose own label is not taken from it, and
   # `given` is any other names that are used, each with its place.
+  #
+  # No segment is longer than a DNS name can have it: the first is cut to what
+  # leaves room for its number (`fit/2`), and a name is looked for among the used
+  # ones as cut.
   defp mint_dns_label([head | rest], org_id, but \\ nil, given \\ []) do
     shown =
       Repo.all(
@@ -2116,12 +2128,12 @@ defmodule Sixnet.Overlay.Grants do
       |> Enum.reject(fn {id, _label} -> id == but end)
       |> MapSet.new(fn {_id, label} -> label end)
 
-    rest = Enum.join(rest, ".")
+    rest = Enum.map_join(rest, ".", &fit(&1, ""))
 
     Stream.iterate(1, &(&1 + 1))
     |> Stream.map(fn
-      1 -> head
-      n -> "#{head}-#{n}"
+      1 -> fit(head, "")
+      n -> fit(head, "-#{n}")
     end)
     |> Enum.find(fn candidate -> not MapSet.member?(taken, join(candidate, rest)) end)
     |> join(rest)
@@ -2130,10 +2142,34 @@ defmodule Sixnet.Overlay.Grants do
   # A name's segments, each slugged on its own.
   defp own_segments(name), do: name |> String.split(".") |> Enum.map(&Slug.slugify/1)
 
-  # A link's place's: the name the device has with the provider, and then the
-  # provider's slug as such a name carries it (`NodeGrant.provider_part/1`).
-  defp link_segments({name, provider_slug}),
-    do: own_segments(name) ++ [NodeGrant.provider_part(provider_slug)]
+  # From the label the device had as its own there, or from its name.
+  defp returning_segments(nil, node), do: own_segments(node.name)
+  defp returning_segments(label, _node), do: label_segments(label)
+
+  # A link's place's: from the label the device has with the provider, and then
+  # the provider's slug as such a name carries it (`NodeGrant.provider_part/1`,
+  # which is never too long).
+  defp link_segments({label, provider_slug}),
+    do: label_segments(label) ++ [NodeGrant.provider_part(provider_slug)]
+
+  # A label's segments, each slugged but for the slug's cut in length, which
+  # would take the number from a long one. A segment of this form is what a slug
+  # is, so the cut is all that slugging it again could change.
+  defp label_segments(label) do
+    for segment <- String.split(label, ".") do
+      if segment =~ ~r/\A[a-z0-9]+(-[a-z0-9]+)*\z/, do: segment, else: Slug.slugify(segment)
+    end
+  end
+
+  # The segment with its number, cut before the number where the two are longer
+  # than a segment may be.
+  defp fit(segment, number) do
+    room = @max_segment - byte_size(number)
+
+    if byte_size(segment) <= room,
+      do: segment <> number,
+      else: (segment |> String.slice(0, room) |> String.trim_trailing("-")) <> number
+  end
 
   defp join(head, ""), do: head
   defp join(head, rest), do: "#{head}.#{rest}"
