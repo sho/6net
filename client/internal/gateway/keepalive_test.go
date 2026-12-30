@@ -30,6 +30,10 @@ func TestTheDoorAsksACallerThatSaysNothingWhetherItIsThere(t *testing.T) {
 		accepted = c.client
 	}
 	d.lease.mu.Unlock()
+	// What is looked at is the socket under what the lease holds.
+	if end, ok := accepted.(*callersEnd); ok {
+		accepted = end.Conn
+	}
 	tcp, ok := accepted.(*net.TCPConn)
 	if !ok {
 		t.Fatalf("the caller's connection is a %T, want a TCP connection the gateway accepted", accepted)

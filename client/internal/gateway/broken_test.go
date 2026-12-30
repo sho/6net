@@ -90,7 +90,10 @@ func TestAnEndWhoseOtherEndBrokeIsReset(t *testing.T) {
 	t.Run("the caller breaks while the service is answering", func(t *testing.T) {
 		d := newDoor(t)
 		caller, service := d.open(acmeDatabase)
-		floods(service)
+		// Until the gateway is waiting to write to the caller, and then no
+		// more: the system tells one call of a reset, and here it is to be the
+		// service's read and not a write of its own.
+		sendsUntilFull(t, service)
 		arrives(t, caller, "\x00")
 		breaks(t, caller)
 
