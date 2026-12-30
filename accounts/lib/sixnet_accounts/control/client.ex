@@ -4,7 +4,8 @@ defmodule SixnetAccounts.Control.Client do
 
   It sends this service's tenant credential, and with every call that changes
   something an `Idempotency-Key`. Who acted goes in the `x-sixnet-actor-*`
-  headers. It retries nothing and follows no redirect: what to do about an
+  headers, and with `role`, where a call says it, whether they only read or may
+  change things. It retries nothing and follows no redirect: what to do about an
   answer is the caller's decision (`SixnetAccounts.Control.Verdict`).
 
   Before each call `SixnetAccounts.Control.State` says whether one may be made
@@ -26,7 +27,8 @@ defmodule SixnetAccounts.Control.Client do
           optional(:body) => map() | nil,
           optional(:key) => String.t(),
           optional(:headers) => [{String.t(), String.t()}],
-          optional(:actor) => map() | nil
+          optional(:actor) => map() | nil,
+          optional(:role) => :read | :manage
         }
 
   @doc """
@@ -249,8 +251,14 @@ defmodule SixnetAccounts.Control.Client do
     [{"authorization", "Bearer " <> config[:credential]}, {"accept", "application/json"}] ++
       if(key = call[:key], do: [{"idempotency-key", key}], else: []) ++
       (call[:headers] || []) ++
-      actor_headers(call[:actor])
+      actor_headers(call[:actor]) ++
+      role_header(call[:role])
   end
+
+  # Where it is not said the control API takes the actor for one who may change
+  # things.
+  defp role_header(nil), do: []
+  defp role_header(role) when role in [:read, :manage], do: [{"x-sixnet-actor-role", "#{role}"}]
 
   defp actor_headers(nil), do: []
 

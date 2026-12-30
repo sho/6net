@@ -1645,6 +1645,88 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     brings_ended!(ctx, :seen_first)
   end
 
+  # Everything a person does here is a form on a page, and every answer to one
+  # is lost the first time.
+  test "in an organisation that asks, a member's new device waits until an owner lets it in",
+       ctx do
+    native = ctx.native
+    {ada_browser, ada} = signed_up(unique_email())
+    {bob_browser, bob} = signed_up(unique_email())
+    {:ok, gate} = Orgs.create(bob, "Gate")
+    deliver_all()
+    {:ok, _invite, invite} = Invites.create(bob, gate.id, nil)
+    assert {:ok, :joined, _org} = Invites.accept(ada, invite, unique_caller())
+    deliver_all()
+    gate = Repo.reload!(gate)
+    path = "/orgs/#{gate.slug}/devices"
+    page = fn browser -> browser |> get(path) |> html_response(200) end
+
+    assert page.(bob_browser) =~ "comes in by itself"
+    turned = post(bob_browser, path <> "/approval", %{"approval" => "on"})
+    assert Phoenix.Flash.get(turned.assigns.flash, :info)
+    assert %{"device_approval" => true} = api!(native, :get, "/networks/#{gate.id}", 200)
+    assert page.(bob_browser) =~ "No device is waiting."
+
+    # Ada's laptop is in her own network, and in the organisation's it waits.
+    [laptop, phone] =
+      for label <- ["laptop", "phone"] do
+        token = cli_login!(ctx, ada_browser, label)
+        material = enrol!(ctx, token, label)["enrollment"]
+        node = addressed!(native, Repo.reload!(Orgs.personal(ada)).id, register!(material))
+        read_events_until(fn -> Repo.get(Device, node) end)
+        node
+      end
+
+    here? = fn node ->
+      {status, _body} = api(native, :get, "/networks/#{gate.id}/nodes/#{node}")
+      status == 200
+    end
+
+    owners = page.(bob_browser)
+    for node <- [laptop, phone], do: assert(owners =~ "#{path}/#{node}/let-in")
+    refute here?.(laptop) or here?.(phone)
+
+    # She sees that hers wait, and lets none in.
+    hers = page.(ada_browser)
+    assert hers =~ "laptop" and hers =~ "phone" and not (hers =~ "let-in")
+
+    [_all, claim] =
+      Regex.run(~r{/#{laptop}/let-in".*?name="enrollment_id" value="([^"]+)"}s, owners)
+
+    let_in = &post(&1, "#{path}/#{laptop}/let-in", %{"enrollment_id" => &2})
+    refused = let_in.(ada_browser, claim)
+    assert Phoenix.Flash.get(refused.assigns.flash, :error) == "Only an owner can do that."
+
+    # On the word of another claim it is not let in.
+    refused = let_in.(bob_browser, UUIDv7.generate())
+    assert Phoenix.Flash.get(refused.assigns.flash, :error) =~ "signed in again"
+    refute here?.(laptop)
+
+    # Bob lets the laptop in, and the phone waits on.
+    done = let_in.(bob_browser, claim)
+    assert Phoenix.Flash.get(done.assigns.flash, :info) =~ "was let in"
+    addressed!(native, gate.id, laptop)
+    owners = page.(bob_browser)
+    refute owners =~ laptop
+    assert owners =~ phone
+    refute here?.(phone)
+    read_events_until(fn -> Enum.any?(Orgs.devices(gate), &(&1.node_id == laptop)) end)
+
+    # He turns it off, and the phone comes in.
+    post(bob_browser, path <> "/approval", %{"approval" => "off"})
+    addressed!(native, gate.id, phone)
+    assert page.(bob_browser) =~ "comes in by itself"
+
+    for call <- [
+          {"PUT", "/api/v1/networks/#{gate.id}/device-approval"},
+          {"PUT", "/api/v1/networks/#{gate.id}/nodes/#{laptop}/place"},
+          {"DELETE", "/api/v1/networks/#{gate.id}/device-approval"}
+        ],
+        do: assert(call in Lossy.lost())
+
+    refute State.paused?()
+  end
+
   # The design's check that the test does not pass for the wrong reason.
   test "with Ada's membership of Acme withheld, step 5 fails", ctx do
     native = ctx.native

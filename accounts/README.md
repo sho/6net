@@ -20,7 +20,9 @@ another or be reached by it, and an owner can ask that of any two and see the
 refused connections and the activity. Where the other device is somebody
 else's, a member is told that it is allowed, that the organisation's network is
 closed, or that nothing lets the one reach the other, and only an owner is told
-why. As of 2026-12-28 the service is deployed, and answers at
+why. An organisation can also have
+[new devices wait](#devices-that-wait-for-approval) until an owner lets them
+in. As of 2026-12-28 the service is deployed, and answers at
 <https://login.6net.io>.
 
 It is an application of its own. It shares no code and no database with
@@ -562,6 +564,63 @@ expiries in the control API as they were: devices then lapse there with
 nothing here to say so or to renew them. Before rolling back, clear them with
 `PUT /api/v1/nodes/<id>/claim-expiry {"expires_at": null}` for each device,
 or roll `control/` back too.
+
+## Devices that wait for approval
+
+A shared organisation takes in each device of a member's by itself, or, where
+an owner has turned approval on, only when an owner lets it in. The page is
+`/orgs/<slug>/devices`. An owner turns the setting there, sees every device
+that waits and whose it is, and lets one in. A member sees whether the
+organisation asks and which of their own devices wait. Owners' own devices wait
+too. A personal organisation has no such setting.
+
+The control API keeps the setting and the list
+([`control/README.md`](../control/README.md#devices-that-wait-for-approval)).
+Nothing of either is kept here, so:
+
+- a page that could not be told says so, and answers 503. It never shows an
+  empty list, or a setting that is off, for want of an answer;
+- the answer to letting a device in is the same whether or not its person keeps
+  it out, and nothing 6net shows states that a person does;
+- each press is one call, sent once more with the same key where there was no
+  answer. It is no command in a lane, and nothing sends it again later;
+- a device that was taken out is on the list like any other that waits, and
+  the page says so. When approval is turned off, it stays out;
+- who turned the setting is a line in this service's log, with the
+  organisation's id and the account's, and is recorded nowhere else. The
+  organisation's activity has an entry when a device is given its address,
+  with who let it in, and none for the letting in itself.
+
+### After the control plane's database is restored
+
+`Reconcile` brings back neither the setting nor what people keep out, since
+neither is kept here. An organisation asks or not as it did at the time of the
+backup, and what was kept out since then is not. `Reconcile` adds the members
+again all the same, and their devices come in with them. So before
+[reconciling](#when-the-control-api-is-not-what-we-left), while this service is
+still paused:
+
+- tell the owners of shared organisations that approval may be off again, and
+  that devices may have come in. Once it is resumed they should look at the page
+  and at the organisation's devices;
+- tell people that what they had kept out may be in again.
+
+### Deploying the approval page
+
+Deploy every instance of `control/` first, at a release that has
+`PUT /networks/:id/device-approval`, `GET /networks/:id/waiting` and
+`PUT /networks/:id/nodes/:node_id/place`. There is no migration here. Before an
+older `control/` the page says that it could not show this, and offers nothing.
+
+**Before going back to a release of this service without the page**, turn
+approval off in every organisation that asks. Otherwise its new devices go on
+waiting and no owner has a page to let them in on. Which ones ask is in the
+control plane's database: `SELECT id, slug FROM networks WHERE
+device_approval AND tenant_id = '<tenant id>'`, with this service's own tenant.
+Without that it lists other tenants' networks too, which this service's
+credential does not reach: 404. Turning it off lets in the devices that wait
+there, so tell the owners first. Once the page is gone the same is done with
+this service's credential, `DELETE /api/v1/networks/<id>/device-approval`.
 
 ## Disabling an account
 
