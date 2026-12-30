@@ -11,6 +11,7 @@ defmodule Sixnet.Overlay.ReplacementConcurrencyTest do
   use ExUnit.Case, async: false
 
   import Ecto.Query
+  import ExUnit.CaptureLog
   import SixnetWeb.ApiHelpers
 
   alias Ecto.Adapters.SQL.Sandbox
@@ -24,6 +25,7 @@ defmodule Sixnet.Overlay.ReplacementConcurrencyTest do
   alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeEvent
+  alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.ReplacementWorker
   alias Sixnet.Repo
@@ -282,6 +284,113 @@ defmodule Sixnet.Overlay.ReplacementConcurrencyTest do
       assert unboxed(fn -> Repo.get!(Node, ctx.old.id) end).status == :revoked
       assert live(ctx.one) == [new.id]
       assert live(ctx.two) == []
+    end
+  end
+
+  # The old node, attached by the machine's own enrolment that replaces, while
+  # the job of a node that joined after it is there to take it out.
+  describe "beside an attach of the old node, by the machine's next enrolment" do
+    setup ctx do
+      new = join!(ctx.one)
+      %{new: new, next: unboxed(fn -> mint!(ctx.one, true) end)}
+    end
+
+    defp share!(ctx) do
+      unboxed(fn ->
+        material = mint!(ctx.two, false)
+        {:ok, _attached} = attach(ctx.old, material)
+      end)
+    end
+
+    defp attach(%{id: id}, %{trade: trade}),
+      do: EnrollmentFlow.attach(Repo.get!(Node, id), trade)
+
+    # The tenants that have the node, each once for every live claim.
+    defp holders(%{id: id}),
+      do: unboxed(fn -> id |> NodeClaims.live() |> Enum.map(& &1.tenant_id) |> Enum.sort() end)
+
+    test "that is first, the job leaves it, and the attach's own takes the other", ctx do
+      attaching = held_open(fn -> attach(ctx.old, ctx.next) end)
+      waiting = start(fn -> job(ctx.new) end)
+      await_blocked(waiting)
+      send(attaching.pid, :go_on)
+
+      assert {:ok, {:ok, _attached}} = Task.await(attaching, 20_000)
+      assert waiting |> elem(0) |> Task.await(20_000) == :ok
+      assert live(ctx.one) == [ctx.new.id, ctx.old.id]
+      assert holders(ctx.old) == [ctx.one.id]
+
+      assert unboxed(fn -> job(%{enrollment: ctx.next.trade.enrollment_id}) end) == :ok
+      assert live(ctx.one) == [ctx.old.id]
+    end
+
+    test "that is second, a node nobody else has is revoked and the attach refused", ctx do
+      assert {:ok, {:error, :refused}} =
+               in_turn(fn -> job(ctx.new) end, fn -> attach(ctx.old, ctx.next) end)
+
+      assert live(ctx.one) == [ctx.new.id]
+      assert holders(ctx.old) == []
+    end
+
+    test "that is second, a node another tenant has too is attached again", ctx do
+      share!(ctx)
+
+      assert {:ok, {:ok, _}} =
+               in_turn(fn -> job(ctx.new) end, fn -> attach(ctx.old, ctx.next) end)
+
+      assert live(ctx.one) == [ctx.new.id, ctx.old.id]
+      assert holders(ctx.old) == Enum.sort([ctx.one.id, ctx.two.id])
+      assert reasons(ctx.old) == ["replaced"]
+    end
+
+    test "sent twice at the same moment as the job, its claim ends once", ctx do
+      share!(ctx)
+      attach = fn -> attach(ctx.old, ctx.next) end
+      assert [{:ok, same}, {:ok, same}, :ok] = race([attach, attach, fn -> job(ctx.new) end])
+
+      assert holders(ctx.old) == Enum.sort([ctx.one.id, ctx.two.id])
+      assert live(ctx.one) == [ctx.new.id, ctx.old.id]
+      assert reasons(ctx.old) == ["replaced"]
+    end
+
+    test "beside the other tenant's `DELETE`, each ends its own claim", ctx do
+      share!(ctx)
+
+      assert [{:ok, _}, {:ok, _}] =
+               race([fn -> attach(ctx.old, ctx.next) end, fn -> delete(ctx.two, ctx.old) end])
+
+      assert holders(ctx.old) == [ctx.one.id]
+      assert Enum.sort(reasons(ctx.old)) == ["deleted", "replaced"]
+    end
+
+    # The attach has read which networks the node is in, and has not locked them.
+    test "that the other tenant gets the node during, the attach locks its network too", ctx do
+      log =
+        capture_log(fn ->
+          attaching = held_at_the_lock(fn -> attach(ctx.old, ctx.next) end)
+          share!(ctx)
+          send(attaching.pid, :go_on)
+          assert {:ok, _attached} = Task.await(attaching, 20_000)
+        end)
+
+      assert log =~ "org set changed - node_id: #{ctx.old.id}"
+      assert holders(ctx.old) == Enum.sort([ctx.one.id, ctx.two.id])
+      assert reasons(ctx.old) == ["replaced"]
+    end
+
+    # The claim is ended and made in one transaction, so nobody reads the node
+    # between the two.
+    test "the node is never seen without the tenant's claim, or its place", ctx do
+      attaching = held_open(fn -> attach(ctx.old, ctx.next) end)
+      assert live(ctx.one) == [ctx.old.id, ctx.new.id]
+      assert holders(ctx.old) == [ctx.one.id]
+
+      send(attaching.pid, :go_on)
+      assert {:ok, {:ok, _attached}} = Task.await(attaching, 20_000)
+      assert holders(ctx.old) == [ctx.one.id]
+
+      place = [node_id: ctx.old.id, organization_id: ctx.one.network]
+      assert unboxed(fn -> Repo.get_by!(NodeGrant, place) end).status == :active
     end
   end
 

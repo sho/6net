@@ -198,6 +198,7 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.EnrollmentEvent
   alias Sixnet.Overlay.Enrollments
+  alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.GrantWorker
   alias Sixnet.Overlay.Head
   alias Sixnet.Overlay.Node
@@ -1256,13 +1257,31 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
       right but not theirs took it from somewhere, so this is recorded as
       `exchange/2` records it.
     * `:already_claimed` — the device is this tenant's already, by another
-      enrolment. Changing whose it is there starts with revoking it there.
+      enrolment. Changing whose it is there starts with revoking it there. An
+      enrolment made with `replace: true` is taken where the device is the same
+      machine's node ("A device that is the machine's node already").
     * `:organization_closed` — the enrolment's network is closed.
 
-  And one that is no refusal: `:render_busy`, where the claim waited five
+  And two that are no refusals: `:render_busy`, where the claim waited five
   seconds for the render lock and did not have it
-  (`Sixnet.Overlay.Nodes.claim/3`). Nothing is written and the enrolment is
-  not spent, so the same attach is good again.
+  (`Sixnet.Overlay.Nodes.claim/3`), and `{:revocation_orgs_changed, node_id}`,
+  where the device was given a place in another network three times over while
+  this took its locks. Nothing is written and the enrolment is not spent, so
+  the same attach is good again.
+
+  ## A device that is the machine's node already
+
+  An enrolment made with `replace: true` may be brought by a device that is the
+  machine's node now. The tenant's claim on it is renewed
+  (`Sixnet.Overlay.Nodes.claim_or_renew/4`): the older one ends and the new one
+  is made in this transaction. Its place in the network ends and is given back
+  in it too, at the address and the name it had, so no World is rendered
+  without it and the answer still reaches the device. What was declared on the
+  place ends with the older claim, as when a tenant lets a device go.
+
+  The machine may have other nodes, so the job that takes the older ones out is
+  queued as for any device (`Sixnet.Overlay.ReplacementWorker`). The renewed
+  claim is the newest, so this device is never one of them.
   """
   @spec attach(Node.t(), exchange_request()) ::
           {:ok, %{node_id: Ecto.UUID.t(), network_id: Ecto.UUID.t()}}
@@ -1285,22 +1304,26 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
         {:error, :refused}
 
       %Enrollment{id: id, organization_id: org_id} = enrollment ->
-        attached =
-          committed(
-            AfterCommit.transact(fn ->
-              scope = actor(Repo.get!(Network, org_id))
+        replacement = Enrollments.replacement(enrollment)
 
-              # The same locks in the same order as `exchange/2`, and the node's
-              # own last (`Nodes.claim/3`).
-              with :ok <- NodeSubject.lock(scope, subject(enrollment)),
-                   :ok <-
-                     Ledger.lock_now(EnrollmentEvent.ledger_spec(), id, Repo,
-                       organization_id: org_id
-                     ) do
-                keep(present(Repo.get!(Enrollment, id), node, nonce))
-              end
-            end)
-          )
+        attached =
+          Nodes.with_fresh_orgs(fn ->
+            committed(
+              AfterCommit.transact(fn ->
+                scope = actor(Repo.get!(Network, org_id))
+
+                # The same locks in the same order as `exchange/2`, and the
+                # node's own last (`Nodes.claim/3`).
+                with {:ok, renewal} <- lock_to_attach(scope, enrollment, node, replacement),
+                     :ok <-
+                       Ledger.lock_now(EnrollmentEvent.ledger_spec(), id, Repo,
+                         organization_id: org_id
+                       ) do
+                  keep(present(Repo.get!(Enrollment, id), node, nonce, renewal))
+                end
+              end)
+            )
+          end)
 
         with {:ok, {answer, spent_key_id}} <- attached do
           :ok = withdraw(spent_key_id)
@@ -1309,10 +1332,24 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
     end
   end
 
+  # An enrolment that replaces may end the claim the device has, and its places
+  # with it, so every organization the device is in is locked with the
+  # enrolment's own.
+  defp lock_to_attach(scope, enrollment, _node, nil) do
+    with :ok <- NodeSubject.lock(scope, subject(enrollment)), do: {:ok, nil}
+  end
+
+  defp lock_to_attach(_scope, %Enrollment{organization_id: org_id}, node, replacement) do
+    beside = Nodes.revocation_org_ids(node.id)
+
+    with :ok <- NodeSubject.lock_machine_organizations([org_id], beside),
+         do: {:ok, Map.put(replacement, :locked, MapSet.new([org_id | beside]))}
+  end
+
   # The nonce first and one answer for a wrong one, as in `trade/3`.
-  defp present(%Enrollment{} = enrollment, %Node{} = node, nonce) do
+  defp present(%Enrollment{} = enrollment, %Node{} = node, nonce, renewal) do
     if Plug.Crypto.secure_compare(hash(nonce), enrollment.nonce_hash) do
-      attach_bound(enrollment, node)
+      attach_bound(enrollment, node, renewal)
     else
       Logger.warning(
         "overlay attach presented the wrong nonce - " <>
@@ -1323,15 +1360,21 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
     end
   end
 
-  defp attach_bound(%Enrollment{state: :compromised}, _node), do: {:error, :compromised}
+  defp attach_bound(%Enrollment{state: :compromised}, _node, _renewal),
+    do: {:error, :compromised}
 
-  defp attach_bound(%Enrollment{node_id: bound} = enrollment, %Node{id: presenting} = node)
+  defp attach_bound(
+         %Enrollment{node_id: bound} = enrollment,
+         %Node{id: presenting} = node,
+         _renewal
+       )
        when is_binary(bound) and bound != presenting,
        do: compromise_exchange(enrollment, node)
 
   # This device's own. The answer again while the claim it made still stands,
   # and not once the tenant has taken the device back.
-  defp attach_bound(%Enrollment{node_id: bound} = enrollment, %Node{}) when is_binary(bound) do
+  defp attach_bound(%Enrollment{node_id: bound} = enrollment, %Node{}, _renewal)
+       when is_binary(bound) do
     if Enum.any?(NodeClaims.live(bound), &(&1.enrollment_id == enrollment.id)),
       do: {:ok, {attached(enrollment, bound), nil}},
       else: {:error, :refused}
@@ -1339,21 +1382,23 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
 
   defp attach_bound(
          %Enrollment{state: :issued, case_runtime_id: nil, computer_id: nil} = enrollment,
-         %Node{} = node
+         %Node{} = node,
+         renewal
        ) do
     with true <- live?(enrollment) || {:error, :refused},
          :ok <- admitted(enrollment),
          :ok <- open(enrollment.organization_id),
-         do: claim(enrollment, node)
+         do: claim(enrollment, node, renewal)
   end
 
-  defp attach_bound(%Enrollment{}, _node), do: {:error, :refused}
+  defp attach_bound(%Enrollment{}, _node, _renewal), do: {:error, :refused}
 
   # The claim, then the enrolment it spends, then what a registration owes
   # (`bind/2`). `exchanged` as well as `registered`, because the nonce is spent
   # and there is nothing to trade it for: the device has its credential.
-  defp claim(%Enrollment{} = enrollment, %Node{} = node) do
-    actor = actor(Repo.get!(Network, enrollment.organization_id))
+  defp claim(%Enrollment{} = enrollment, %Node{} = node, renewal) do
+    network = Repo.get!(Network, enrollment.organization_id)
+    actor = actor(network)
 
     attrs =
       enrollment
@@ -1361,7 +1406,7 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
       |> Map.merge(%{name: node_name(enrollment), enrollment_id: enrollment.id})
       |> claim_expiry(enrollment)
 
-    with {:ok, node} <- Nodes.claim(actor, node, attrs),
+    with {:ok, {how, node}} <- Nodes.claim_or_renew(actor, node, attrs, renewal),
          {:ok, bound, registered_event_id} <-
            Enrollments.register_returning(actor, enrollment, %{
              node_id: node.id,
@@ -1371,6 +1416,7 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
            }),
          {:ok, spent} <- Enrollments.exchange(actor, bound),
          :ok <- ReplacementWorker.enqueue(spent),
+         :ok <- place_again(how, actor, node, network, enrollment, registered_event_id),
          :ok <- enqueue_grants(node.id, grant_organizations(enrollment), registered_event_id),
          :ok <- reconcile_person(enrollment) do
       {:ok, {attached(enrollment, node.id), enrollment.preauth_key_id}}
@@ -1382,6 +1428,17 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
       {:error, reason} ->
         {:error, reason}
     end
+  end
+
+  # The place a renewed claim's end took, given back before the commit. It is
+  # what the queued grant would do, and that one then finds nothing to do. A
+  # network with no prefix has given nobody a place yet.
+  defp place_again(:claimed, _actor, _node, _network, _enrollment, _event_id), do: :ok
+  defp place_again(:renewed, _, _, %Network{overlay_prefix: nil}, _, _), do: :ok
+
+  defp place_again(:renewed, actor, node, network, enrollment, event_id) do
+    opts = [causation_id: event_id, owner_id: enrollment.machine_id]
+    with {:ok, _place} <- Grants.ensure_in_transaction(actor, node, network, opts), do: :ok
   end
 
   # The machine key the device registered with, so that the head presenting this

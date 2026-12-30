@@ -1679,6 +1679,16 @@ which is always `[]`.
 - **If no node joins**, because the material is not used, lapses or is
   [taken back](#taking-back-an-enrolment), the machine's nodes stay as they are.
 - **Of two nodes that join**, the one that registered last stays.
+- **If the device is the machine's node already** and is attached with the
+  material, it stays the machine's node, with its id, its address and its name.
+  Its services and the paths to and from it end as they do for a node that is
+  let go of, and the network's defaults are opened again. If the machine has
+  other nodes, they are revoked.
+
+While no node has joined with the material, the machine's older nodes are live
+and are heard, so `GET /networks/:id/subjects/:subject_id/presence?since=`
+answers for them. Whether the new node has joined is read from
+`GET /enrollments/:enrollment_id`, by its `status` and `node_id`.
 
 A machine with no live node is enrolled the same with `replace: true` as
 without it, and `replaces` is `[]`.
@@ -1911,10 +1921,10 @@ lost, send the same call again. Otherwise the answer is an `error`:
 | 401 | | The credential is not this device's, or the device is revoked |
 | 403 | `refused` | The nonce is wrong, or the enrolment is spent, expired or ended. Or it is for a runtime or a computer, or the device is one |
 | 403 | `compromised` | Another device has used this enrolment |
-| 409 | `already_claimed` | The tenant has this device already. Revoke it there first |
+| 409 | `already_claimed` | The tenant has this device already. Revoke it there first. An enrolment made with `replace: true` is taken where the device is [that machine's node](#replacing-a-machines-node) |
 | 409 | `organization_closed` | The network is closed |
 | 422 | `invalid_request` | The body is not an `enrollment_id` and a `nonce` |
-| 503 | `retry` | The device's documents were being written, and the claim waited five seconds for them. Nothing was written and the enrolment is unused: send the same call again. `Retry-After` is 1 |
+| 503 | `retry` | The device's documents were being written, and the claim waited five seconds for them, or the device was joining another network meanwhile. Nothing was written and the enrolment is unused: send the same call again. `Retry-After` is 1 |
 
 Before it sends that, the device may ask what the enrolment is for, so that
 its person can be told before agreeing: `POST /overlay/enroll/describe` with

@@ -18,10 +18,12 @@ defmodule SixnetWeb.Api.ReplaceNodeTest do
   alias Sixnet.Actor
   alias Sixnet.Overlay.EnrollmentFlow
   alias Sixnet.Overlay.EnrollmentSweeper
+  alias Sixnet.Overlay.GrantWorker
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeEvent
+  alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.ReplacementWorker
   alias Sixnet.Overlay.Roster
@@ -246,6 +248,191 @@ defmodule SixnetWeb.Api.ReplaceNodeTest do
       assert status(ctx.old) == :active
       assert [%{tenant_id: tenant}] = NodeClaims.live(ctx.old)
       assert tenant == NodeClaims.tenant_of(network)
+    end
+  end
+
+  describe "a device that is the machine's node already, attached with the material" do
+    # Another tenant's machine has the device too.
+    defp shared!(node) do
+      other = credential!()
+      network = network!(other)
+      place_gateway!(other, network)
+      path = "/networks/#{network}/subjects/#{machine!(other, network)}/enrollments"
+      assert {:ok, _} = attach(node, call!(other, :post, path, 201)["enrollment"])
+      grants!()
+      %{credential: other, network: network}
+    end
+
+    # Runs the grants that are queued, as the queue would.
+    defp grants! do
+      waiting = from(job in Oban.Job, where: job.worker == ^inspect(GrantWorker))
+
+      for job <- Repo.all(waiting) do
+        assert GrantWorker.perform(job) == :ok
+        Repo.delete!(job)
+      end
+    end
+
+    # The row's own `updated_at` moves whenever the node's stream is written.
+    defp claims(node) do
+      for claim <- NodeClaims.live(node), do: {claim.tenant_id, %{claim | updated_at: nil}}
+    end
+
+    defp place(network, node),
+      do: Repo.get_by!(NodeGrant, node_id: node, organization_id: network)
+
+    defp entries(ctx, node) do
+      path = "#{ctx.base}/timeline?limit=200&node_id=#{node}"
+      call!(ctx.credential, :get, path, 200)["events"]
+    end
+
+    for has <- [:another_tenant, :nobody_else] do
+      test "stays its node, by a claim renewed at once, when #{has} has it too", ctx do
+        other = if unquote(has) == :another_tenant, do: shared!(ctx.old)
+        tenant = NodeClaims.tenant_of(ctx.network)
+        {[{^tenant, held}], theirs} = Enum.split_with(claims(ctx.old), &(elem(&1, 0) == tenant))
+        assert length(theirs) == if(other, do: 1, else: 0)
+        place = place(ctx.network, ctx.old)
+
+        material = material!(ctx, %{reason: "a new login"})
+        assert {:ok, answer} = attach(ctx.old, material)
+        assert answer == %{node_id: ctx.old, network_id: ctx.network}
+
+        # One claim of this tenant's, a new one, and the other's as it was.
+        assert {[{^tenant, renewed}], ^theirs} =
+                 Enum.split_with(claims(ctx.old), &(elem(&1, 0) == tenant))
+
+        assert renewed.id != held.id
+        assert renewed.enrollment_id == material["enrollment_id"]
+        assert renewed.machine_id == ctx.machine
+
+        # Its place is there before the queued grant has run, and after.
+        kept = Map.take(place, [:id, :status, :host_index, :dns_label])
+        assert Map.take(place(ctx.network, ctx.old), Map.keys(kept)) == kept
+        grants!()
+        assert Map.take(place(ctx.network, ctx.old), Map.keys(kept)) == kept
+
+        path = "/enrollments/#{material["enrollment_id"]}"
+        joined = call!(ctx.credential, :get, path, 200)
+        assert {joined["status"], joined["node_id"]} == {"exchanged", ctx.old}
+
+        # A lost answer is asked for again, and writes nothing.
+        written = length(entries(ctx, ctx.old))
+        assert attach(ctx.old, material) == {:ok, answer}
+        assert length(entries(ctx, ctx.old)) == written
+
+        # The job finds nothing to revoke, and not the node it was made for.
+        assert [job] = jobs()
+        assert run([job]) == [:ok]
+        assert live(ctx) == [ctx.old]
+        assert told(ctx, ctx.old) == "active"
+        assert status(ctx.old) == :active
+        assert [%{kind: "claim_ended", payload: payload}] = revocations(ctx.old)
+        assert %{"reason" => "a new login"} = payload
+      end
+    end
+
+    test "is not one of the older nodes its job takes", ctx do
+      second = node!(ctx.network, %{machine_id: ctx.machine})
+      assert {:ok, _attached} = attach(ctx.old, material!(ctx))
+      assert live(ctx) == [second, ctx.old]
+
+      assert run(jobs()) == [:ok]
+      assert live(ctx) == [ctx.old]
+      assert status(second) == :revoked
+    end
+
+    test "is not taken by the job of the join it had before", ctx do
+      first = ctx |> material!() |> joined!()
+      [late] = jobs()
+      assert {:ok, _attached} = attach(first, material!(ctx))
+
+      assert run([late]) == [:ok]
+      assert live(ctx) == [ctx.old, first]
+      assert run(jobs()) == [:ok, :ok]
+      assert live(ctx) == [first]
+    end
+
+    # What a device that was let go of and is attached again is told as.
+    test "is told of as one let go of and attached again", ctx do
+      again = machine_node!(ctx.credential, ctx.network)
+      for node <- [again, ctx.old], do: shared!(node)
+      for node <- [again, ctx.old], do: service!(ctx.credential, ctx.network, node, 8080)
+
+      machine = Repo.get!(Node, again).machine_id
+      path = "#{ctx.base}/subjects/#{machine}/enrollments"
+
+      told = fn node, change ->
+        before = ctx |> entries(node) |> Enum.map(& &1["event_id"])
+
+        events =
+          events_of(ctx, node, fn ->
+            change.()
+            grants!()
+          end)
+
+        entries = Enum.reject(entries(ctx, node), &(&1["event_id"] in before))
+
+        {Enum.map(events, &Map.delete(&1, "record_id")),
+         Enum.map(entries, &{&1["ledger"], &1["type"], &1["actor"]["kind"]})}
+      end
+
+      let_go =
+        told.(again, fn ->
+          call!(ctx.credential, :delete, "/nodes/#{again}", 200)
+          assert {:ok, _} = attach(again, call!(ctx.credential, :post, path, 201)["enrollment"])
+        end)
+
+      renewed = told.(ctx.old, fn -> assert {:ok, _} = attach(ctx.old, material!(ctx)) end)
+
+      # The older claim ends at the attach, and so after the enrolment's minting.
+      {events, entries} = renewed
+      assert events == elem(let_go, 0)
+      assert Enum.sort(entries) == Enum.sort(elem(let_go, 1))
+      assert {"node_events", "claimed", "system"} in entries
+      assert {"node_service_events", "removed", "tenant"} in entries
+    end
+
+    test "is refused where the tenant has it as another machine's or a person's", ctx do
+      person = member!(ctx.credential, ctx.network)
+
+      theirs = [
+        machine_node!(ctx.credential, ctx.network),
+        node!(ctx.network, %{user_id: person})
+      ]
+
+      for node <- theirs do
+        before = {claims(node), entries(ctx, node)}
+        material = material!(ctx)
+        assert attach(node, material) == {:error, :already_claimed}
+        assert {claims(node), entries(ctx, node)} == before
+
+        path = "/enrollments/#{material["enrollment_id"]}"
+        assert %{"status" => "issued"} = call!(ctx.credential, :get, path, 200)
+      end
+
+      assert jobs() == []
+    end
+
+    test "is refused by an enrolment that does not replace", ctx do
+      machine = machine!(ctx.credential, ctx.network)
+      path = "#{ctx.base}/subjects/#{machine}/enrollments"
+      material = call!(ctx.credential, :post, path, 201)["enrollment"]
+      node = node!(ctx.network, %{machine_id: machine})
+
+      assert attach(node, material) == {:error, :already_claimed}
+      assert %{"error" => "machine_has_live_node"} = call!(ctx.credential, :post, path, 409)
+      assert revocations(node) == []
+    end
+
+    test "is refused once it is revoked, and with a nonce that is not the enrolment's", ctx do
+      material = material!(ctx)
+      assert attach(ctx.old, %{material | "nonce" => "another"}) == {:error, :refused}
+      assert revocations(ctx.old) == []
+
+      call!(ctx.credential, :delete, "/nodes/#{ctx.old}", 200)
+      assert attach(ctx.old, material) == {:error, :refused}
+      assert jobs() == []
     end
   end
 
