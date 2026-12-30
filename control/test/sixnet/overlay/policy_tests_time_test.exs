@@ -73,6 +73,7 @@ defmodule Sixnet.Overlay.PolicyTestsTimeTest do
       [
         %{
           path: "$.tests",
+          code: "tests_out_of_time",
           message:
             "the tests did not finish in the 8 seconds they are given: #{finished} of #{count} " <>
               "did. This is a limit on time, not a fault found in the policy. Fewer tests, or " <>

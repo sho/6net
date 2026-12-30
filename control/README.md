@@ -527,6 +527,69 @@ totals:
 
 There is no migration.
 
+### The limits on a policy, at the deploy that first has them
+
+From this release a policy may hold so many entries, openings and look-ups
+([What a policy may hold](#what-a-policy-may-hold)). They are asked when a
+policy is checked and when it is saved. A policy that is stored already and is
+over one keeps working and is rendered as before. The next save of it is
+refused until it is under.
+
+There is no migration. Before the deploy, run this against the database. It
+only reads, and names each network whose stored policy is over a limit, with
+what it holds:
+
+```sql
+WITH policies AS (
+  SELECT organization_id, parsed_policy AS p FROM network_policies
+  WHERE parsed_policy IS NOT NULL
+), rules AS (
+  SELECT organization_id, p->'groups' AS groups, section, rule,
+         jsonb_array_length(rule->'dst') AS destinations,
+         (SELECT sum(jsonb_array_length(ip->'port_ranges'))
+          FROM jsonb_array_elements(rule->'ip') ip) AS ranges
+  FROM policies, unnest(ARRAY['acls', 'grants', 'exports']) section,
+       jsonb_array_elements(p->section) rule
+), openings AS (
+  SELECT organization_id, section, CASE section
+    WHEN 'acls' THEN (SELECT sum(jsonb_array_length(dst->'port_ranges'))
+                      FROM jsonb_array_elements(rule->'dst') dst)
+    ELSE destinations * ranges END AS openings
+  FROM rules
+), lookups AS (
+  SELECT organization_id,
+         greatest(jsonb_array_length(groups->(coalesce(named->>'target', named#>>'{}'))), 1) AS lookups
+  FROM rules, jsonb_array_elements(coalesce(rule->'src', '[]') || (rule->'dst')) named
+), lists AS (
+  SELECT organization_id, list.value AS list
+  FROM policies, jsonb_each((p->'groups') || (p->'tagOwners')) list
+  UNION ALL
+  SELECT organization_id, list.value
+  FROM policies, unnest(ARRAY['acls', 'grants', 'exports', 'tests']) section,
+       jsonb_array_elements(p->section) rule, jsonb_each(rule) list
+  WHERE list.key IN ('src', 'dst', 'ip', 'accept', 'deny')
+    AND jsonb_typeof(list.value) = 'array'
+), sizes AS (
+  SELECT id, slug,
+    (SELECT coalesce(sum(jsonb_array_length(list)), 0) FROM lists
+     WHERE organization_id = n.id) AS entries,
+    (SELECT coalesce(sum(o.openings), 0) FROM openings o
+     WHERE organization_id = n.id AND section <> 'exports') AS openings,
+    (SELECT coalesce(sum(o.openings), 0) FROM openings o
+     WHERE organization_id = n.id AND section = 'exports') AS export_openings,
+    (SELECT coalesce(sum(l.lookups), 0) FROM lookups l
+     WHERE organization_id = n.id) AS lookups
+  FROM networks n WHERE id IN (SELECT organization_id FROM policies)
+)
+SELECT * FROM sizes
+WHERE entries > 10000 OR openings > 250 OR export_openings > 250 OR lookups > 10000
+ORDER BY slug;
+```
+
+No rows is the answer to hope for. If it names a network, decide about it
+before the deploy: whoever owns the policy makes it smaller first, or knows
+that their next save will be refused until they do.
+
 ### Rolling back to this release from a later one
 
 A service's kind is stored as a word. A later release may write a word this
@@ -2092,6 +2155,18 @@ every tenant and are not settings.
 - The document: 256 KiB.
 - `acls`, `grants` and `hosts`: 1,000 of each.
 - `groups`, `tagOwners`, `exports` and `tests`: 256 of each.
+- **Openings: 250** in `acls` and `grants` together, and 250 in `exports`.
+  An opening is one destination with one range of ports. `tag:web:80,443` is
+  two, and `tag:web:8000-8099` is one. In `grants` and `exports`, three
+  destinations with two ranges in `ip` are six. The numbers of `acls` and
+  `grants` above are under this one: a policy whose rules have one opening each
+  may have this many rules in the two together, and one whose rules have two
+  each may have half as many.
+- **Entries: 10,000**, counting every member of a group, owner of a tag, `src`,
+  `dst` and `ip` of a rule, and `accept` and `deny` of a test.
+- **Look-ups: 10,000**, counting every source and destination of `acls`,
+  `grants` and `exports`, with a group as its members each time a rule names
+  it. A group of 200 people named in 50 rules is 10,000.
 - **The time its tests take: 8 seconds**, all together, at a check and at a
   save (`Sixnet.Overlay.Policy.Tester.budget_ms/0`). A save holds the network's
   policy lock while they run. Waiting for that lock is not counted. The one
@@ -2105,6 +2180,17 @@ service gives a policy call 10 seconds (`@read_ms` in
 `accounts/lib/sixnet_accounts/orgs/policies.ex`). The time for the tests stays
 at least 2 seconds under it, for the rest of the call, and a test in `control/`
 fails if either is changed so that it does not.
+
+The refusal lists `diagnostics`, each with a `path`, a `message` and a `code`:
+
+| `code` | Meaning | What to do |
+|---|---|---|
+| `too_large` | The policy is past one of the limits above but the time | Make it smaller |
+| `tests_out_of_time` | Its tests did not finish in their time | Send it again as it is, or with fewer tests or targets |
+| `test_failed` | The policy can be read, and a test in it does not hold | Correct the rule or the test |
+| `invalid` | Any other fault in the document | Correct it at `path` |
+
+At most 100 are listed, and then one at `$` that says how many more there are.
 
 ### Sending a call again
 

@@ -79,7 +79,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
   alias Sixnet.Overlay.Policy.Validator
   alias Sixnet.Overlay.Prefix
 
-  @type diagnostic :: %{path: String.t(), message: String.t()}
+  @type diagnostic :: %{path: String.t(), message: String.t(), code: String.t()}
 
   @budget_ms 8_000
 
@@ -135,6 +135,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
   defp out_of_time(finished, count) do
     %{
       path: "$.tests",
+      code: "tests_out_of_time",
       message:
         "the tests did not finish in the #{div(@budget_ms, 1000)} seconds they are given: " <>
           "#{finished} of #{count} did. This is a limit on time, not a fault found in the policy. " <>
@@ -195,8 +196,9 @@ defmodule Sixnet.Overlay.Policy.Tester do
           [
             %{
               path: "$.tests[#{idx}].accept",
+              code: "test_failed",
               message:
-                "expected #{src_sel} -> #{raw} (proto #{proto}) to be accepted, but it was denied"
+                "expected #{shown(src_sel)} -> #{raw} (proto #{proto}) to be accepted, but it was denied"
             }
           ]
         end
@@ -212,8 +214,9 @@ defmodule Sixnet.Overlay.Policy.Tester do
           [
             %{
               path: "$.tests[#{idx}].deny",
+              code: "test_failed",
               message:
-                "expected #{src_sel} -> #{raw} (proto #{proto}) to be denied, but it was accepted"
+                "expected #{shown(src_sel)} -> #{raw} (proto #{proto}) to be denied, but it was accepted"
             }
           ]
         else
@@ -223,6 +226,11 @@ defmodule Sixnet.Overlay.Policy.Tester do
 
     accept_failures ++ deny_failures
   end
+
+  # A test says its source again with every target that failed, so one that is
+  # longer than any name is not said whole.
+  defp shown(selector) when byte_size(selector) <= 200, do: selector
+  defp shown(selector), do: String.slice(selector, 0, 100) <> "…"
 
   defp allowed?(edges, src_cidrs, dst_cidrs, proto, port) do
     src_set = MapSet.new(src_cidrs)

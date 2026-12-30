@@ -12,6 +12,8 @@ defmodule Sixnet.Overlay.Policy.Validator do
 
   import Bitwise
 
+  alias Sixnet.Overlay.Policy.Limits
+
   @allowed_top_keys ~w(groups hosts tagOwners acls grants exports tests)
   @allowed_acl_keys ~w(action proto src dst)
   @allowed_grant_keys ~w(src dst ip)
@@ -44,7 +46,12 @@ defmodule Sixnet.Overlay.Policy.Validator do
   # Protocols that do not carry TCP/UDP-style L4 ports: port spec must be "*".
   @portless_protos [1, 58]
 
-  @type diagnostic :: %{path: String.t(), message: String.t()}
+  @typedoc "`:code` is there for a refusal that is of the document's size."
+  @type diagnostic :: %{
+          required(:path) => String.t(),
+          required(:message) => String.t(),
+          optional(:code) => String.t()
+        }
 
   @doc "Named IP protocol numbers accepted in policy rules and tests."
   @spec named_protos() :: %{String.t() => pos_integer()}
@@ -67,10 +74,24 @@ defmodule Sixnet.Overlay.Policy.Validator do
   @doc """
   Validates a decoded policy map against the organization's `/80` prefix.
 
-  Returns `{:ok, normalized_policy}` or `{:error, [diagnostic]}`.
+  Returns `{:ok, normalized_policy}` or `{:error, [diagnostic]}`. A document
+  that holds more than `Sixnet.Overlay.Policy.Limits` allows is refused: for its
+  entries before anything in it is read, and for its openings and look-ups once
+  all of it is.
   """
   @spec validate(map(), Postgrex.INET.t()) :: {:ok, map()} | {:error, [diagnostic()]}
   def validate(%{} = policy, %Postgrex.INET{netmask: 80} = org_prefix) do
+    with [] <- Limits.written(policy),
+         {:ok, normalized} <- validate_sections(policy, org_prefix),
+         [] <- Limits.parsed(normalized) do
+      {:ok, normalized}
+    else
+      {:error, diagnostics} -> {:error, diagnostics}
+      over_a_limit -> {:error, over_a_limit}
+    end
+  end
+
+  defp validate_sections(policy, org_prefix) do
     unknown_errs = check_allowed_keys(policy, @allowed_top_keys, "$")
 
     {groups, group_errs} = validate_groups(Map.get(policy, "groups"))
@@ -117,31 +138,15 @@ defmodule Sixnet.Overlay.Policy.Validator do
   defp validate_groups(nil), do: {%{}, []}
 
   defp validate_groups(%{} = groups) when map_size(groups) > @max_groups do
-    {%{}, [%{path: "$.groups", message: "at most #{@max_groups} groups are allowed"}]}
+    {%{}, too_many("$.groups", "at most #{@max_groups} groups are allowed")}
   end
 
   defp validate_groups(%{} = groups) do
-    Enum.reduce(groups, {%{}, []}, fn {name, members}, {acc, errs} ->
-      path = "$.groups.#{name}"
-
-      name_errs =
-        if is_binary(name) and Regex.match?(@group_name_re, name) do
-          []
-        else
-          [
-            %{
-              path: path,
-              message: "group name must match group:<name> (lowercase alphanumeric, ., _, -)"
-            }
-          ]
-        end
-
-      {norm_members, member_errs} = validate_group_members(members, path)
-
-      if name_errs == [] and member_errs == [] do
-        {Map.put(acc, name, norm_members), errs}
+    each_named(groups, "$.groups", fn name, members, path ->
+      if Regex.match?(@group_name_re, name) do
+        validate_group_members(members, path)
       else
-        {acc, errs ++ name_errs ++ member_errs}
+        {:error, "group name must match group:<name> (lowercase alphanumeric, ., _, -)"}
       end
     end)
   end
@@ -150,24 +155,20 @@ defmodule Sixnet.Overlay.Policy.Validator do
     do: {%{}, [%{path: "$.groups", message: "groups must be a JSON object"}]}
 
   defp validate_group_members(members, path) when is_list(members) do
-    members
-    |> Enum.with_index()
-    |> Enum.reduce({[], []}, fn {member, idx}, {acc, errs} ->
-      mpath = "#{path}[#{idx}]"
-
+    each(members, path, fn member, _path ->
       cond do
         not is_binary(member) or String.trim(member) == "" ->
-          {acc, errs ++ [%{path: mpath, message: "group member must be a non-empty string"}]}
+          {:error, "group member must be a non-empty string"}
 
         String.starts_with?(member, "group:") ->
-          {acc, errs ++ [%{path: mpath, message: "nested groups are not supported"}]}
+          {:error, "nested groups are not supported"}
 
         String.starts_with?(member, "autogroup:") or String.starts_with?(member, "tag:") or
             String.starts_with?(member, "link:") ->
-          {acc, errs ++ [%{path: mpath, message: "group members must be user identifiers"}]}
+          {:error, "group members must be user identifiers"}
 
         true ->
-          {acc ++ [String.trim(member)], errs}
+          {:ok, String.trim(member)}
       end
     end)
   end
@@ -178,16 +179,14 @@ defmodule Sixnet.Overlay.Policy.Validator do
   defp validate_hosts(nil, _org_prefix), do: {%{}, []}
 
   defp validate_hosts(%{} = hosts, _org_prefix) when map_size(hosts) > @max_hosts do
-    {%{}, [%{path: "$.hosts", message: "at most #{@max_hosts} hosts are allowed"}]}
+    {%{}, too_many("$.hosts", "at most #{@max_hosts} hosts are allowed")}
   end
 
   defp validate_hosts(%{} = hosts, org_prefix) do
-    Enum.reduce(hosts, {%{}, []}, fn {name, addr}, {acc, errs} ->
-      path = "$.hosts.#{name}"
-
+    each_named(hosts, "$.hosts", fn name, addr, path ->
       name_errs =
         cond do
-          not is_binary(name) or not Regex.match?(@host_name_re, name) ->
+          not Regex.match?(@host_name_re, name) ->
             [%{path: path, message: "host name must be lowercase alphanumeric with ., _, or -"}]
 
           Enum.any?(@reserved_host_prefixes, &String.starts_with?(name, &1)) ->
@@ -197,17 +196,9 @@ defmodule Sixnet.Overlay.Policy.Validator do
             []
         end
 
-      addr_res = parse_org_cidr(addr, org_prefix)
-
-      case {name_errs, addr_res} do
-        {[], {:ok, canonical}} ->
-          {Map.put(acc, name, canonical), errs}
-
-        {_, {:error, msg}} ->
-          {acc, errs ++ name_errs ++ [%{path: path, message: msg}]}
-
-        {_, {:ok, _}} ->
-          {acc, errs ++ name_errs}
+      case parse_org_cidr(addr, org_prefix) do
+        {:ok, canonical} -> {canonical, name_errs}
+        {:error, msg} -> {nil, name_errs ++ [%{path: path, message: msg}]}
       end
     end)
   end
@@ -219,31 +210,15 @@ defmodule Sixnet.Overlay.Policy.Validator do
 
   defp validate_tag_owners(%{} = tag_owners, _group_names)
        when map_size(tag_owners) > @max_tags do
-    {%{}, [%{path: "$.tagOwners", message: "at most #{@max_tags} tags are allowed"}]}
+    {%{}, too_many("$.tagOwners", "at most #{@max_tags} tags are allowed")}
   end
 
   defp validate_tag_owners(%{} = tag_owners, group_names) do
-    Enum.reduce(tag_owners, {%{}, []}, fn {tag, owners}, {acc, errs} ->
-      path = "$.tagOwners.#{tag}"
-
-      name_errs =
-        if valid_tag?(tag) do
-          []
-        else
-          [
-            %{
-              path: path,
-              message: "tag name must match tag:<name> (lowercase alphanumeric, ., _, -)"
-            }
-          ]
-        end
-
-      {norm_owners, owner_errs} = validate_tag_owner_list(owners, path, group_names)
-
-      if name_errs == [] and owner_errs == [] do
-        {Map.put(acc, tag, norm_owners), errs}
+    each_named(tag_owners, "$.tagOwners", fn tag, owners, path ->
+      if valid_tag?(tag) do
+        validate_tag_owner_list(owners, path, group_names)
       else
-        {acc, errs ++ name_errs ++ owner_errs}
+        {:error, "tag name must match tag:<name> (lowercase alphanumeric, ., _, -)"}
       end
     end)
   end
@@ -252,78 +227,61 @@ defmodule Sixnet.Overlay.Policy.Validator do
     do: {%{}, [%{path: "$.tagOwners", message: "tagOwners must be a JSON object"}]}
 
   defp validate_tag_owner_list(owners, path, group_names) when is_list(owners) and owners != [] do
-    owners
-    |> Enum.with_index()
-    |> Enum.reduce({[], []}, fn {owner, idx}, {acc, errs} ->
-      opath = "#{path}[#{idx}]"
-
-      cond do
-        not is_binary(owner) or String.trim(owner) == "" ->
-          {acc, errs ++ [%{path: opath, message: "tag owner must be a non-empty string"}]}
-
-        String.trim(owner) == "*" ->
-          {acc ++ ["*"], errs}
-
-        String.starts_with?(String.trim(owner), "group:") ->
-          trimmed = String.trim(owner)
-
-          if MapSet.member?(group_names, trimmed) do
-            {acc ++ [trimmed], errs}
-          else
-            {acc, errs ++ [%{path: opath, message: "undefined group #{inspect(trimmed)}"}]}
-          end
-
-        String.starts_with?(String.trim(owner), "user:") ->
-          rest = owner |> String.trim() |> String.trim_leading("user:")
-
-          case Ecto.UUID.cast(rest) do
-            {:ok, uuid} ->
-              {acc ++ ["user:" <> uuid], errs}
-
-            :error ->
-              {acc, errs ++ [%{path: opath, message: "user: owner must contain a valid UUID"}]}
-          end
-
-        String.starts_with?(String.trim(owner), "tag:") or
-          String.starts_with?(String.trim(owner), "autogroup:") or
-            String.starts_with?(String.trim(owner), "link:") ->
-          {acc,
-           errs ++
-             [%{path: opath, message: "tag owners must be a group, user identifier, or \"*\""}]}
-
-        true ->
-          {acc ++ [String.trim(owner)], errs}
-      end
-    end)
+    each(owners, path, fn owner, _path -> validate_tag_owner(owner, group_names) end)
   end
 
   defp validate_tag_owner_list(_other, path, _group_names),
     do: {[], [%{path: path, message: "tagOwners value must be a non-empty list of owners"}]}
+
+  defp validate_tag_owner(owner, _group_names) when not is_binary(owner),
+    do: {:error, "tag owner must be a non-empty string"}
+
+  defp validate_tag_owner(owner, group_names) do
+    owner = String.trim(owner)
+
+    cond do
+      owner == "" ->
+        {:error, "tag owner must be a non-empty string"}
+
+      owner == "*" ->
+        {:ok, owner}
+
+      String.starts_with?(owner, "group:") ->
+        if MapSet.member?(group_names, owner),
+          do: {:ok, owner},
+          else: {:error, "undefined group #{inspect(owner)}"}
+
+      String.starts_with?(owner, "user:") ->
+        case owner |> String.trim_leading("user:") |> Ecto.UUID.cast() do
+          {:ok, uuid} -> {:ok, "user:" <> uuid}
+          :error -> {:error, "user: owner must contain a valid UUID"}
+        end
+
+      String.starts_with?(owner, "tag:") or String.starts_with?(owner, "autogroup:") or
+          String.starts_with?(owner, "link:") ->
+        {:error, "tag owners must be a group, user identifier, or \"*\""}
+
+      true ->
+        {:ok, owner}
+    end
+  end
 
   # ── Classic `acls` rules ──────────────────────────────────────────────────
 
   defp validate_acls(nil, _ctx), do: {[], []}
 
   defp validate_acls(acls, _ctx) when is_list(acls) and length(acls) > @max_acls do
-    {[], [%{path: "$.acls", message: "at most #{@max_acls} ACL rules are allowed"}]}
+    {[], too_many("$.acls", "at most #{@max_acls} ACL rules are allowed")}
   end
 
   defp validate_acls(acls, ctx) when is_list(acls) do
-    acls
-    |> Enum.with_index()
-    |> Enum.reduce({[], []}, fn {rule, idx}, {acc, errs} ->
-      case validate_acl_rule(rule, idx, ctx) do
-        {:ok, norm} -> {acc ++ [norm], errs}
-        {:error, r_errs} -> {acc, errs ++ r_errs}
-      end
-    end)
+    each(acls, "$.acls", &validate_acl_rule(&1, &2, ctx))
   end
 
   defp validate_acls(_other, _ctx),
     do: {[], [%{path: "$.acls", message: "acls must be a list of rules"}]}
 
-  defp validate_acl_rule(%{} = rule, idx, ctx) do
-    path = "$.acls[#{idx}]"
+  defp validate_acl_rule(%{} = rule, path, ctx) do
     key_errs = check_allowed_keys(rule, @allowed_acl_keys, path)
 
     action_errs =
@@ -364,21 +322,12 @@ defmodule Sixnet.Overlay.Policy.Validator do
     end
   end
 
-  defp validate_acl_rule(_other, idx, _ctx) do
-    {:error, [%{path: "$.acls[#{idx}]", message: "ACL rule must be a JSON object"}]}
+  defp validate_acl_rule(_other, path, _ctx) do
+    {:error, [%{path: path, message: "ACL rule must be a JSON object"}]}
   end
 
   defp validate_acl_dst_list(dsts, path, proto, ctx) when is_list(dsts) and dsts != [] do
-    dsts
-    |> Enum.with_index()
-    |> Enum.reduce({[], []}, fn {entry, idx}, {acc, errs} ->
-      epath = "#{path}[#{idx}]"
-
-      case parse_acl_dst(entry, proto, ctx) do
-        {:ok, norm} -> {acc ++ [norm], errs}
-        {:error, msg} -> {acc, errs ++ [%{path: epath, message: msg}]}
-      end
-    end)
+    each(dsts, path, fn entry, _path -> parse_acl_dst(entry, proto, ctx) end)
   end
 
   defp validate_acl_dst_list(_other, path, _proto, _ctx),
@@ -389,25 +338,17 @@ defmodule Sixnet.Overlay.Policy.Validator do
   defp validate_grants(nil, _ctx), do: {[], []}
 
   defp validate_grants(grants, _ctx) when is_list(grants) and length(grants) > @max_grants do
-    {[], [%{path: "$.grants", message: "at most #{@max_grants} grant rules are allowed"}]}
+    {[], too_many("$.grants", "at most #{@max_grants} grant rules are allowed")}
   end
 
   defp validate_grants(grants, ctx) when is_list(grants) do
-    grants
-    |> Enum.with_index()
-    |> Enum.reduce({[], []}, fn {rule, idx}, {acc, errs} ->
-      case validate_grant_rule(rule, idx, ctx) do
-        {:ok, norm} -> {acc ++ [norm], errs}
-        {:error, r_errs} -> {acc, errs ++ r_errs}
-      end
-    end)
+    each(grants, "$.grants", &validate_grant_rule(&1, &2, ctx))
   end
 
   defp validate_grants(_other, _ctx),
     do: {[], [%{path: "$.grants", message: "grants must be a list of rules"}]}
 
-  defp validate_grant_rule(%{} = rule, idx, ctx) do
-    path = "$.grants[#{idx}]"
+  defp validate_grant_rule(%{} = rule, path, ctx) do
     key_errs = check_allowed_keys(rule, @allowed_grant_keys, path)
 
     {srcs, src_errs} = validate_selector_list(Map.get(rule, "src"), "#{path}.src", ctx, :src)
@@ -425,8 +366,8 @@ defmodule Sixnet.Overlay.Policy.Validator do
     end
   end
 
-  defp validate_grant_rule(_other, idx, _ctx) do
-    {:error, [%{path: "$.grants[#{idx}]", message: "grant rule must be a JSON object"}]}
+  defp validate_grant_rule(_other, path, _ctx) do
+    {:error, [%{path: path, message: "grant rule must be a JSON object"}]}
   end
 
   # ── Bilateral provider `exports` rules ────────────────────────────────────
@@ -434,25 +375,17 @@ defmodule Sixnet.Overlay.Policy.Validator do
   defp validate_exports(nil, _ctx), do: {[], []}
 
   defp validate_exports(exports, _ctx) when is_list(exports) and length(exports) > @max_exports do
-    {[], [%{path: "$.exports", message: "at most #{@max_exports} export rules are allowed"}]}
+    {[], too_many("$.exports", "at most #{@max_exports} export rules are allowed")}
   end
 
   defp validate_exports(exports, ctx) when is_list(exports) do
-    exports
-    |> Enum.with_index()
-    |> Enum.reduce({[], []}, fn {rule, idx}, {acc, errs} ->
-      case validate_export_rule(rule, idx, ctx) do
-        {:ok, norm} -> {acc ++ [norm], errs}
-        {:error, r_errs} -> {acc, errs ++ r_errs}
-      end
-    end)
+    each(exports, "$.exports", &validate_export_rule(&1, &2, ctx))
   end
 
   defp validate_exports(_other, _ctx),
     do: {[], [%{path: "$.exports", message: "exports must be a list of rules"}]}
 
-  defp validate_export_rule(%{} = rule, idx, ctx) do
-    path = "$.exports[#{idx}]"
+  defp validate_export_rule(%{} = rule, path, ctx) do
     key_errs = check_allowed_keys(rule, @allowed_export_keys, path)
 
     {to, to_errs} =
@@ -483,23 +416,14 @@ defmodule Sixnet.Overlay.Policy.Validator do
     end
   end
 
-  defp validate_export_rule(_other, idx, _ctx) do
-    {:error, [%{path: "$.exports[#{idx}]", message: "export rule must be a JSON object"}]}
+  defp validate_export_rule(_other, path, _ctx) do
+    {:error, [%{path: path, message: "export rule must be a JSON object"}]}
   end
 
   # ── `ip` spec list for `grants` and `exports` ─────────────────────────────
 
   defp validate_ip_list(ips, path) when is_list(ips) and ips != [] do
-    ips
-    |> Enum.with_index()
-    |> Enum.reduce({[], []}, fn {entry, idx}, {acc, errs} ->
-      epath = "#{path}[#{idx}]"
-
-      case parse_ip_spec(entry) do
-        {:ok, norm} -> {acc ++ [norm], errs}
-        {:error, msg} -> {acc, errs ++ [%{path: epath, message: msg}]}
-      end
-    end)
+    each(ips, path, fn entry, _path -> parse_ip_spec(entry) end)
   end
 
   defp validate_ip_list(_other, path),
@@ -535,16 +459,7 @@ defmodule Sixnet.Overlay.Policy.Validator do
   # ── Shared selector list & autogroup:self validation ──────────────────────
 
   defp validate_selector_list(list, path, ctx, role) when is_list(list) and list != [] do
-    list
-    |> Enum.with_index()
-    |> Enum.reduce({[], []}, fn {entry, idx}, {acc, errs} ->
-      epath = "#{path}[#{idx}]"
-
-      case validate_selector(entry, ctx, role) do
-        {:ok, norm} -> {acc ++ [norm], errs}
-        {:error, msg} -> {acc, errs ++ [%{path: epath, message: msg}]}
-      end
-    end)
+    each(list, path, fn entry, _path -> validate_selector(entry, ctx, role) end)
   end
 
   defp validate_selector_list(_other, path, _ctx, _role),
@@ -571,25 +486,17 @@ defmodule Sixnet.Overlay.Policy.Validator do
   defp validate_tests(nil, _ctx), do: {[], []}
 
   defp validate_tests(tests, _ctx) when is_list(tests) and length(tests) > @max_tests do
-    {[], [%{path: "$.tests", message: "at most #{@max_tests} tests are allowed"}]}
+    {[], too_many("$.tests", "at most #{@max_tests} tests are allowed")}
   end
 
   defp validate_tests(tests, ctx) when is_list(tests) do
-    tests
-    |> Enum.with_index()
-    |> Enum.reduce({[], []}, fn {test, idx}, {acc, errs} ->
-      case validate_test(test, idx, ctx) do
-        {:ok, norm} -> {acc ++ [norm], errs}
-        {:error, t_errs} -> {acc, errs ++ t_errs}
-      end
-    end)
+    each(tests, "$.tests", &validate_test(&1, &2, ctx))
   end
 
   defp validate_tests(_other, _ctx),
     do: {[], [%{path: "$.tests", message: "tests must be a list"}]}
 
-  defp validate_test(%{} = test, idx, ctx) do
-    path = "$.tests[#{idx}]"
+  defp validate_test(%{} = test, path, ctx) do
     key_errs = check_allowed_keys(test, @allowed_test_keys, path)
 
     {src, src_errs} =
@@ -635,8 +542,8 @@ defmodule Sixnet.Overlay.Policy.Validator do
     end
   end
 
-  defp validate_test(_other, idx, _ctx) do
-    {:error, [%{path: "$.tests[#{idx}]", message: "test entry must be a JSON object"}]}
+  defp validate_test(_other, path, _ctx) do
+    {:error, [%{path: path, message: "test entry must be a JSON object"}]}
   end
 
   defp validate_test_src(src, ctx) do
@@ -653,16 +560,7 @@ defmodule Sixnet.Overlay.Policy.Validator do
   defp validate_test_targets(nil, _path, _proto, _ctx), do: {[], []}
 
   defp validate_test_targets(list, path, proto, ctx) when is_list(list) do
-    list
-    |> Enum.with_index()
-    |> Enum.reduce({[], []}, fn {entry, idx}, {acc, errs} ->
-      epath = "#{path}[#{idx}]"
-
-      case parse_test_target(entry, proto, ctx) do
-        {:ok, norm} -> {acc ++ [norm], errs}
-        {:error, msg} -> {acc, errs ++ [%{path: epath, message: msg}]}
-      end
-    end)
+    each(list, path, fn entry, _path -> parse_test_target(entry, proto, ctx) end)
   end
 
   defp validate_test_targets(_other, path, _proto, _ctx),
@@ -983,7 +881,7 @@ defmodule Sixnet.Overlay.Policy.Validator do
   @doc false
   @spec cidr_contains?(tuple(), non_neg_integer(), tuple()) :: boolean()
   def cidr_contains?(net_addr, mask, ip_addr) do
-    ipv6_to_int(mask_ipv6(ip_addr, mask)) == ipv6_to_int(mask_ipv6(net_addr, mask))
+    bxor(ipv6_to_int(net_addr), ipv6_to_int(ip_addr)) >>> (128 - mask) == 0
   end
 
   defp mask_ipv6(addr, 128), do: addr
@@ -1011,6 +909,48 @@ defmodule Sixnet.Overlay.Policy.Validator do
       n &&& 0xFFFF
     }
   end
+
+  # ── Reading a list, and an object, entry by entry ─────────────────────────
+
+  # `read` is given each entry and its path, and answers `{:ok, normalized}`,
+  # `{:error, message}` or `{:error, diagnostics}`. Both lists are built
+  # backwards, so the time goes with the entries.
+  defp each(list, path, read) do
+    {normalized, errors, _next} =
+      Enum.reduce(list, {[], [], 0}, fn entry, {normalized, errors, at} ->
+        path = "#{path}[#{at}]"
+
+        case read.(entry, path) do
+          {:ok, read} -> {[read | normalized], errors, at + 1}
+          {:error, said} -> {normalized, Enum.reverse(diagnostics(said, path), errors), at + 1}
+        end
+      end)
+
+    {Enum.reverse(normalized), Enum.reverse(errors)}
+  end
+
+  # The same for an object. `read` is given each name, its value and its path,
+  # and answers `{:error, message}` or `{normalized, diagnostics}`. A name is
+  # read before its value, so what is under a wrong name is not looked at.
+  defp each_named(object, path, read) do
+    {normalized, errors} =
+      Enum.reduce(object, {%{}, []}, fn {name, value}, {normalized, errors} ->
+        path = "#{path}.#{name}"
+
+        case read.(name, value, path) do
+          {:error, said} -> {normalized, Enum.reverse(diagnostics(said, path), errors)}
+          {read, []} -> {Map.put(normalized, name, read), errors}
+          {_read, said} -> {normalized, Enum.reverse(said, errors)}
+        end
+      end)
+
+    {normalized, Enum.reverse(errors)}
+  end
+
+  defp diagnostics(said, path) when is_binary(said), do: [%{path: path, message: said}]
+  defp diagnostics(said, _path) when is_list(said), do: said
+
+  defp too_many(path, message), do: [%{path: path, message: message, code: "too_large"}]
 
   # ── Utilities ─────────────────────────────────────────────────────────────
 
