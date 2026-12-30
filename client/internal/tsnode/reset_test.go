@@ -475,3 +475,64 @@ func TestAConnectionThatWasOverBeforeItWasFoundHasNobodyToAsk(t *testing.T) {
 		t.Errorf("it answered %v, want that it is closed", err)
 	}
 }
+
+// A connection says that it is over once its far end has broken it, though the
+// far end had ended its side before, and not where it has only done that. One
+// that is held to the node's rules says what the connection under it does, the
+// netstack's or a kernel's.
+func TestAConnectionSaysWhetherItsFarEndIsGone(t *testing.T) {
+	netstacks := func(t *testing.T) (near, far net.Conn) {
+		m := newInMemory(t)
+		far, near = m.dial()
+		return newResettable(near.(*gonet.TCPConn), m.stack, near.LocalAddr(), near.RemoteAddr()), far
+	}
+	kernel := func(t *testing.T) (near, far net.Conn) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		if far, err = net.Dial("tcp", ln.Addr().String()); err != nil {
+			t.Fatal(err)
+		}
+		if near, err = ln.Accept(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { near.Close(); far.Close() })
+		return near, far
+	}
+	for name, c := range map[string]struct {
+		open     func(t *testing.T) (near, far net.Conn)
+		finishes bool
+	}{
+		"the netstack's, that had finished": {netstacks, true},
+		"the netstack's, that had not":      {netstacks, false},
+		"a kernel's, that had finished":     {kernel, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			under, far := c.open(t)
+			near := &held{Conn: under}
+			if c.finishes {
+				if err := far.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+				_ = near.SetReadDeadline(time.Now().Add(10 * time.Second))
+				if _, err := near.Read(make([]byte, 1)); err != io.EOF {
+					t.Fatalf("it read %v, want the end", err)
+				}
+			}
+			if near.Gone() {
+				t.Error("a far end that is there is said to be gone")
+			}
+			_ = (&held{Conn: far}).reset()
+			for deadline := time.Now().Add(10 * time.Second); !near.Gone(); time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("a far end that is gone is not said to be")
+				}
+			}
+		})
+	}
+	if !(&resettable{}).Gone() {
+		t.Error("a connection that was over before it was handed on is said to be there")
+	}
+}

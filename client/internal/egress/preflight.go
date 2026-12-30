@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/carry"
+	"github.com/sho/6net/client/internal/undelivered"
 )
 
 // Preflight is the loopback CONNECT proxy a case node points HTTPS_PROXY at.
@@ -286,7 +287,24 @@ func (p *Preflight) handle(client net.Conn) {
 	//
 	// What the program said before the relay was reached is read already.
 	early, _ := br.Peek(br.Buffered())
-	carry.Both(carried.life, upstream, client, early, carry.Linger)
+	carry.Noting(carried.life, upstream, client, early, carry.Linger, func() { go carried.watch(client, upstream) })
+}
+
+// watch asks after a program that has finished sending, and once it is found to
+// be gone resets the relay's side, which has everything the program said by
+// then: nobody waits for the answer, and the relay can give the tunnel's place
+// back. A program that is there keeps its tunnel.
+//
+// The relay has been told that the stream ended, so to stop the carrying would
+// close its side the ordinary way, and tell it nothing.
+func (c *carriage) watch(program, relay net.Conn) {
+	undelivered.Ask(program)
+	if !undelivered.UntilGone(program, c.life.Done()) {
+		return
+	}
+	undelivered.Wait(relay, carry.Linger, time.Now().Add(carry.Silence), c.life.Done())
+	carry.Reset(relay)
+	c.cut()
 }
 
 // The name matched is the name dialled, so the preflight's fast refusal must be

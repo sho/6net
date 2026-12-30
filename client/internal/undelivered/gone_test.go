@@ -4,7 +4,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -67,4 +69,41 @@ func TestAFarSideThatIsGoneIsToldFromOneThatHasFinished(t *testing.T) {
 	if Gone(near) {
 		t.Error("a pipe cannot tell, and says that its far side is gone")
 	}
+}
+
+// told keeps what it was told of keep-alive, and how it answers for itself.
+type told struct {
+	net.Conn
+	config net.KeepAliveConfig
+	gone   atomic.Bool
+}
+
+func (c *told) SetKeepAliveConfig(config net.KeepAliveConfig) error {
+	c.config = config
+	return nil
+}
+func (c *told) Gone() bool { return c.gone.Load() }
+
+// A far side is asked every two seconds, and its answer looked at as often, until
+// it is gone or nobody wants to know.
+func TestAFarSideIsAskedEveryTwoSeconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := &told{}
+		Ask(conn)
+		if want := (net.KeepAliveConfig{Enable: true, Idle: 2 * time.Second, Interval: 2 * time.Second, Count: 3}); conn.config != want {
+			t.Errorf("it was told %+v, want %+v", conn.config, want)
+		}
+		began := time.Now()
+		time.AfterFunc(5*time.Second, func() { conn.gone.Store(true) })
+		if !UntilGone(conn, nil) || time.Since(began) != 6*time.Second {
+			t.Errorf("a far side gone after five seconds was found so after %s, want six", time.Since(began))
+		}
+		conn.gone.Store(false)
+		over := make(chan struct{})
+		began = time.Now()
+		time.AfterFunc(5*time.Second, func() { close(over) })
+		if UntilGone(conn, over) || time.Since(began) != 5*time.Second {
+			t.Errorf("a far side that is there was given up after %s", time.Since(began))
+		}
+	})
 }

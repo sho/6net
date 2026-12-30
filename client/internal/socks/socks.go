@@ -344,10 +344,6 @@ func (p *Proxy) connected(c *connection, peer string) bool {
 	return c.life.Err() == nil
 }
 
-// asks is how often a program that has finished sending is asked whether it is
-// there, and how often the answer is looked at.
-const asks = 2 * time.Second
-
 // finished says that c's program has ended its stream, and gives c up once the
 // program is found to be gone: at once on a unix socket, and on a loopback port
 // once this machine's system has forgotten its end of the connection, which is a
@@ -356,22 +352,10 @@ func (p *Proxy) finished(c *connection) {
 	p.mu.Lock()
 	c.finished = time.Now()
 	p.mu.Unlock()
-	if tcp, ok := c.Conn.(*net.TCPConn); ok {
-		_ = tcp.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: asks, Interval: asks, Count: 3})
-	}
+	undelivered.Ask(c.Conn)
 	p.each.Go(func() {
-		tick := time.NewTicker(asks)
-		defer tick.Stop()
-		for {
-			select {
-			case <-c.life.Done():
-				return
-			case <-tick.C:
-			}
-			if undelivered.Gone(c.Conn) {
-				c.end()
-				return
-			}
+		if undelivered.UntilGone(c.Conn, c.life.Done()) {
+			c.end()
 		}
 	})
 }

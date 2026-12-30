@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/carry"
+	"github.com/sho/6net/client/internal/undelivered/undeliveredtest"
 )
 
 func count(p *Proxy) int {
@@ -148,7 +149,7 @@ func TestAProgramThatIsGoneGivesItsPlaceBackAndOneThatWaitsKeepsIt(t *testing.T)
 		goes    func(t *testing.T, program net.Conn)
 	}{
 		"on a port, it breaks":     {"tcp", breaks},
-		"on a port, it hangs up":   {"tcp", hangsUp},
+		"on a port, it hangs up":   {"tcp", undeliveredtest.HangsUp},
 		"on a socket, it hangs up": {"unix", func(_ *testing.T, program net.Conn) { _ = program.Close() }},
 		"on a port, it waits":      {"tcp", nil},
 		"on a socket, it waits":    {"unix", nil},

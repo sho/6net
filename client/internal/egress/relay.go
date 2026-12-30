@@ -17,6 +17,7 @@ import (
 
 	"github.com/sho/6net/client/internal/carry"
 	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/undelivered"
 )
 
 // PeerResolver attributes an inbound overlay connection to the address that
@@ -659,7 +660,19 @@ func (r *Relay) handle(client net.Conn) {
 	if linger == 0 {
 		linger = carry.Linger
 	}
-	toHost, fromHost := carry.Both(ctx, upstream, client, early, linger)
+	// A client that has finished sending is read no more, so that it has gone
+	// has to be looked for: its proxy resets the connection once its program is
+	// gone, and its system, asked (alive), once nobody there knows of it. The
+	// host has what it said, and nobody waits for the answer.
+	carrying, over := context.WithCancel(ctx)
+	defer over()
+	toHost, fromHost := carry.Noting(carrying, upstream, client, early, linger, func() {
+		go func() {
+			if undelivered.UntilGone(client, carrying.Done()) {
+				over()
+			}
+		}()
+	})
 
 	// The tunnel is over. Its report has its own time limit, and holds nobody
 	// else's place.

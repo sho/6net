@@ -161,6 +161,21 @@ func (c *resettable) Queued() (int64, bool) {
 	return c.queued()(), true
 }
 
+// Gone reports whether the connection is over other than by this end's closing
+// it: its far end reset it or stopped answering, or both ends finished and have
+// everything (package undelivered). A connection whose far end has only ended
+// its side is not over.
+func (c *resettable) Gone() bool {
+	if c.own == nil {
+		return true
+	}
+	switch tcp.EndpointState(c.own.State()) {
+	case tcp.StateError, tcp.StateClose:
+		return true
+	}
+	return false
+}
+
 // ended reports, for a connection that has no more to read, whether its far
 // end ended its side.
 //
@@ -307,6 +322,9 @@ func AddrPort(addr net.Addr) (netip.AddrPort, error) {
 
 // Queued is what the connection under it answers.
 func (c *held) Queued() (int64, bool) { return undelivered.Bytes(c.Conn) }
+
+// Gone is what the connection under it answers.
+func (c *held) Gone() bool { return undelivered.Gone(c.Conn) }
 
 // SetKeepAliveConfig is what the connection under it does with it, a kernel's
 // or the netstack's.

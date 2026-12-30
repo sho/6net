@@ -1,4 +1,4 @@
-package socks
+package undeliveredtest
 
 import (
 	"net"
@@ -7,9 +7,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// hangsUp has a program close its connection, whose system then forgets it
+// HangsUp has a program close its connection, whose system then forgets it
 // after a second and not after a minute.
-func hangsUp(t *testing.T, program net.Conn) {
+func HangsUp(t *testing.T, program net.Conn) {
 	t.Helper()
 	raw, err := program.(*net.TCPConn).SyscallConn()
 	if err != nil {
