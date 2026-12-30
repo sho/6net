@@ -372,6 +372,29 @@ defmodule Sixnet.Overlay.RenderWorkerTest do
       assert Enum.map(config["services"], & &1["kind"]) == ["gateway"]
     end
 
+    test "a path the gateway holds to a service on its own node leases nothing, and one on " <>
+           "another node is still leased",
+         ctx do
+      relay = relay(ctx)
+      own = relay(%{ctx | server: ctx.gateway.node}, 9443)
+
+      {:ok, path} =
+        Overlay.grant_reach(ctx.scope, %{
+          grantee_node_id: ctx.gateway.node.id,
+          service_id: own.id,
+          basis: :explicit,
+          expires_at: @expires_at
+        })
+
+      assert path.status == :active
+      assert :ok = render(ctx.gateway.node)
+      assert [%NodeConfigRevision{rendered: config}] = configs(ctx.gateway.node)
+
+      # It hosts both, and leases neither of them.
+      assert Enum.map(config["services"], & &1["port"]) == [443, 9443]
+      assert Enum.map(config["leasable"], & &1["id"]) == [relay.id]
+    end
+
     test "a revoked node renders nothing", ctx do
       {:ok, _node} =
         Overlay.revoke_node(ctx.scope, ctx.laptop, network_of(ctx.scope), "seized")
