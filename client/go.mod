@@ -13,7 +13,13 @@ require (
 	// gvisor is a DIRECT require because internal/tsnode reaches netstack.Impl's
 	// gonet types through it, and it must move with the tailscale pin as one
 	// pair — never `go get -u`'d on its own.
-	gvisor.dev/gvisor v0.0.0-20260224225140-573d5e7127a8
+	//
+	// It is ahead of the one genscale names, this once, for a fix genscale has
+	// no tag with yet: "netstack: drain all packets from GRO buckets on Flush"
+	// (google/gvisor f5e3f6030c76), which 228ec6ab212d is the first published
+	// version to have. internal/tsnode/flush_test.go holds the pin to it. The
+	// two are one pair again at the next genscale tag.
+	gvisor.dev/gvisor v0.0.0-20260929020608-228ec6ab212d
 	tailscale.com v1.101.0-pre
 )
 
@@ -41,7 +47,7 @@ require (
 	github.com/jsimonetti/rtnetlink v1.4.0 // indirect
 	github.com/klauspost/compress v1.18.5 // indirect
 	github.com/mdlayher/netlink v1.7.3-0.20250113171957-fbb4dce95f42 // indirect
-	github.com/mdlayher/socket v0.5.0 // indirect
+	github.com/mdlayher/socket v0.5.1 // indirect
 	github.com/mitchellh/go-ps v1.0.0 // indirect
 	github.com/pires/go-proxyproto v0.8.1 // indirect
 	github.com/safchain/ethtool v0.3.0 // indirect
@@ -56,14 +62,14 @@ require (
 	github.com/x448/float16 v0.8.4 // indirect
 	go4.org/mem v0.0.0-20240501181205-ae6ca9944745 // indirect
 	golang.org/x/crypto v0.58.0 // indirect
-	golang.org/x/exp v0.0.0-20250620022241-b7579e27df2b // indirect
+	golang.org/x/exp v0.0.0-20250711185948-6ae5c78190dc // indirect
 	golang.org/x/image v0.47.0 // indirect
 	golang.org/x/mod v0.42.0 // indirect
 	golang.org/x/oauth2 v0.36.0 // indirect
 	golang.org/x/sync v0.24.0 // indirect
 	golang.org/x/term v0.47.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
-	golang.org/x/time v0.12.0 // indirect
+	golang.org/x/time v0.15.0 // indirect
 	golang.org/x/tools v0.52.0 // indirect
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 	golang.zx2c4.com/wireguard/windows v0.5.3 // indirect
