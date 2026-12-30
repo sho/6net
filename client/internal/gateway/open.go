@@ -267,6 +267,12 @@ func (l *Lease) left(keeper Keeper, now time.Time) []*carried {
 // the node is the next thing to go. The caller is closed with a reset, so that
 // an answer that was cut does not read as a whole one, unless its answer had
 // ended already (release). Closing it also ends the copy that was reading it.
+//
+// What is queued for the service is delivered to one that reads it, and kept
+// no longer than Silence for one that does not. The lease does not hold its
+// slot for that: no other lease is made to a service while it is withdrawn.
+// It does hold it for a caller that is still to have the rest of an answer
+// that ended (release).
 func (l *Lease) sever(c *carried) (closed, connected bool) {
 	l.mu.Lock()
 	if _, held := l.leases[c]; !held || c.closed {

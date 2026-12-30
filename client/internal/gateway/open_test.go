@@ -1421,6 +1421,10 @@ func TestTheDirectoryAndTheNodesRuleKeepAndCloseTheSameLeases(t *testing.T) {
 		after   time.Duration
 		present bool
 	}
+	// back is how long a service is there before it goes away, the first time
+	// and the second. The node reads its rules once a second, and does not see
+	// one that came and went between two readings.
+	const back = 2 * time.Second
 	sequences := map[string]struct {
 		steps []step
 		// closed is whether the lease is closed by the end, and since is the
@@ -1428,10 +1432,10 @@ func TestTheDirectoryAndTheNodesRuleKeepAndCloseTheSameLeases(t *testing.T) {
 		closed bool
 		since  int
 	}{
-		"away for a second and back":              {steps: []step{{0, false}, {time.Second, true}}},
-		"away twice for a second, a second apart": {steps: []step{{0, false}, {time.Second, true}, {time.Second, false}, {time.Second, true}}},
-		"away for good":                           {steps: []step{{0, false}}, closed: true, since: 0},
-		"away, back, and away for good":           {steps: []step{{0, false}, {time.Second, true}, {time.Second, false}}, closed: true, since: 2},
+		"away for a second and back":                 {steps: []step{{0, false}, {time.Second, true}}},
+		"away twice for a second, two seconds apart": {steps: []step{{0, false}, {time.Second, true}, {back, false}, {time.Second, true}}},
+		"away for good":                              {steps: []step{{0, false}}, closed: true, since: 0},
+		"away, back, and away for good":              {steps: []step{{0, false}, {time.Second, true}, {back, false}}, closed: true, since: 2},
 	}
 
 	admitting := []tsnode.SeamedRule{{
@@ -1473,7 +1477,7 @@ func TestTheDirectoryAndTheNodesRuleKeepAndCloseTheSameLeases(t *testing.T) {
 		// The node has read its rules and admits the connection before
 		// anything is taken away: a connection it never admitted is not its
 		// to close.
-		time.Sleep(time.Second)
+		time.Sleep(back)
 
 		var decisive time.Time
 		for i, s := range steps {

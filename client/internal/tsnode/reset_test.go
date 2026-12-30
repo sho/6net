@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -64,9 +65,9 @@ func TestANetstackWithoutItsStackIsRefused(t *testing.T) {
 	}
 }
 
-// A node on a library without the field is refused as it starts, and not when
+// A node on a library without a field it reads is refused as it starts, and not when
 // a connection has to be reset. The engine is a real one: the same server is
-// taken once the field is where the node looks.
+// taken once each field is where the node looks.
 func TestANodeDoesNotStartOnALibraryWithoutTheField(t *testing.T) {
 	quietLibrary()
 	control := &testcontrol.Server{Logf: t.Logf}
@@ -78,22 +79,27 @@ func TestANodeDoesNotStartOnALibraryWithoutTheField(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pinned := stackField
-	t.Cleanup(func() { stackField = pinned })
-	stackField = "notThere"
-	node, err := New(srv)
-	if err == nil || node != nil {
-		t.Fatalf("New answered %v and %v on a library without the field, want a refusal", node, err)
-	}
-	for _, want := range []string{"notThere", version.Genscale} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("the refusal does not name %q: %v", want, err)
+	for name, field := range map[string]*string{
+		"the stack":         &stackField,
+		"the queue":         &queueCount[0],
+		"the queue's count": &queueCount[1],
+	} {
+		pinned := *field
+		*field = "notThere"
+		node, err := New(srv)
+		*field = pinned
+		if err == nil || node != nil {
+			t.Fatalf("New answered %v and %v on a library without the field of %s, want a refusal", node, err, name)
+		}
+		for _, want := range []string{"notThere", version.Genscale} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the refusal for %s does not name %q: %v", name, want, err)
+			}
 		}
 	}
 
-	stackField = pinned
 	if _, err := New(srv); err != nil {
-		t.Errorf("the same server, with the field where the node looks: %v", err)
+		t.Errorf("the same server, with the fields where the node looks: %v", err)
 	}
 }
 
@@ -107,15 +113,51 @@ type inMemory struct {
 }
 
 // losing is the stack's link to itself, which loses what the dialling end
-// sends once it is told to.
+// sends once it is told to: all of it, or steadily some.
 type losing struct {
 	stack.LinkEndpoint
 	lost atomic.Bool
+
+	// every has one in so many of the dialling end's segments lost, the first
+	// two times each is sent. small has them small.
+	every atomic.Int32
+	small bool
+	mu    sync.Mutex
+	sent  map[uint32]int // times each segment was sent, by its sequence number
+}
+
+func (l *losing) MTU() uint32 {
+	if l.small {
+		return 1280
+	}
+	return l.LinkEndpoint.MTU()
+}
+
+// loses says whether a segment of the dialling end is lost.
+func (l *losing) loses(segment header.TCP) bool {
+	every := int(l.every.Load())
+	if every == 0 {
+		return l.lost.Load()
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.sent == nil {
+		l.sent = map[uint32]int{}
+	}
+	at := segment.SequenceNumber()
+	if _, before := l.sent[at]; !before {
+		l.sent[at] = 0
+		if len(l.sent)%every != 0 {
+			l.sent[at] = 2
+		}
+	}
+	l.sent[at]++
+	return l.sent[at] <= 2
 }
 
 func (l *losing) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
 	for _, pkt := range pkts.AsSlice() {
-		if l.lost.Load() && header.TCP(pkt.TransportHeader().Slice()).SourcePort() == callersPort {
+		if segment := header.TCP(pkt.TransportHeader().Slice()); segment.SourcePort() == callersPort && l.loses(segment) {
 			continue
 		}
 		var one stack.PacketBufferList
@@ -131,7 +173,12 @@ const servicePort, callersPort = 4444, 40123
 
 func newInMemory(t *testing.T) *inMemory {
 	t.Helper()
-	m := &inMemory{t: t, address: tcpip.AddrFromSlice(net.ParseIP("fd06:6e7:0:1::1")), link: &losing{LinkEndpoint: loopback.New()}}
+	return newInMemoryOver(t, &losing{LinkEndpoint: loopback.New()})
+}
+
+func newInMemoryOver(t *testing.T, link *losing) *inMemory {
+	t.Helper()
+	m := &inMemory{t: t, address: tcpip.AddrFromSlice(net.ParseIP("fd06:6e7:0:1::1")), link: link}
 	m.stack = stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
