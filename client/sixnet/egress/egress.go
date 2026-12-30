@@ -24,6 +24,7 @@ import (
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/traffic"
 	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/undelivered"
 )
 
 type (
@@ -474,7 +475,7 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 			},
 		}
 
-		ln, err := net.Listen("tcp", listenAddr)
+		ln, err := undelivered.Listen("tcp", listenAddr)
 		if err != nil {
 			return fmt.Errorf("binding the preflight proxy on loopback: %w", err)
 		}

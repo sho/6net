@@ -35,6 +35,7 @@ import (
 
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/undelivered"
 )
 
 // Username is the name a client gives with the password. RFC 1929 wants one,
@@ -291,7 +292,7 @@ func listen(spec Spec) (net.Listener, error) {
 		if at, err := netip.ParseAddrPort(spec.Address); err != nil || !at.Addr().IsLoopback() {
 			return nil, fmt.Errorf("%q is not a loopback address and port", spec.Address)
 		}
-		return net.Listen("tcp", spec.Address)
+		return undelivered.Listen("tcp", spec.Address)
 	case "unix":
 		return listenUnix(spec.Address)
 	}

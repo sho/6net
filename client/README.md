@@ -2503,6 +2503,8 @@ leases", below).
     hour or more as it comes (`net.ipv4.tcp_retries2`). A write that is
     waiting on such a caller ends sooner, by the limit on a write, in eleven
     minutes or so.
+- **A lease's connection is plain TCP.** A caller that offers Multipath TCP is
+  answered as by a system that has none, and goes on without it.
 - **No organization can take every lease slot.** A gateway carries 64 leases
   at once. The leases to one organization's services may hold 32 of them,
   and the next is answered 429 and nothing else, as a lease is when all 64

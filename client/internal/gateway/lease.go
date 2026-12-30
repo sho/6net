@@ -22,6 +22,7 @@ import (
 
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/undelivered"
 )
 
 // The lease API is the app's ONE way onto the overlay.
@@ -456,8 +457,9 @@ type Lease struct {
 	logf      func(string, ...any)
 	mux       *http.ServeMux
 
-	// listen binds a lease's listener. It is net.Listen, and a field so that
-	// a test can have a bind fail: a slot taken for a lease whose listener
+	// listen binds a lease's listener. It is undelivered.Listen, because the
+	// lease asks what of an answer its caller does not have yet, and a field so
+	// that a test can have a bind fail: a slot taken for a lease whose listener
 	// cannot be bound has to come back.
 	listen func(network, address string) (net.Listener, error)
 }
@@ -491,7 +493,7 @@ func NewLease(secrets [][]byte, directory Directory, dial Dialer, logf func(stri
 		dial:      dial,
 		logf:      logf,
 		slots:     leaseSlots,
-		listen:    net.Listen,
+		listen:    undelivered.Listen,
 	}
 
 	// A mux rather than a hand-rolled check, so a wrong method is a 405 and a

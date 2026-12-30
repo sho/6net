@@ -73,6 +73,7 @@ import (
 
 	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/sysenv"
+	"github.com/sho/6net/client/internal/undelivered"
 
 	"tailscale.com/client/local"
 	"tailscale.com/client/tailscale/apitype"
@@ -468,7 +469,7 @@ func runningVerdict(n ipn.Notify, rejoin bool) (done bool, err error) {
 // leaves Starting for Running.
 func interfaceNode(lb *ipnlocal.LocalBackend, iface string, closeEngine func()) *Node {
 	return &Node{
-		listen: net.Listen,
+		listen: undelivered.Listen,
 		dial:   kernelDial,
 		whois: func(_ context.Context, remoteAddr string) (*apitype.WhoIsResponse, error) {
 			remote, err := netip.ParseAddrPort(remoteAddr)
