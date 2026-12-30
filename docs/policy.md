@@ -92,7 +92,8 @@ Seven top-level keys are accepted, all optional. Any other is refused, by name
 A name is `group:` and then 1 to 63 of `a-z`, `0-9`, `.`, `_` and `-`,
 starting with a letter or digit. A member is a person, named by handle or as
 `user:<id>` (see [selectors](#selectors)). A group cannot contain a group, an
-autogroup, a tag or a link. An empty group is accepted, with a warning.
+autogroup, a tag or a link. A member is checked as it is stored, without the
+space around it. An empty group is accepted, with a warning.
 
 ### `hosts`
 
