@@ -2230,9 +2230,10 @@ leases", below).
   <organization> [<address>]:<port> and the tunnels open through it: this
   node's document no longer names it`. Another organization's listener on the
   same node is left alone, with its tunnels. A listener that cannot be bound
-  leaves the others serving, and the document is applied. The node says once, and again when the
-  reason is another, `egress: <organization> [<address>]:<port> is not bound,
-  and is tried again while this node's document names it: <reason>`, and it
+  leaves the others serving, and the document is applied. The node says once,
+  and again when the reason is another, `egress: <organization>
+  [<address>]:<port> is not bound, and is tried again while this node's
+  document names it: <reason>`, and it
   tries again on each poll that finds nothing new, which on an idle node is
   about twice a minute. That line is the only place it is said: `6net status`
   lists the service as the document has it, approved, and does not say that it
@@ -2409,10 +2410,10 @@ leases", below).
   A lease closed because its service was withdrawn, or because the gateway
   stops, does not keep its slot for its service. For a withdrawal, what is held
   is dropped, unless it is the rest of a request that had ended and that the
-  gateway had passed on whole. Otherwise it is delivered if the
-  service reads it, for as long as the gateway is up. If the service takes none
-  of it for ten minutes it is dropped, and there that can be up to two minutes
-  late: nothing waits for the service any more, and the
+  gateway had passed on whole. Otherwise it is delivered if the service reads
+  it, for as long as the gateway is up. If the service takes none of it for ten
+  minutes it is dropped, and there that can be up to two minutes late: nothing
+  waits for the service any more, and the
   limit is looked at only when the gateway's node next asks it for room. Over a
   link that loses packets it can be dropped there though it is still taking
   some. A service that was still answering can be reset by what it goes on to
