@@ -193,6 +193,38 @@ defmodule Sixnet.RuntimeConfigTest do
     end
   end
 
+  @config Path.expand("../../config/config.exs", __DIR__)
+
+  # Every job that runs can hold a connection, and renders that wait for the
+  # render lock hold theirs for as long as they wait. What is left is all that
+  # requests and the health check have. A queue's limit raised is a pool to
+  # raise with it.
+  test "the pool has connections to spare when every queue is full" do
+    required = %{
+      "DATABASE_URL" => "ecto://localhost/none",
+      "SECRET_KEY_BASE" => String.duplicate("k", 64),
+      "OVERLAY_INGRESS_SECRET" => String.duplicate("i", 32),
+      "OVERLAY_HEAD_SHARED_SECRET" => String.duplicate("h", 32)
+    }
+
+    names = ["POOL_SIZE" | Map.keys(required)]
+    before = Map.new(names, &{&1, System.get_env(&1)})
+    on_exit(fn -> System.put_env(before) end)
+
+    System.put_env(Map.put(required, "POOL_SIZE", nil))
+
+    production = fn path -> Config.Reader.read!(path, env: :prod)[:sixnet] end
+    queues = production.(@config)[Oban][:queues]
+    pool = fn -> production.(@runtime)[Sixnet.Repo][:pool_size] end
+
+    assert Keyword.keys(queues) == [:overlay, :maintenance]
+    assert pool.() - Enum.sum(Keyword.values(queues)) >= 4
+
+    # One that is set is taken as it is.
+    System.put_env("POOL_SIZE", "7")
+    assert pool.() == 7
+  end
+
   test "BASE_URL may be http on this machine only" do
     for url <- ~w(https://control.example:8443 http://localhost:4000 http://127.0.0.1:4000
                   http://[::1]:4000 http://control.localhost) do
