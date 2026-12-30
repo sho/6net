@@ -399,6 +399,34 @@ try "the listening end has no record of the connection: it fails, and says so" \
 unset GATEWAY_LINE_WAIT
 
 say
+say "whether an end read the end of a stream that nobody ended"
+
+READING_WAIT=0
+scenario_x() { no_end lease; }
+broke="read tcp [fd06:6e7:0:1:15::3]:9103: connection reset by peer"
+
+lease "$broke" "$told"
+try "one end read a reset and the other was told why: it passes" \
+  0 "PASS  x  a made-up scenario" -- x
+
+lease "$told" EOF
+try "an end read the end of the stream: it fails" \
+  1 "NO  an end of the stream lease read the end of a stream that nobody ended" -- x
+
+lease "$told" ""
+try "an end's reading has not ended: it fails" \
+  1 "NO  an end of the stream lease is still reading" -- x
+
+scenario_x() { no_end lease listen; }
+lease EOF "$broke"
+try "the listening end is asked about and read a reset: it passes, whatever the other read" \
+  0 "PASS  x  a made-up scenario" -- x
+
+lease "$broke" EOF
+try "the listening end is asked about and read the end of the stream: it fails" \
+  1 "NO  an end of the stream lease read the end of a stream that nobody ended" -- x
+
+say
 say "who told the far end of a lease that the gateway stopped"
 
 # The made-up lease again. The gateway was told to stop at 100 and was gone

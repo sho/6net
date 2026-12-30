@@ -1659,7 +1659,8 @@ neither is a connection from this device to itself.
   Where one side breaks instead (its connection is reset, or it stops
   answering, or the node's rules withdraw it), the other is reset: it reads
   what it had been given and then an error. When the share ends, or the client
-  stops, both sides are reset at once. A side whose stream had ended before
+  stops, both sides are reset at once, and so is a peer whose connection was
+  accepted and had not reached the program yet. A side whose stream had ended before
   then is closed the ordinary way. A program that is killed with nothing
   unread is closed by its system as one that finished, and its peer reads an
   end.
@@ -2168,22 +2169,26 @@ a device removed.
   and every read and write after it fail with an error that says so:
   `tsnode: the connection was closed: access to it was withdrawn (from A to B
   port P)`, which is `sixnet.ErrWithdrawn` (`embedded.ErrWithdrawn`) to
-  `errors.Is`. The far end sees the connection end (EOF, then an error on its
-  next write) while the two nodes are still peers, and closes its own end by
+  `errors.Is`. The far end, while the two nodes are still peers, reads what had
+  reached it and then a reset, so that it does not take a part for the whole,
+  and what was queued for it is dropped. If the program at the end that closes
+  had ended its side before then, what it said is whole: the far end is given
+  all of it and the end of the stream (EOF), unless it is still sending, which
+  can cut that short with an error. The far end's own node closes its end by
   the same rule within the same time. The node says one line for each
   connection it closes.
 - **Through a gateway lease.** Three things close a lease whose service is
   withdrawn: the device's node and the gateway's node, each by its own rules,
   and the gateway itself, by its directory ("A gateway's leases", below). Any
   of them can be first. The program that asked for the lease is not told why:
-  its connection is to the gateway. When the gateway or its node closes the
-  lease, that program reads a reset, so that an answer that was cut does not
-  read as a whole one. If its answer had ended before then, it reads all of it
-  and the end of the stream (EOF).
+  its connection is to the gateway. Whichever closes the lease, that program
+  reads a reset, so that an answer that was cut does not read as a whole one.
+  If its answer had ended before then, it reads all of it and the end of the
+  stream (EOF).
   The program on the device is told, as above, when its own node closes
-  first. When the gateway is first, that program too may read a plain end of
-  stream and nothing more, and the gateway's log says why, in one of two
-  lines: `gateway: closed the lease to [address]:port from address in org
+  first. When the gateway or its node is first, that program reads a reset and
+  nothing more, or the whole request and its end if the caller had ended its
+  side. The gateway's log says why, in one of two lines: `gateway: closed the lease to [address]:port from address in org
   (node service id): the service was withdrawn, and has been out of this
   gateway's directory for 3s` when the directory closed it, or `closed the
   connection from <the gateway's address> to <the device's address> port
@@ -2210,7 +2215,8 @@ a device removed.
   ordinary way, and the caller is reset. Where one end
   breaks the other is given what the first had said and then reset: it reads
   an error and not the end of the stream. A relay that is closed resets both
-  ends of its tunnels at once. A listener is closed, with every tunnel open
+  ends of its tunnels at once, and a caller whose request has no answer yet. A
+  request it had refused is answered whole. A listener is closed, with every tunnel open
   through it, when the node's document no longer names it: the service's
   approval was withdrawn, the service was removed, or it moved to another port
   or address. The node says one line for each: `egress: closed <organization>
@@ -2280,9 +2286,10 @@ a device removed.
   unless it is back; one that comes later finds nothing listening, nothing
   is dialled for it, and the gateway's line says `closed a lease nobody had
   connected to yet, to [address]:port` and the rest as below. The
-  service sees its stream end (EOF, then an error on its next write). The
-  caller reads a reset or, if its answer had ended already, the rest of it and
-  the end of the stream. Neither is told why: whoever consumes a lease cannot
+  service reads a reset, and what was queued for it is dropped. If its caller
+  had ended its side already, the service is given the rest of the request and
+  the end of the stream. The caller reads a reset or, if its answer had ended
+  already, the rest of it and the end of the stream. Neither is told why: whoever consumes a lease cannot
   tell this close from the service's connection breaking. The reason is in the gateway's log,
   one line for each lease: `gateway: closed the lease to [address]:port
   from address in org (node service id): the service was withdrawn, and has
@@ -2372,10 +2379,11 @@ a device removed.
   a program that reads and writes at once has to heed the error of either.
   The reset is sent once. A service that is only waiting to read, and to
   which that one packet is lost, learns of it at its next write or by its
-  own keep-alive. A lease closed for a withdrawal, or because the gateway
-  stops, is reset towards its caller in the same way, and its service reads
-  the end of the stream, as above, or it can be an error if the service was
-  still answering (below).
+  own keep-alive. A lease closed for a withdrawal is reset at both ends in the
+  same way, except an end whose stream had ended, as above. One closed because
+  the gateway stops is reset towards its caller, and its service reads the end
+  of the stream, or it can be an error if the service was still answering
+  (below).
 
   A lease whose two ends have ended their sides is over when its service's
   system has everything the caller sent. The gateway delivers what it still
@@ -2388,8 +2396,9 @@ a device removed.
   If it reads again, it reads what had reached it and then an error.
 
   A lease closed because its service was withdrawn, or because the gateway
-  stops, does not keep its slot for its service. What is held for the service
-  is delivered if it reads it, for as long as the gateway is up. If the service
+  stops, does not keep its slot for its service. For a withdrawal, what is held
+  for a service whose caller had not ended its side is dropped. Otherwise it
+  is delivered if the service reads it, for as long as the gateway is up. If the service
   takes none of it for ten minutes it is dropped, and there that can be up to
   two minutes late: nothing waits for the service any more, and the limit is
   looked at only when the gateway's node next asks it for room. Over a link
@@ -2468,11 +2477,11 @@ a device removed.
 - **Closed is closed.** A connection closed for a withdrawal does not come
   back when access does, and nothing written to it after it was closed is
   delivered. A program opens a new one.
-- **An older client at the other end** closes nothing itself. It sees the
-  connection end if the two nodes are still peers, and otherwise hears
-  nothing more, as before.
-- **Interface mode.** A connection another program on the machine holds over
-  the overlay interface is that program's, and this does not close it.
+- **An older client at the other end** closes nothing itself. It reads the
+  reset if the two nodes are still peers, and otherwise hears nothing more.
+- **Interface mode.** The node resets the connections it holds. A connection
+  another program holds through the overlay interface is not the node's to
+  close.
 
 To go back to leaving such connections open, without another build: set
 `OVERLAY_LEAVE_WITHDRAWN_OPEN=1` for `6net serve` (and `6net join`, which

@@ -255,7 +255,8 @@ func (h heldPeers) WhoIs(ctx context.Context, _ net.Addr) (netip.Addr, error) {
 // A relay's onward work ends when the relay is shut. A request that is still
 // being attributed, asked about, looked up or dialled is given up at once,
 // whichever of the four it had reached, so a shutdown is not kept waiting by
-// a step that has no answer yet.
+// a step that has no answer yet. Its client is reset, and is not told that a
+// step failed.
 func TestARelayThatIsShutGivesUpWhatARequestWasWaitingFor(t *testing.T) {
 	for step, hold := range map[string]func(t *testing.T, relay *Relay, h *held){
 		"who the peer is": func(_ *testing.T, relay *Relay, h *held) {
@@ -326,6 +327,7 @@ func TestARelayThatIsShutGivesUpWhatARequestWasWaitingFor(t *testing.T) {
 			if took := time.Since(began); took > 2*time.Second {
 				t.Errorf("the shutdown took %s with a request waiting on %s", took.Round(time.Millisecond), step)
 			}
+			readsAReset(t, conn)
 		})
 	}
 }
@@ -502,6 +504,8 @@ type watchedConn struct {
 	listener *watchedListener
 }
 
+func (c *watchedConn) SetLinger(sec int) error { return c.Conn.(*net.TCPConn).SetLinger(sec) }
+
 func (c *watchedConn) Read(b []byte) (int, error) {
 	c.listener.once.Do(func() { close(c.listener.reading) })
 	return c.Conn.Read(b)
@@ -548,6 +552,81 @@ func TestShutdownClosesAConnectionStillReadingHeaders(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("the shutdown drain hung on a connection still reading headers")
+	}
+	readsAReset(t, c)
+}
+
+// readsAReset fails the test unless a client whose request has no answer reads
+// an error, with nothing before it.
+func readsAReset(t *testing.T, conn net.Conn) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	got, err := io.ReadAll(conn)
+	if len(got) != 0 || err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("the client read %q and then %v (nil is the end of the stream), want a reset and nothing before it", got, err)
+	}
+}
+
+// A connection that is accepted once the relay is shut is reset.
+func TestAConnectionToARelayThatIsShutIsReset(t *testing.T) {
+	relay, _, ln := newTestRelay(t, "")
+	if err := relay.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	go relay.Serve(ln)
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	readsAReset(t, conn)
+}
+
+// A refusal that was given is a whole answer, and its client reads all of it
+// and the end of the stream, though the relay is shut while the refusal is
+// still being reported.
+func TestARefusalIsReadWholeThoughTheRelayIsShut(t *testing.T) {
+	relay, _, ln := newTestRelay(t, "")
+	reporting, reported := make(chan struct{}), make(chan struct{})
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/close") {
+			_, _ = io.WriteString(w, `{"decision":"admit","fact_id":"f-1"}`)
+			return
+		}
+		close(reporting)
+		<-reported
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(control.Close)
+	release := sync.OnceFunc(func() { close(reported) })
+	t.Cleanup(release)
+	relay.Admit = NewAdmitClient(control.Client(), control.URL, "cred")
+	relay.Hygiene = func([]netip.Addr) error { return errors.New("not to be dialled") }
+	go relay.Serve(ln)
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = io.WriteString(conn, "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n")
+	select {
+	case <-reporting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the refusal was never reported")
+	}
+	shut := make(chan error, 1)
+	go func() { shut <- relay.Shutdown(t.Context()) }()
+	<-relay.life().Done()
+	release()
+
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	got, err := io.ReadAll(conn)
+	if err != nil || !strings.HasPrefix(string(got), "HTTP/1.1 403 ") || !strings.HasSuffix(string(got), "\r\n\r\n") {
+		t.Errorf("the client read %q and then %v, want the whole refusal and the end of the stream", got, err)
+	}
+	if err := <-shut; err != nil {
+		t.Error(err)
 	}
 }
 

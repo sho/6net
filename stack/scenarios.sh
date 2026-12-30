@@ -2418,6 +2418,22 @@ told_why() {
     fail "neither end of the stream $1 was told that access to it was withdrawn: $(ends "$1")"
 }
 
+# no_end NAME [SIDE]: no end of the stream, or not that one (dial or listen),
+# was told that its stream had ended. Neither end had ended it, so a part must
+# not read as a whole: an end is told why, or reads a reset. An end's writing
+# can be told first, so its reading is given a moment to end.
+no_end() {
+  local deadline=$((SECONDS + ${READING_WAIT:-5}))
+  until jq -es --arg side "${2:-}" 'length > 0 and all(.[]; ($side != "" and .side != $side) or (.read_err // "") != "")' \
+    "$RUN/streams/$1.dial.json" "$RUN/streams/$1.listen.json" > /dev/null 2>&1; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "an end of the stream $1 is still reading: $(ends "$1")"
+    sleep 0.2
+  done
+  jq -es --arg side "${2:-}" 'all(.[]; ($side != "" and .side != $side) or .read_err != "EOF")' \
+    "$RUN/streams/$1.dial.json" "$RUN/streams/$1.listen.json" > /dev/null 2>&1 ||
+    fail "an end of the stream $1 read the end of a stream that nobody ended: $(ends "$1")"
+}
+
 # lease_closed_why NAME SERVICE [directory]: why a stream through a gateway
 # lease ended is said where somebody can read it. SERVICE is the node service
 # the lease was to. Three things close a lease whose service is withdrawn,
@@ -2661,6 +2677,7 @@ scenario_x() {
   api_ok DELETE "/networks/$north/reach/$revoked" > /dev/null
   severed "after its path was revoked" one
   told_why one
+  no_end one
   blocked "and no new connection is let in on that port" x1 "$a_n" "$b_n" 9101
   flows "the stream on the path that was not revoked, the other organisation's, both leases and the one left open go on" kept two lease-north lease-south left
 
@@ -2687,6 +2704,7 @@ scenario_x() {
   api_ok DELETE "/networks/$north/members/$ada" > /dev/null
   severed "after the device's person left the organisation" kept
   told_why kept
+  no_end kept
   flows "the same device's stream in its other organisation goes on, and both leases" two lease-north lease-south
   kill -0 "$(cat "$RUN/pids/dev-x1")" 2> /dev/null || fail "the device's daemon stopped when its person left one of its two organisations"
 
@@ -2699,6 +2717,7 @@ scenario_x() {
   api_ok DELETE "/networks/$north/services/$service" > /dev/null
   severed "after the service it was leased to was removed" lease-north
   lease_closed_why lease-north "$service"
+  no_end lease-north listen
   flows "the lease into the other organisation goes on, and the stream there" lease-south two
 
   # The gateway's directory is the control plane's word to the gateway, and
@@ -2710,6 +2729,7 @@ scenario_x() {
   removed_unheard "$south" "$south_service"
   severed "after the service it was leased to was removed while the head was stopped" lease-south
   lease_closed_why lease-south "$south_service" directory
+  no_end lease-south listen
   flows "the stream between the two devices in that organisation goes on" two
 
   # The gateway is stopped with a lease open, as a deploy of it stops it. The

@@ -79,8 +79,8 @@ type Relay struct {
 	//
 	// accepted holds every connection the accept loop has handed to handle,
 	// from the moment it is accepted until it is a tunnel, which ctx ends, or
-	// handle returns. A connection blocked
-	// in http.ReadRequest is already counted in active but is not yet a tunnel, so
+	// its request is refused, or handle returns. A connection blocked in
+	// http.ReadRequest is already counted in active but is not yet a tunnel, so
 	// without this set Shutdown would not close it and WaitIdle would never
 	// return: a peer that connects and sends nothing would stall the drain, and
 	// with it serve's whole reconcile.
@@ -135,7 +135,10 @@ func (r *Relay) WaitIdle() {
 // Shutdown ends every connection the relay has accepted — established tunnels
 // and connections still reading their request headers alike — so their blocking
 // reads return, any close report fires, and WaitIdle can drain. An end of a
-// tunnel whose stream had not ended is reset (carry.Both).
+// tunnel whose stream had not ended is reset (carry.Both), and so is a client
+// whose request has no answer yet. A refusal that was given is an answer, and
+// is delivered.
+//
 // Without it a single open tunnel (neither direction ever reaching EOF), or a
 // single peer that connects and says nothing, would block WaitIdle forever:
 // those reads have no other interruption point, and the connector owns no
@@ -143,17 +146,17 @@ func (r *Relay) WaitIdle() {
 // tunnel is admitted. ctx bounds the wait for the outstanding close reports.
 //
 // The relay's onward work ends here too: a request that is still being
-// attributed, asked about, looked up or dialled is given up, and answered as
-// one whose step failed. A close report is not given up: it has its own time
-// limit, and it is what the wait is for.
+// attributed, asked about, looked up or dialled is given up, and is not
+// answered: no step of it failed. A close report is not given up: it has its
+// own time limit, and it is what the wait is for.
 func (r *Relay) Shutdown(ctx context.Context) error {
 	r.mu.Lock()
 	r.shutdown = true
+	for c := range r.accepted {
+		carry.Reset(c)
+	}
 	r.lifeLocked()
 	r.cancel()
-	for c := range r.accepted {
-		_ = c.Close()
-	}
 	r.mu.Unlock()
 
 	done := make(chan struct{})
@@ -201,12 +204,12 @@ func (r *Relay) lifeLocked() context.Context {
 
 // accept registers a freshly accepted connection and increments the in-flight
 // counter under r.mu so WaitIdle and Shutdown cannot race against Serve.
-// Returns false if Shutdown has already begun, closing c immediately.
+// Returns false if Shutdown has already begun, and resets c then.
 func (r *Relay) accept(c net.Conn) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.shutdown {
-		_ = c.Close()
+		carry.Reset(c)
 		return false
 	}
 	if r.accepted == nil {
@@ -215,6 +218,19 @@ func (r *Relay) accept(c net.Conn) bool {
 	r.accepted[c] = struct{}{}
 	r.active++
 	return true
+}
+
+// refuse answers a request that is not let through. The answer is whole, and
+// handle closes the connection after it, so it is no longer Shutdown's to
+// reset. A relay that is shut has reset it, and answers nothing.
+func (r *Relay) refuse(c net.Conn, code int, reason string) {
+	r.mu.Lock()
+	shut := r.shutdown
+	delete(r.accepted, c)
+	r.mu.Unlock()
+	if !shut {
+		writeStatus(c, code, reason)
+	}
 }
 
 func (r *Relay) unaccept(c net.Conn) {
@@ -270,18 +286,18 @@ func (r *Relay) handle(client net.Conn) {
 	}
 	_ = client.SetReadDeadline(time.Time{})
 	if req.Method != http.MethodConnect {
-		writeStatus(client, http.StatusMethodNotAllowed, "only CONNECT")
+		r.refuse(client, http.StatusMethodNotAllowed, "only CONNECT")
 		return
 	}
 
 	host, portStr, err := net.SplitHostPort(req.Host)
 	if err != nil {
-		writeStatus(client, http.StatusBadRequest, "bad target")
+		r.refuse(client, http.StatusBadRequest, "bad target")
 		return
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil {
-		writeStatus(client, http.StatusBadRequest, "bad port")
+		r.refuse(client, http.StatusBadRequest, "bad port")
 		return
 	}
 
@@ -289,7 +305,7 @@ func (r *Relay) handle(client net.Conn) {
 	// allowlisted that exact literal, so a bare literal never even reaches the
 	// mothership as a question.
 	if err := CheckTarget(host, r.literalAllow()); err != nil {
-		writeStatus(client, http.StatusForbidden, err.Error())
+		r.refuse(client, http.StatusForbidden, err.Error())
 		return
 	}
 
@@ -299,18 +315,18 @@ func (r *Relay) handle(client net.Conn) {
 	// misattributed to — an organization's egress policy. An invalid src is an
 	// unattributable peer, refused before any question is asked.
 	if err != nil || !src.IsValid() {
-		writeStatus(client, http.StatusForbidden, "unattributable peer")
+		r.refuse(client, http.StatusForbidden, "unattributable peer")
 		return
 	}
 
 	// Authoritative, every time, with no cached answer to fall back on.
 	decision, err := r.Admit.Admit(ctx, src, host, port)
 	if err != nil {
-		writeStatus(client, http.StatusBadGateway, "admit unavailable")
+		r.refuse(client, http.StatusBadGateway, "admit unavailable")
 		return
 	}
 	if !decision.Admitted {
-		writeStatus(client, http.StatusForbidden, "refused: "+decision.Reason)
+		r.refuse(client, http.StatusForbidden, "refused: "+decision.Reason)
 		return
 	}
 
@@ -318,7 +334,7 @@ func (r *Relay) handle(client net.Conn) {
 	// there is no second lookup for the transport to disagree with.
 	addrs, err := r.Lookup(ctx, host)
 	if err != nil {
-		writeStatus(client, http.StatusBadGateway, "resolution failed")
+		r.refuse(client, http.StatusBadGateway, "resolution failed")
 		return
 	}
 	hygiene := r.Hygiene
@@ -326,14 +342,14 @@ func (r *Relay) handle(client net.Conn) {
 		hygiene = CheckResolved
 	}
 	if err := hygiene(addrs); err != nil {
-		writeStatus(client, http.StatusForbidden, err.Error())
+		r.refuse(client, http.StatusForbidden, err.Error())
 		_ = r.Admit.Close(reported, decision.FactID, 0, 0, "hygiene_refused")
 		return
 	}
 
 	upstream, err := r.dialPinned(ctx, addrs, port)
 	if err != nil {
-		writeStatus(client, http.StatusBadGateway, "upstream unreachable")
+		r.refuse(client, http.StatusBadGateway, "upstream unreachable")
 		_ = r.Admit.Close(reported, decision.FactID, 0, 0, "upstream_unreachable")
 		return
 	}

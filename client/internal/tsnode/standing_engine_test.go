@@ -101,6 +101,60 @@ func TestARealEnginesRulesReachTheRecordAndAWithdrawalCloses(t *testing.T) {
 	}
 }
 
+// Over a real engine, a rule that the head takes away resets a connection a
+// listener accepted under it: its far end reads what had reached it and then
+// an error. One whose program had ended its side gives its far end the whole
+// answer and its end.
+func TestARealNodeResetsWhatItsRulesStopAdmitting(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	node, rule := tsnodetest.RuledNode(t, ctx, []string{ownFirst, ownSecond})
+	defer node.Close()
+	first, second := netip.MustParseAddr(ownFirst), netip.MustParseAddr(ownSecond)
+	node.SetGrants([]tsnode.Grant{{Org: "first", Address: first}, {Org: "second", Address: second}})
+
+	// Both ends are this node's, which no rule is asked about, so the accepted
+	// ends are put in the record as connections from somebody else.
+	cutFar, cutNear := connectedOver(t, ctx, node, first, second)
+	wholeFar, wholeNear := connectedOver(t, ctx, node, first, second)
+	node.HoldToRules(tsnode.Options{Logf: t.Logf})
+	src := netip.MustParseAddr(somebody)
+	within(t, 20*time.Second, "the record has the rule", func() bool {
+		rule([]tailcfg.FilterRule{tcpRule(somebody, ownFirst, 9399)})
+		return node.Admits(src, first, 9399)
+	})
+	cut := node.HoldAccepted(cutNear, src, first, 9399)
+	whole := node.HoldAccepted(wholeNear, src, first, 9399)
+
+	for _, conn := range []net.Conn{cut, whole} {
+		if _, err := io.WriteString(conn, "an answer"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := whole.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	// It is one segment, and all of it is there once some of it is.
+	_ = cutFar.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, err := io.ReadFull(cutFar, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+
+	rule([]tailcfg.FilterRule{tcpRule(somebody, ownFirst, 9302)}) // the rule goes
+	_ = cut.SetReadDeadline(time.Now().Add(20 * time.Second))
+	if _, err := cut.Read(make([]byte, 1)); !errors.Is(err, tsnode.ErrWithdrawn) {
+		t.Fatalf("the program that held the connection read %v, want %v", err, tsnode.ErrWithdrawn)
+	}
+	_ = cutFar.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if got, err := io.ReadAll(cutFar); string(got) != "n answer" || err == nil || isTimeout(err) {
+		t.Errorf("the far end read %q and then %v (nil is the end of the stream), want the rest and a reset", got, err)
+	}
+	_ = wholeFar.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if got, err := io.ReadAll(wholeFar); string(got) != "an answer" || err != nil {
+		t.Errorf("the far end of an answer that ended read %q and then %v, want all of it and the end of the stream", got, err)
+	}
+}
+
 // What the engine does with a connection from one of the node's own addresses
 // to another, and what the record does with it, are the same thing: the
 // engine carries it with no rule for it, and the record leaves it open.

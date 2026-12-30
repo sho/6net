@@ -497,10 +497,8 @@ func (e *end) deliver(most limits) {
 }
 
 // cut closes the connection now, so that a far side whose stream has not ended
-// reads an error and not its end, where the connection can say so: one of the
-// node's says how itself, and a kernel's TCP connection closed with no linger is
-// closed with a reset. A far side whose stream has ended is closed the ordinary
-// way. It is closed once: how it was closed first is how it was closed.
+// reads an error and not its end (Reset). A far side whose stream has ended is
+// closed the ordinary way. It is closed once: how it was closed first is how it was closed.
 func (e *end) cut() {
 	e.ending.Lock()
 	defer e.ending.Unlock()
@@ -509,14 +507,25 @@ func (e *end) cut() {
 	}
 	e.shut = true
 	e.isDone.Do(func() { close(e.done) })
-	if !e.whole {
-		switch c := e.Conn.(type) {
-		case interface{ Reset() error }:
-			_ = c.Reset()
-			return
-		case interface{ SetLinger(int) error }:
-			_ = c.SetLinger(0)
-		}
+	if e.whole {
+		_ = e.Conn.Close()
+		return
 	}
-	_ = e.Conn.Close()
+	Reset(e.Conn)
+}
+
+// Reset closes a connection whose far side is to read an error and not the end
+// of a stream, where the connection can say so: one of the node's says how
+// itself, and a kernel's TCP connection closed with no linger is closed with a
+// reset. It is for a connection that is not carried, or not yet: Both closes
+// the ones it is given.
+func Reset(conn net.Conn) {
+	switch c := conn.(type) {
+	case interface{ Reset() error }:
+		_ = c.Reset()
+		return
+	case interface{ SetLinger(int) error }:
+		_ = c.SetLinger(0)
+	}
+	_ = conn.Close()
 }

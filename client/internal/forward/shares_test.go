@@ -559,7 +559,8 @@ func TestOnlySoManyConnectionsAreCarriedAtOnce(t *testing.T) {
 }
 
 // A share can end while the port on this machine is still being dialled. The
-// connection that the dial then gives is closed, and carries nothing.
+// connection that the dial then gives is reset, and carries nothing, and the
+// peer is reset without waiting for the dial.
 func TestAShareThatEndsWhileItsPortIsDialledLeavesNothingOpen(t *testing.T) {
 	h := newShared(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -584,9 +585,7 @@ func TestAShareThatEndsWhileItsPortIsDialledLeavesNothingOpen(t *testing.T) {
 	// Ending a share waits for what it was carrying, the dial among it.
 	withdrawn := make(chan struct{})
 	go func() { h.apply(document()); close(withdrawn) }()
-	if !closed(peer) {
-		t.Fatal("the peer's connection was left open after the share ended")
-	}
+	wasReset(t, peer)
 	release()
 
 	program, err := ln.Accept()
@@ -594,9 +593,7 @@ func TestAShareThatEndsWhileItsPortIsDialledLeavesNothingOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer program.Close()
-	if !closed(program) {
-		t.Fatal("the connection to this machine was left open after the share ended")
-	}
+	wasReset(t, program)
 	select {
 	case <-withdrawn:
 	case <-time.After(5 * time.Second):

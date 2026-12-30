@@ -422,7 +422,8 @@ func (c *carrying) held() *callersEnd {
 
 // A lease the gateway closes for its service's withdrawal, or because it is
 // stopping, resets its caller, and a caller whose answer had ended reads all
-// of it and its end.
+// of it and its end. Its service is reset for a withdrawal, and reads the end
+// of the stream at a stop.
 func TestALeaseTheGatewayClosesResetsACallerWhoseAnswerHadNotEnded(t *testing.T) {
 	for name, closes := range map[string]func(*carrying){
 		"its service left the directory": func(c *carrying) { c.say([]config.Service{}) },
@@ -436,6 +437,14 @@ func TestALeaseTheGatewayClosesResetsACallerWhoseAnswerHadNotEnded(t *testing.T)
 			closes(c)
 
 			readsPart(t, "caller", caller, " of an answer")
+			if name == "the gateway stops" {
+				_ = service.SetReadDeadline(time.Now().Add(10 * time.Second))
+				if n, err := service.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+					t.Errorf("the service read %d bytes and %v, want the end of the stream", n, err)
+				}
+			} else {
+				readsPart(t, "service", service, "")
+			}
 			settled(t, "the lease gives its slot back", func() bool { return c.lease.slotsTaken() == 0 })
 		})
 

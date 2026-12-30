@@ -155,5 +155,8 @@ func (c *held) Finish(limit time.Duration) (gaveUp bool) {
 		return false
 	}
 	defer c.set.forget(c)
+	c.ending.Lock()
+	c.ended = true
+	c.ending.Unlock()
 	return conn.Finish(limit)
 }

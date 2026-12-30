@@ -247,6 +247,24 @@ func (c *held) Queued() (int64, bool) { return undelivered.Bytes(c.Conn) }
 // under it can be reset, and closes it the ordinary way where it cannot.
 func (c *held) Reset() error {
 	c.set.forget(c)
+	return c.reset()
+}
+
+// Cut closes the connection because it is to carry no more: with a reset, as
+// Reset does, unless its holder had ended this end's side. What the far end
+// was sent is whole then, and the connection is closed the ordinary way, which
+// delivers what is queued and the end of the stream.
+func (c *held) Cut() error {
+	c.set.forget(c)
+	c.ending.Lock()
+	defer c.ending.Unlock()
+	if c.ended {
+		return c.Conn.Close()
+	}
+	return c.reset()
+}
+
+func (c *held) reset() error {
 	switch conn := c.Conn.(type) {
 	case interface{ Reset() error }:
 		return conn.Reset()

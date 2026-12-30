@@ -248,8 +248,7 @@ func (s *Shares) wait(t target, reason string) {
 // carry lets in a peer the head attributes, and then copies. Every check
 // passes before the port is dialled and before a byte is read from the peer.
 func (s *Shares) carry(ctx context.Context, b *binding, peer net.Conn) {
-	defer b.untrack(peer)
-	defer peer.Close()
+	defer b.done(ctx, peer)
 
 	most := s.max
 	if most == 0 {
