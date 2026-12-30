@@ -26,7 +26,7 @@ defmodule Sixnet.IdempotencyConcurrencyTest do
 
   defp unboxed(fun), do: Sandbox.unboxed_run(Repo, fun)
 
-  for mode <- [:atomic, :claimed] do
+  for mode <- [:atomic, :claimed, :recorded] do
     test "the second is told the first is still running, then given its answer: #{mode}", ctx do
       %{tenant: tenant} = ctx
       mode = unquote(mode)
@@ -35,7 +35,7 @@ defmodule Sixnet.IdempotencyConcurrencyTest do
       first =
         Task.async(fn ->
           unboxed(fn ->
-            Idempotency.run(tenant, "k", "f", mode, fn ->
+            answers(tenant, mode, fn ->
               send(test, :running)
               receive do: (:finish -> {:ok, {200, "first"}})
             end)
@@ -45,7 +45,7 @@ defmodule Sixnet.IdempotencyConcurrencyTest do
       assert_receive :running, 5_000
 
       second = fn ->
-        unboxed(fn -> Idempotency.run(tenant, "k", "f", mode, fn -> flunk("ran twice") end) end)
+        unboxed(fn -> answers(tenant, mode, fn -> flunk("ran twice") end) end)
       end
 
       assert {:error, :in_progress} = second.()
@@ -54,6 +54,11 @@ defmodule Sixnet.IdempotencyConcurrencyTest do
       assert {:replayed, {200, "first"}} = second.()
     end
   end
+
+  defp answers(tenant, :recorded, fun),
+    do: Idempotency.run(tenant, "k", "f", :recorded, fn _record -> fun.() end)
+
+  defp answers(tenant, mode, fun), do: Idempotency.run(tenant, "k", "f", mode, fun)
 
   # The second has read a claim that is stale, and has not taken it over yet.
   describe "a first call that finishes as its stale claim is being taken over" do

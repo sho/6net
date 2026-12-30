@@ -270,7 +270,7 @@ defmodule Sixnet.Overlay.PolicyTestsTimeTest do
         assert put.(200, policy([passing()]), "one") == saved
       end)
 
-    assert [:claimed, :claimed] = for(call <- calls, do: Enum.at(call.arguments, 3))
+    assert [:recorded, :recorded] = for(call <- calls, do: Enum.at(call.arguments, 3))
     assert Policies.get(ctx.network.id).revision == 1
 
     # A refusal does not spend the key.

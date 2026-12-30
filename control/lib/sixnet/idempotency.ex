@@ -16,23 +16,29 @@ defmodule Sixnet.Idempotency do
 
   Some calls cannot run inside a transaction. An enrolment asks the head for a
   key part way through; a node's revocation lets go of its locks and starts
-  again when the networks it must lock have changed; a policy's tests may take
-  seconds, and are run with no transaction open. They commit a claim on the
-  key first, run, and then write the answer. If the process dies in between,
-  whether the call took effect is not known, so a retry is `:in_progress` until
-  the claim is five minutes old, and then runs again.
+  again when the networks it must lock have changed. They commit a claim on the
+  key first, run, and then write the answer. If the process dies in between, or
+  the call raises, whether it took effect is not known, so a retry is
+  `:in_progress` until the claim is five minutes old, and then runs again.
 
   Use it only where running twice is safe, whether the first run died or was
   refused: an enrolment nobody received expires unused and one that failed ends
   what it began, and a revoked node is answered as it is.
 
-  Or where the call records its answer. A claimed call that writes all it
-  writes in one last transaction is given `t:recorder/0`, and calls it there. The
-  change and its answer then commit together, as an `:atomic` call's do, and
-  once they have a repeat is answered from the key, whatever became of the
-  process. A policy's save does. If another call has taken the key since,
-  nothing is recorded and the call must roll back what it wrote: `:claim_lost`.
-  So of the calls with one key at most one writes.
+  ## `:recorded`
+
+  A claimed call that writes all it writes in one last transaction, and records
+  its answer there with the `t:recorder/0` it is given. A policy's save does: its
+  tests may take seconds, and are run with no transaction open. The change and
+  its answer commit together, as an `:atomic` call's do, and once they have a
+  repeat is answered from the key, whatever became of the process. If another
+  call has taken the key since, nothing is recorded and the call must roll back
+  what it wrote: `:claim_lost`. So of the calls with one key at most one writes.
+
+  Such a call that raises with no answer recorded has written nothing, so its
+  key is free at once. The row says which it is, and not where the call raised:
+  one whose commit is still under way holds the row until it is over. If the
+  process dies, nothing is there to free the key, and it is a `:claimed` one's.
 
   The key's row is the last thing such a transaction takes, after every lock of
   the change. Whoever else takes that row holds nothing a change waits for: a
@@ -56,7 +62,7 @@ defmodule Sixnet.Idempotency do
   @type reply :: {status :: pos_integer(), body :: binary()}
 
   @typedoc """
-  Writes a claimed call's answer down in the transaction that makes its change,
+  Writes a `:recorded` call's answer down in the transaction that makes its change,
   and raises outside one. Anything but `:ok` must roll that transaction back.
   """
   @type recorder :: (reply() -> :ok | {:error, :claim_lost})
@@ -65,7 +71,7 @@ defmodule Sixnet.Idempotency do
 
   @doc """
   Runs `fun` under `key`, which is `{:ok, reply}` when it took effect and
-  `{:error, reply}` when it was refused. A `:claimed` one may take a
+  `{:error, reply}` when it was refused. A `:recorded` one takes a
   `t:recorder/0`. The reply it records is the reply it must then answer.
 
   Answers `{:ok, reply}`, or `{:replayed, reply}` for a repeat. The same key
@@ -76,7 +82,7 @@ defmodule Sixnet.Idempotency do
           Tenant.t(),
           String.t(),
           binary(),
-          :atomic | :claimed,
+          :atomic | :claimed | :recorded,
           (-> answer()) | (recorder() -> answer())
         ) :: {:ok | :replayed, reply()} | {:error, :key_reused | :in_progress}
   def run(%Tenant{id: tenant_id}, key, fingerprint, :atomic, fun) do
@@ -90,12 +96,10 @@ defmodule Sixnet.Idempotency do
     |> result()
   end
 
-  def run(tenant, key, fingerprint, :claimed, fun) when is_function(fun, 0),
-    do: run(tenant, key, fingerprint, :claimed, fn _record -> fun.() end)
-
-  def run(%Tenant{id: tenant_id}, key, fingerprint, :claimed, fun) do
+  def run(%Tenant{id: tenant_id}, key, fingerprint, mode, fun)
+      when mode in [:claimed, :recorded] do
     with {:ok, claim} <- AfterCommit.transact(fn -> claim(tenant_id, key, fingerprint) end) do
-      case fun.(&record(claim, &1)) do
+      case if(mode == :recorded, do: recorded(claim, fun), else: fun.()) do
         {:ok, reply} ->
           store(claim, reply)
           {:ok, reply}
@@ -166,12 +170,26 @@ defmodule Sixnet.Idempotency do
   # A stale claim, unless its call has answered since it was read: that one is
   # not run again, and what is there now is looked at instead.
   defp take_over(held, now) do
-    unanswered = from(k in held(held), where: is_nil(k.response_status))
-
-    case Repo.update_all(unanswered, set: [claimed_at: now, updated_at: now]) do
+    case Repo.update_all(unanswered(held), set: [claimed_at: now, updated_at: now]) do
       {1, _rows} -> {:ok, %{held | claimed_at: now}}
       {0, _rows} -> nil
     end
+  end
+
+  defp recorded(claim, fun) do
+    fun.(&record(claim, &1))
+  catch
+    kind, reason ->
+      free(claim)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  # A key that could not be freed is in use until its claim is stale. What the
+  # call raised is what its caller is told either way.
+  defp free(claim) do
+    Repo.delete_all(unanswered(claim))
+  rescue
+    _raised -> :ok
   end
 
   defp record(claim, reply) do
@@ -196,6 +214,8 @@ defmodule Sixnet.Idempotency do
 
     {:ok, count}
   end
+
+  defp unanswered(claim), do: from(k in held(claim), where: is_nil(k.response_status))
 
   defp held(%Key{id: id, claimed_at: claimed_at}),
     do: from(k in Key, where: k.id == ^id and k.claimed_at == ^claimed_at)

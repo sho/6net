@@ -585,8 +585,9 @@ defmodule Sixnet.Release do
   It writes nothing, queues nothing and starts no listener, so it is safe
   beside the release that is serving. It compiles each open organization's
   stored policy twice, as releases before the rule did and as this one does,
-  against the organization as it is rendered, and prints, for each
-  organization with anything to say:
+  against the organization as it is rendered but with a device whose claim has
+  lapsed counted as there, and prints, for each organization with anything to
+  say:
 
       network <id> (<slug>), tenant <id>, policy revision <n>
         loses at the gateway: <n> paths (port 443 there stays open: it is the gateway's own listener)
@@ -799,8 +800,9 @@ defmodule Sixnet.Release do
 
   It writes nothing, queues nothing and starts no listener. It compiles each
   open organization's stored policy twice, as the organization is rendered
-  today and with its gateway's listener removed, and prints, for each
-  organization whose policy names its gateway or would lose a path:
+  today but with a device whose claim has lapsed counted as there, and the same
+  with its gateway's listener removed, and prints, for each organization whose
+  policy names its gateway or would lose a path:
 
       network <id> (<slug>), tenant <id>, policy revision <n>
         the gateway's node here: gateway (fd06:6e7:0:1::1/128)
