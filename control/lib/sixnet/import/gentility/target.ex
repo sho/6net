@@ -149,12 +149,12 @@ defmodule Sixnet.Import.Gentility.Target do
     query!(
       """
       INSERT INTO public.networks
-        (id, name, slug, overlay_prefix, closed_at, inserted_at, updated_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
+        (id, name, slug, overlay_prefix, closed_at, device_approval, inserted_at, updated_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
       ON CONFLICT (id) DO UPDATE SET
         name = EXCLUDED.name, slug = EXCLUDED.slug, overlay_prefix = EXCLUDED.overlay_prefix,
-        closed_at = EXCLUDED.closed_at, inserted_at = EXCLUDED.inserted_at,
-        updated_at = EXCLUDED.updated_at
+        closed_at = EXCLUDED.closed_at, device_approval = EXCLUDED.device_approval,
+        inserted_at = EXCLUDED.inserted_at, updated_at = EXCLUDED.updated_at
       """,
       [
         network.id,
@@ -162,6 +162,7 @@ defmodule Sixnet.Import.Gentility.Target do
         network.slug,
         network.overlay_prefix,
         network.closed_at,
+        network.device_approval,
         network.inserted_at,
         network.updated_at
       ]
