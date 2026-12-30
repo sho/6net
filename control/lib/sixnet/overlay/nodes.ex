@@ -746,7 +746,10 @@ defmodule Sixnet.Overlay.Nodes do
     # it has its places whatever the clock of the host that writes either.
     with {:ok, node} <- append(actor, node_id, [event], tenant_id),
          :ok <-
-           deactivate_grants(actor, grants, "the node was revoked: #{reason}", claim_id: claim.id) do
+           deactivate_grants(actor, grants, "the node was revoked: #{reason}",
+             claim_id: claim.id,
+             ended_with: claim.id
+           ) do
       {:ok, node}
     end
   end
@@ -864,7 +867,10 @@ defmodule Sixnet.Overlay.Nodes do
     with {:ok, node} <-
            append(actor, node.id, [%{kind: "revoked", payload: %{"reason" => reason}}]),
          cascadable = Enum.filter(grants_of(node.id), &MapSet.member?(seeded, &1.organization_id)),
-         :ok <- deactivate_grants(actor, cascadable, "the node was revoked: #{reason}"),
+         :ok <-
+           deactivate_grants(actor, cascadable, "the node was revoked: #{reason}",
+             ended_with: node.id
+           ),
          {:ok, _removal} <- Store.remove_node(Repo, node.id),
          {:ok, _job} <- Sixnet.Overlay.HeadRemovalWorker.enqueue(node.id) do
       :ok = AfterCommit.run(fn -> Connections.node_revoked(node.id) end)
@@ -1083,7 +1089,7 @@ defmodule Sixnet.Overlay.Nodes do
     )
   end
 
-  defp deactivate_grants(actor, grants, reason, opts \\ []) do
+  defp deactivate_grants(actor, grants, reason, opts) do
     Enum.reduce_while(grants, :ok, fn grant, :ok ->
       case Grants.deactivate(actor, grant, reason, opts) do
         {:ok, _grant} -> {:cont, :ok}

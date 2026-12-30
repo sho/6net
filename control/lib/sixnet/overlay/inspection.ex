@@ -866,6 +866,28 @@ defmodule Sixnet.Overlay.Inspection do
   ledger, which says what its operators did to them and not what happened here.
   Their addresses, services and paths in this organization stay.
 
+  ## What is told of a device itself
+
+  A device is in no organization, and `node_events`, what happened to the device
+  itself, names none. An organization is told of those:
+
+    * what happened while the device had a place there, from the `granted` or
+      `reactivated` that gave it to the `deactivated` that ended it, both
+      included. That is read off the place's own events, and by time, since the
+      two ledgers count apart and share no order. The time is the clock's of the
+      host that wrote each, so one within the clocks' difference of a place's
+      beginning or end can fall on either side of it;
+    * the end of the device, `revoked` or `claim_ended`, where a place there ended
+      with it. The `deactivated` says so (`:ended_with` of
+      `Sixnet.Overlay.Grants.deactivate/4`), whatever the clocks do. One revocation
+      is told in each organization it took a place in, and not in one the device
+      had left before;
+    * its joining, `enrolled` and `claimed`, which come before any place, where the
+      enrollment the claim was made by is this organization's and the device has
+      had a place here.
+
+  What other ledgers say of the device is the organization's, and told whole.
+
   What a person's keeping their device out ended is told as the end of a
   membership is, and not by them (`Sixnet.Overlay.PlaceAbsence`, "What is told of
   one").
@@ -976,6 +998,9 @@ defmodule Sixnet.Overlay.Inspection do
     |> Enum.map(&entry(:enrollment_events, &1, %{kind: :enrollment, id: &1.enrollment_id}))
   end
 
+  # Uncompiled (`Sixnet.Repo.uncompiled/1`): several things are asked of each
+  # event, so PostgreSQL's estimate grows with their number, and from some
+  # thousands on it would compile the statement at every read.
   defp node_entries(org, %{node: node_id} = q_opts) do
     base =
       if node_id do
@@ -992,8 +1017,9 @@ defmodule Sixnet.Overlay.Inspection do
 
     base
     |> told_to(org.id, q_opts.platform_nodes)
+    |> told_here(org.id)
     |> scope_recent(q_opts)
-    |> Repo.all()
+    |> then(&Repo.uncompiled(fn -> Repo.all(&1) end))
     |> Enum.map(&entry(:node_events, &1, %{kind: :node, id: &1.node_id}))
   end
 
@@ -1160,6 +1186,67 @@ defmodule Sixnet.Overlay.Inspection do
       )
 
     from(event in events, as: :event, where: exists(theirs) and not exists(others))
+  end
+
+  # Of those, what is this organization's to be told: see `timeline/2`, "What is
+  # told of a device itself". Each asks for the device's place by
+  # `node_grants (node_id, organization_id)`, and for that place's events by
+  # `node_grant_events (node_grant_id, seq)`.
+  defp told_here(events, org_id) do
+    ended_since =
+      from(ended in NodeGrantEvent,
+        where: ended.node_grant_id == parent_as(:given).node_grant_id,
+        where: ended.kind == "deactivated" and ended.seq > parent_as(:given).seq,
+        where: ended.occurred_at < parent_as(:event).occurred_at
+      )
+
+    during_a_stay =
+      from(given in of_its_place(org_id),
+        as: :given,
+        where: given.kind in ["granted", "reactivated"],
+        where: given.occurred_at <= parent_as(:event).occurred_at,
+        where: not exists(ended_since)
+      )
+
+    ended_a_stay =
+      from(ended in of_its_place(org_id),
+        where: ended.kind == "deactivated",
+        where:
+          fragment("?->>'ended_with'", ended.payload) ==
+            fragment(
+              "coalesce(?->>'claim_id', ?::text)",
+              parent_as(:event).payload,
+              parent_as(:event).node_id
+            )
+      )
+
+    joined_here =
+      from(claim in NodeClaim,
+        join: enrollment in assoc(claim, :enrollment),
+        join: place in NodeGrant,
+        on:
+          place.node_id == claim.node_id and place.organization_id == enrollment.organization_id,
+        where: claim.node_id == parent_as(:event).node_id,
+        where: claim.claimed_at == parent_as(:event).occurred_at,
+        where: enrollment.organization_id == ^org_id
+      )
+
+    from([event: event] in events,
+      where:
+        exists(during_a_stay) or
+          (event.kind in ["revoked", "claim_ended"] and exists(ended_a_stay)) or
+          (event.kind in ["enrolled", "claimed"] and exists(joined_here))
+    )
+  end
+
+  # The events of the place that the device of `:event` has, or had, there.
+  defp of_its_place(org_id) do
+    from(event in NodeGrantEvent,
+      join: place in NodeGrant,
+      on: place.id == event.node_grant_id,
+      where: place.node_id == parent_as(:event).node_id,
+      where: place.organization_id == ^org_id
+    )
   end
 
   @default_changes_limit 100

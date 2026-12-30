@@ -76,7 +76,16 @@ defmodule SixnetWeb.Api.TimelineTest do
     # such events comes first is not left to the database, or two reads of
     # the same events could tell them in two orders.
     test "tells the events of one instant in one order, the later written first", ctx do
-      for _more <- 1..8, do: machine_node!(ctx.credential, ctx.network)
+      actor = Actor.system(:test, network_id: ctx.network)
+      network = Repo.get!(Sixnet.Overlay.Network, ctx.network)
+
+      for _device <- 1..9 do
+        path = "#{ctx.base}/subjects/#{machine!(ctx.credential, ctx.network)}/enrollments"
+        %{"enrollment" => material} = call!(ctx.credential, :post, path, 201)
+        node = Repo.get!(Node, register!(material).id)
+        {:ok, _place} = Overlay.grant_address(actor, node, network)
+      end
+
       %{"events" => all} = read(ctx, "limit=200")
 
       together =
@@ -101,6 +110,7 @@ defmodule SixnetWeb.Api.TimelineTest do
     test "says which device each event is about, and what it is called", ctx do
       person = member!(ctx.credential, ctx.network)
       laptop = node!(ctx.network, %{user_id: person})
+      for node <- [laptop, ctx.node], do: node_credential!(node)
       service = service!(ctx.credential, ctx.network, laptop, 8080)
 
       %{"id" => path} =

@@ -29,4 +29,22 @@ defmodule Sixnet.Repo do
     parameters = config |> Keyword.get(:parameters, []) |> Keyword.put(:timezone, @time_zone)
     {:ok, Keyword.put(config, :parameters, parameters)}
   end
+
+  @doc """
+  What `read` answers, with its statements not compiled (`jit`).
+
+  PostgreSQL decides that by its estimate, and compiling a statement that is
+  estimated far too high takes longer than running it does. The setting is for
+  the transaction, and in a caller's own transaction it lasts to that one's end.
+  """
+  @spec uncompiled((-> result)) :: result when result: term()
+  def uncompiled(read) when is_function(read, 0) do
+    {:ok, result} =
+      transact(fn ->
+        query!("SET LOCAL jit = off")
+        {:ok, read.()}
+      end)
+
+    result
+  end
 end
