@@ -363,6 +363,94 @@ defmodule SixnetWeb.Api.MisnamedPlacesTest do
     end
   end
 
+  describe "a name that a `relabeled` took from a device's own place" do
+    test "is the other device's own, through a link and back, whoever comes back first", ctx do
+      %{own: renamed, by_link: by_link} = owned_phone!(ctx)
+      name = renamed.dns_label
+      named_in_the_row!(renamed, by_link)
+      keeper = persons!(ctx, name)
+      assert keeper.place.dns_label == name
+      assert names(rewrite: true) =~ "renamed 1"
+
+      for back <- [[keeper.person, ctx.ops_id], [ctx.ops_id, keeper.person]] do
+        for person <- [ctx.ops_id, keeper.person], do: leave!(ctx, person)
+
+        for place <- [renamed, keeper.place],
+            do: assert(%NodeGrant{status: :active, link_id: "" <> _} = Repo.reload!(place))
+
+        for person <- back, do: join!(ctx, person)
+        assert %NodeGrant{link_id: nil, dns_label: ^name} = Repo.reload!(keeper.place)
+        assert %NodeGrant{link_id: nil, dns_label: second} = Repo.reload!(renamed)
+        assert second == name <> "-2"
+      end
+
+      assert names() == @none
+    end
+
+    test "is not its own after a second one, and only the last name it was given is", ctx do
+      %{own: renamed, by_link: by_link} = owned_phone!(ctx)
+      name = renamed.dns_label
+      named_in_the_row!(renamed, by_link)
+      first = persons!(ctx, name)
+      assert names(rewrite: true) =~ "renamed 1"
+      named_in_the_row!(renamed, by_link)
+      second = persons!(ctx, name <> "-2")
+      assert names(rewrite: true) =~ "renamed 1"
+      last = name <> "-2-2"
+      assert Repo.reload!(renamed).dns_label == last
+
+      people = [ctx.ops_id, first.person, second.person]
+      for person <- people, do: leave!(ctx, person)
+      # The last one is kept for it while its place is the link's.
+      scope = Actor.system(:test, network_id: ctx.acme)
+      owner = %{machine_id: machine!(ctx.cred, ctx.acme)}
+      {_node, %NodeGrant{dns_label: other}} = granted_node_fixture(scope, owner, name: last)
+      assert other == last <> "-2"
+
+      for person <- Enum.reverse(people), do: join!(ctx, person)
+      assert Repo.reload!(first.place).dns_label == name
+      assert Repo.reload!(second.place).dns_label == name <> "-2"
+      assert Repo.reload!(renamed).dns_label == last
+    end
+
+    test "is still its own where the `relabeled` was of the link's place", ctx do
+      %{own: own} = owned_phone!(ctx)
+      leave!(ctx, ctx.ops_id)
+      by_link = Repo.reload!(own)
+      name_taken!(ctx, by_link)
+
+      assert [{"relabeled", %{"link_id" => "" <> _}}] =
+               appended(own, fn -> names(rewrite: true) end)
+
+      other = persons!(ctx, own.dns_label)
+      assert other.place.dns_label == own.dns_label <> "-2"
+      join!(ctx, ctx.ops_id)
+      assert %NodeGrant{link_id: nil, dns_label: name} = Repo.reload!(own)
+      assert name == own.dns_label
+    end
+
+    # A person's device, exported by the partner, and there in its own right.
+    defp persons!(ctx, name) do
+      person = member!(ctx.cred, ctx.partner)
+      scope = Actor.system(:test, network_id: ctx.partner)
+      {node, _grant} = granted_node_fixture(scope, %{user_id: person}, name: name)
+      join!(ctx, person)
+      tag!(ctx, node.id)
+      assert %NodeGrant{link_id: nil, status: :active} = place = grant(node.id, ctx.acme)
+      %{person: person, place: place}
+    end
+
+    defp join!(ctx, person) do
+      call!(ctx.cred, :put, "/networks/#{ctx.acme}/members/#{person}", 200)
+      {:ok, _counts} = UserGrants.reconcile(person)
+    end
+
+    defp leave!(ctx, person) do
+      call!(ctx.cred, :delete, "/networks/#{ctx.acme}/members/#{person}", 200)
+      {:ok, _counts} = UserGrants.reconcile(person)
+    end
+  end
+
   describe "the command, where a write is refused," do
     for {refused, right} <- [{:acme, :partner}, {:partner, :acme}] do
       test "leaves that network (#{refused}) as it was, and puts the next right", ctx do

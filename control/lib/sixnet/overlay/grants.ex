@@ -59,7 +59,8 @@ defmodule Sixnet.Overlay.Grants do
 
   A name a device has had as its own in an organization is not given to another
   device there, and the device has it again when its place is its own again. The
-  place's events are what say it had it.
+  place's events are what say it had it. A name that a `relabeled` took from the
+  place is no longer one of its own.
 
   The other exception is a place whose events give it a name that another
   device's place shows. It is given a new one, `<name>-2` or the next number that
@@ -450,14 +451,25 @@ defmodule Sixnet.Overlay.Grants do
   end
 
   # The events that gave a place that is a link's, active or ended, a label as
-  # its device's own: those that carry one and name no link.
+  # its device's own: those that carry one and name no link. Not one that a
+  # `relabeled` of the device's own place took from it since: that is another
+  # device's, which is to have it again as its own.
   defp own_labels do
     from(event in NodeGrantEvent,
+      as: :event,
       join: place in NodeGrant,
       on: place.id == event.node_grant_id and place.organization_id == event.organization_id,
       where: not is_nil(place.link_id),
       where: fragment("?->>'dns_label' IS NOT NULL", event.payload),
-      where: fragment("?->>'link_id' IS NULL", event.payload)
+      where: fragment("?->>'link_id' IS NULL", event.payload),
+      where:
+        not exists(
+          from(later in NodeGrantEvent,
+            where: later.node_grant_id == parent_as(:event).node_grant_id,
+            where: later.seq > parent_as(:event).seq and later.kind == "relabeled",
+            where: fragment("?->>'link_id' IS NULL", later.payload)
+          )
+        )
     )
   end
 
