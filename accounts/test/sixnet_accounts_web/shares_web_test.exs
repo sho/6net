@@ -452,7 +452,7 @@ defmodule SixnetAccountsWeb.SharesWebTest do
                ctx.text |> unshare(%{"org" => ctx.acme.slug}) |> json_response(400)
     end
 
-    test "a share never sent is cancelled, and nothing is sent", ctx do
+    test "a share never sent is cancelled, and its removal finds nothing", ctx do
       hold_lane!(ctx.acme)
 
       assert %{"in_force" => false} =
@@ -460,12 +460,17 @@ defmodule SixnetAccountsWeb.SharesWebTest do
                |> share(%{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"})
                |> json_response(200)
 
-      assert %{"in_force" => true} =
+      assert %{"in_force" => false} =
                ctx.text |> unshare(%{"org" => ctx.acme.slug, "port" => 22}) |> json_response(200)
 
       assert [%Command{state: :cancelled}] = commands(:share_port)
-      assert commands(:unshare_port) == []
       assert ControlStub.calls() == []
+
+      on_the_port(ctx, 22, "removed")
+      hold_lane!(ctx.acme, nil)
+      assert Lanes.deliver(ctx.acme.id) == :done
+      assert asked() == [reading(ctx)]
+      assert [%Command{state: :delivered}] = commands(:unshare_port)
     end
 
     test "a share whose first try may have opened the port is closed, whatever stopped the next",
@@ -593,6 +598,48 @@ defmodule SixnetAccountsWeb.SharesWebTest do
       assert asked() == [reading(ctx)]
       assert [%Command{state: :queued}] = commands(:unshare_port)
       assert [%Share{port: 22, kind: "ssh", removed_at: %DateTime{}}] = Repo.all(Share)
+    end
+
+    test "closes it though it was asked for here meanwhile, and that was never sent", ctx do
+      body = %{"org" => ctx.acme.slug, "port" => 22}
+
+      for kind <- ["ssh", "api"] do
+        on_the_port(ctx, 22, "approved")
+        hold_lane!(ctx.acme)
+        ctx.text |> share(Map.put(body, "kind", kind)) |> json_response(200)
+        assert %{"in_force" => false} = ctx.text |> unshare(body) |> json_response(200)
+        assert %Command{state: :cancelled} = List.last(commands(:share_port))
+
+        ControlStub.full_calls()
+        hold_lane!(ctx.acme, nil)
+        assert Lanes.deliver(ctx.acme.id) == :done
+        assert asked() == [reading(ctx), closing(ctx)]
+      end
+    end
+
+    test "says to try again where what it answers cannot be read", ctx do
+      service = %{port: 22, kind: "ssh", state: "approved"}
+
+      for unread <- [1, %{}, Map.delete(service, :kind), %{service | port: "22"}] do
+        ControlStub.answer_with(fn _call -> {200, %{services: [unread]}} end)
+
+        assert %{"error" => "retry"} =
+                 ctx.text
+                 |> unshare(%{"org" => ctx.acme.slug, "port" => 22})
+                 |> json_response(503)
+      end
+
+      assert {commands(:unshare_port), Repo.all(Share)} == {[], []}
+    end
+
+    test "asks nothing of an organisation the person is not in", ctx do
+      {:ok, theirs} = Orgs.create(account!("mallory@example.com"), "Theirs")
+      ControlStub.full_calls()
+
+      assert %{"error" => "not_found"} =
+               ctx.text |> unshare(%{"org" => theirs.slug, "port" => 22}) |> json_response(404)
+
+      assert asked() == []
     end
   end
 
