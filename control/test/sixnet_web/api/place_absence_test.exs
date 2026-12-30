@@ -453,6 +453,19 @@ defmodule SixnetWeb.Api.PlaceAbsenceTest do
       assert %NodeGrant{status: :active, link_id: ^link} = row(ctx, acme)
     end
 
+    test "is back by the link once the provider's network reopens", ctx do
+      %{acme: acme, partner: partner, link_id: link} = ctx
+      keep_out!(ctx, acme)
+      call!(ctx.cred, :put, "/networks/#{partner}/closure", 200)
+      let_back!(ctx, acme)
+      for _ <- 1..2, do: sweep()
+      assert %NodeGrant{status: :inactive} = row(ctx, acme)
+
+      call!(ctx.cred, :delete, "/networks/#{partner}/closure", 200)
+      sweep()
+      assert %NodeGrant{status: :active, link_id: ^link} = row(ctx, acme)
+    end
+
     test "is no link's to bring back once the network has taken it out", ctx do
       %{acme: acme} = ctx
       keep_out!(ctx, acme)

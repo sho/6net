@@ -20,7 +20,7 @@ defmodule Sixnet.Overlay.PlaceAbsence do
     * `Sixnet.Overlay.Grants`, before it makes or brings back a place;
     * `Sixnet.Overlay.DeviceApproval.waiting/0`: a device that is absent does
       not wait for approval, which could not let it in;
-    * `Sixnet.Overlay.OrgLinks`, which asks for no place on behalf of one.
+    * `Sixnet.Overlay.OrgLinks`, which asks for no place on behalf of one;
     * `of_person/2`, for the person whose devices they are, and nobody else
       (`Sixnet.Api.Nodes.absences/3`).
 

@@ -12,8 +12,10 @@ defmodule SixnetWeb.Api.PersonAbsencesTest do
   alias Sixnet.Overlay.ClaimExpirySweeper
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.Nodes
+  alias Sixnet.Overlay.PlaceAbsence
   alias Sixnet.Overlay.PlaceStanding
   alias Sixnet.Repo
+  alias Sixnet.Subjects.Subject
 
   # A World rendered with no login origin says so.
   @moduletag :capture_log
@@ -204,6 +206,15 @@ defmodule SixnetWeb.Api.PersonAbsencesTest do
       call!(ctx.cred, :delete, "/people/#{ctx.person}", 200)
       assert asked(ctx.cred, ctx.person, acting(ctx.person)) == {404, @nobody}
     end
+  end
+
+  test "what is read is of the tenant that is named, and of no other", ctx do
+    %{person: person, work: work, laptop: laptop} = ctx
+    absence(ctx, :put, work, laptop)
+    %Subject{tenant_id: tenant} = Repo.get!(Subject, person)
+    absent = %{network_id: work, node_id: laptop.node, enrollment_id: laptop.enrollment}
+    assert PlaceAbsence.of_person(tenant, person) == [absent]
+    assert PlaceAbsence.of_person(UUIDv7.generate(), person) == []
   end
 
   test "a role that is no role is refused, whoever is asked about", ctx do
