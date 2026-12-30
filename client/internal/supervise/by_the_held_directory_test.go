@@ -164,3 +164,37 @@ func TestADiscardIsToldByTheDirectoryThatIsHeld(t *testing.T) {
 		})
 	}
 }
+
+// An install decides on the identity the directory it holds has, and where
+// that has none, on none: a join that has begun there with the enrollment on
+// offer is refused as one.
+func TestAnInstallDecidesOnTheIdentityTheHeldDirectoryHas(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Run(goos, func(t *testing.T) {
+			grace(t, 0)
+			opts, runner, _ := replacing(t, goos)
+			c, before := commandsOf(t, opts), ""
+			runner.before = func(line string) error {
+				if line == c.stop {
+					if err := (&state.Store{Dir: opts.StateDir}).ClearIdentity(); err != nil {
+						t.Fatal(err)
+					}
+					save(t, opts.StateDir, mintedEnrollment())
+					joinBegins(t, opts.StateDir)
+					before = everything(t, opts.StateDir)
+				}
+				return nil
+			}
+			err := Install(t.Context(), opts, runner)
+			if !errors.Is(err, ErrJoinBegun) {
+				t.Fatalf("Install = %v, want %v", err, ErrJoinBegun)
+			}
+			if got := everything(t, opts.StateDir); got != before {
+				t.Errorf("the state directory changed:\n%s\nwas:\n%s", got, before)
+			}
+			if got := ranLast(runner); got != c.resume {
+				t.Errorf("the last command was %q, want %q", got, c.resume)
+			}
+		})
+	}
+}

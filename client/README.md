@@ -2776,7 +2776,8 @@ directory held:
    device, has let go. A name that is a link by then is refused.
 5. It reads the identity, its record and what is staged again, now that no
    daemon is changing them. From here it reads what it decides on in the
-   directory it holds, and not by the name. It refuses an enrollment the
+   directory it holds, and not by the name: on the identity that is there,
+   and where there is none, on none. It refuses an enrollment the
    daemon has used, may have used, or has begun to join with since step 1,
    and, without `ReplaceIdentity`, any other over an identity earned since
    then. Then it looks at the enrollment again, for the time the stop took,

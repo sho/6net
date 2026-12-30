@@ -373,6 +373,10 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 		r.s.node = nil
 		free()
 		return nil, r.unchanged(err, advice)
+	default:
+		// The directory that is held has none, whatever was read before
+		// it was: the install decides on none.
+		s.node, r.s.node = nil, nil
 	}
 	if err := s.joinBegun(opts, occupied); err != nil {
 		free()
