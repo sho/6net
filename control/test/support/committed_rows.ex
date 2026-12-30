@@ -3,9 +3,9 @@ defmodule Sixnet.CommittedRows do
   Fails a test run that leaves committed rows behind.
 
   A row a test commits outside the sandbox stays in the test database after
-  the run. CI starts each run on a fresh database and never notices; a local
-  database keeps every leftover, and they break later runs in tests that
-  never wrote them. Leftover `overlay_prefixes` slots past 255 break
+  the run. It breaks tests that never wrote it: those that come after it in the
+  run, and in a local database, which keeps every leftover, those of later
+  runs. Leftover `overlay_prefixes` slots past 255 break
   `Sixnet.MCP.Tools.NetCheckTest`, and a leftover system organization
   breaks the tests that expect none.
 
