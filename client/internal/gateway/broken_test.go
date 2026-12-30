@@ -456,5 +456,71 @@ func TestALeaseTheGatewayClosesResetsACallerWhoseAnswerHadNotEnded(t *testing.T)
 				t.Errorf("the caller read %d bytes and %v, want the end of the stream", n, err)
 			}
 		})
+
+		// The end of a short answer is at the caller already, and a reset that
+		// comes after it changes nothing the caller reads. The end of a long
+		// one is still queued at the gateway behind what the caller has not
+		// read, and a reset would lose it.
+		t.Run(name+", after a long answer the caller has not read", func(t *testing.T) {
+			c := carries(t, approvedService())
+			caller, service := c.opened()
+			held := c.held()
+			_ = caller.(*net.TCPConn).SetReadBuffer(32 << 10)
+			_ = held.Conn.(*net.TCPConn).SetWriteBuffer(1 << 20)
+
+			answer := strings.Repeat("a long answer. ", 200<<10/15)
+			sends(t, service, answer)
+			_ = service.(*net.TCPConn).CloseWrite()
+			settled(t, "the caller is told that its answer has ended", func() bool {
+				held.ending.Lock()
+				defer held.ending.Unlock()
+				return held.whole
+			})
+			closes(c)
+			settled(t, "the lease gives its slot back", func() bool { return c.lease.slotsTaken() == 0 })
+
+			_ = caller.SetReadDeadline(time.Now().Add(10 * time.Second))
+			if got, err := io.ReadAll(caller); err != nil || string(got) != answer {
+				t.Errorf("the caller read %d bytes and %v, want all %d and the end of the stream", len(got), err, len(answer))
+			}
+		})
+	}
+}
+
+// asked is a caller that sent its request and ended its side, and whose
+// connection was then reset: a write to it says so. Linux says EPIPE there,
+// and not every system does.
+type asked struct{ net.Conn }
+
+func (asked) Read([]byte) (int, error)         { return 0, io.EOF }
+func (asked) Write([]byte) (int, error)        { return 0, syscall.ECONNRESET }
+func (asked) SetReadDeadline(time.Time) error  { return nil }
+func (asked) SetWriteDeadline(time.Time) error { return nil }
+func (asked) Close() error                     { return nil }
+
+// What an end sent before it ended its side is whole, whatever becomes of its
+// connection afterwards: the service of a caller that ended its request and
+// then broke is not reset.
+func TestACallerThatBreaksAfterItsRequestEndedDoesNotResetItsService(t *testing.T) {
+	near, far := pair(t)
+	service := &resets{onward: onward{near}}
+	over := make(chan struct{})
+	go func() {
+		defer close(over)
+		pipe(asked{}, service, 0, nil)
+	}()
+
+	_ = far.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if n, err := far.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Fatalf("the service read %d bytes and %v, want the end of the request", n, err)
+	}
+	sends(t, far, "an answer")
+	select {
+	case <-over:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the lease went on after its caller's connection broke")
+	}
+	if service.reset.Load() {
+		t.Error("the service of a caller whose request had ended was reset")
 	}
 }
