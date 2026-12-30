@@ -1029,6 +1029,28 @@ defmodule SixnetWeb.Api.PlaceChangesHandsTest do
       assert Repo.aggregate(Oban.Job, :count) == 0
     end
 
+    # The path is not there while the claim is lapsed, and does not come back
+    # at the renewal: the place is the device's own by then.
+    test "names the paths that stop where a claim on either device has lapsed", ctx do
+      joined!(ctx)
+      settle()
+      said = report()
+      assert said =~ "1 path by `link:` rules stops"
+
+      expire = fn node, body ->
+        call!(ctx.cred, :put, "/nodes/#{node}/claim-expiry", 200, body)["claim_lapsed"]
+      end
+
+      for node <- [ctx.phone, ctx.ada_laptop] do
+        assert expire.(node, %{expires_at: "2020-01-01T00:00:00Z", shorten: true})
+        assert %{"allowed" => false} = check(ctx)
+        assert {node, report()} == {node, said}
+        refute expire.(node, %{expires_at: nil})
+      end
+
+      assert %{"allowed" => true} = check(ctx)
+    end
+
     test "names one that has ended and comes back, and one that becomes a link's", ctx do
       revoke_link!(ctx)
       joined!(ctx)

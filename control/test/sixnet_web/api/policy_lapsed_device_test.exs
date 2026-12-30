@@ -459,6 +459,47 @@ defmodule SixnetWeb.Api.PolicyLapsedDeviceTest do
              validate(ctx, Map.delete(policy, "tests"))
   end
 
+  # A claim renewed just before its time is read with the expiry it had if the
+  # places are read first and the clock after. The sandbox has no snapshot to
+  # show that by, so it is the order of the statements that is held: the clock,
+  # then the transaction whose first statement fixes the moment.
+  test "a check reads the clock once, before the moment it reads the places of", ctx do
+    statements = statements(fn -> assert {:ok, _checked} = validate(ctx, ctx.policy) end)
+    at = fn text -> for {sql, n} <- Enum.with_index(statements), sql =~ text, do: n end
+
+    assert [clock] = at.("clock_timestamp()")
+    assert [moment] = at.("REPEATABLE READ")
+    assert [places | _] = at.(~s(FROM "node_grants"))
+    assert clock < moment and moment < places
+  end
+
+  # Every statement `fun` sends, in order.
+  defp statements(fun) do
+    test = self()
+    name = {__MODULE__, make_ref()}
+
+    :telemetry.attach(
+      name,
+      [:sixnet, :repo, :query],
+      fn _event, _measure, meta, _config ->
+        if self() == test, do: send(test, {name, meta.query})
+      end,
+      nil
+    )
+
+    fun.()
+    :telemetry.detach(name)
+    sent(name)
+  end
+
+  defp sent(name) do
+    receive do
+      {^name, sql} -> [sql | sent(name)]
+    after
+      0 -> []
+    end
+  end
+
   test "a save is refused while the claim is lapsed and taken once it is renewed", ctx do
     path = "/networks/#{ctx.acme}/policy"
     target = "#{ctx.box_at.dns_label}:41000"

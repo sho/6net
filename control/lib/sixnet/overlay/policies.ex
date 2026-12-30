@@ -207,12 +207,18 @@ defmodule Sixnet.Overlay.Policies do
   The edges a network's stored policy opens to these addresses, each a
   `/128` as an edge names it: none for a network with no policy. `:unread` for
   a stored policy the compiler could not take. Reads only.
+
+  A device whose claim has lapsed counts as there, at either end, unlike
+  everywhere else a policy is read here. This is for telling a tenant which
+  edges a change ends for good (`Sixnet.Overlay.OrgLinks.hand_overs/0`), and
+  those of a lapsed device do not come back at its renewal either.
   """
   @spec edges_to(Network.t(), [String.t()]) :: {:ok, [Compiler.edge()]} | :unread
   def edges_to(%Network{id: org_id} = network, cidrs) do
     case get(org_id) do
       %NetworkPolicy{parsed_policy: %{} = parsed} ->
-        edges = parsed |> Compiler.compile(load_eval_opts(network)) |> Enum.uniq()
+        opts = eval_opts(network, active_places(network))
+        edges = parsed |> Compiler.compile(opts) |> Enum.uniq()
         {:ok, Enum.filter(edges, &(elem(&1, 1) in cidrs))}
 
       _no_policy ->
@@ -421,11 +427,18 @@ defmodule Sixnet.Overlay.Policies do
     end
   end
 
-  # What a policy is checked against, all of one moment.
+  # What a policy is checked against, all of one moment. The clock is read
+  # before that moment, as a render reads it before its own
+  # (`Sixnet.Overlay.Render.Store.locked_snapshot/1`): a claim renewed after the
+  # moment is read with the expiry it had, which a later clock could be past.
+  # The first statement of the transaction fixes the moment, one that asks only
+  # the time included, so it is asked outside it.
   defp read(network, parsed) do
+    now = ClaimExpiry.clock()
+
     {:ok, read} =
       Snapshot.transact(fn ->
-        {:ok, Map.put(load_eval_opts(network), :link_places, link_places(network, parsed))}
+        {:ok, Map.put(load_eval_opts(network, now), :link_places, link_places(network, parsed))}
       end)
 
     read
@@ -783,18 +796,22 @@ defmodule Sixnet.Overlay.Policies do
     |> Repo.all()
   end
 
-  # What a policy is read against. A place whose claim has lapsed is among the
-  # grants and inactive, as a render reads it. Whether one has is asked here
-  # and nowhere after, so all that is said of a policy from one reading is said
-  # of the same devices.
-  defp load_eval_opts(%Network{id: org_id}) do
-    grants =
-      NodeGrant
-      |> where([g], g.organization_id == ^org_id and g.status == :active)
-      |> preload(:organization)
-      |> Repo.all()
-      |> ClaimExpiry.view(ClaimExpiry.clock())
+  # What a policy is read against. A place whose claim has lapsed at `now` is
+  # among the grants and inactive, as a render reads it. Whether one has is
+  # asked here and nowhere after, so all that is said of a policy from one
+  # reading is said of the same devices. `now` is read before the places are,
+  # for the reason `read/2` gives.
+  defp load_eval_opts(network, now \\ ClaimExpiry.clock()),
+    do: eval_opts(network, network |> active_places() |> ClaimExpiry.view(now))
 
+  defp active_places(%Network{id: org_id}) do
+    NodeGrant
+    |> where([g], g.organization_id == ^org_id and g.status == :active)
+    |> preload(:organization)
+    |> Repo.all()
+  end
+
+  defp eval_opts(%Network{id: org_id}, grants) do
     services =
       NodeService
       |> where([s], s.organization_id == ^org_id)

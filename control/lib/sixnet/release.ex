@@ -1214,7 +1214,8 @@ defmodule Sixnet.Release do
   `Sixnet.Overlay.LinkSweepWorker`, which takes a minute for each 500 owners:
   there is nothing to run. Tell the tenant of the first list before the deploy.
   A `link:` rule opens nothing to a member's device, and the network's other
-  rules are for it as for any other.
+  rules are for it as for any other. A path is listed where the claim on either
+  device has lapsed too: it does not come back when the claim is renewed.
 
   `UNREAD` is a link whose provider's exports could not be read, or a network
   whose policy could not be: the report says nothing of what they would add.
