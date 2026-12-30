@@ -190,11 +190,12 @@ func TestALeaseTheGatewayClosesDeliversNothingMore(t *testing.T) {
 }
 
 // staged is an end of a lease that does what a test says. It takes all it is
-// sent, or refuses it with refuses.
+// sent, or refuses it with refuses, or does with it what writes does.
 type staged struct {
 	net.Conn
 	reads   func([]byte) (int, error)
 	refuses error
+	writes  func([]byte) (int, error)
 	queued  func() int64
 
 	once   sync.Once
@@ -206,6 +207,9 @@ func (s *staged) Read(b []byte) (int, error) { return s.reads(b) }
 func (s *staged) Write(b []byte) (int, error) {
 	if s.refuses != nil {
 		return 0, &net.OpError{Op: "write", Net: "tcp", Err: s.refuses}
+	}
+	if s.writes != nil {
+		return s.writes(b)
 	}
 	return len(b), nil
 }
@@ -385,5 +389,181 @@ func TestACallerThatBreaksDoesNotLeaveItsLeaseToAServiceThatTakesNothing(t *test
 	case <-told:
 	case <-time.After(10 * time.Second):
 		t.Fatal("the service was not told that its caller is gone")
+	}
+}
+
+// says makes the first read of s answer something, once when is closed, and the
+// reads after it what then does.
+func (s *staged) says(when <-chan struct{}, then func([]byte) (int, error)) {
+	var said atomic.Bool
+	s.reads = func(b []byte) (int, error) {
+		if said.CompareAndSwap(false, true) {
+			<-when
+			return len(b), nil
+		}
+		return then(b)
+	}
+}
+
+// ready is closed.
+func ready() <-chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
+}
+
+func brokenRead([]byte) (int, error) {
+	return 0, &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
+}
+
+// An end that is owed something and goes is not waited for, whichever read finds
+// it gone: also the one that throws away what it says, because the other end
+// takes no more of it.
+func TestAnEndThatGoesWhileWhatItSaysIsThrownAwayIsNotWaitedFor(t *testing.T) {
+	for _, first := range []string{"the service", "the caller"} {
+		t.Run(first+" broke", func(t *testing.T) {
+			broke, other := stage(), stage()
+			refused, goes := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			broke.writes = func([]byte) (int, error) {
+				once.Do(func() { close(refused) })
+				return 0, &net.OpError{Op: "write", Net: "tcp", Err: syscall.ECONNRESET}
+			}
+			broke.reads = func(b []byte) (int, error) { <-refused; return brokenRead(b) }
+			other.queued = func() int64 { return 1000 }
+			other.says(ready(), func(b []byte) (int, error) { <-goes; return brokenRead(b) })
+
+			caller, service := broke, other
+			if first == "the service" {
+				caller, service = other, broke
+			}
+			over := copies(t, caller, service, time.Minute, time.Minute)
+			select {
+			case <-over:
+				t.Fatal("what was owed was not waited for")
+			case <-time.After(100 * time.Millisecond):
+			}
+			close(goes)
+			isOver(t, over)
+		})
+	}
+}
+
+// Silence is counted once for all that an end is owed: for what was still to be
+// written when its other end was found broken, and for what is queued after it.
+func TestAnEndHasSilenceOnceForAllItIsOwed(t *testing.T) {
+	const quiet = 2 * time.Second
+	caller, service := stage(), stage()
+	caller.refuses = syscall.ECONNRESET
+	caller.says(ready(), brokenRead)
+	writing := make(chan struct{})
+	service.says(writing, func([]byte) (int, error) { <-service.closed; return 0, net.ErrClosed })
+	service.writes = func(b []byte) (int, error) {
+		close(writing)
+		time.Sleep(quiet * 3 / 4)
+		return len(b), nil
+	}
+	// It takes a little all the time, and never has it all.
+	var left atomic.Int64
+	left.Store(1 << 40)
+	service.queued = func() int64 { return left.Add(-1) }
+
+	began := time.Now()
+	isOver(t, copies(t, caller, service, quiet, time.Minute))
+	if took := time.Since(began); took < quiet || took > quiet*3/2 {
+		t.Errorf("the service was given %s, want %s", took, quiet)
+	}
+	if how := service.how.Load(); how != "reset" {
+		t.Errorf("the service was %v, want it reset", how)
+	}
+}
+
+// A service that has all that was written to it is not one that has all it is
+// owed: what the gateway holds of a broken caller's request is written first.
+func TestAServiceThatKeepsUpHasAllOfABrokenCallersRequest(t *testing.T) {
+	const parts = 10
+	caller, service := stage(), stage()
+	caller.refuses = syscall.ECONNRESET
+	writing := make(chan struct{})
+	var read, wrote atomic.Int64
+	caller.reads = func(b []byte) (int, error) {
+		if read.Add(1) > parts {
+			return brokenRead(b)
+		}
+		return len(b), nil
+	}
+	service.says(writing, func([]byte) (int, error) { <-service.closed; return 0, net.ErrClosed })
+	service.writes = func(b []byte) (int, error) {
+		if wrote.Load() == 0 {
+			close(writing)
+		}
+		select {
+		case <-service.closed:
+			return 0, net.ErrClosed
+		case <-time.After(5 * deliverLook):
+		}
+		wrote.Add(1)
+		return len(b), nil
+	}
+
+	isOver(t, copies(t, caller, service, time.Minute, time.Minute))
+	if n := wrote.Load(); n != parts {
+		t.Errorf("the service has %d parts of the request, want the %d the gateway had", n, parts)
+	}
+	if how := service.how.Load(); how != "reset" {
+		t.Errorf("the service was %v, want it reset", how)
+	}
+}
+
+// A caller that is found gone without being found broken may have ended its
+// request. Its service has the limits of one whose caller did: it may take
+// nothing for longer than one that is owed a broken caller's.
+func TestACallerThatIsGoneIsNotTakenToHaveBroken(t *testing.T) {
+	const owed = 100 * time.Millisecond
+	caller, service := stage(), stage()
+	caller.refuses = syscall.EPIPE
+	caller.says(ready(), func([]byte) (int, error) { return 0, io.EOF })
+	writing := make(chan struct{})
+	service.says(writing, func([]byte) (int, error) { return 0, io.EOF })
+	service.queued = func() int64 { return 1000 }
+	service.writes = func(b []byte) (int, error) {
+		close(writing)
+		select {
+		case <-service.closed:
+			return 0, net.ErrClosed
+		case <-time.After(5 * owed):
+			return len(b), nil
+		}
+	}
+
+	isOver(t, copies(t, caller, service, time.Minute, owed))
+	if how := service.how.Load(); how != nil {
+		t.Errorf("the service was %v, want it left to take the request", how)
+	}
+}
+
+// A lease whose caller is gone does not wait for its service to say something
+// more: once the request is written and its end told, the copy is over.
+func TestAServiceWithNothingToSayDoesNotKeepALeaseWhoseCallerIsGone(t *testing.T) {
+	caller := stage()
+	refused := make(chan struct{})
+	var once sync.Once
+	caller.writes = func([]byte) (int, error) {
+		once.Do(func() { close(refused) })
+		return 0, &net.OpError{Op: "write", Net: "tcp", Err: syscall.EPIPE}
+	}
+	caller.reads = func([]byte) (int, error) {
+		<-refused
+		// Time for the service to be read again.
+		time.Sleep(100 * time.Millisecond)
+		return 0, io.EOF
+	}
+	near, service := pair(t)
+	sends(t, service, "a part of an answer")
+
+	isOver(t, copies(t, caller, near, time.Minute, time.Minute))
+	_ = service.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if got, err := io.ReadAll(service); len(got) > 0 || err != nil {
+		t.Errorf("the service read %q and %v, want the end of the request", got, err)
 	}
 }
