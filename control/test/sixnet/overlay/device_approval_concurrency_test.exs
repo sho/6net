@@ -27,6 +27,7 @@ defmodule Sixnet.Overlay.DeviceApprovalConcurrencyTest do
   import Sixnet.Unboxed, only: [discard_commits_on_exit: 0]
 
   alias Ecto.Adapters.SQL.Sandbox
+  alias Sixnet.Actor
   alias Sixnet.Overlay
   alias Sixnet.Overlay.DeviceApproval
   alias Sixnet.Overlay.GrantWorker
@@ -87,7 +88,7 @@ defmodule Sixnet.Overlay.DeviceApprovalConcurrencyTest do
   end
 
   test "a place asked for while the network begins to ask waits, and is not made", ctx do
-    asking = held_after(fn -> DeviceApproval.put(ctx.network, true) end)
+    asking = held_after(fn -> DeviceApproval.put(Actor.system(:test), ctx.network, true) end)
     granting = Task.async(fn -> unboxed(fn -> grant(ctx) end) end)
     assert eventually(fn -> waiting_for_advisory_lock() == 1 end)
 
@@ -99,7 +100,12 @@ defmodule Sixnet.Overlay.DeviceApprovalConcurrencyTest do
 
   test "a network that begins to ask while a place is made waits, and the device is in", ctx do
     granting = held_after(fn -> {:ok, grant(ctx)} end)
-    asking = Task.async(fn -> unboxed(fn -> DeviceApproval.put(ctx.network, true) end) end)
+
+    asking =
+      Task.async(fn ->
+        unboxed(fn -> DeviceApproval.put(Actor.system(:test), ctx.network, true) end)
+      end)
+
     assert eventually(fn -> waiting_for_advisory_lock() == 1 end)
 
     assert {:ok, :ok} = resume(granting)
@@ -110,10 +116,10 @@ defmodule Sixnet.Overlay.DeviceApprovalConcurrencyTest do
 
   test "a run queued before the network stops asking, and begun before that commits, gives the place",
        ctx do
-    {:ok, _asks} = unboxed(fn -> DeviceApproval.put(ctx.network, true) end)
+    {:ok, _asks} = unboxed(fn -> DeviceApproval.put(Actor.system(:test), ctx.network, true) end)
     {:ok, %{id: queued}} = unboxed(fn -> UserGrantWorker.enqueue(ctx.person) end)
 
-    stopping = held_after(fn -> DeviceApproval.put(ctx.network, false) end)
+    stopping = held_after(fn -> DeviceApproval.put(Actor.system(:test), ctx.network, false) end)
     # The one that waits is taken up now, as a queue may.
     running =
       Task.async(fn ->
@@ -136,7 +142,7 @@ defmodule Sixnet.Overlay.DeviceApprovalConcurrencyTest do
        ctx do
     # Under `testing: :manual` a unique insert takes no lock.
     oban_as_deployed!()
-    {:ok, _asks} = unboxed(fn -> DeviceApproval.put(ctx.network, true) end)
+    {:ok, _asks} = unboxed(fn -> DeviceApproval.put(Actor.system(:test), ctx.network, true) end)
 
     given_up =
       held_after(fn ->
@@ -145,7 +151,7 @@ defmodule Sixnet.Overlay.DeviceApprovalConcurrencyTest do
       end)
 
     assert {:ok, %Network{device_approval: false}} =
-             unboxed(fn -> DeviceApproval.put(ctx.network, false) end)
+             unboxed(fn -> DeviceApproval.put(Actor.system(:test), ctx.network, false) end)
 
     assert {:error, :given_up} = resume(given_up)
     assert [_own] = runs()
@@ -155,7 +161,11 @@ defmodule Sixnet.Overlay.DeviceApprovalConcurrencyTest do
 
   test "the setting and a close of the network, each while the other is under way", ctx do
     # The setting, stopped where it has the network's grant lock.
-    asking = held_at_the_grant_lock(ctx, fn -> DeviceApproval.put(ctx.network, true) end)
+    asking =
+      held_at_the_grant_lock(ctx, fn ->
+        DeviceApproval.put(Actor.system(:test), ctx.network, true)
+      end)
+
     closing = Task.async(fn -> unboxed(fn -> Roster.close_network(ctx.network) end) end)
     assert eventually(fn -> waiting_for_a_lock() == 1 end)
     assert {:ok, %Network{device_approval: true}} = resume(asking)
@@ -163,7 +173,12 @@ defmodule Sixnet.Overlay.DeviceApprovalConcurrencyTest do
 
     # And a reopen, stopped there.
     reopening = held_at_the_grant_lock(ctx, fn -> Roster.reopen_network(ctx.network) end)
-    stopping = Task.async(fn -> unboxed(fn -> DeviceApproval.put(ctx.network, false) end) end)
+
+    stopping =
+      Task.async(fn ->
+        unboxed(fn -> DeviceApproval.put(Actor.system(:test), ctx.network, false) end)
+      end)
+
     assert eventually(fn -> waiting_for_a_lock() == 1 end)
     assert {:ok, %Network{closed_at: nil}} = resume(reopening)
 

@@ -736,9 +736,38 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
       end
     end
 
+    test "tells what the owners decided about devices, and who did", ctx do
+      device = %{kind: "node", id: ctx.laptop, node_id: ctx.laptop, name: "laptop.ada"}
+      network = %{kind: "organization", id: ctx.org.id, node_id: nil, name: "Acme"}
+
+      events =
+        for {type, subject} <- [
+              {"let_in", device},
+              {"taken_out", device},
+              {"approval_on", network},
+              {"approval_off", network},
+              {"later", network}
+            ],
+            do: event(%{ledger: "place_decisions", type: type, subject: subject})
+
+      control("timeline", {200, %{events: events}})
+      page = read(ctx.bob_conn, "activity")
+
+      assert told(page) == [
+               "laptop.ada was let in",
+               "laptop.ada was taken out",
+               "Device approval was turned on",
+               "Device approval was turned off",
+               "Something was decided about devices"
+             ]
+
+      assert page =~ "09:15 UTC · bob<"
+      refute page =~ "something else was changed"
+    end
+
     test "has a sentence for whatever the control API may say" do
       for ledger <- ~w(enrollment_events node_events node_grant_events node_service_events
-              reach_grant_events org_egress_events network_policy_events later),
+              reach_grant_events org_egress_events network_policy_events place_decisions later),
           type <- ["later"],
           device <- [nil, "laptop.ada"] do
         said = InspectionHTML.happened(%{what: {ledger, type}, device: device})

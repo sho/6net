@@ -170,13 +170,14 @@ defmodule Sixnet.Api do
 
   @doc """
   Has the network ask for approval before a person's device has a place in it, or
-  stop asking. One that is so already changes nothing and is answered as it is.
-  See `Sixnet.Overlay.DeviceApproval`.
+  stop asking, by `actor`. One that is so already changes nothing and is answered
+  as it is. See `Sixnet.Overlay.DeviceApproval`.
   """
-  @spec put_device_approval(Tenant.t(), term(), boolean()) :: {:ok, Network.t()} | error()
-  def put_device_approval(%Tenant{} = tenant, id, asks?) do
+  @spec put_device_approval(Tenant.t(), Actor.t(), term(), boolean()) ::
+          {:ok, Network.t()} | error()
+  def put_device_approval(%Tenant{} = tenant, %Actor{} = actor, id, asks?) do
     with {:ok, network} <- get_network(tenant, id),
-         do: Overlay.put_device_approval(network, asks?)
+         do: Overlay.put_device_approval(%{actor | network_id: network.id}, network, asks?)
   end
 
   ## People

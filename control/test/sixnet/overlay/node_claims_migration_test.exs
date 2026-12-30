@@ -16,6 +16,7 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.PlaceAbsence
+  alias Sixnet.Overlay.PlaceDecision
   alias Sixnet.Overlay.PlaceStanding
   alias Sixnet.Overlay.UserGrants
 
@@ -28,7 +29,8 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
     {"20261228000100_add_claim_expiry.exs", 20_261_228_000_100},
     {"20261229000210_add_claim_stored_revisions.exs", 20_261_229_000_210},
     {"20261230000200_create_place_absences.exs", 20_261_230_000_200},
-    {"20261230000300_create_place_standings.exs", 20_261_230_000_300}
+    {"20261230000300_create_place_standings.exs", 20_261_230_000_300},
+    {"20261230000400_create_place_decisions.exs", 20_261_230_000_400}
   ]
 
   setup_all do
@@ -201,7 +203,7 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
     assert [%{claim_id: claim_id}] = absences = Repo.all(PlaceAbsence)
     assert [%{claim_id: ^claim_id, standing: :in}] = standings = Repo.all(PlaceStanding)
     assert claim_id == claim.id
-    [absence, standing] = Enum.take(ctx.migration, -2)
+    [absence, standing, _decision] = Enum.take(ctx.migration, -3)
 
     refused = fn migrations, table ->
       assert_raise Postgrex.Error, ~r/cannot roll back #{table}: 1 row/, fn ->
@@ -221,7 +223,7 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
 
     Repo.delete_all(PlaceStanding)
 
-    for migrations <- [[absence], Enum.drop(ctx.migration, -1)] do
+    for migrations <- [[absence], Enum.drop(ctx.migration, -2)] do
       refused.(migrations, "place_absences")
       assert Repo.all(PlaceAbsence) == absences
       # Written down again by the run that asked for a place.
@@ -240,6 +242,34 @@ defmodule Sixnet.Overlay.NodeClaimsMigrationTest do
     end
 
     assert place.() == :active
+  end
+
+  test "going down is refused while there is a decision of a network's", ctx do
+    %{credential: credential, network: network} = ctx.one
+    before = claims()
+    call!(credential, :put, "/networks/#{network}/device-approval", 200)
+    assert [%{kind: "approval_on"}] = decisions = Repo.all(PlaceDecision)
+    decision = List.last(ctx.migration)
+
+    for migrations <- [[decision], ctx.migration] do
+      assert_raise Postgrex.Error, ~r/cannot roll back place_decisions: 1 row/, fn ->
+        migrate(migrations, :down)
+      end
+
+      assert {claims(), Repo.all(PlaceDecision)} == {before, decisions}
+    end
+
+    # With none it goes, and comes back as it was: a row, and no change to it.
+    Repo.query!("TRUNCATE place_decisions")
+    assert {:ok, _} = migrate([decision], :down)
+    assert %{rows: [[nil]]} = Repo.query!("SELECT to_regclass('place_decisions')")
+    assert {:ok, _} = migrate([decision], :up)
+    call!(credential, :delete, "/networks/#{network}/device-approval", 200)
+    assert [%{kind: "approval_off"} = row] = Repo.all(PlaceDecision)
+
+    assert_raise Postgrex.Error, ~r/place_decisions is append-only/, fn ->
+      Repo.transaction(fn -> Repo.delete!(row) end)
+    end
   end
 
   describe "a device two tenants have had" do

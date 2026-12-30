@@ -36,20 +36,23 @@ defmodule Sixnet.Overlay.DeviceApproval do
 
   ## The setting
 
-  `put/2` writes it under the network's grant lock, which every writer of a
+  `put/3` writes it under the network's grant lock, which every writer of a
   place holds while it decides. So each place is made wholly before the setting
   changes or wholly after it: one made before is in, and one asked for after is
   decided by the new setting.
 
   When a network stops asking, the devices that waited have their places from the
-  next reconcile of each person's, which `put/2` queues in its own transaction,
+  next reconcile of each person's, which `put/3` queues in its own transaction,
   beside any that waits already. One that is absent has its standing by the same
   run. A device whose place a decision ended stays out,
   as in any network (`Sixnet.Overlay.UserGrants.ended_by_an_administrator?/1`).
+
+  Who changed it is written down with it (`Sixnet.Overlay.PlaceDecision`).
   """
 
   import Ecto.Query
 
+  alias Sixnet.Actor
   alias Sixnet.AfterCommit
   alias Sixnet.Overlay.ClaimExpiry
   alias Sixnet.Overlay.Grants
@@ -59,6 +62,7 @@ defmodule Sixnet.Overlay.DeviceApproval do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.PlaceAbsence
+  alias Sixnet.Overlay.PlaceDecision
   alias Sixnet.Overlay.PlaceStanding
   alias Sixnet.Overlay.UserGrantWorker
   alias Sixnet.Repo
@@ -157,24 +161,25 @@ defmodule Sixnet.Overlay.DeviceApproval do
   The network's row is locked before its grant lock, as a close and a reopen
   take them (`Sixnet.Overlay.Roster`).
   """
-  @spec put(Network.ref(), boolean()) :: {:ok, Network.t()} | {:error, term()}
-  def put(%{id: network_id}, asks?) when is_boolean(asks?) do
+  @spec put(Actor.t(), Network.ref(), boolean()) :: {:ok, Network.t()} | {:error, term()}
+  def put(%Actor{} = actor, %{id: network_id}, asks?) when is_boolean(asks?) do
     AfterCommit.transact(fn ->
       network =
         Repo.one!(from(n in Network, where: n.id == ^network_id, lock: "FOR NO KEY UPDATE"))
 
-      with :ok <- Grants.lock_org(NodeGrantEvent, network_id), do: change(network, asks?)
+      with :ok <- Grants.lock_org(NodeGrantEvent, network_id), do: change(actor, network, asks?)
     end)
   end
 
-  defp change(%Network{device_approval: asks?} = network, asks?), do: {:ok, network}
+  defp change(_actor, %Network{device_approval: asks?} = network, asks?), do: {:ok, network}
 
   # Whose devices wait, or would, is read before the change, after which none do.
-  defp change(%Network{id: network_id} = network, asks?) do
+  defp change(actor, %Network{id: network_id} = network, asks?) do
     waited = if asks?, do: [], else: people(network_id)
 
     with {:ok, changed} <-
            network |> Ecto.Changeset.change(device_approval: asks?) |> Repo.update() do
+      :ok = PlaceDecision.about_approval(actor, network_id, asks?)
       :ok = UserGrantWorker.enqueue_each(waited)
       {:ok, changed}
     end
