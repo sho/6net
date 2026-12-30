@@ -46,6 +46,9 @@ var (
 	// gave fails with once the node has closed it because access to it was
 	// withdrawn (Options.LeaveWithdrawnOpen). Open a new one.
 	ErrWithdrawn = tsnode.ErrWithdrawn
+	// ErrOwnAddress is DialInOrg's refusal of one of this node's own
+	// addresses.
+	ErrOwnAddress = tsnode.ErrOwnAddress
 )
 
 // HintDefaultRoute tells the underlying networking stack which interface carries
@@ -304,7 +307,7 @@ func startNode(
 	n := &Node{
 		nodeID:   stored.NodeID,
 		statusFn: tsNode.Status,
-		dialFn:   tsNode.DialInOrg,
+		dialFn:   tsNode.DialPeer,
 		readyFn:  configs.Ready,
 		revFn:    configs.Revision,
 		ended:    make(chan error, 1),
@@ -466,7 +469,9 @@ func (n *Node) Grants() []ConfigGrant {
 func (n *Node) Status(ctx context.Context) (Report, error) { return n.statusFn(ctx) }
 
 // DialInOrg opens a TCP connection to dst pinned to this node's own overlay
-// address in dst's organization.
+// address in dst's organization. dst is another device's: one of this node's
+// own addresses is refused with ErrOwnAddress, and nothing is dialled where the
+// node cannot tell whether it is one.
 func (n *Node) DialInOrg(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
 	return n.dialFn(ctx, dst)
 }

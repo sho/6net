@@ -116,6 +116,17 @@ func TestStartNodeLifecycleAndUnexpectedEnd(t *testing.T) {
 	if _, err := n.DialInOrg(ctx, netip.MustParseAddrPort("[fd06:6e7:0:99::1]:443")); err == nil {
 		t.Fatal("expected ErrNoGrant for ungranted org")
 	}
+	// The node's own address is refused, whether or not something listens on it.
+	listener, err := tsNode.Listen(netip.MustParseAddr(ownAddr), 8443)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	for _, own := range []string{"[" + ownAddr + "]:8443", "[" + ownAddr + "]:1"} {
+		if _, err := n.DialInOrg(ctx, netip.MustParseAddrPort(own)); !errors.Is(err, ErrOwnAddress) {
+			t.Fatalf("dialling the node's own %s = %v, want ErrOwnAddress", own, err)
+		}
+	}
 
 	// Trigger revocation on the config channel and confirm Ended + OnEnded both fire.
 	close(revokeNext)

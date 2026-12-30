@@ -114,7 +114,7 @@ func New(srv *tsnet.Server) (*Node, error) {
 			if err != nil {
 				return nil, err
 			}
-			return resettable{TCPConn: conn, stack: under}, nil
+			return newResettable(conn, under), nil
 		},
 		whois: func(ctx context.Context, remoteAddr string) (*apitype.WhoIsResponse, error) {
 			client, err := srv.LocalClient()
@@ -443,8 +443,9 @@ func (n *Node) DialGateway(ctx context.Context, dst netip.AddrPort) (net.Conn, e
 var ErrOwnAddress = errors.New("it is one of this node's own addresses")
 
 // DialPeer is DialInOrg for a destination somebody else chose: a program on
-// this machine, through the SOCKS5 proxy. It refuses this node's own
-// addresses (Holds), and dials nothing when it cannot tell.
+// this machine, through the SOCKS5 proxy, or one that embeds a node. It
+// refuses this node's own addresses (Holds), and dials nothing when it cannot
+// tell.
 //
 // A connection from a node to itself never leaves the process. The engine
 // hands it straight to the node's own listeners, so the head's rules, which

@@ -797,7 +797,7 @@ func TestServicesRefusesAnIdTheDocumentDoesNotCarry(t *testing.T) {
 	}
 }
 
-// Carried but not reachable, four ways. Each is a 403 and not a 404: the
+// Carried but not reachable, five ways. Each is a 403 and not a 404: the
 // difference is a stale id on the app's side against a grant missing on the
 // head's, and an operator is owed the distinction.
 func TestServicesRefusesWhatItCannotReach(t *testing.T) {
@@ -817,11 +817,15 @@ func TestServicesRefusesWhatItCannotReach(t *testing.T) {
 	elsewhere.Org = "another-org"
 	elsewhere.Address = "fd06:6e7:0:2::9"
 
+	own := approvedService()
+	own.Address = gatewaySource
+
 	for name, service := range map[string]config.Service{
 		"not approved":         unapproved,
 		"no address":           addressless,
 		"no port":              portless,
 		"another organization": elsewhere,
+		"its own address":      own,
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := documented(t, service).Lookup(leasedService)
@@ -845,6 +849,25 @@ func TestLeaseRefusesAServiceInAnotherOrganization(t *testing.T) {
 
 	response := askForLease(t, server, leasedService)
 	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("status %d, want %d", response.StatusCode, http.StatusForbidden)
+	}
+
+	select {
+	case call := <-recorder.calls:
+		t.Fatalf("a refused lease dialled %s anyway", call.dst)
+	default:
+	}
+}
+
+// The same of a service at an address of the gateway's own: a 403, and nothing
+// is dialled.
+func TestLeaseRefusesAServiceAtTheGatewaysOwnAddress(t *testing.T) {
+	own := approvedService()
+	own.Address = gatewaySource
+
+	recorder := newDialRecorder(nil)
+	server := leaseAPI(t, NewLease([][]byte{testSecret}, documented(t, own), recorder.dial, nil))
+	if response := askForLease(t, server, leasedService); response.StatusCode != http.StatusForbidden {
 		t.Fatalf("status %d, want %d", response.StatusCode, http.StatusForbidden)
 	}
 

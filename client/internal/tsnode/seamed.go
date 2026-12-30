@@ -110,7 +110,7 @@ func EndpointOf(conn net.Conn) stack.TransportEndpoint {
 	case *held:
 		conn = c.Conn
 	}
-	if c, ok := conn.(resettable); ok {
+	if c, ok := conn.(*resettable); ok {
 		return c.endpoint(c.stack.FindTransportEndpoint)
 	}
 	return nil

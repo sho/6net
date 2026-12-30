@@ -7,11 +7,13 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -101,19 +103,41 @@ type inMemory struct {
 	stack    *stack.Stack
 	address  tcpip.Address
 	listener *gonet.TCPListener
+	link     *losing
+}
+
+// losing is the stack's link to itself, which loses what the dialling end
+// sends once it is told to.
+type losing struct {
+	stack.LinkEndpoint
+	lost atomic.Bool
+}
+
+func (l *losing) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	for _, pkt := range pkts.AsSlice() {
+		if l.lost.Load() && header.TCP(pkt.TransportHeader().Slice()).SourcePort() == callersPort {
+			continue
+		}
+		var one stack.PacketBufferList
+		one.PushBack(pkt)
+		if _, err := l.LinkEndpoint.WritePackets(one); err != nil {
+			return 0, err
+		}
+	}
+	return pkts.Len(), nil
 }
 
 const servicePort, callersPort = 4444, 40123
 
 func newInMemory(t *testing.T) *inMemory {
 	t.Helper()
-	m := &inMemory{t: t, address: tcpip.AddrFromSlice(net.ParseIP("fd06:6e7:0:1::1"))}
+	m := &inMemory{t: t, address: tcpip.AddrFromSlice(net.ParseIP("fd06:6e7:0:1::1")), link: &losing{LinkEndpoint: loopback.New()}}
 	m.stack = stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
 	})
 	t.Cleanup(m.stack.Destroy)
-	if err := m.stack.CreateNIC(1, loopback.New()); err != nil {
+	if err := m.stack.CreateNIC(1, m.link); err != nil {
 		t.Fatal(err)
 	}
 	at := tcpip.ProtocolAddress{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: m.address.WithPrefix()}
@@ -142,7 +166,7 @@ func (m *inMemory) listen(port uint16) *gonet.TCPListener {
 
 // dial is a connection from callersPort, both its ends: always the same two
 // addresses and ports.
-func (m *inMemory) dial() (near resettable, far net.Conn) {
+func (m *inMemory) dial() (near *resettable, far net.Conn) {
 	m.t.Helper()
 	ctx, cancel := context.WithTimeout(m.t.Context(), 10*time.Second)
 	defer cancel()
@@ -154,7 +178,7 @@ func (m *inMemory) dial() (near resettable, far net.Conn) {
 	if err != nil {
 		m.t.Fatal(err)
 	}
-	return resettable{TCPConn: conn, stack: m.stack}, far
+	return newResettable(conn, m.stack), far
 }
 
 // open fails the test unless a byte goes each way.
@@ -175,11 +199,11 @@ func open(t *testing.T, near, far net.Conn) {
 // then an error. Closed, it reads the end of the stream.
 func TestAConnectionTheNodeDialledIsReset(t *testing.T) {
 	for name, c := range map[string]struct {
-		ends  func(resettable) error
+		ends  func(*resettable) error
 		reset bool
 	}{
-		"reset":  {ends: resettable.Reset, reset: true},
-		"closed": {ends: func(c resettable) error { return c.Close() }},
+		"reset":  {ends: (*resettable).Reset, reset: true},
+		"closed": {ends: func(c *resettable) error { return c.Close() }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			near, far := newInMemory(t).dial()

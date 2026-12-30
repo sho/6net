@@ -1,9 +1,13 @@
 package tsnode
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"reflect"
+	"sync/atomic"
+	"syscall"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -68,16 +72,84 @@ func stackFieldIn(t reflect.Type) ([]int, error) {
 }
 
 // resettable is a connection the node's netstack dialled, which can also be
-// closed with a reset.
+// closed with a reset, and whose reads say the end of the stream only where
+// the far end ended its side.
 type resettable struct {
 	*gonet.TCPConn
 	stack *stack.Stack
+	// own is the connection's endpoint, or nil where the connection was over
+	// before it could be found.
+	own *tcp.Endpoint
+	// closed says this end closed it.
+	closed atomic.Bool
+}
+
+// newResettable is conn, which s has just dialled.
+func newResettable(conn *gonet.TCPConn, s *stack.Stack) *resettable {
+	c := &resettable{TCPConn: conn, stack: s}
+	c.own, _ = c.endpoint(s.FindTransportEndpoint).(*tcp.Endpoint)
+	return c
+}
+
+// Read is the connection's read, except in what it says when there is no
+// more to read.
+//
+// gVisor gives the error of a connection that broke to the first call that
+// meets it, a read or a write. Every read after that says the end of the
+// stream, which is also what a read says where the far end ended its side.
+// Here the two are told apart by the endpoint's own record, so what a read
+// says does not depend on which call came first. A deadline that passed is
+// left as it is.
+func (c *resettable) Read(b []byte) (int, error) {
+	n, err := c.TCPConn.Read(b)
+	var timeout net.Error
+	if err == nil || errors.As(err, &timeout) && timeout.Timeout() {
+		return n, err
+	}
+	switch {
+	case c.closed.Load():
+		err = c.readError(net.ErrClosed)
+	case c.ended():
+		err = io.EOF
+	case errors.Is(err, io.EOF):
+		err = c.readError(syscall.ECONNRESET)
+	}
+	return n, err
+}
+
+// ended reports, for a connection that has no more to read, whether its far
+// end ended its side.
+//
+// An endpoint leaves the states of an open connection for StateError when it
+// breaks, by a reset or because its far end stopped answering, and RcvClosed
+// says whether the far end's own end of the stream had come by then. It is
+// read only in that state, which nothing leaves and in which nothing sets it.
+// In every other state there is an end to read only because the far end's
+// has come. A connection that was over before its endpoint was found was
+// broken: nothing had been sent on it yet, and an endpoint whose far end has
+// only ended its side is still there to be found.
+func (c *resettable) ended() bool {
+	if c.own == nil {
+		return false
+	}
+	return tcp.EndpointState(c.own.State()) != tcp.StateError || c.own.RcvClosed
+}
+
+func (c *resettable) readError(why error) error {
+	return &net.OpError{Op: "read", Net: "tcp", Source: c.LocalAddr(), Addr: c.RemoteAddr(), Err: why}
+}
+
+// Close closes the connection the ordinary way.
+func (c *resettable) Close() error {
+	c.closed.Store(true)
+	return c.TCPConn.Close()
 }
 
 // Reset closes the connection with a reset: nothing queued on it is kept or
 // delivered, and its far end reads an error and not the end of the stream.
 // One that is over already is only closed.
-func (c resettable) Reset() error {
+func (c *resettable) Reset() error {
+	c.closed.Store(true)
 	if ep := c.endpoint(c.stack.FindTransportEndpoint); ep != nil {
 		ep.Abort()
 	}
@@ -97,7 +169,7 @@ type find func(tcpip.NetworkProtocolNumber, tcpip.TransportProtocolNumber, stack
 // open. An open connection is in the stack under its own addresses, alone:
 // if it is open after the lookup it was open during it, and what was found is
 // its own.
-func (c resettable) endpoint(find find) stack.TransportEndpoint {
+func (c *resettable) endpoint(find find) stack.TransportEndpoint {
 	local, localOK := c.LocalAddr().(*net.TCPAddr)
 	remote, open := c.remote()
 	if !localOK || !open {
@@ -125,7 +197,7 @@ func (c resettable) endpoint(find find) stack.TransportEndpoint {
 
 // remote is the connection's far address, and whether the connection is
 // open: a gonet.TCPConn has a far address for as long as it is.
-func (c resettable) remote() (*net.TCPAddr, bool) {
+func (c *resettable) remote() (*net.TCPAddr, bool) {
 	remote, ok := c.RemoteAddr().(*net.TCPAddr)
 	return remote, ok
 }

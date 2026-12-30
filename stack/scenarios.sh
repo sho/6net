@@ -2433,10 +2433,10 @@ told_why() {
 #     that it closed the connection, from its own address to the device's
 #     address and port, because access to it was withdrawn.
 #
-# When either of the gateway's is first, both ends read the end of the stream
-# and no more: the program that asked for the lease has a plain connection to
-# the gateway, which nothing is said over, and the device's program reads the
-# gateway's close before its own node closes anything. Then the gateway's log
+# When either of the gateway's is first, neither end is told why: the program
+# that asked for the lease has a plain connection to the gateway, and reads a
+# reset, and the device's program reads the end of the stream before its own
+# node closes anything. Then the gateway's log
 # is where the reason is. So any of the three will do, and a stream that
 # ended with none is a failure: an end told why, or a line of the gateway's
 # for this connection and no other. The addresses and the port are the ones

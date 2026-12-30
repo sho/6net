@@ -262,7 +262,58 @@ func TestOverARealNodeALeaseIsNotHeldOpenByAnEndThatHasStopped(t *testing.T) {
 		})
 	}
 
-	// Where an end did end its side, or access was withdrawn, the service
+	// A service that hangs up with something it has not read hangs up with a
+	// reset, which the gateway's two copies meet at once: one is reading the
+	// service and the other is waiting to write to it. Whichever is told, a
+	// caller whose answer had not ended is reset, and one whose answer had
+	// reads all of it and its end.
+	for name, ended := range map[string]bool{
+		"partway through its answer": false,
+		"after its answer":           true,
+	} {
+		t.Run("a service that breaks "+name, func(t *testing.T) {
+			for range 5 {
+				caller, far, said := open(t)
+				sendsUntilFull(t, caller)
+				if _, err := far.Write([]byte("answer")); err != nil {
+					t.Fatal(err)
+				}
+				if ended {
+					_ = far.(interface{ CloseWrite() error }).CloseWrite()
+				}
+				_ = far.Close()
+
+				_ = caller.SetReadDeadline(time.Now().Add(10 * time.Second))
+				got, err := io.ReadAll(caller)
+				if string(got) != "answer" {
+					t.Errorf("the caller read %q, want what the service sent", got)
+				}
+				if ended && err != nil {
+					t.Errorf("the reading of an answer that ended ended with %v", err)
+				}
+				if !ended && (err == nil || timedOut(err)) {
+					t.Errorf("the reading of an answer that was cut ended with %v (nil is the end of the stream), want a reset", err)
+				}
+				_ = caller.Close()
+				back(t)
+				if said := said(); strings.Contains(said, "gateway: closed") {
+					t.Errorf("the gateway closed a lease whose ends had ended it:\n%s", said)
+				}
+			}
+		})
+	}
+
+	t.Run("a caller that breaks", func(t *testing.T) {
+		caller, far, _ := open(t)
+		sends(t, caller, "part of a request")
+		arrives(t, far, "part")
+		breaks(t, caller)
+		readsPart(t, "service", far, " of a request")
+		_ = far.Close()
+		back(t)
+	})
+
+	// Where its caller ended its side, or access was withdrawn, the service
 	// reads the end of the stream.
 	for name, ends := range map[string]func(caller net.Conn, held *carried){
 		"its caller ended its side": func(caller net.Conn, _ *carried) { _ = caller.(*net.TCPConn).CloseWrite() },
@@ -276,6 +327,9 @@ func TestOverARealNodeALeaseIsNotHeldOpenByAnEndThatHasStopped(t *testing.T) {
 			_ = far.SetReadDeadline(time.Now().Add(10 * time.Second))
 			if got, err := io.Copy(io.Discard, far); got != 0 || err != nil {
 				t.Errorf("the service read %d bytes and then %v, want the end of the stream", got, err)
+			}
+			if strings.Contains(name, "withdrawn") {
+				readsPart(t, "caller", caller, "")
 			}
 			_ = far.Close()
 			_ = caller.Close()
