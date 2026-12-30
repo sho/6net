@@ -248,6 +248,20 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
              }
     end
 
+    test "gives each reason its own sentence", ctx do
+      for {reason, said} <- [
+            {"no_grant", "no rule of the policy and no share"},
+            {"port_not_declared", "but not on this port"},
+            {"grant_expired", "It was allowed, and that has ended"},
+            {"claim_expired", "The sign-in of one of the two has expired"},
+            {"not_in_network", "has no address here any more"},
+            {"network_closed", "network is closed"}
+          ] do
+        control("check", {200, %{allowed: false, reason: reason}})
+        assert read(ctx.ada_conn, ask(ctx)) =~ said, reason
+      end
+    end
+
     test "shows no more of the answer than that", ctx do
       service = %{id: ctx.theirs, kind: "a-kind", port: 5432, node_id: ctx.theirs}
       answer = %{allowed: true, basis: "explicit", reach_grant_id: ctx.theirs, service: service}
@@ -289,6 +303,7 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
             {404, %{error: "not_found"}},
             {422, %{error: "invalid"}},
             {500, %{error: "unavailable"}},
+            {500, %{allowed: true, basis: "acl_policy"}},
             {:text, 200, "<html>true</html>"}
           ] do
         control("check", answer)
@@ -354,6 +369,16 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
       refute main =~ "<form"
       refute main =~ "<button"
       refute main =~ "<a "
+    end
+
+    test "say which end is which, how often, and that a device was not told yet", ctx do
+      row = refusal(ctx, %{count: 1, reason: "stale_filter"})
+      control("refusals", {200, %{refusals: [row]}})
+      page = read(ctx.bob_conn, "refusals")
+      assert page =~ ~r{data-label="From"><div><strong>laptop\.ada</strong>}
+      assert page =~ ~r{data-label="To"><div><strong>server\.bob</strong>}
+      assert page =~ "the device had not been told of that yet"
+      refute page =~ "times since"
     end
 
     test "may be none", ctx do
@@ -503,6 +528,7 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
             {404, %{error: "not_found"}},
             {422, %{error: "person_required"}},
             {500, %{error: "unavailable"}},
+            {500, %{refusals: [], events: []}},
             {:text, 200, "[]"}
           ] do
         ControlStub.answer_with(fn _call -> answer end)
