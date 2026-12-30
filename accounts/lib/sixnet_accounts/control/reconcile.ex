@@ -18,8 +18,8 @@ defmodule SixnetAccounts.Control.Reconcile do
   control API has on its port (`fate/3`):
 
     * approved there: it is kept, and nothing is sent;
-    * asked for, never finished, and not removed there: it is asked for after
-      its owner's "add", so that it is not lost with its command;
+    * asked for, never finished, and nothing there or only declared: it is asked
+      for after its owner's "add", so that it is not lost with its command;
     * anything else: it is withdrawn, and its person shares it again. That goes
       for one asked for again whose service is removed there as well, because
       the control API does not say which came first.
@@ -137,13 +137,25 @@ defmodule SixnetAccounts.Control.Reconcile do
   # Removed ones included, which the nodes' own lists leave out.
   defp read_services(report, org_id, all) do
     case read("/networks/#{org_id}/services") do
-      {:ok, %{"services" => services}} when is_list(services) ->
-        {report, Map.put(all, org_id, Map.new(services, &{{&1["node_id"], &1["port"]}, &1}))}
+      {:ok, %{"services" => services} = body} when is_list(services) ->
+        if Enum.all?(services, &service?/1) do
+          {report, Map.put(all, org_id, Map.new(services, &{{&1["node_id"], &1["port"]}, &1}))}
+        else
+          {no_answer(report, org_id, {:ok, body}), all}
+        end
 
       other ->
         {no_answer(report, org_id, other), all}
     end
   end
+
+  # One that cannot be read is not one that is not there.
+  defp service?(%{"node_id" => node, "port" => port, "kind" => kind, "state" => state}),
+    do:
+      is_binary(node) and is_integer(port) and is_binary(kind) and
+        state in ~w(declared approved removed)
+
+  defp service?(_other), do: false
 
   defp compare_nodes(report, org_id) do
     case read("/networks/#{org_id}/nodes") do
@@ -208,19 +220,21 @@ defmodule SixnetAccounts.Control.Reconcile do
   """
   @spec run(String.t()) :: {:ok, commands :: non_neg_integer()} | {:error, String.t()}
   def run(tenant_id) do
+    paused_at = State.read().paused_at
+
     cond do
-      State.read().paused_at == nil ->
+      paused_at == nil ->
         {:error, "the service is not paused: run pause_control/1 first"}
 
       working?() ->
         still_working()
 
       true ->
-        run(tenant_id, look())
+        run(tenant_id, look(), paused_at)
     end
   end
 
-  defp run(tenant_id, {report, services}) do
+  defp run(tenant_id, {report, services}, paused_at) do
     cond do
       match?({:error, _reason}, report.tenant) ->
         {:error, elem(report.tenant, 1)}
@@ -235,13 +249,13 @@ defmodule SixnetAccounts.Control.Reconcile do
         {:error, "the control API knows none of the networks we made"}
 
       true ->
-        replace(services)
+        replace(services, paused_at)
     end
   end
 
   defp still_working, do: {:error, "a call is still being made: try again in a minute"}
 
-  defp replace(services) do
+  defp replace(services, paused_at) do
     Repo.transact(
       fn ->
         # Whoever is changing an account or an organisation holds one of its
@@ -249,16 +263,22 @@ defmodule SixnetAccounts.Control.Reconcile do
         # is read below is what they left.
         Repo.query!("LOCK TABLE accounts, orgs IN EXCLUSIVE MODE")
 
-        if working?() do
-          still_working()
-        else
-          # Before the commands that say what was still being asked for go.
-          shares = for org <- networked_orgs(), do: {org, shares(org, services)}
-          cancel_unfinished()
-          written = Enum.sum_by(shares, fn {org, shares} -> org(org, shares) end) + people()
-          resume()
-          Alarm.sound(:control_reconciled, commands: written)
-          {:ok, written}
+        cond do
+          working?() ->
+            still_working()
+
+          # Another run ended since, and what was read is of before it.
+          State.read().paused_at != paused_at ->
+            {:error, "the service was resumed meanwhile: look again"}
+
+          true ->
+            # Before the commands that say what was still being asked for go.
+            shares = for org <- networked_orgs(), do: {org, shares(org, services)}
+            cancel_unfinished()
+            written = Enum.sum_by(shares, fn {org, shares} -> org(org, shares) end) + people()
+            resume()
+            Alarm.sound(:control_reconciled, commands: written)
+            {:ok, written}
         end
       end,
       timeout: :infinity
@@ -389,6 +409,9 @@ defmodule SixnetAccounts.Control.Reconcile do
   # `service` is what the control API has on the share's port, if anything, and
   # `asked?` is whether a command that asks for it is unfinished.
   defp fate(%Share{kind: kind}, %{"state" => "approved", "kind" => kind}, _asked?), do: :keep
+  # Another kind is an earlier share's. It would be refused, and the port of that
+  # one stay open.
+  defp fate(_share, %{"state" => "approved"}, _asked?), do: :withdraw
   defp fate(_share, %{"state" => "removed"}, _asked?), do: :withdraw
   defp fate(_share, _service, true), do: :send
   defp fate(_share, _service, false), do: :withdraw

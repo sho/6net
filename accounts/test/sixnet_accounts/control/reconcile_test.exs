@@ -429,7 +429,7 @@ defmodule SixnetAccounts.Control.ReconcileTest do
         {:queued, "declared", :sent},
         {:queued, "removed", :withdrawn},
         {:queued, nil, :sent},
-        {:queued, "another kind", :sent},
+        {:queued, "another kind", :withdrawn},
         {:unanswered, nil, :sent},
         {:waiting, nil, :sent}
       ]
@@ -456,7 +456,7 @@ defmodule SixnetAccounts.Control.ReconcileTest do
       services = for {_share, service, _fate} <- shares, service, do: service
       there(%{personal.id => services ++ others})
       pause!()
-      assert %{shares_to_withdraw: 5} = report()
+      assert %{shares_to_withdraw: 6} = report()
       reconcile!()
 
       fates =
@@ -482,8 +482,78 @@ defmodule SixnetAccounts.Control.ReconcileTest do
       kinds = personal.id |> written() |> Keyword.keys()
 
       assert kinds ==
-               List.duplicate(:unshare_port, 5) ++
-                 [:put_network, :add_member] ++ List.duplicate(:share_port, 5)
+               List.duplicate(:unshare_port, 6) ++
+                 [:put_network, :add_member] ++ List.duplicate(:share_port, 4)
+    end
+
+    test "closes a port that was unshared, though another kind is being asked for on it" do
+      {ada, personal} = settled!()
+      old = share!(personal, ada, service_id: UUIDv7.generate(), removed_at: DateTime.utc_now())
+      asked = share!(personal, ada, node_id: old.node_id, kind: "api")
+      command!(fn -> Commands.share_port(personal, asked, nil) end)
+      there(%{personal.id => [service(old, "approved")]})
+      pause!()
+      assert %{shares_to_withdraw: 1} = report()
+      reconcile!()
+      assert Repo.reload!(asked).removed_at
+      assert Keyword.keys(written(personal.id)) == [:unshare_port, :put_network, :add_member]
+    end
+
+    test "holds a share against its own network's service" do
+      {ada, personal} = settled!()
+      acme = org!(ada)
+      open = share!(personal, ada, [])
+      closed = share!(acme, ada, node_id: open.node_id)
+
+      there(%{
+        personal.id => [service(open, "approved")],
+        acme.id => [service(closed, "removed")]
+      })
+
+      pause!()
+      assert %{shares_to_withdraw: 1} = report()
+      reconcile!()
+      refute Repo.reload!(open).removed_at
+      assert Repo.reload!(closed).removed_at
+    end
+
+    test "is refused where a service in the list cannot be read" do
+      {ada, personal} = settled!()
+      share = share!(personal, ada, [])
+      open = service(share, "approved")
+
+      for service <- [%{}, Map.delete(open, :state), %{open | port: "22"}, %{open | state: "new"}] do
+        there(%{personal.id => [service]})
+        pause!()
+        assert refused!() =~ "did not answer"
+        refute Repo.reload!(share).removed_at
+      end
+    end
+
+    test "is refused where a call began, or another run ended, as the services were read" do
+      {ada, personal} = settled!()
+      share = share!(personal, ada, [])
+
+      begins = fn ->
+        Repo.update_all(from(l in Lane, where: l.lane == ^personal.id),
+          set: [lease_expires_at: DateTime.add(DateTime.utc_now(), 30)]
+        )
+      end
+
+      ends = fn -> Repo.update_all(State, set: [paused_at: nil, paused_reason: nil]) end
+
+      for {meanwhile, why} <- [{begins, "still being made"}, {ends, "resumed meanwhile"}] do
+        Repo.update_all(Lane, set: [lease_expires_at: nil])
+        pause!()
+
+        ControlStub.answer_with(fn call ->
+          if call.path == "/networks/#{personal.id}/services", do: meanwhile.()
+          :ok
+        end)
+
+        assert refused!() =~ why
+        refute Repo.reload!(share).removed_at
+      end
     end
 
     test "withdraws the shares of a network that is not there, but for one still asked for" do

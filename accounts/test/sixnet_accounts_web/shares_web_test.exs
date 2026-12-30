@@ -119,13 +119,51 @@ defmodule SixnetAccountsWeb.SharesWebTest do
 
     test "again while it is on its way, it is not asked for twice", ctx do
       body = %{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"}
-      ControlStub.answer_with(fn _call -> :no_answer end)
+      hold_lane!(ctx.acme)
       assert %{"in_force" => false} = ctx.text |> share(body) |> json_response(200)
       [before] = Repo.all(Share)
       assert %{"in_force" => false} = ctx.text |> share(body) |> json_response(200)
-      assert [%Command{state: :unanswered}] = commands(:share_port)
+      assert [%Command{state: :queued}] = commands(:share_port)
       assert [share] = Repo.all(Share)
       assert DateTime.after?(share.updated_at, before.updated_at)
+    end
+
+    test "again, after one whose answer was lost, it is in force by an answer of its own", ctx do
+      body = %{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"}
+
+      # What the first one is told when it is sent again: that it was done, or
+      # that the service it made was removed since.
+      for first_told <- [:ok, {409, %{error: "service_removed"}}] do
+        Repo.delete_all(from(c in Command, where: c.kind == :share_port))
+        Repo.delete_all(Share)
+
+        ControlStub.answer_with(fn call ->
+          if call.path =~ "/approval", do: :no_answer, else: :ok
+        end)
+
+        assert %{"in_force" => false} = ctx.text |> share(body) |> json_response(200)
+        [%Command{id: first, state: :unanswered}] = commands(:share_port)
+        Repo.update_all(from(c in Command, where: c.id == ^first), set: [next_attempt_at: nil])
+
+        ControlStub.answer_with(fn call ->
+          if call.path =~ "/approval" and call.key =~ first, do: first_told, else: :ok
+        end)
+
+        ControlStub.full_calls()
+        assert %{"in_force" => true} = ctx.text |> share(body) |> json_response(200)
+        keys = for call <- ControlStub.full_calls(), call.path =~ "/approval", do: call.key
+        assert Enum.any?(keys, &(not (&1 =~ first)))
+        assert [%Share{removed_at: nil}] = Repo.all(Share)
+      end
+    end
+
+    test "again, it is not taken for another port that is on its way", ctx do
+      body = %{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"}
+      assert %{"in_force" => true} = ctx.text |> share(body) |> json_response(200)
+      hold_lane!(ctx.acme)
+      ctx.text |> share(%{body | "port" => 80}) |> json_response(200)
+      ctx.text |> share(body) |> json_response(200)
+      assert [22, 80, 22] = for(command <- commands(:share_port), do: command.body["port"])
     end
 
     test "again, and refused, the port is not shared", ctx do
@@ -454,6 +492,23 @@ defmodule SixnetAccountsWeb.SharesWebTest do
         assert Lanes.deliver(ctx.acme.id) == :done
         assert [%Command{state: :delivered}] = commands(:unshare_port)
       end
+    end
+  end
+
+  describe "unsharing what a reconciliation kept" do
+    test "closes the port, though no asking for it is known to have been sent", ctx do
+      body = %{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"}
+      assert %{"in_force" => true} = ctx.text |> share(body) |> json_response(200)
+
+      # As this service's database had it before it was sent, and reconciled.
+      Repo.update_all(from(c in Command, where: c.kind == :share_port),
+        set: [state: :cancelled, first_sent_at: nil]
+      )
+
+      hold_lane!(ctx.acme)
+      ctx.text |> share(body) |> json_response(200)
+      ctx.text |> unshare(%{"org" => ctx.acme.slug, "port" => 22}) |> json_response(200)
+      assert [%Command{state: :queued}] = commands(:unshare_port)
     end
   end
 

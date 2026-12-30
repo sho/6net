@@ -781,10 +781,12 @@ pause this service before it and `control/` are running together again**:
    A share does not come back by itself, and reconciling opens no port that
    nobody asked for. A share that is live here is kept where its port is open
    there. One still being asked for is asked for, unless its port was closed
-   there. Any other is withdrawn, and `6net share` opens the port again. When
-   **ours** was restored, a port that was unshared since the backup stays
-   closed. One that was shared since may be open with no share here: to close
-   it, its person runs `6net share` for it and then `6net unshare`.
+   there or is open as another kind. Any other is withdrawn, and `6net share`
+   opens the port again. When **ours** was restored, a port that was unshared
+   since the backup stays closed, unless the backup has it as still being asked
+   for: that one is opened. One that was shared since may be open with no share
+   here: to close it, its person runs `6net share` for it with the same kind and
+   then `6net unshare`.
 
 3. Reconcile, naming the tenant id from the report:
 

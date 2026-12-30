@@ -71,8 +71,9 @@ defmodule SixnetAccounts.Cli.Shares do
   "port" => 1..65535, "kind" => "ssh" | "desk" | "api"}`.
 
   Returns the share and the command that puts it in force. What is shared
-  already is asked for again, unless that is still on its way: the control API
-  may have closed the port since, and this service not have read of it.
+  already is asked for again, unless a command for it waits that was never sent:
+  the control API may have closed the port since, and this service not have read
+  of it.
   Deliver the organisation's lane once this has returned.
   """
   @spec share(Account.t(), CliToken.t(), map()) ::
@@ -120,9 +121,11 @@ defmodule SixnetAccounts.Cli.Shares do
   end
 
   # `updated_at` is when it was last asked for, which `withdraw_unlisted/3` goes by.
+  # A command that was sent goes out again under its own key, and may be given the
+  # answer it had then, so it does not do for this.
   defp ask_again(org, share, actor) do
     share = share |> Ecto.Changeset.change(updated_at: DateTime.utc_now()) |> Repo.update!()
-    {org, share, unfinished_share(share) || Commands.share_port(org, share, actor)}
+    {org, share, unsent_share(share) || Commands.share_port(org, share, actor)}
   end
 
   ## Unsharing
@@ -158,8 +161,8 @@ defmodule SixnetAccounts.Cli.Shares do
     end
   end
 
-  # Marks it withdrawn here. What was not sent yet is cancelled. If it was never
-  # sent at all, nothing needs to go; otherwise its removal follows in the lane.
+  # Marks it withdrawn here. What was not sent yet is cancelled. If that was all
+  # there was, nothing needs to go; otherwise its removal follows in the lane.
   defp withdraw(org, share, actor) do
     now = DateTime.utc_now()
     share |> Ecto.Changeset.change(removed_at: now) |> Repo.update!()
@@ -174,19 +177,15 @@ defmodule SixnetAccounts.Cli.Shares do
     {_count, cancelled} =
       Repo.update_all(asked, set: [state: :cancelled, updated_at: now])
 
-    if cancelled == [] or sent_before?(share, cancelled),
+    if cancelled == [] or asked_before?(share, cancelled),
       do: Commands.unshare_port(org, share, actor)
   end
 
-  # Whether it was asked of the control API by an earlier command, whatever
-  # became of that one.
-  defp sent_before?(share, cancelled) do
-    Repo.exists?(
-      from(c in share_commands(share),
-        where: c.id not in ^cancelled and not is_nil(c.first_sent_at)
-      )
-    )
-  end
+  # Whether there was an earlier command for it, whatever became of that one. It
+  # may have been sent though it does not say so, where this service's database
+  # was restored since.
+  defp asked_before?(share, cancelled),
+    do: Repo.exists?(from(c in share_commands(share), where: c.id not in ^cancelled))
 
   @doc """
   Withdraws every live share of the account's device in an organisation it was
@@ -411,10 +410,10 @@ defmodule SixnetAccounts.Cli.Shares do
     )
   end
 
-  defp unfinished_share(share) do
+  defp unsent_share(share) do
     Repo.one(
       from(c in share_commands(share),
-        where: c.state in ^Command.unfinished(),
+        where: c.state in ^Command.unfinished() and is_nil(c.first_sent_at),
         order_by: [desc: c.seq],
         limit: 1
       )
