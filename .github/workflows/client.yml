@@ -26,7 +26,7 @@ jobs:
           cache-dependency-path: client/go.sum
       - run: go vet ./...
       - run: go test ./...
-      - run: go test -race ./cmd/6net ./cmd/6net-gateway ./sixnet/... ./internal/accountscli ./internal/enroll ./internal/forward ./internal/gateway ./internal/serve ./internal/config ./internal/report ./internal/refusal ./internal/traffic ./internal/egress ./internal/selfupdate ./internal/socks ./internal/supervise ./internal/attach
+      - run: go test -race ./cmd/6net ./cmd/6net-gateway ./sixnet/... ./internal/accountscli ./internal/enroll ./internal/carry ./internal/undelivered ./internal/forward ./internal/gateway ./internal/serve ./internal/config ./internal/report ./internal/refusal ./internal/traffic ./internal/egress ./internal/selfupdate ./internal/socks ./internal/supervise ./internal/attach
         env:
           CGO_ENABLED: '1'
       - run: go test -race -timeout 10m ./internal/tsnode

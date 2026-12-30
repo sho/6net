@@ -7,6 +7,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/sho/6net/client/internal/carry"
 )
 
 // half is a connection that can end its sending half alone.
@@ -92,7 +94,7 @@ func TestASideThatHasFinishedSendingStillGetsTheReply(t *testing.T) {
 			peer, peerHere := pair(t)
 			program, localHere := pair(t)
 			done := make(chan struct{})
-			go func() { both(localHere, peerHere, time.Minute); close(done) }()
+			go func() { carry.Both(t.Context(), localHere, peerHere, nil, time.Minute); close(done) }()
 
 			if peerFirst {
 				asksThenListens(t, peer, program)
@@ -127,22 +129,122 @@ func TestADirectionThatFailsEndsBoth(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				if peerFails {
-					both(here, failing, time.Minute)
+					carry.Both(t.Context(), here, failing, nil, time.Minute)
 				} else {
-					both(failing, here, time.Minute)
+					carry.Both(t.Context(), failing, here, nil, time.Minute)
 				}
 				close(done)
 			}()
 			ended(t, done)
 			// The side that did nothing wrong, and has said nothing, is
-			// closed in both directions, not only told there is no more.
-			if got := all(t, idle); got != "" {
-				t.Fatalf("the other side read %q", got)
-			}
+			// closed in both directions, and not told that there is no more.
+			wasReset(t, idle)
 			if _, err := here.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
 				t.Fatalf("the other connection: %v, want it closed", err)
 			}
 		})
+	}
+}
+
+// wasReset fails the test unless all there is to read on conn is an error.
+func wasReset(t *testing.T, conn net.Conn) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	got, err := io.ReadAll(conn)
+	if err == nil || errors.Is(err, os.ErrDeadlineExceeded) || len(got) != 0 {
+		t.Fatalf("read %q and then %v (nil is the end of the stream), want a reset", got, err)
+	}
+}
+
+// breaks closes conn with a reset.
+func breaks(t *testing.T, conn net.Conn) {
+	t.Helper()
+	if err := conn.(*net.TCPConn).SetLinger(0); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+}
+
+// Through a share, the peer of a program that breaks is reset, and so is the
+// program of a peer that does.
+func TestASideOfAShareWhoseOtherSideBreaksIsReset(t *testing.T) {
+	for name, programBreaks := range map[string]bool{"the program breaks": true, "the peer breaks": false} {
+		t.Run(name, func(t *testing.T) {
+			h := newShared(t)
+			programs := make(chan *net.TCPConn, 1)
+			h.programs(func(conn *net.TCPConn) { programs <- conn })
+			h.apply(document(share("api", 8080, "approved")))
+
+			peer := h.connect(nodeAddress, 8080)
+			program := <-programs
+			defer program.Close()
+			for _, way := range [][2]net.Conn{{peer, program}, {program, peer}} {
+				if _, err := io.WriteString(way[0], "part"); err != nil {
+					t.Fatal(err)
+				}
+				_ = way[1].SetReadDeadline(time.Now().Add(5 * time.Second))
+				if _, err := io.ReadFull(way[1], make([]byte, 4)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if programBreaks {
+				breaks(t, program)
+				wasReset(t, peer)
+			} else {
+				breaks(t, peer)
+				wasReset(t, program)
+			}
+			h.none()
+		})
+	}
+}
+
+// A share that ends resets both sides of a connection that is open through it:
+// neither has ended its stream.
+func TestAShareThatEndsResetsBothSides(t *testing.T) {
+	h := newShared(t)
+	programs := make(chan *net.TCPConn, 1)
+	h.programs(func(conn *net.TCPConn) { programs <- conn })
+	h.apply(document(share("api", 8080, "approved")))
+
+	peer := h.connect(nodeAddress, 8080)
+	program := <-programs
+	defer program.Close()
+	// Something through it, so that it is carried and not only accepted.
+	if _, err := io.WriteString(peer, "part"); err != nil {
+		t.Fatal(err)
+	}
+	_ = program.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(program, make([]byte, 4)); err != nil {
+		t.Fatal(err)
+	}
+	h.apply(document())
+	wasReset(t, peer)
+	wasReset(t, program)
+	h.none()
+}
+
+// Through a forward, a gateway that breaks ends the program's connection. A
+// Unix socket has no reset to send, so the program reads an end.
+func TestAForwardWhoseGatewayBreaksEndsItsProgram(t *testing.T) {
+	h := newHarness(t)
+	ln, err := net.Listen("unix", h.socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	defer os.Remove(h.socket)
+	h.apply(document(vmrunner("approved", true)))
+
+	gateway := h.connect()
+	program, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer program.Close()
+	breaks(t, gateway)
+	if !closed(program) {
+		t.Fatal("the program's connection is open, and its gateway broke")
 	}
 }
 
@@ -153,7 +255,7 @@ func TestAConnectionThatCannotEndOneDirectionEndsBoth(t *testing.T) {
 	program, localHere := net.Pipe()
 	defer program.Close()
 	done := make(chan struct{})
-	go func() { both(localHere, peerHere, time.Minute); close(done) }()
+	go func() { carry.Both(t.Context(), localHere, peerHere, nil, time.Minute); close(done) }()
 
 	if err := peer.CloseWrite(); err != nil {
 		t.Fatal(err)
@@ -225,5 +327,22 @@ func TestTheGatewayCanFinishSendingAndStillBeAnswered(t *testing.T) {
 				asksThenListens(t, socket.(half), gateway)
 			}
 		})
+	}
+}
+
+// A share that ends closes what is not carried yet. What is carried is ended by
+// its context, and its holder closes neither side.
+func TestWhatAShareCarriesIsNotClosedByItsHolder(t *testing.T) {
+	h := newShared(t)
+	h.apply(document(share("api", 8080, "approved")))
+	peer := h.connect(nodeAddress, 8080)
+	if _, err := roundTrip(peer, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range h.shares.bound {
+		b.closeAll()
+	}
+	if got, err := roundTrip(peer, "still"); err != nil || got != "8080 STILL\n" {
+		t.Errorf("after its holder closed what it closes: %q, %v", got, err)
 	}
 }

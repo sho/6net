@@ -41,7 +41,6 @@ package forward
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -49,6 +48,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sho/6net/client/internal/carry"
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/gateway"
@@ -563,15 +563,17 @@ type binding struct {
 
 	mu     sync.Mutex
 	closed bool
-	conns  map[net.Conn]struct{}
-	wg     sync.WaitGroup
+	// conns is every connection that is open, and whether it is carried: what
+	// carries it ends it when the binding does.
+	conns map[net.Conn]bool
+	wg    sync.WaitGroup
 }
 
 // serve accepts on ln until ctx ends or the binding is stopped, and hands each
 // connection to carry.
 func serve(ctx context.Context, t target, ln net.Listener, carry func(context.Context, *binding, net.Conn)) *binding {
 	ctx, cancel := context.WithCancel(ctx)
-	b := &binding{target: t, cancel: cancel, ln: ln, conns: map[net.Conn]struct{}{}}
+	b := &binding{target: t, cancel: cancel, ln: ln, conns: map[net.Conn]bool{}}
 
 	b.wg.Add(1)
 	go func() {
@@ -620,28 +622,12 @@ func (f *Forwarder) carry(ctx context.Context, b *binding, peer net.Conn) {
 		f.logf("forward %s: closed %s: the socket did not answer: %v", f.Spec, peer.RemoteAddr(), err)
 		return
 	}
-	if !b.track(local) {
-		_ = local.Close()
-		return
-	}
-	defer b.untrack(local)
-	defer local.Close()
-
-	both(local, peer, lingerOr(f.linger))
+	b.both(ctx, local, peer, lingerOr(f.linger))
 }
 
 // Linger is how long the peer may go on sending once the program on this
-// machine has finished sending. Then the connection is closed, whatever the
-// peer is doing.
-//
-// What is owed after the program's last byte is what the peer had still to
-// send when it heard that: the end of a reply, its own goodbye. Thirty seconds
-// carries that over a relayed path that loses packets (four retransmissions
-// take fifteen). It is not minutes, because a peer that says nothing and
-// never closes would otherwise keep its connection for as long as it liked
-// after the program had hung up on it, and a program's own time limits, sshd's
-// two minutes to log in for one, would end nothing.
-const Linger = 30 * time.Second
+// machine has finished sending (carry.Linger).
+const Linger = carry.Linger
 
 // lingerOr is d, and Linger when d is not set.
 func lingerOr(d time.Duration) time.Duration {
@@ -651,56 +637,20 @@ func lingerOr(d time.Duration) time.Duration {
 	return d
 }
 
-// both copies each way until both sides have finished, and then closes both.
-//
-// A side that has sent all it has to send, and says so by closing its sending
-// half, is still owed the reply: `ssh host command < file` and a request sent
-// with `nc -N` both work that way. So when one direction ends cleanly only
-// that direction is ended on the other connection, and the other direction
-// goes on until it ends too. A direction that ends with an error, or on a
-// connection that cannot end one direction alone, ends both at once.
-//
-// The two sides are not held to the same thing. The program on this machine
-// may take as long as it likes over its reply once the peer has finished: it
-// is this machine's own, and it has its own limits. The peer has linger, and
-// no longer, once the program has finished: a program that has hung up looks
-// the same from here as one that has only finished sending, and a peer that
-// then says nothing would keep the connection for ever.
-func both(local, peer net.Conn, linger time.Duration) {
-	peerDone := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		defer close(peerDone)
-		one(local, peer)
-	}()
-	go func() {
-		defer wg.Done()
-		one(peer, local)
-		timer := time.NewTimer(linger)
-		defer timer.Stop()
-		select {
-		case <-peerDone:
-		case <-timer.C:
-			_ = local.Close()
-			_ = peer.Close()
-		}
-	}()
-	wg.Wait()
-	_ = local.Close()
-	_ = peer.Close()
-}
-
-// one copies from src to dst until src has no more, and passes that on to
-// dst.
-func one(dst, src net.Conn) {
-	_, err := io.Copy(dst, src)
-	if half, ok := dst.(interface{ CloseWrite() error }); ok && err == nil && half.CloseWrite() == nil {
+// both carries between a program on this machine and its peer until it is over,
+// or ctx, which is the binding's, ends (carry.Both). Then it closes both.
+func (b *binding) both(ctx context.Context, local, peer net.Conn, linger time.Duration) {
+	defer local.Close()
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
 		return
 	}
-	_ = dst.Close()
-	_ = src.Close()
+	b.conns[local], b.conns[peer] = true, true
+	b.mu.Unlock()
+	defer b.untrack(local)
+
+	carry.Both(ctx, local, peer, nil, linger)
 }
 
 // admit is the second check after the reach rules: the head attributes the
@@ -733,7 +683,7 @@ func (b *binding) track(conn net.Conn) bool {
 	if b.closed {
 		return false
 	}
-	b.conns[conn] = struct{}{}
+	b.conns[conn] = false
 	return true
 }
 
@@ -743,17 +693,20 @@ func (b *binding) untrack(conn net.Conn) {
 	delete(b.conns, conn)
 }
 
+// closeAll closes the listener and every connection that is not carried yet.
 func (b *binding) closeAll() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.closed = true
 	_ = b.ln.Close()
-	for conn := range b.conns {
-		_ = conn.Close()
+	for conn, carried := range b.conns {
+		if !carried {
+			_ = conn.Close()
+		}
 	}
 }
 
-// stop closes the listener and every connection, and waits for them.
+// stop closes the listener, ends every connection, and waits for them.
 func (b *binding) stop() {
 	b.cancel()
 	b.wg.Wait()

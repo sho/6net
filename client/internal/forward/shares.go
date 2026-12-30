@@ -288,17 +288,7 @@ func (s *Shares) carry(ctx context.Context, b *binding, peer net.Conn) {
 		s.connf("share: closed %s: nothing on this machine answered on port %d: %v", peer.RemoteAddr(), b.target.port, err)
 		return
 	}
-	// Tracked, so that a share that ends closes this side too: a program that
-	// has stopped reading would otherwise hold the copy toward it, and the
-	// share's end with it, for ever.
-	if !b.track(program) {
-		_ = program.Close()
-		return
-	}
-	defer b.untrack(program)
-	defer program.Close()
-
-	both(program, peer, lingerOr(s.linger))
+	b.both(ctx, program, peer, lingerOr(s.linger))
 }
 
 // most is how many connections one peer address may have.

@@ -101,8 +101,9 @@ func Held(conn net.Conn) bool {
 }
 
 // EndpointOf is the endpoint, in its node's gVisor stack, of a connection
-// that one of the node's dials gave and that is open: for a test that looks
-// at what the stack holds for the connection. It is nil for any other.
+// that one of the node's dials or its Listen gave and that is open: for a test
+// that looks at what the stack holds for the connection. It is nil for any
+// other.
 func EndpointOf(conn net.Conn) stack.TransportEndpoint {
 	switch c := conn.(type) {
 	case halfHeld:
