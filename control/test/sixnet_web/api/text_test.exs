@@ -14,6 +14,7 @@ defmodule SixnetWeb.Api.TextTest do
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
+  alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Repo
   alias Sixnet.Subjects.Subject
   alias SixnetWeb.Api.Reply
@@ -146,14 +147,33 @@ defmodule SixnetWeb.Api.TextTest do
     end
   end
 
-  test "is not made of an actor's name by keeping the first of a long one", ctx do
-    name = String.duplicate("é", 250)
-    path = "/networks/#{ctx.network}/nodes/#{ctx.node}"
-    ask(ctx, :delete, path, 200, %{}, %{"x-sixnet-actor-display" => name})
+  # Of one code point each, and of several.
+  test "is not made of what names an actor by keeping the first of it", ctx do
+    path = "/networks/#{ctx.network}"
+    characters = ["é", "👩\u200D👩\u200D👧", "🇹🇭", "e\u0301"]
 
-    %NodeGrant{id: id} = Repo.get_by!(NodeGrant, node_id: ctx.node, organization_id: ctx.network)
-    ended = Repo.get_by!(NodeGrantEvent, node_grant_id: id, kind: "deactivated")
-    assert ended.actor_principal["display"] == String.duplicate("é", 200)
+    for {name, kept} <- [{"kind", 255}, {"id", 255}, {"display", :all}],
+        {character, n} <- Enum.with_index(characters) do
+      sent = String.duplicate(character, 200)
+      key = "#{name}-#{n}"
+      headers = %{"x-sixnet-actor-#{name}" => sent <> character}
+
+      ask(ctx, :get, path, 200, %{}, headers)
+      service = "#{path}/nodes/#{ctx.node}/services/#{7000 + n}"
+      headers = Map.put(headers, "idempotency-key", key)
+      %{"id" => id} = ask(ctx, :put, service, 200, %{kind: "api"}, headers)
+      assert %Key{response_status: 200} = Repo.get_by(Key, key: key)
+
+      declared = Repo.get_by!(NodeServiceEvent, node_service_id: id, kind: "declared")
+      points = String.codepoints(sent)
+      kept = if kept == :all, do: sent, else: points |> Enum.take(kept) |> Enum.join()
+      assert declared.actor_principal[name] == kept
+      if name == "kind", do: assert(declared.actor_kind == kept)
+      if name == "id", do: assert(declared.actor_subject_id == kept)
+      assert String.valid?(kept) and String.starts_with?(sent, kept)
+
+      ask(ctx, :delete, "#{path}/services/#{id}", 200)
+    end
   end
 
   test "is answered for its own sake where the database never sees it", ctx do

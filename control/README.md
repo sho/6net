@@ -1567,7 +1567,8 @@ Send the credential as `Authorization: Bearer ...`. To record who acted, add
 `x-sixnet-actor-id`, and optionally `x-sixnet-actor-kind` and
 `x-sixnet-actor-display`. Each is UTF-8 with no NUL byte in it. A call with one
 that is not, a `GET` included, is 422 `invalid`: nothing is read or changed, and
-an `Idempotency-Key` is not spent.
+an `Idempotency-Key` is not spent. The first 200 characters of each are kept,
+and of an id or a kind no more than 255 code points.
 
 `x-sixnet-actor-role` says what the actor may do, and is not recorded: see
 [an actor that only reads](#an-actor-that-only-reads). Without it the actor may
