@@ -44,6 +44,12 @@ defmodule Sixnet.Overlay.Policy.Tester do
   other device is in is given a device at an address in it that no link's device
   has, and none if there is no such address.
 
+  Nor is one synthesised in the place of a device whose claim has lapsed
+  (`Sixnet.Overlay.ClaimExpiry`). The device keeps its address and its name for
+  the renewal, and nothing is opened at it until then, so a test that names it
+  by either is answered so. A tag or a person whose devices have all lapsed is
+  given a device as one that has none is.
+
   ## The time a run has
 
   A run has eight seconds (`budget_ms/0`). What it costs grows with the tests,
@@ -93,7 +99,8 @@ defmodule Sixnet.Overlay.Policy.Tester do
   @doc """
   Runs every entry in `parsed_policy["tests"]`.
 
-  `opts` are `Sixnet.Overlay.Policy.Compiler.prepare/2`'s, and with them:
+  `opts` are `Sixnet.Overlay.Policy.Compiler.prepare/2`'s, where a grant that is
+  not active is a place whose claim has lapsed, and with them:
     * `:subjects_by_handle` — `%{lowercased_handle => subject}` for live members.
     * `:link_places` — the `:host_index` and `:dns_label` of every place a link
       has made here, those that have ended among them.
@@ -267,19 +274,20 @@ defmodule Sixnet.Overlay.Policy.Tester do
   # once. A test adds the devices it synthesises to its own copy, and no test
   # sees another's. `made` is those devices, as the compiler takes them.
   defp places(policy, network, opts) do
-    grants = Enum.filter(opts.grants, &(&1.status == :active))
+    {grants, lapsed} = Enum.split_with(opts.grants, &(&1.status == :active))
     claims = Map.get(opts, :claims, %{})
     links_by_id = Map.get(opts, :links_by_id, %{})
 
-    by_a_link = Enum.filter(grants, & &1.link_id) ++ Map.get(opts, :link_places, [])
+    # The places whose address and name are never a synthesised device's.
+    kept = Enum.filter(grants, & &1.link_id) ++ Map.get(opts, :link_places, []) ++ lapsed
 
     %{
       made: %{grants: [], claims: %{}},
       endpoints: Enum.map(grants, &endpoint(&1, claims, links_by_id)),
       links_by_id: links_by_id,
       used_indices: MapSet.new(grants, & &1.host_index),
-      link_indices: MapSet.new(by_a_link, & &1.host_index),
-      link_names: Map.new(by_a_link, &{&1.dns_label, &1.host_index}),
+      kept_indices: MapSet.new(kept, & &1.host_index),
+      kept_names: Map.new(kept, &{&1.dns_label, &1.host_index}),
       next_synthetic: 0xFFFF_0000,
       hosts: Map.get(policy, "hosts", %{}),
       subjects_by_handle: Map.get(opts, :subjects_by_handle, %{}),
@@ -479,9 +487,9 @@ defmodule Sixnet.Overlay.Policy.Tester do
 
   # A name that is no member's and no device's of the organization's own.
   defp add_synthetic_for_name(name, state) do
-    case state.link_names do
+    case state.kept_names do
       %{^name => host_index} ->
-        {link_device_cidr(host_index, state), state}
+        {kept_cidr(host_index, state), state}
 
       _no_device ->
         add_synthetic_grant(
@@ -496,7 +504,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
     with {:ok, addr_tuple, mask} <- Validator.parse_ipv6_cidr(cidr_str),
          {:ok, _prefix, first} <-
            Prefix.locate(%Postgrex.INET{address: first_in(addr_tuple, mask), netmask: 128}) do
-      free = Enum.find(first..last_in(first, mask), &(&1 not in state.link_indices))
+      free = Enum.find(first..last_in(first, mask), &(&1 not in state.kept_indices))
 
       cond do
         free ->
@@ -507,7 +515,7 @@ defmodule Sixnet.Overlay.Policy.Tester do
           )
 
         mask == 128 ->
-          {link_device_cidr(first, state), state}
+          {kept_cidr(first, state), state}
 
         true ->
           {nil, state}
@@ -531,8 +539,8 @@ defmodule Sixnet.Overlay.Policy.Tester do
     min(index - rem(index, size) + size - 1, Prefix.max_host_index())
   end
 
-  # The address of a device that is there by a link, as an edge writes it.
-  defp link_device_cidr(host_index, state) do
+  # The address of a place that is kept for its device, as an edge writes it.
+  defp kept_cidr(host_index, state) do
     %Postgrex.INET{address: address} = Prefix.address(state.network.overlay_prefix, host_index)
     "#{:inet.ntoa(address)}/128"
   end

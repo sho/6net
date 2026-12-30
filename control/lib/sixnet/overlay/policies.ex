@@ -14,6 +14,7 @@ defmodule Sixnet.Overlay.Policies do
 
   alias Sixnet.AfterCommit
   alias Sixnet.Ledger
+  alias Sixnet.Overlay.ClaimExpiry
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.NetworkPolicy
   alias Sixnet.Overlay.NetworkPolicyEvent
@@ -734,12 +735,17 @@ defmodule Sixnet.Overlay.Policies do
     |> Repo.all()
   end
 
+  # What a policy is read against. A place whose claim has lapsed is among the
+  # grants and inactive, as a render reads it. Whether one has is asked here
+  # and nowhere after, so all that is said of a policy from one reading is said
+  # of the same devices.
   defp load_eval_opts(%Network{id: org_id}) do
     grants =
       NodeGrant
       |> where([g], g.organization_id == ^org_id and g.status == :active)
       |> preload(:organization)
       |> Repo.all()
+      |> ClaimExpiry.view(ClaimExpiry.clock())
 
     services =
       NodeService

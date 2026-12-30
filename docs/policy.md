@@ -203,9 +203,16 @@ of them. A prefix in a test names no such device: it is answered by the
 organisation's own devices in it, or, where there are none, by a stand-in at an
 address no link's device has.
 
+A person's device whose claim in the organisation has lapsed gets no stand-in
+either where a test names it by its name or its address. It keeps both, and
+until the claim is renewed no rule opens anything at it or from it: an `accept`
+fails and a `deny` passes. A tag or a person is answered by the other devices
+that have it, or, where there are none, by a stand-in, as if no device had it.
+
 A test that passed can stop passing when a device it names
-[changes hands](#links-between-organisations): the policy in force stays as it
-is, and the next one to be validated or saved with that test is refused.
+[changes hands](#links-between-organisations), or when its claim lapses: the
+policy in force stays as it is, and the next one to be validated or saved with
+that test is refused.
 
 ## Selectors
 
@@ -560,7 +567,7 @@ all that its destination or its source names.
 | `code` | What it means |
 |---|---|
 | `empty_group` | A group has no members |
-| `unmatched_selector` | A handle in a group, or a bare name in a rule, matches no member, device or host of the organisation now |
+| `unmatched_selector` | A handle in a group, or a bare name in a rule, matches no member, device or host of the organisation now. A device whose claim has lapsed is not matched until the claim is renewed |
 | `unlinked_export_target` | An export names an organisation with no accepted link from this one |
 | `unlinked_consumer_selector` | A `link:` selector names an organisation with no accepted link to this one |
 | `gateway_destination` | A destination of a rule names the organisation's gateway and no other device now. A policy opens nothing at the gateway, so the destination opens nothing until it names another device too, as a tag does once another device carries it |
