@@ -485,6 +485,9 @@ is told in a line, and a rule written for the name it had needs the new one:
     RENAMED: node <id> in network <id>: phone.partner is now phone-2
     rewrote 0, renamed 1, refused 0
 
+The command holds a network's grant lock while it renames that network's places,
+so other writes to that network wait for it.
+
 Run it again: it says `0 places`. A write to such a place puts its name right in
 the same way, so a place may be right before the command comes to it.
 
