@@ -119,8 +119,9 @@ defmodule Sixnet.Api.Inspection do
   What happened in the network, newest first: at most `limit` events, and those
   before the time `before`. `node_id` narrows it to a node the tenant has, or
   had, in the network. A node's own events are told for as long as the tenant
-  had it, and the gateway's, which say what the platform's operators did, not at
-  all.
+  had it and it had a place in the network (`Sixnet.Overlay.Inspection.timeline/2`,
+  "What is told of a device itself"), and the gateway's, which say what the
+  platform's operators did, not at all.
 
   The answer is the same whether or not another tenant has the node too.
   """

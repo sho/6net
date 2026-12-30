@@ -1245,6 +1245,12 @@ defmodule Sixnet.Overlay.Grants do
   about the place was made under, or that ends with it, and is kept with the
   reason
   (`Sixnet.Overlay.UserGrants.ended_by_an_administrator?/1`).
+
+  `:ended_with` is what the place ends with, where that is the device's own end:
+  the node's id for one that is revoked, and the claim's for a claim that ends. It
+  is kept too, here and with the places the device has by links from this one, and
+  is how a network's timeline tells that end among what happened there
+  (`Sixnet.Overlay.Inspection.timeline/2`).
   """
   @spec deactivate(term(), NodeGrant.t(), String.t(), keyword()) ::
           {:ok, NodeGrant.t()} | {:error, term()}
@@ -1258,7 +1264,13 @@ defmodule Sixnet.Overlay.Grants do
       ) do
     case end_place(actor, place, reason, opts) do
       {:ok, %NodeGrant{link_id: nil} = grant} ->
-        OrgLinks.deactivate_node_exports(actor, node_id, org_id)
+        OrgLinks.deactivate_node_exports(
+          actor,
+          node_id,
+          org_id,
+          Keyword.take(opts, [:ended_with])
+        )
+
         {:ok, grant}
 
       other ->
@@ -1286,12 +1298,18 @@ defmodule Sixnet.Overlay.Grants do
     end)
   end
 
-  defp end_once(actor, grant_id, org_id, reason, opts \\ []) do
+  defp end_once(actor, grant_id, org_id, reason, opts) do
     case Repo.get!(NodeGrant, grant_id) do
       %NodeGrant{status: :active, node_id: node_id} ->
         # What was said of the device while it had no place is over.
         :ok = PlaceStanding.drop(node_id, org_id)
-        under = for {:claim_id, id} <- opts, into: %{}, do: {"claim_id", id}
+
+        under =
+          for {key, id} <- opts,
+              key in [:claim_id, :ended_with],
+              into: %{},
+              do: {to_string(key), id}
+
         payload = Map.put(under, "reason", reason)
         append(actor, grant_id, org_id, [%{kind: "deactivated", payload: payload}])
 
@@ -1900,8 +1918,13 @@ defmodule Sixnet.Overlay.Grants do
 
     * `only: :under_link` — active under the link the caller read it under;
     * `only: :stray` — that, and the link is still not active.
+
+  `:ended_with` is as in `deactivate/4`.
   """
-  @spec deactivate_link_guest(term(), NodeGrant.t(), String.t(), only: :under_link | :stray) ::
+  @spec deactivate_link_guest(term(), NodeGrant.t(), String.t(),
+          only: :under_link | :stray,
+          ended_with: Ecto.UUID.t()
+        ) ::
           {:ok, NodeGrant.t() | :left} | {:error, term()}
   def deactivate_link_guest(actor, guest, reason, opts \\ [])
 
@@ -1915,7 +1938,7 @@ defmodule Sixnet.Overlay.Grants do
     AfterCommit.transact(fn ->
       with :ok <- lock_org(NodeGrantEvent, org_id) do
         if still?(Keyword.get(opts, :only), grant_id, link_id) do
-          with {:ok, grant} <- end_once(actor, grant_id, org_id, reason),
+          with {:ok, grant} <- end_once(actor, grant_id, org_id, reason, opts),
                {:ok, _renders} <- RenderWorker.enqueue_organization(org_id),
                {:ok, _render} <- RenderWorker.enqueue([node_id]) do
             {:ok, grant}

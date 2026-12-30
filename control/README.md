@@ -1961,7 +1961,7 @@ How a network is doing, under the same path:
 | `GET /health` | Whether the head answers and is keeping up, which nodes need attention, and whether the network has its gateway |
 | `GET /traffic?machine=&peer=&window=&top=` | Bytes for a node, or between two, over `15m`, `1h`, `24h`, `7d` or `30d`. `top` is 1 to 50 |
 | `GET /traffic/live` | [The same as it is measured](#live-traffic), until the caller leaves |
-| `GET /timeline?limit=&before=&node_id=` | What was done in the network and by whom, newest first: `events`, 50 of them or `limit`, up to 200. For the next page send the last one's `at` as `before`, which leaves out any other event of that same instant. `node_id` is a node the tenant has, or had, in this network, and letting one go is `revoked` whether or not another tenant still has it. An event's `subject` is a `kind`, an `id`, and the `node_id` and `name` of the device it is about, as the tenant calls that device now: for a path, the device it leads to. An enrolment no device has joined with has a null `node_id`, and a label for a `name`: a person's has the one it was made with, and a machine's or a runtime's has the label the machine or runtime has now, also once it has been removed. The exit and the policy have a null `node_id` and the network's name |
+| `GET /timeline?limit=&before=&node_id=` | What was done in the network and by whom, newest first: `events`, 50 of them or `limit`, up to 200. For the next page send the last one's `at` as `before`, which leaves out any other event of that same instant. `node_id` is a node the tenant has, or had, in this network, and letting one go is `revoked` whether or not another tenant still has it. Of what happens to the device itself, and not in any network, this one tells [what was while it had a place here](#what-the-timeline-tells-of-a-device). An event's `subject` is a `kind`, an `id`, and the `node_id` and `name` of the device it is about, as the tenant calls that device now: for a path, the device it leads to. An enrolment no device has joined with has a null `node_id`, and a label for a `name`: a person's has the one it was made with, and a machine's or a runtime's has the label the machine or runtime has now, also once it has been removed. The exit and the policy have a null `node_id` and the network's name |
 
 `world` answers a `world` and a `config`, each with its own `revision`. The two
 are separate counts, so a config's number, from `config.revision` or from
@@ -1994,6 +1994,31 @@ network it answers as before. The same holds for a node whose only place has
 ended and that is not removed: its stored config may still name the address
 it held, and no network shows it. Releases before this one answered 200 with
 the stored documents in both cases.
+
+#### What the timeline tells of a device
+
+Some events are the device's own and no network's: those whose `ledger` is
+`node_events`, such as a new key or a date its sign-in lapses on. The timeline of a
+network tells of these:
+
+- **what happened while the device had a place in the network**, its own or a
+  link's. One that has left is told of up to then, and one that is back from then
+  on. Nothing of the time between is told;
+- **the end of the device**, `revoked`, where its place in the network ended with it.
+  Letting go of a device is told in each network it was in then. A network it had
+  left before tells that it left, and not that it was let go later;
+- **its joining**, `enrolled` and `claimed`, in the network its enrolment was of,
+  once it has had a place there. A claim that no enrolment made has none told.
+
+What the other ledgers have is the network's own, and is told whole: addresses,
+services, paths and enrolments, whether or not the device is still there.
+
+The first is by the time of each event, which is the clock's of the host that wrote
+it. An event within the clocks' difference of the beginning or the end of a
+place may be told or not.
+
+[`GET /events`](#events) is not narrowed so. It tells the end of a device to every
+network the device was in when it ended.
 
 ### Live traffic
 

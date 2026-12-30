@@ -1218,8 +1218,9 @@ defmodule Sixnet.Overlay.OrgLinks do
   Deactivates any active link-guest grants for `node_id` that originated from
   `provider_org_id` (called when `node_id` loses its grant in `provider_org_id`).
   """
-  @spec deactivate_node_exports(term(), Ecto.UUID.t(), Ecto.UUID.t()) :: :ok
-  def deactivate_node_exports(actor, node_id, provider_org_id) do
+  @spec deactivate_node_exports(term(), Ecto.UUID.t(), Ecto.UUID.t(), ended_with: Ecto.UUID.t()) ::
+          :ok
+  def deactivate_node_exports(actor, node_id, provider_org_id, opts \\ []) do
     guests =
       from(g in NodeGrant,
         join: l in OrgLink,
@@ -1232,7 +1233,8 @@ defmodule Sixnet.Overlay.OrgLinks do
     # Read with no lock, so each is read again under the lock its end takes: a
     # place that is the device's own by then is not the link's to end.
     Enum.each(guests, fn guest ->
-      Grants.deactivate_link_guest(actor, guest, "provider node deactivated", only: :under_link)
+      opts = [only: :under_link] ++ opts
+      Grants.deactivate_link_guest(actor, guest, "provider node deactivated", opts)
     end)
 
     :ok
