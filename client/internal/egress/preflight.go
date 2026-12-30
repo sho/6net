@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sho/6net/client/internal/carry"
@@ -37,6 +38,76 @@ type Preflight struct {
 	// the relay that is under way, when it ends: both ends of each are reset.
 	// Nil is one that does not end. Closing the listener ends none of them.
 	Context context.Context
+
+	// mu guards the connections there are to the relay. open is how many are
+	// being dialled or carried, over is closed once there is none, for whoever
+	// waits, and carried says there has been one.
+	mu      sync.Mutex
+	open    int
+	over    chan struct{}
+	carried bool
+}
+
+// begin counts a connection to the relay, from before it is dialled, and end
+// says that it is over: whatever was still to be said to the relay of it is
+// queued on the node by then.
+func (p *Preflight) begin() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.open++
+	p.carried = true
+}
+
+func (p *Preflight) end() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.open--; p.open == 0 && p.over != nil {
+		close(p.over)
+		p.over = nil
+	}
+}
+
+// Drain returns once the relay's node has what this proxy last said to the
+// relay, so that the node here can be closed. It is for after Context has
+// ended, and takes as long as ctx at most. A proxy that never went to the
+// relay has said nothing, and is not waited for, and neither is a program that
+// has connected and not asked for anything.
+//
+// A connection that is over has queued its end, or its reset, on the node, and
+// a node that is closed drops what it has queued. The relay would then keep
+// the tunnel, and its place. Nothing on the node says when the queue has gone
+// out, so the relay's node is asked: packets to one peer leave in the order
+// they were queued, so the answer to a dial made after the last connection was
+// over says that what was queued before it has arrived.
+//
+// Where the dial has no answer the node is given all the time there is to send
+// what it holds. What the network drops on the way is lost all the same: a
+// reset is sent once.
+func (p *Preflight) Drain(ctx context.Context) {
+	p.mu.Lock()
+	carried, over := p.carried, p.over
+	if p.open > 0 && over == nil {
+		over = make(chan struct{})
+		p.over = over
+	}
+	p.mu.Unlock()
+	if !carried {
+		return
+	}
+	if over != nil {
+		select {
+		case <-over:
+		case <-ctx.Done():
+			return
+		}
+	}
+
+	last, err := p.DialRelay(ctx)
+	if err != nil {
+		<-ctx.Done()
+		return
+	}
+	_ = last.Close()
 }
 
 func (p *Preflight) Serve(ln net.Listener) error {
@@ -97,6 +168,8 @@ func (p *Preflight) handle(client net.Conn) {
 	if life == nil {
 		life = context.Background()
 	}
+	p.begin()
+	defer p.end()
 	ctx, cancel := context.WithTimeout(life, timeout)
 	upstream, err := p.DialRelay(ctx)
 	cancel()
