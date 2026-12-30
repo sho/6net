@@ -1596,15 +1596,18 @@ curl --proxy socks5://127.0.0.1:1080 'http://[fd06:6e7:0:a::9]:8080/'
 - The proxy has at most 256 clients at once. A client holds its place until
   both sides are over. When the proxy is full, the connection whose program
   finished sending longest ago gives way to a new client: that program is
-  reset, and the log says where it was connected to. Where no program has
-  finished, the new client is closed as it connects. A client has 10 seconds from connecting to say where it wants to
-  go. A connection that is carrying something is never closed for being
-  quiet while neither side has finished sending. So whoever can connect can
-  keep others out: a program that connects again every 10 seconds and asks for
-  nothing holds a place each time, password or not, and one that has signed in
-  and opened a connection holds its place for as long as it likes. On a
-  loopback port that is any program on the machine. A unix socket is the
-  answer to that too: only the user the client runs as can connect at all.
+  reset (on a unix socket it reads the end of the stream), and the log says
+  where it was connected to. Where no program has finished, the new client is
+  closed as it connects. A client has 10 seconds from connecting to say where
+  it wants to go. A connection that is carrying something is never closed for
+  being quiet while neither side has finished sending. So whoever can connect
+  can keep others out: a program that connects again every 10 seconds and asks
+  for nothing holds a place each time, password or not, and one that has signed
+  in and opened a connection holds its place for as long as it likes. Once the
+  proxy is full, each new client also ends a connection whose program has
+  finished sending, whether or not it can sign in. On a loopback port that is
+  any program on the machine. A unix socket is the answer to that too: only the
+  user the client runs as can connect at all.
 - **A side reads the end of the stream only where the other side ended it.**
   Each direction ends by itself: a program that has no more to send can say so
   and still be answered, as `nc -N` does. Where one side breaks instead, the

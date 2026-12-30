@@ -8,6 +8,8 @@ import (
 	"net/netip"
 	"testing"
 	"time"
+
+	"github.com/sho/6net/client/internal/carry"
 )
 
 // A dial has five seconds, and none once the proxy is closed.
@@ -92,5 +94,18 @@ func TestOnceOneSideHasFinishedTheOtherHasItsOwnLimit(t *testing.T) {
 	got, err := ends(t, far)
 	if took := time.Since(began); err == nil || errors.Is(err, net.ErrClosed) || took > 5*time.Second {
 		t.Errorf("a peer that had finished read %q and then %v after %s, want a reset", got, err, took)
+	}
+}
+
+// A program that goes on sending after its peer has finished has the time that
+// carry gives such a side.
+func TestAProxyThatIsStartedHasTheUsualLinger(t *testing.T) {
+	proxy, err := Start(Spec{Network: "tcp", Address: "127.0.0.1:0"}, newPeers(t).dial, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(proxy.Close)
+	if proxy.limits.linger != carry.Linger {
+		t.Errorf("it has %s, want %s", proxy.limits.linger, carry.Linger)
 	}
 }

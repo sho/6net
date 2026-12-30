@@ -152,7 +152,8 @@ func readPassword(path string) (string, error) {
 type Dial func(ctx context.Context, dst netip.AddrPort) (net.Conn, error)
 
 // MaxConnections is how many clients the proxy has at once, counting the ones
-// that have not yet said anything. One more is closed as it is accepted.
+// that have not yet said anything. One more takes the place of a connection
+// whose program has finished sending, or is closed as it is accepted (admit).
 const MaxConnections = 256
 
 // HandshakeTimeout is how long a client has, from connecting, to finish its

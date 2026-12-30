@@ -82,10 +82,10 @@ type limits struct{ linger, silence time.Duration }
 // this began, which the program is given first.
 //
 // A side that has sent all it has to send, and says so by closing its sending
-// half, is still owed the reply: a request sent with `nc -N` works that way. So when one direction ends only that
-// direction is ended on the other connection, and the other direction goes on
-// until it ends too. Where a connection cannot end one direction alone, both
-// end at once.
+// half, is still owed the reply: a request sent with `nc -N` works that way. So
+// when one direction ends only that direction is ended on the other connection,
+// and the other direction goes on until it ends too. Where a connection cannot
+// end one direction alone, both end at once.
 //
 // A side that takes no more may have answered before it stopped: a program can
 // refuse a request without reading all of it, and hang up. What it said is
