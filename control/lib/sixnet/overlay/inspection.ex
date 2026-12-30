@@ -998,6 +998,9 @@ defmodule Sixnet.Overlay.Inspection do
     |> Enum.map(&entry(:enrollment_events, &1, %{kind: :enrollment, id: &1.enrollment_id}))
   end
 
+  # Uncompiled (`Sixnet.Repo.uncompiled/1`): several things are asked of each
+  # event, so PostgreSQL's estimate grows with their number, and from some
+  # thousands on it would compile the statement at every read.
   defp node_entries(org, %{node: node_id} = q_opts) do
     base =
       if node_id do
@@ -1016,7 +1019,7 @@ defmodule Sixnet.Overlay.Inspection do
     |> told_to(org.id, q_opts.platform_nodes)
     |> told_here(org.id)
     |> scope_recent(q_opts)
-    |> Repo.all()
+    |> then(&Repo.uncompiled(fn -> Repo.all(&1) end))
     |> Enum.map(&entry(:node_events, &1, %{kind: :node, id: &1.node_id}))
   end
 

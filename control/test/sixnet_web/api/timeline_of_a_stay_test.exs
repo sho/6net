@@ -314,6 +314,16 @@ defmodule SixnetWeb.Api.TimelineOfAStayTest do
     end
   end
 
+  # Compiling the statement takes longer than running it. The setting is the
+  # transaction's, and a test is one, so it is still there to be read.
+  test "the database compiles neither read of a network's timeline", ctx do
+    for query <- ["", "&node_id=#{ctx.laptop}"] do
+      Repo.query!("SET LOCAL jit = on")
+      assert timeline(ctx, ctx.home, query) != []
+      assert %Postgrex.Result{rows: [["off"]]} = Repo.query!("SHOW jit")
+    end
+  end
+
   test "the feed tells every network it was in what it told before", ctx do
     names = %{ctx.home => :home, ctx.work => :work}
 

@@ -469,18 +469,12 @@ defmodule Sixnet.Overlay.Renders do
   def named_ports(document) when is_binary(document),
     do: String.replace(@named_ports, "DOCUMENT", document)
 
-  # Without compiling the statement (`jit`). PostgreSQL decides that by its
-  # estimate, and it takes the path that reads a policy for a thousand rows
-  # whatever the policy holds. From a few dozen organizations on it would
-  # compile the statement at every pass, which takes longer than running it
-  # does. The setting is for the transaction, and in a caller's own
-  # transaction it lasts to that one's end.
+  # Uncompiled (`Sixnet.Repo.uncompiled/1`): PostgreSQL takes the path that reads
+  # a policy for a thousand rows whatever the policy holds, so from a few dozen
+  # organizations on it would compile the statement at every pass.
   defp stale(slack, limit) do
-    {:ok, %Postgrex.Result{rows: rows}} =
-      Repo.transact(fn ->
-        Ecto.Adapters.SQL.query!(Repo, "SET LOCAL jit = off", [])
-        {:ok, Ecto.Adapters.SQL.query!(Repo, @stale_sql, [slack, limit])}
-      end)
+    %Postgrex.Result{rows: rows} =
+      Repo.uncompiled(fn -> Ecto.Adapters.SQL.query!(Repo, @stale_sql, [slack, limit]) end)
 
     Enum.map(rows, fn [node_id] -> Ecto.UUID.load!(node_id) end)
   end
