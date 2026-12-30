@@ -7,8 +7,9 @@ defmodule SixnetAccounts.Orgs.Share do
   (`SixnetAccounts.Cli.Shares`). So do leaving the organisation, being removed
   from it, removing the device and closing the account, and the control API
   refusing it. What is in force is read from the control API, not from here:
-  these rows say what was asked for, so that an operator's reconciliation
-  opens the live ones again and closes the withdrawn ones.
+  these rows say what was asked for, and `updated_at`, of a live one, when that
+  last was. An operator's reconciliation closes the withdrawn ones, and what it
+  does with a live one is in `SixnetAccounts.Control.Reconcile`.
   """
 
   use SixnetAccounts.Schema

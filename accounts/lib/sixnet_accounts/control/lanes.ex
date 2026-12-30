@@ -413,11 +413,20 @@ defmodule SixnetAccounts.Control.Lanes do
   defp took_effect(_command, _org, _body), do: :ok
 
   # A share the control API refused is not in force, so it is not live here
-  # either: the port can be shared again, and nothing will close it later.
-  defp refused(%Command{kind: :share_port, body: %{"share_id" => id}}) do
+  # either: the port can be shared again, and nothing will close it later. One
+  # that is asked for again behind it goes by that answer.
+  defp refused(%Command{kind: :share_port, body: %{"share_id" => id}} = command) do
     now = DateTime.utc_now()
 
-    Repo.update_all(from(s in Share, where: s.id == ^id and is_nil(s.removed_at)),
+    asked_again =
+      from(c in Command,
+        where: c.lane == ^command.lane and c.kind == :share_port and c.seq > ^command.seq,
+        where: c.state in ^Command.unfinished(),
+        where: fragment("?->>'share_id'", c.body) == ^id
+      )
+
+    Repo.update_all(
+      from(s in Share, where: s.id == ^id and is_nil(s.removed_at) and not exists(asked_again)),
       set: [removed_at: now, updated_at: now]
     )
   end

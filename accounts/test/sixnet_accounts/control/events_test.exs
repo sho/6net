@@ -296,27 +296,42 @@ defmodule SixnetAccounts.Control.EventsTest do
       refute withdrawn?(ctx.share)
     end
 
-    test "stays where it was shared after that list was asked for", ctx do
-      %{ada: ada, acme: acme, laptop: laptop} = ctx
-      Repo.delete!(ctx.share)
-      page = [event(3, acme.id)]
+    test "stays where it was asked for after that list was asked for", ctx do
+      %{ada: ada, acme: acme, laptop: laptop, share: share} = ctx
 
-      # The device was let back, and shared again, while the list was on its way.
+      # The device was let back while the list was on its way, and the port
+      # shared: by a new share, or by the one that was still live here.
+      asks = [
+        fn ->
+          Repo.delete!(share)
+          share!(acme, ada, node_id: laptop)
+        end,
+        fn ->
+          Repo.update_all(Share, set: [updated_at: DateTime.utc_now()])
+        end
+      ]
+
+      for {ask, position} <- Enum.with_index(asks, 3) do
+        missing_after(event(position, acme.id), ask)
+        assert Events.poll(wait: 0) == :ok
+        assert [share] = Repo.all(Share)
+        refute withdrawn?(share)
+        assert unshares() == []
+      end
+    end
+
+    # `ask` is done while the network's list, which has no devices, is read.
+    defp missing_after(event, ask) do
       ControlStub.answer_with(fn
         %{path: "/events", query: query} ->
           if query =~ "&limit=1",
             do: {200, %{events: [State.get().anchor], cursor: State.get().cursor}},
-            else: {200, %{events: page, cursor: 3}}
+            else: {200, %{events: [event], cursor: event["position"]}}
 
         %{path: "/networks/" <> _rest} ->
-          share!(acme, ada, node_id: laptop)
+          ask.()
           {200, %{nodes: []}}
       end)
-
-      assert Events.poll(wait: 0) == :ok
-      assert [share] = Repo.all(Share)
-      refute withdrawn?(share)
-      assert unshares() == []
     end
   end
 

@@ -18,8 +18,10 @@ defmodule SixnetAccounts.Cli.Shares do
   Leaving the organisation, or being removed from it, withdraws the share
   (`SixnetAccounts.Orgs`), and coming back does not restore it. So does keeping
   the device out of it (`SixnetAccounts.Cli.Absences`), and so does its being
-  listed there no more, for whatever reason. The shares in
-  force are read from the control API when asked for (`live/2`), not copied.
+  listed there no more, for whatever reason. A share does not come back by
+  itself: its person asks for it again, and each asking is sent.
+  The shares in force are read from the control API when asked for (`live/2`),
+  not copied.
   """
 
   import Ecto.Query
@@ -68,12 +70,14 @@ defmodule SixnetAccounts.Cli.Shares do
   Shares a port of the token's device in one organisation: `%{"org" => slug,
   "port" => 1..65535, "kind" => "ssh" | "desk" | "api"}`.
 
-  Returns the share and the command that puts it in force, which is `nil`
-  when it was shared already and nothing is left to send. Deliver the
-  organisation's lane once this has returned.
+  Returns the share and the command that puts it in force. What is shared
+  already is asked for again, unless a command for it waits that was never sent:
+  the control API may have closed the port since, and this service not have read
+  of it.
+  Deliver the organisation's lane once this has returned.
   """
   @spec share(Account.t(), CliToken.t(), map()) ::
-          {:ok, Org.t(), Share.t(), Command.t() | nil} | {:error, error()}
+          {:ok, Org.t(), Share.t(), Command.t()} | {:error, error()}
   def share(%Account{} = account, %CliToken{} = token, params) do
     with {:ok, node_id} <- joined(account, token),
          {:ok, slug, port} <- place(params),
@@ -102,7 +106,7 @@ defmodule SixnetAccounts.Cli.Shares do
               {:ok, {org, share, Commands.share_port(org, share, Commands.actor(account))}}
 
             %Share{kind: ^kind} = share ->
-              {:ok, {org, share, last_command(share)}}
+              {:ok, ask_again(org, share, Commands.actor(account))}
 
             %Share{} ->
               {:error, :port_taken}
@@ -114,6 +118,14 @@ defmodule SixnetAccounts.Cli.Shares do
         error -> error
       end
     end
+  end
+
+  # `updated_at` is when it was last asked for, which `withdraw_unlisted/3` goes by.
+  # A command that was sent goes out again under its own key, and may be given the
+  # answer it had then, so it does not do for this.
+  defp ask_again(org, share, actor) do
+    share = share |> Ecto.Changeset.change(updated_at: DateTime.utc_now()) |> Repo.update!()
+    {org, share, unsent_share(share) || Commands.share_port(org, share, actor)}
   end
 
   ## Unsharing
@@ -149,23 +161,31 @@ defmodule SixnetAccounts.Cli.Shares do
     end
   end
 
-  # Marks it withdrawn here. If its share was never sent, that is cancelled
-  # and nothing needs to go; otherwise its removal follows it in the lane.
+  # Marks it withdrawn here. What was not sent yet is cancelled. If that was all
+  # there was, nothing needs to go; otherwise its removal follows in the lane.
   defp withdraw(org, share, actor) do
     now = DateTime.utc_now()
     share |> Ecto.Changeset.change(removed_at: now) |> Repo.update!()
 
-    {cancelled, _rows} =
-      Repo.update_all(
-        from(c in unsent(),
-          where: c.lane == ^org.id and c.kind == :share_port,
-          where: fragment("?->>'share_id'", c.body) == ^share.id
-        ),
-        set: [state: :cancelled, updated_at: now]
+    asked =
+      from(c in unsent(),
+        where: c.lane == ^org.id and c.kind == :share_port,
+        where: fragment("?->>'share_id'", c.body) == ^share.id,
+        select: c.id
       )
 
-    if cancelled == 0, do: Commands.unshare_port(org, share, actor)
+    {_count, cancelled} =
+      Repo.update_all(asked, set: [state: :cancelled, updated_at: now])
+
+    if cancelled == [] or asked_before?(share, cancelled),
+      do: Commands.unshare_port(org, share, actor)
   end
+
+  # Whether there was an earlier command for it, whatever became of that one. It
+  # may have been sent though it does not say so, where this service's database
+  # was restored since.
+  defp asked_before?(share, cancelled),
+    do: Repo.exists?(from(c in share_commands(share), where: c.id not in ^cancelled))
 
   @doc """
   Withdraws every live share of the account's device in an organisation it was
@@ -188,15 +208,15 @@ defmodule SixnetAccounts.Cli.Shares do
   control API listed in the organisation. A port is shared only where the device
   has a place, so it had one and lost it, whether or not that was ever read here.
   Its services there ended with its place, and none comes back with it.
-  A share made after `asked_at`, which is before that list was asked for, is of a
-  place the device has been given since, and is left.
+  A share asked for after `asked_at`, which is before that list was asked for, is
+  of a place the device has been given since, and is left.
   """
   @spec withdraw_unlisted(Ecto.UUID.t(), [Ecto.UUID.t()], DateTime.t()) :: :ok
   def withdraw_unlisted(org_id, listed, %DateTime{} = asked_at) do
     withdraw_live(
       org_id,
       from(s in live_in(org_id),
-        where: s.node_id not in ^listed and s.inserted_at < ^asked_at
+        where: s.node_id not in ^listed and s.updated_at < ^asked_at
       ),
       nil
     )
@@ -390,14 +410,20 @@ defmodule SixnetAccounts.Cli.Shares do
     )
   end
 
-  defp last_command(%Share{id: id, org_id: org_id}) do
+  defp unsent_share(share) do
     Repo.one(
-      from(c in Command,
-        where: c.lane == ^org_id and c.kind == :share_port,
-        where: fragment("?->>'share_id'", c.body) == ^id and c.state != :cancelled,
+      from(c in share_commands(share),
+        where: c.state in ^Command.unfinished() and is_nil(c.first_sent_at),
         order_by: [desc: c.seq],
         limit: 1
       )
+    )
+  end
+
+  defp share_commands(%Share{id: id, org_id: org_id}) do
+    from(c in Command,
+      where: c.lane == ^org_id and c.kind == :share_port,
+      where: fragment("?->>'share_id'", c.body) == ^id
     )
   end
 
