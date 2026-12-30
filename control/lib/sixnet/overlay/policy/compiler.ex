@@ -106,12 +106,33 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     compile_rules(policy, ctx)
   end
 
-  @typedoc "What `prepare/2` read of an organization, for `compile_from/3`."
+  @doc """
+  How many edges `compile/2` gives, and none is built. `opts` as for
+  `compile/2`; `:touching` is not read.
+
+  An edge is one source of a rule, one device its destination entry names, and
+  one range of ports it is given there. So an entry's edges are counted a
+  destination at a time: the sources there are beside the destination's own
+  node, times the ranges they are given at it (`each_opening/4`). Nothing is
+  taken for the same edge written twice, as nothing is in `compile/2`. A
+  device two entries name, or two rules open on one port, is counted for each.
+  A device that a rule's `src` names twice is one source, there and here.
+  """
+  @spec count(map() | nil, map()) :: non_neg_integer()
+  def count(nil, _opts), do: 0
+
+  def count(%{} = policy, opts) do
+    each_opening(policy, build_ctx(policy, opts), 0, fn _destination, sources, caps, count ->
+      count + sources * length(caps)
+    end)
+  end
+
+  @typedoc "What `prepare/2` read of an organization, for `opened_from/4`."
   @opaque prepared :: {map(), map()}
 
   @doc """
-  Reads `parsed_policy` and an organization once, for a caller that compiles
-  them many times with a few devices more each time: `compile_from/3`. `opts`
+  Reads `parsed_policy` and an organization once, for a caller that asks of
+  them many times with a few devices more each time: `opened_from/4`. `opts`
   as for `compile/2`; `:touching` is not read.
 
   A reading is good for the one save, or the one check, it was made in. It
@@ -121,16 +142,35 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   @spec prepare(map(), map()) :: prepared()
   def prepare(%{} = policy, opts), do: {policy, build_ctx(policy, opts)}
 
-  @doc """
-  The edges from `sources`, a `MapSet` of CIDRs, each one address as an edge
-  writes it, with the devices in `added` standing beside the organization's
-  own.
+  @typedoc """
+  What `opened_from/4` is asked: from which addresses, to which, each as an
+  edge writes it, and on which ports of which one protocol.
+  """
+  @type asked :: %{
+          from: MapSet.t(String.t()),
+          to: MapSet.t(String.t()),
+          proto: pos_integer(),
+          ports: [non_neg_integer()]
+        }
 
-  It is what `compile/2` gives, of the policy and the `opts` that were
-  prepared with `added.grants` ahead of their `:grants` and `added.claims`
-  among their `:claims`, once every edge whose source is not in `sources` is
-  taken out: the same edges, as many times each. Nothing is promised of their
-  order.
+  @doc """
+  What the policy opens from any of `asked.from` to each of `asked.to`, with
+  the devices in `added` standing beside the organization's own: the ranges of
+  ports, coalesced, and the addresses they are opened at. An address nothing
+  is opened at is not there, and every other is there once.
+
+  It answers for the ports and the protocol asked about and no other: a port
+  of `asked.ports` is in the ranges of an address where, and only where,
+  `compile/2` gives an edge from one of `asked.from` to it that holds the port
+  and is of the protocol, or of every protocol and the one asked is one of
+  those that stands for. That is of the policy and the `opts` that were
+  prepared, with `added.grants` ahead of their `:grants` and `added.claims`
+  among their `:claims`. A port that was not asked about may be in the ranges
+  or not, whether or not it is open.
+
+  No edge is built. Of each rule only what could hold one of the ports is
+  read, and what it opens is found a destination at a time, whatever the
+  number of sources (`each_opening/4`). Edges that are alike add nothing.
 
   An added device is a device of the organization's own like any other: a rule
   that names it by its address, label, tag, person or handle, or by `*`, finds
@@ -141,15 +181,141 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   sources are picked from what a rule's `src` came to. They cannot be picked
   first: a bare name is a handle where any device has a person of that handle,
   and a label only where none does.
+
+  `step` is called before each range a rule asks for is held to the ports, each
+  look-up of a selector among the devices, each destination a rule opens
+  something at, and each address's answer, so that a caller may stop: what it
+  throws is not caught here.
   """
-  @spec compile_from(prepared(), %{grants: [NodeGrant.t()], claims: map()}, MapSet.t(String.t())) ::
-          [edge()]
-  def compile_from({policy, ctx}, %{grants: grants, claims: claims}, %MapSet{} = sources) do
+  @spec opened_from(prepared(), %{grants: [NodeGrant.t()], claims: map()}, asked(), (-> term())) ::
+          [{[port_range()], [String.t()]}]
+  def opened_from({policy, ctx}, %{grants: grants, claims: claims}, %{} = asked, step) do
     added =
       for %NodeGrant{status: :active} = grant <- grants, do: endpoint(grant, claims, ctx.facts)
 
-    compile_rules(policy, Map.merge(ctx, %{endpoints: added ++ ctx.endpoints, from: sources}))
+    ctx =
+      Map.merge(ctx, %{
+        endpoints: added ++ ctx.endpoints,
+        step: step,
+        asked: %{asked | ports: asked.ports |> Enum.map(&{&1, &1}) |> merge_port_ranges()}
+      })
+
+    policy
+    |> each_opening(ctx, %{}, fn destination, _sources, caps, opened ->
+      case for {proto, range} <- caps, stands_for?(proto, asked.proto), do: range do
+        [] -> opened
+        ranges -> Map.update(opened, destination.cidr, [ranges], &[ranges | &1])
+      end
+    end)
+    |> Enum.group_by(
+      fn {_cidr, ranges} ->
+        step.()
+        ranges |> Enum.concat() |> merge_port_ranges()
+      end,
+      fn {cidr, _ranges} -> cidr end
+    )
+    |> Enum.to_list()
   end
+
+  # What a rule's destination entries open, a destination at a time: `fun` is
+  # given the device, how many of the rule's sources there are beside it, and
+  # what those are given there. It is called twice for one where the gateway is
+  # a source among others, for the gateway is given ports the others are not.
+  #
+  # Its edges are each of those sources with each of those caps. What a source
+  # is given does not hang on which it is but for that (`effective_caps/4`), so
+  # the pairs are not made to be counted, or to be asked whether there is one.
+  #
+  # With `:asked`, only what could answer it: the rules and the caps on its
+  # ports, from its sources to its destinations.
+  defp each_opening(policy, ctx, acc, fun) do
+    for section <- ["acls", "grants"], rule <- Map.get(policy, section, []), reduce: acc do
+      acc ->
+        # A rule that nothing is asked of has its sources looked up for nobody.
+        with [_ | _] = entries <-
+               rule |> Map.get("dst", []) |> Enum.flat_map(&entry(section, rule, &1, ctx)),
+             [_ | _] = sources <- sources(rule, ctx) do
+          open_entries(entries, rule, sources, ctx, acc, fun)
+        else
+          [] -> acc
+        end
+    end
+  end
+
+  defp open_entries(entries, rule, sources, ctx, acc, fun) do
+    alike = alike(sources)
+
+    for {target, caps} <- entries,
+        {alike, destinations} <- pairings(target, rule, sources, alike, ctx),
+        destination <- destinations,
+        asked_of?(destination, ctx),
+        {count, caps} <- given(alike, destination, caps, ctx),
+        reduce: acc do
+      acc -> fun.(destination, count, caps, acc)
+    end
+  end
+
+  # A destination entry with what it asks for: none that asks for nothing, or
+  # for nothing that is asked about.
+  defp entry(section, rule, entry, ctx) do
+    case section |> caps(rule, entry) |> Enum.filter(&asked_about?(&1, ctx)) do
+      [] -> []
+      caps -> [{written(entry), caps}]
+    end
+  end
+
+  # A cap is given at a destination whole, in part or not at all, so one that
+  # does not hold the port as it is written does not where it is given.
+  defp asked_about?({proto, {first, last}}, %{asked: %{proto: asked, ports: ports}, step: step}) do
+    step.()
+
+    stands_for?(proto, asked) and
+      Enum.any?(ports, fn {from, to} -> first <= to and from <= last end)
+  end
+
+  defp asked_about?(_cap, _ctx), do: true
+
+  defp stands_for?(nil, proto), do: proto in @default_protos
+  defp stands_for?(proto, asked), do: proto == asked
+
+  defp asked_of?(destination, %{asked: %{to: to}}) do
+    MapSet.member?(to, destination.cidr)
+  end
+
+  defp asked_of?(_destination, _ctx), do: true
+
+  # The sources and the destinations an entry pairs, each of the one with each
+  # of the other. For `autogroup:self` that is a person at a time.
+  defp pairings("autogroup:self", rule, sources, _alike, ctx) do
+    by_user = Enum.group_by(own_devices(ctx), & &1.user_id)
+
+    for {user, own} <- sources |> self_sources(rule["src"], ctx) |> Enum.group_by(& &1.user_id),
+        do: {alike(own), Map.get(by_user, user, [])}
+  end
+
+  defp pairings(target, _rule, _sources, alike, ctx), do: [{alike, destinations(target, ctx)}]
+
+  # Sources by what sets apart what they are given: one of each kind, how many
+  # there are, and how many of them are on each node.
+  defp alike(sources) do
+    for {_gateway?, [one | _] = sources} <- Enum.group_by(sources, & &1.gateway_source?),
+        do: {one, length(sources), Enum.frequencies_by(sources, & &1.node_id)}
+  end
+
+  # A device is not opened to itself, so its own node is no source to it.
+  defp given(alike, destination, caps, ctx) do
+    ctx.step.()
+
+    for {one, _count, _by_node} = alike <- alike,
+        others = beside(alike, destination),
+        others > 0,
+        given = effective_caps(one, destination, caps, ctx),
+        given != [],
+        do: {others, given}
+  end
+
+  # How many of the sources `alike/1` put together are not on a device's node.
+  defp beside({_one, count, by_node}, device), do: count - Map.get(by_node, device.node_id, 0)
 
   defp compile_rules(policy, ctx) do
     acls = Map.get(policy, "acls", [])
@@ -300,13 +466,15 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   # Every node an entry names, the gateway among them where it names it.
   # `autogroup:self` as a destination names no node of its own: it is, for
   # each source of its rule, the other devices of that source's person, so
-  # what it names is every device its rule would pair a source with.
+  # what it names is every device its rule would pair a source with. That is
+  # whether there is a source beside the device's own node, so no pair is made.
   defp named_by("autogroup:self", :dst, rule, ctx) do
-    rule
-    |> sources(ctx)
-    |> self_pairs(rule["src"], %{ctx | gateway_as_named?: true})
-    |> Enum.map(fn {_src, dst} -> dst end)
-    |> Enum.uniq_by(& &1.node_id)
+    as_named = %{ctx | gateway_as_named?: true}
+
+    for {alike, own} <- pairings("autogroup:self", rule, sources(rule, ctx), [], as_named),
+        device <- own,
+        Enum.any?(alike, &(beside(&1, device) > 0)),
+        do: device
   end
 
   defp named_by(selector, mode, _rule, ctx), do: resolve_selector(selector, ctx, mode)
@@ -319,14 +487,14 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   # was, opens nothing: the tenant that wrote it for its gateway did not mean
   # the node the gateway moved away from.
   defp rule_sources(srcs, ctx) do
-    srcs |> resolve_selectors(ctx, :local) |> Enum.reject(&machine?/1) |> compiled_from(ctx)
+    srcs |> resolve_selectors(ctx, :local) |> Enum.reject(&machine?/1) |> asked_from(ctx)
   end
 
-  # Of the sources a rule comes to, the ones `compile_from/3` was asked for.
-  defp compiled_from(endpoints, %{from: %MapSet{} = from}),
+  # Of the sources a rule comes to, the ones `opened_from/4` was asked for.
+  defp asked_from(endpoints, %{asked: %{from: from}}),
     do: Enum.filter(endpoints, &MapSet.member?(from, &1.cidr))
 
-  defp compiled_from(endpoints, _ctx), do: endpoints
+  defp asked_from(endpoints, _ctx), do: endpoints
 
   # An `acls` destination is a target with its ports; every other entry is the
   # selector itself.
@@ -345,11 +513,10 @@ defmodule Sixnet.Overlay.Policy.Compiler do
         []
 
       written(entry) == "autogroup:self" ->
-        at = MapSet.new(gateways, & &1.cidr)
-
         sources
-        |> compile_self_dst(rule["src"], caps, %{ctx | gateway_as_named?: true})
-        |> Enum.filter(fn {_src, dst, _proto, _range} -> MapSet.member?(at, dst) end)
+        |> self_sources(rule["src"], ctx)
+        |> own_pairs(Enum.group_by(gateways, & &1.user_id))
+        |> own_edges(caps, %{ctx | gateway_as_named?: true})
 
       true ->
         emit_pairs(sources, gateways, caps, ctx)
@@ -671,7 +838,8 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       closed_ports: closed_ports,
       link_ceilings: link_ceilings,
       gateway_as_named?: as_named?,
-      facts: facts
+      facts: facts,
+      step: fn -> :ok end
     }
   end
 
@@ -747,9 +915,6 @@ defmodule Sixnet.Overlay.Policy.Compiler do
 
   defp compile_grant_rule(_other, _ctx), do: []
 
-  # A rule none of whose sources is asked for has no edge to build.
-  defp compile_target([], _srcs, _target, _caps, %{from: _sources}), do: []
-
   defp compile_target(src_endpoints, srcs, "autogroup:self", caps, ctx) do
     compile_self_dst(src_endpoints, srcs, caps, ctx)
   end
@@ -759,8 +924,11 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   end
 
   defp compile_self_dst(src_endpoints, srcs, caps, ctx) do
-    for {src, dst} <- self_pairs(src_endpoints, srcs, ctx),
-        {proto, range} <- effective_caps(src, dst, caps, ctx) do
+    src_endpoints |> self_pairs(srcs, ctx) |> own_edges(caps, ctx)
+  end
+
+  defp own_edges(pairs, caps, ctx) do
+    for {src, dst} <- pairs, {proto, range} <- effective_caps(src, dst, caps, ctx) do
       {src.cidr, dst.cidr, proto, range}
     end
   end
@@ -770,15 +938,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   # a source in it with each other device of its person, then every other
   # source with its person's devices that are in it, so each is built once.
   defp self_pairs(src_endpoints, srcs, ctx) do
-    sources =
-      if Enum.member?(srcs, "autogroup:self") do
-        ctx.endpoints
-        |> Enum.filter(&(is_nil(&1.link_id) and not is_nil(&1.user_id) and not &1.platforms?))
-        |> compiled_from(ctx)
-      else
-        Enum.filter(src_endpoints, &(is_nil(&1.link_id) and not is_nil(&1.user_id)))
-      end
-
+    sources = self_sources(src_endpoints, srcs, ctx)
     by_user = Enum.group_by(own_devices(ctx), & &1.user_id)
 
     case ctx do
@@ -788,6 +948,18 @@ defmodule Sixnet.Overlay.Policy.Compiler do
 
       _every_edge ->
         own_pairs(sources, by_user)
+    end
+  end
+
+  # The sources of a rule that `autogroup:self` pairs with their person's other
+  # devices: every person's, where `src` says `autogroup:self` too.
+  defp self_sources(src_endpoints, srcs, ctx) do
+    if Enum.member?(srcs, "autogroup:self") do
+      ctx.endpoints
+      |> Enum.filter(&(is_nil(&1.link_id) and not is_nil(&1.user_id) and not &1.platforms?))
+      |> asked_from(ctx)
+    else
+      Enum.filter(src_endpoints, &(is_nil(&1.link_id) and not is_nil(&1.user_id)))
     end
   end
 
@@ -868,15 +1040,37 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   # the others it names and nothing at the gateway. `autogroup:self` does not
   # come this way: see `own_devices/1`.
   defp destinations(target, %{gateway_as_named?: true} = ctx),
-    do: resolve_selector(target, ctx, :dst)
+    do: look_up(target, ctx, :dst)
 
   defp destinations(target, ctx),
-    do: target |> resolve_selector(ctx, :dst) |> Enum.reject(& &1.platforms?)
+    do: target |> look_up(ctx, :dst) |> Enum.reject(& &1.platforms?)
 
+  # One selector, asked of every device: what a caller that may stop stops
+  # between.
+  defp look_up(selector, ctx, mode) do
+    ctx.step.()
+    resolve_selector(selector, ctx, mode)
+  end
+
+  # Every node the selectors name, once, in the order they name them. A
+  # selector that is written again names nobody new. What each names is added
+  # to those before it as it is found, so what is held is never more than the
+  # devices there are, however many selectors name them all.
   defp resolve_selectors(selectors, ctx, mode) do
-    selectors
-    |> Enum.flat_map(&resolve_selector(&1, ctx, mode))
-    |> Enum.uniq_by(& &1.node_id)
+    {named, _seen} =
+      selectors
+      |> Enum.uniq()
+      |> Enum.reduce({[], MapSet.new()}, fn selector, named ->
+        selector |> look_up(ctx, mode) |> Enum.reduce(named, &name/2)
+      end)
+
+    Enum.reverse(named)
+  end
+
+  defp name(endpoint, {named, seen}) do
+    if MapSet.member?(seen, endpoint.node_id),
+      do: {named, seen},
+      else: {[endpoint | named], MapSet.put(seen, endpoint.node_id)}
   end
 
   defp resolve_selector("*", ctx, _mode) do

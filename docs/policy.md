@@ -185,8 +185,9 @@ their targets, the rules and the devices in the organisation, and with how busy
 the server is. If they have not finished by then the policy is refused, with
 one diagnostic at `$.tests` that says how many did. That is a limit on time and
 finds no fault in the policy. Fewer tests, or fewer targets in a test, finish
-sooner. The same policy may also be sent again as it is, and may finish. Time a
-save spends waiting for another change to the same policy is not counted.
+sooner. The same policy may also be sent again as it is, and may finish. Reading
+the policy is in the 8 seconds. Time a save spends waiting for another change to
+the same policy is not.
 
 A device that is there by a link gets no stand-in, however the test names it:
 by `link:<slug>/<name>`, by its address here, by a name in `hosts` for that

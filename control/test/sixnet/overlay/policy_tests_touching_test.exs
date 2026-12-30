@@ -1,16 +1,16 @@
 defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
   @moduledoc """
-  A policy's tests are answered from the edges from each test's source, and a
-  save builds no others.
+  A policy's tests are answered as the edges from each test's source would
+  answer them, and neither a save nor a check builds an edge.
 
-  A test asks whether there is an edge from one of its source's addresses to
+  A test asks whether a rule opens a port from one of its source's addresses to
   one of a target's. `Sixnet.Overlay.Policy.Tester` has the compiler read the
   policy and the organization once (`Sixnet.Overlay.Policy.Compiler.prepare/2`)
-  and asks it, for each test, for the edges from the source's addresses and no
-  other (`compile_from/3`). `Sixnet.Overlay.Policies.set/4` checks a policy
-  without counting its edges, which `validate/2` alone does.
+  and asks it, for each test, what is open from the source's addresses to the
+  targets' (`opened_from/4`). `Sixnet.Overlay.Policies.set/4` checks a policy
+  without counting its edges, which `validate/3` alone does (`count/2`).
 
-  The set is of strings, and so is the question a test asks of an edge. They
+  The addresses are strings, and so are those of an edge. They
   have to be the same strings for every way a test can name its source: a
   prefix or a host that is one names the devices inside it, a person names
   each device they have, and a source nothing has yet is a device made for
@@ -43,46 +43,57 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
 
     # Written as they are, every test passes.
     compiled =
-      compiles(fn -> send(self(), {:answer, Policies.validate(network, asked.right)}) end)
+      questions(fn -> send(self(), {:answer, Policies.validate(network, asked.right)}) end)
 
     assert_received {:answer, {:ok, answer}}
     assert answer.tests_passed == length(cells)
 
-    # One compile for each test, for its source's addresses, and one of every
-    # edge, which is the count.
-    {tests, [{nil, policy, opts, every}]} = Enum.split(compiled, length(cells))
-    assert answer.compiled_rules == length(every)
-    assert every == Compiler.compile(policy, opts)
+    # One question for each test, from its source's addresses, and no edge:
+    # the count is of what a compile would give.
+    %{policy: policy, opts: opts, asked: tests, compiled: 0, counted: [count]} = compiled
+    assert length(tests) == length(cells)
+    assert answer.compiled_rules == count
+    assert count == length(Compiler.compile(policy, opts))
 
     stored = MapSet.new(asked.places, &cidr/1)
 
-    for {{set, policy, opts, edges}, cell} <- Enum.zip(tests, cells) do
-      assert %MapSet{} = set, "#{cell.kind}: its compile was asked for every edge"
-
+    for {test, cell} <- Enum.zip(tests, cells) do
       # The set is of the strings an edge is written with: the address of a
       # place the test was given, or of one it made.
-      written = MapSet.new(opts.grants, &cidr/1)
-      assert MapSet.subset?(set, written), "#{cell.kind}: #{inspect(set)}"
-      assert MapSet.subset?(set, stored) == not cell.synthesised?, cell.kind
+      written = MapSet.new(test.opts.grants, &cidr/1)
+      assert MapSet.subset?(test.from, written), "#{cell.kind}: #{inspect(test.from)}"
+      assert MapSet.subset?(test.from, stored) == not cell.synthesised?, cell.kind
 
       case cell.addresses do
-        :one -> assert MapSet.size(set) == 1, cell.kind
-        :several -> assert MapSet.size(set) > 1, cell.kind
+        :one -> assert MapSet.size(test.from) == 1, cell.kind
+        :several -> assert MapSet.size(test.from) > 1, cell.kind
       end
 
-      # The edges from the source are the whole compile's, as many times
-      # each. An edge is from the source by the same string or not at all:
-      # no address of the set is written another way in an edge.
-      whole = Compiler.compile(policy, opts)
-      from = fn edges -> edges |> Enum.filter(&(elem(&1, 0) in set)) |> Enum.sort() end
-      inside = MapSet.new(set, &parsed/1)
+      # The whole compile's edges from the source, to the target, on its port:
+      # there is one where the answer is that there is. An edge is from the
+      # source by the same string or not at all: no address of the set is
+      # written another way in an edge.
+      whole = Compiler.compile(policy, test.opts)
+      inside = MapSet.new(test.from, &parsed/1)
+      [port] = test.ports
 
-      assert from.(edges) == from.(whole), cell.kind
-      assert from.(whole) == whole |> Enum.filter(&(parsed(elem(&1, 0)) in inside)) |> Enum.sort()
+      from = Enum.filter(whole, &(elem(&1, 0) in test.from))
+      assert from == Enum.filter(whole, &(parsed(elem(&1, 0)) in inside)), cell.kind
 
-      # And nothing was built that is not from the source.
-      assert Enum.all?(edges, fn {src, _dst, _proto, _range} -> src in set end)
-      if cell.addresses == :one, do: assert(length(edges) < length(whole), cell.kind)
+      through =
+        for {_src, dst, proto, {first, last}} <- from,
+            dst in test.to and proto in [nil, 6] and port in first..last,
+            uniq: true,
+            do: dst
+
+      open =
+        for {ranges, at} <- test.opened,
+            Enum.any?(ranges, fn {first, last} -> port in first..last end),
+            dst <- at,
+            do: dst
+
+      assert Enum.sort(open) == Enum.sort(through), cell.kind
+      assert open != [] == cell.accepted?, cell.kind
     end
 
     # Written the other way round, every test fails, in order, and says the
@@ -107,17 +118,17 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
     assert Enum.any?(cells, &(not &1.accepted? and &1.synthesised?))
   end
 
-  # The saving is the save's to keep. A save that counted its edges again, or
-  # a tester that stopped asking, would answer the same and build every pair,
-  # and no test of what a save answers would notice.
-  test "a save reads the organization once and compiles once for each test, from its source" do
+  # The saving is the save's to keep. One that counted its edges, or built
+  # them, would answer the same, and no test of what a save answers would
+  # notice.
+  test "a save reads the organization once, asks once for each test, and builds no edge" do
     asked = asked(GeneratedInstallation.build(8))
     %{network: network, credential: credential, cells: cells} = asked
     path = "/networks/#{network.id}/policy"
     before = Policies.get(network.id)
 
     saved =
-      compiles(fn ->
+      questions(fn ->
         answer = call!(credential, :put, path, 200, %{policy: asked.right})
         assert answer["tests_passed"] == length(cells)
         assert answer["revision"] == before.revision + 1
@@ -128,25 +139,25 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
     # warnings, which here are of the gateway being named.
     assert_received {:warnings, [_ | _] = warnings}
 
-    assert length(saved) == length(cells)
-    assert Enum.all?(saved, fn {set, _policy, _opts, _edges} -> is_struct(set, MapSet) end)
+    assert %{compiled: 0, counted: []} = saved
+    assert length(saved.asked) == length(cells)
     assert Policies.get(network.id).raw_policy == asked.right
 
-    # A save that is refused built no more, and stored nothing.
+    # A save that is refused built none either, and stored nothing.
     refused =
-      compiles(fn ->
+      questions(fn ->
         answer = call!(credential, :put, path, 422, %{policy: asked.wrong})
         assert length(answer["diagnostics"]) == length(cells)
       end)
 
-    assert length(refused) == length(cells)
-    assert Enum.all?(refused, fn {set, _policy, _opts, _edges} -> is_struct(set, MapSet) end)
+    assert %{compiled: 0, counted: []} = refused
+    assert length(refused.asked) == length(cells)
     assert Policies.get(network.id).raw_policy == asked.right
 
-    # Whoever asks without saving is told how many edges there are, and that
-    # is the one compile of them all.
+    # Whoever asks without saving is told how many edges there are, and they
+    # are counted and not built.
     checked =
-      compiles(fn ->
+      questions(fn ->
         answer = call!(credential, :post, path <> "/validate", 200, %{policy: asked.right})
         assert answer["tests_passed"] == length(cells)
         assert answer["warnings"] == warnings
@@ -154,15 +165,13 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
       end)
 
     assert_received {:count, count}
-    assert [{nil, _policy, _opts, every}] = Enum.drop(checked, length(cells))
-    assert count == length(every)
+    assert %{compiled: 0, counted: [^count]} = checked
+    assert length(checked.asked) == length(cells)
   end
 
-  # A count, not a time: what a test builds grows with the devices there are,
-  # not with the pairs of them.
-  test "under a rule from everybody to everybody a test builds an edge for every other device" do
+  test "under a rule from everybody to everybody every pair of devices is counted" do
     asked = asked(GeneratedInstallation.build(9))
-    %{network: network, credential: credential, one: one, target: target} = asked
+    %{network: network, one: one, target: target} = asked
 
     text =
       Jason.encode!(%{
@@ -170,26 +179,21 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
         "tests" => [%{"src" => Render.address(one), "accept" => ["#{target.dns_label}:22"]}]
       })
 
-    assert [{set, _policy, opts, edges}] =
-             compiles(fn ->
-               call!(credential, :put, "/networks/#{network.id}/policy", 200, %{policy: text})
-             end)
+    asked = questions(fn -> send(self(), {:answer, Policies.validate(network, text)}) end)
+    assert_received {:answer, {:ok, %{compiled_rules: every}}}
 
-    assert set == MapSet.new([cidr(one)])
+    gateways = for service <- asked.opts.services, service.kind == :gateway, do: service.node_id
 
-    gateways = for service <- opts.services, service.kind == :gateway, do: service.node_id
-    devices = Enum.reject(opts.grants, &(&1.node_id in gateways or not is_nil(&1.link_id)))
+    devices =
+      Enum.reject(asked.opts.grants, &(&1.node_id in gateways or not is_nil(&1.link_id)))
+
     count = length(devices)
     assert count > 20
-    assert length(edges) == count - 1
-
-    assert {:ok, %{compiled_rules: every}} = Policies.validate(network, text)
     assert every == count * (count - 1)
   end
 
-  # A test's edges are kept once for all its targets, and those kept are the
-  # ones to an address a target names: a target left out of that would be
-  # denied whatever the policy says. So the cells are asked again, every
+  # A test asks once for all its targets, of the addresses and the ports they
+  # name: a target left out of that would be denied whatever the policy says. So the cells are asked again, every
   # source's in one test, and each target is answered as it is alone.
   test "a test of several targets answers each as a test of it alone does" do
     %{network: network, cells: cells, policy: policy} = asked(GeneratedInstallation.build(11))
@@ -250,27 +254,16 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
     assert Enum.any?(together, fn {_source, cells} ->
              Enum.any?(cells, & &1.accepted?) and not Enum.all?(cells, & &1.accepted?)
            end)
-
-    # A test that denies two or more keeps the edges its targets name. One
-    # does as written and one turned over, each with a target of the other
-    # answer beside them.
-    for denied? <- [&(not &1.accepted?), & &1.accepted?] do
-      assert Enum.any?(together, fn {_source, cells} ->
-               Enum.count(cells, denied?) > 1 and not Enum.all?(cells, denied?)
-             end)
-    end
   end
 
   # A count, not a time, and not of calls: of the work done, as the VM counts
-  # it. A test that denies two or more asks each target of the edges to the
-  # addresses it names, so one more target costs no pass over every edge of
-  # the test, however many the test has.
-  test "what one more target costs does not grow with the edges of its test" do
+  # it. Every target is answered from one asking, so one more target costs no
+  # reading of the rules, and nothing for each device its source names.
+  test "what one more target costs does not grow with the devices of its test" do
     %{network: network, target: target} = asked(GeneratedInstallation.build(10))
 
     # From every device, under a rule from everybody to everybody, to one
-    # device on ports nothing opens: an answer that is searched for reads
-    # every edge of the test for each.
+    # device on ports nothing opens.
     cost = fn targets ->
       text =
         Jason.encode!(%{
@@ -284,38 +277,25 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
         })
 
       calls =
-        TracedCalls.during([{Tester, :run, 3}, {Compiler, :compile_from, 3}], fn ->
+        TracedCalls.during([{Tester, :run, 3}], fn ->
           assert {:ok, %{tests_passed: 1}} = Policies.validate(network, text)
         end)
 
-      [%{arguments: [parsed, _network, opts]}] =
-        Enum.filter(calls, &(&1.function == {Tester, :run, 3}))
-
-      [edges] =
-        for %{function: {Compiler, :compile_from, 3}, returned: edges} <- calls, do: edges
+      [%{arguments: [parsed, _network, opts]}] = calls
 
       {:reductions, before} = Process.info(self(), :reductions)
       assert {:ok, 1} = Tester.run(parsed, network, opts)
       {:reductions, later} = Process.info(self(), :reductions)
-      {later - before, length(edges)}
+      later - before
     end
 
-    {few, edges} = cost.(200)
-    {many, ^edges} = cost.(400)
-    assert edges > 1_000
-
-    # Two hundred targets more, each for a fraction of a pass over the edges.
-    # Asked of every edge, each costs several passes.
-    assert (many - few) / 200 < edges
+    # Two hundred targets more, of one device.
+    assert (cost.(400) - cost.(200)) / 200 < 200
   end
 
-  # The edges are kept for a test that denies two or more and for no other:
-  # the pass that keeps them costs about what one denied target does. So a
-  # test on each side of that, and one whose accepted targets are at the
-  # devices its denied ones are at: each answered as it is written, each
-  # target answered for itself when it alone is written the other way, which
-  # takes the test across the two, and each held to what it was asked of.
-  test "a test that denies two or more is asked of the edges its targets name, and no other is" do
+  # Both answers and both sides of a test, in each arrangement of them. Each
+  # target is answered for itself when it alone is written the other way.
+  test "each target is answered for itself, however many a test accepts and denies" do
     %{network: network, policy: policy, one: one, target: target, own: own} =
       asked(GeneratedInstallation.build(12))
 
@@ -323,7 +303,6 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
     # on the other's port.
     open = ["#{target.dns_label}:30001", "#{own.dns_label}:30008"]
     shut = ["#{target.dns_label}:30008", "#{own.dns_label}:30001"]
-    named = MapSet.new([cidr(target), cidr(own)])
 
     text = fn accept, deny ->
       test =
@@ -336,37 +315,14 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
     end
 
     shapes = [
-      {"two accepted and none denied", open, [], false},
-      {"two accepted and one denied", open, Enum.take(shut, 1), false},
-      {"two denied", [], shut, true},
-      {"two denied, and two accepted at the same devices", open, shut, true}
+      {"two accepted and none denied", open, []},
+      {"two accepted and one denied", open, Enum.take(shut, 1)},
+      {"two denied", [], shut},
+      {"two denied, and two accepted at the same devices", open, shut}
     ]
 
-    for {shape, accept, deny, kept?} <- shapes do
-      calls =
-        TracedCalls.during([{Compiler, :compile_from, 3}, {Enum, :filter, 2}], fn ->
-          assert {:ok, %{tests_passed: 1}} = Policies.validate(network, text.(accept, deny))
-        end)
-
-      [edges] =
-        for %{function: {Compiler, :compile_from, 3}, returned: edges} <- calls, do: edges
-
-      passes =
-        for %{function: {Enum, :filter, 2}, caller: {Tester, :failures, 4}, returned: kept} <-
-              calls,
-            do: kept
-
-      if kept? do
-        from_one_to_named =
-          Enum.filter(edges, fn {src, dst, _proto, _range} ->
-            src == cidr(one) and dst in named
-          end)
-
-        assert passes == [from_one_to_named], shape
-        assert from_one_to_named != [] and length(from_one_to_named) < length(edges), shape
-      else
-        assert passes == [], shape
-      end
+    for {shape, accept, deny} <- shapes do
+      assert {:ok, %{tests_passed: 1}} = Policies.validate(network, text.(accept, deny)), shape
 
       for raw <- accept ++ deny do
         {accept, deny, side, answer} =
@@ -621,39 +577,44 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
 
   # ── What the compiler was asked ───────────────────────────────────────────
 
-  # Each compile of a run, in order: the addresses it was asked for the edges
-  # from, its policy without the tests, its options, and the edges it returned:
-  # `nil` for a call that raised. For `Compiler.compile_from/3` the options are
-  # the ones the run's one `prepare/2` was given, with the devices added to
-  # them; for `compile/2` the addresses are `nil`, and every edge is asked for.
-  defp compiles(run) do
+  # What a run asked of the compiler: the policy without its tests and the
+  # options, as its one `prepare/2` was given them; each `opened_from/4` in
+  # order, with the options as they are with that test's devices, what was asked
+  # and what was answered; what each `count/2` came to; and how many times the
+  # edges were compiled.
+  defp questions(run) do
     calls =
       TracedCalls.during(
-        [{Compiler, :prepare, 2}, {Compiler, :compile_from, 3}, {Compiler, :compile, 2}],
+        [
+          {Compiler, :prepare, 2},
+          {Compiler, :opened_from, 4},
+          {Compiler, :count, 2},
+          {Compiler, :compile, 2}
+        ],
         run
       )
 
+    of = fn name -> Enum.filter(calls, &(elem(&1.function, 1) == name)) end
+
     # An organization is read once, however many tests there are.
-    [%{arguments: [policy, prepared]}] =
-      Enum.filter(calls, &(&1.function == {Compiler, :prepare, 2}))
+    [%{arguments: [policy, opts]}] = of.(:prepare)
 
-    policy = Map.delete(policy, "tests")
-
-    Enum.flat_map(calls, fn
-      %{function: {Compiler, :prepare, 2}} ->
-        []
-
-      %{function: {Compiler, :compile_from, 3}, arguments: [_prepared, made, sources]} = call ->
+    asked =
+      for %{arguments: [_prepared, made, asked, _step], returned: opened} <- of.(:opened_from) do
         opts =
-          prepared
+          opts
           |> Map.update!(:grants, &(made.grants ++ &1))
           |> Map.update!(:claims, &Map.merge(&1, made.claims))
 
-        [{sources, policy, opts, call[:returned]}]
+        Map.merge(asked, %{opts: opts, opened: opened})
+      end
 
-      %{function: {Compiler, :compile, 2}, arguments: [policy, opts]} = call ->
-        assert not is_map_key(opts, :touching)
-        [{nil, Map.delete(policy, "tests"), opts, call[:returned]}]
-    end)
+    %{
+      policy: Map.delete(policy, "tests"),
+      opts: opts,
+      asked: asked,
+      counted: Enum.map(of.(:count), & &1.returned),
+      compiled: length(of.(:compile))
+    }
   end
 end

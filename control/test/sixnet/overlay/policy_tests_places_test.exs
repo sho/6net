@@ -222,7 +222,7 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
         assert answer["tests_passed"] == length(cells)
       end)
 
-    # What each test's compile was given is what was made for that test.
+    # What the compiler was given with each test is what was made for it.
     assert length(given) == length(cells)
     made = Enum.sum(given)
     assert made > length(cells) / 2
@@ -473,17 +473,17 @@ defmodule Sixnet.Overlay.PolicyTestsPlacesTest do
 
   # ── What the tester read ──────────────────────────────────────────────────
 
-  # How many times the tester worked out an address, and how many devices
-  # each test's compile was given, in order. The compiler works addresses
+  # How many times the tester worked out an address, and how many devices the
+  # compiler was given with each test, in order. The compiler works addresses
   # out too, so who called is asked.
   defp reads(run) do
-    calls = TracedCalls.during([{Prefix, :address, 2}, {Compiler, :compile_from, 3}], run)
+    calls = TracedCalls.during([{Prefix, :address, 2}, {Compiler, :opened_from, 4}], run)
 
     read =
       Enum.count(calls, &match?(%{function: {Prefix, :address, 2}, caller: {Tester, _, _}}, &1))
 
     given =
-      for %{function: {Compiler, :compile_from, 3}, arguments: [_prepared, made, _sources]} <-
+      for %{function: {Compiler, :opened_from, 4}, arguments: [_prepared, made, _asked, _step]} <-
             calls,
           do: length(made.grants)
 
