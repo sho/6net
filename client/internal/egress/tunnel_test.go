@@ -183,3 +183,19 @@ func TestARelayThatIsShutResetsItsTunnelsAndReportsThem(t *testing.T) {
 		}
 	}
 }
+
+// A tunnel is not among the connections a relay closes when it is shut: closed
+// so, its client would read an end that the host never said.
+func TestATunnelIsNotClosedByTheRelay(t *testing.T) {
+	relay, _, client, host := tunnel(t, time.Minute, "")
+	say(t, client, "through it")
+	_ = host.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(host, make([]byte, len("through it"))); err != nil {
+		t.Fatal(err)
+	}
+	relay.mu.Lock()
+	defer relay.mu.Unlock()
+	if n := len(relay.accepted); n != 0 {
+		t.Errorf("the relay would close %d connections, and the tunnel is one", n)
+	}
+}

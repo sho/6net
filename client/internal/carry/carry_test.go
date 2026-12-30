@@ -467,25 +467,23 @@ func TestThePeerThatGoesOnPastTheLingerDidNotEndItsStream(t *testing.T) {
 // Carrying that is stopped resets both sides, whatever they are doing: neither
 // has ended its stream.
 func TestStoppingResetsBoth(t *testing.T) {
-	for name, before := range map[string]func(c *carried){
-		"idle": func(*carried) {},
-		"both ways full": func(c *carried) {
-			pours(c.peer)
-			pours(c.program)
-		},
-	} {
+	for name, full := range map[string]bool{"idle": false, "both ways full": true} {
 		t.Run(name, func(t *testing.T) {
 			c := carries(t, patient)
 			says(t, c.peer, "one")
 			hears(t, c.program, "one")
-			before(c)
+			if !full {
+				c.stop()
+				c.over()
+				isCut(t, "program", c.program)
+				isCut(t, "peer", c.peer)
+				return
+			}
+			toProgram, toPeer := pours(c.peer), pours(c.program)
 			c.stop()
 			c.over()
-			for who, conn := range map[string]net.Conn{"program": c.program, "peer": c.peer} {
-				if got, err := rest(t, conn); err == nil {
-					t.Errorf("the %s read %d bytes and the end of the stream, which nobody ended", who, len(got))
-				}
-			}
+			isBroken(t, "program", c.program, toPeer)
+			isBroken(t, "peer", c.peer, toProgram)
 		})
 	}
 }

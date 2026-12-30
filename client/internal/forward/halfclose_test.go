@@ -329,3 +329,20 @@ func TestTheGatewayCanFinishSendingAndStillBeAnswered(t *testing.T) {
 		})
 	}
 }
+
+// A share that ends closes what is not carried yet. What is carried is ended by
+// its context, and its holder closes neither side.
+func TestWhatAShareCarriesIsNotClosedByItsHolder(t *testing.T) {
+	h := newShared(t)
+	h.apply(document(share("api", 8080, "approved")))
+	peer := h.connect(nodeAddress, 8080)
+	if _, err := roundTrip(peer, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range h.shares.bound {
+		b.closeAll()
+	}
+	if got, err := roundTrip(peer, "still"); err != nil || got != "8080 STILL\n" {
+		t.Errorf("after its holder closed what it closes: %q, %v", got, err)
+	}
+}

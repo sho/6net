@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -187,9 +188,12 @@ func waitsUnread(t *testing.T, conn *net.TCPConn) {
 		t.Fatal(err)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	// Read calls back once there is something to read, and takes nothing itself.
-	asked := false
-	if err := raw.Read(func(uintptr) bool { was := asked; asked = true; return was }); err != nil {
+	// Looked at, because Read waits for what comes after it is called, and it
+	// may have come before.
+	if err := raw.Read(func(fd uintptr) bool {
+		n, _, _ := syscall.Recvfrom(int(fd), make([]byte, 1), syscall.MSG_PEEK)
+		return n > 0
+	}); err != nil {
 		t.Fatalf("nothing came: %v", err)
 	}
 }

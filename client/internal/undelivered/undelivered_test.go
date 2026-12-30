@@ -92,3 +92,20 @@ func TestAConnectionThatCannotSayIsNotWaitedFor(t *testing.T) {
 		}
 	}
 }
+
+// taking is a connection whose far side has a little more each time it is
+// asked about.
+type taking struct {
+	net.Conn
+	left int64
+}
+
+func (c *taking) Queued() (int64, bool) { c.left--; return c.left, true }
+
+// A far side that goes on taking is waited for longer than one that takes
+// nothing.
+func TestAFarSideThatGoesOnTakingIsWaitedFor(t *testing.T) {
+	if c := (&taking{left: 10}); !Wait(c, 50*time.Millisecond, time.Time{}, nil) {
+		t.Errorf("given up with %d left, though it took some each time", c.left)
+	}
+}

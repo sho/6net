@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -72,20 +73,43 @@ func saysAndBreaks(what []byte) *scripted {
 
 // pours writes to conn until a write fails, and returns once nothing has been
 // taken for a while. A system can make room after that, and what it makes is
-// filled too, so that the way conn writes stays full.
-func pours(conn net.Conn) {
+// filled too, so that the way conn writes stays full. It answers the error of
+// the write that failed.
+func pours(conn net.Conn) <-chan error {
 	var took atomic.Int64
+	failed := make(chan error, 1)
 	go func() {
 		for block := make([]byte, 64<<10); ; {
 			n, err := conn.Write(block)
 			took.Add(int64(n))
 			if err != nil {
+				failed <- err
 				return
 			}
 		}
 	}()
 	for had := int64(-1); had != took.Load(); time.Sleep(200 * time.Millisecond) {
 		had = took.Load()
+	}
+	return failed
+}
+
+// isBroken reads the rest of conn, which failed is the writing of (pours), and
+// wants it reset. A system tells one call of a reset, whichever meets it first,
+// and a read after that says the end of the stream. A write on a connection
+// whose stream had ended says something else.
+func isBroken(t *testing.T, who string, conn net.Conn, failed <-chan error) {
+	t.Helper()
+	got, err := rest(t, conn)
+	if err != nil {
+		return
+	}
+	select {
+	case err = <-failed:
+	case <-time.After(10 * time.Second):
+	}
+	if !errors.Is(err, syscall.ECONNRESET) {
+		t.Errorf("the %s read %d bytes and the end of a stream that nobody ended, and its write said %v", who, len(got), err)
 	}
 }
 
@@ -259,17 +283,15 @@ func TestABreakReachesASideThatIsNotReading(t *testing.T) {
 	for name, programBreaks := range map[string]bool{"the program breaks": true, "the peer breaks": false} {
 		t.Run(name, func(t *testing.T) {
 			c := carries(t, most)
-			pours(c.peer)
-			pours(c.program)
 			first, other := c.program, c.peer
 			if !programBreaks {
 				first, other = other, first
 			}
+			failed := pours(other)
+			pours(first)
 			breaks(t, first)
 			c.over()
-			if got, err := rest(t, other); err == nil {
-				t.Errorf("the side that was not reading read %d bytes and the end of a stream that broke", len(got))
-			}
+			isBroken(t, "side that was not reading", other, failed)
 		})
 	}
 }
@@ -399,5 +421,212 @@ func TestWhatAProgramTookBeforeItRefusedIsCounted(t *testing.T) {
 	c.over()
 	if least := int64(len("a request")); c.toProgram < least {
 		t.Errorf("counted %d bytes to the program, which had taken %d", c.toProgram, least)
+	}
+}
+
+// refusesAndOwes is a side that says nothing until it is closed, refuses what is written
+// to it, and whose system never delivers what it holds.
+func refusesAndOwes() owing {
+	s := idle()
+	s.write = func([]byte) (int, error) { return 0, system(syscall.EPIPE) }
+	return owing{s, func() int64 { return 1000 }}
+}
+
+// A side that broke is closed at once, and not when the other has what it said.
+func TestASideThatBrokeIsNotKeptForWhatItSaid(t *testing.T) {
+	here := saysAndBreaks([]byte("part"))
+	there := owing{idle(), func() int64 { return 1000 }}
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	done := make(chan struct{})
+	go func() { defer close(done); both(ctx, here, there, nil, patient) }()
+	select {
+	case <-here.closed:
+	case <-time.After(10 * time.Second):
+		t.Error("the side that broke is still open")
+	}
+	select {
+	case <-done:
+		t.Error("what is owed was not waited for")
+	default:
+	}
+	stop()
+	soon(t, done)
+}
+
+// A program that has stopped reading is reset when its peer breaks. Nothing is
+// on its way to it, and it is not waited for.
+func TestAProgramThatRefusedIsResetWhenItsPeerBreaks(t *testing.T) {
+	here := refusesAndOwes()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		both(t.Context(), here, saysAndBreaks([]byte("a request")), nil, patient)
+	}()
+	soon(t, done)
+	if here.first != "reset" {
+		t.Errorf("the program was %s, want it reset", here.first)
+	}
+}
+
+// refusing is a connection that takes nothing and can still be read.
+type refusing struct{ *net.TCPConn }
+
+func (refusing) Write([]byte) (int, error) { return 0, system(syscall.EPIPE) }
+
+// A program that has stopped reading, and says nothing either, is given up.
+func TestAProgramThatRefusesAndSaysNothingIsGivenUp(t *testing.T) {
+	_, here := pair(t)
+	peer, there := pair(t)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		both(t.Context(), refusing{here}, there, nil, limits{linger: long, silence: 300 * time.Millisecond})
+	}()
+	says(t, peer, "a request")
+	soon(t, done)
+	isCut(t, "peer", peer)
+}
+
+// A program that stopped reading alone may take its time over what it says, for
+// as long as its peer takes it: the whole there is is for one that is gone.
+func TestAProgramThatStoppedReadingAloneIsHeardToItsEnd(t *testing.T) {
+	dir, err := os.MkdirTemp("", "carry") // t.TempDir is too long a path for a socket
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	ln, err := net.Listen("unix", filepath.Join(dir, "s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	here, err := net.Dial("unix", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	program, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer program.Close()
+	if err := program.(*net.UnixConn).CloseRead(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The peer asks, ends its side, and takes a byte at a time of the answer.
+	there := idle()
+	asked, refused := false, make(chan struct{})
+	there.read = func(b []byte) (int, error) {
+		if !asked {
+			asked = true
+			return copy(b, "a request"), nil
+		}
+		close(refused)
+		return 0, io.EOF
+	}
+	var took []byte
+	there.write = func(b []byte) (int, error) {
+		time.Sleep(10 * time.Millisecond)
+		took = append(took, b[0])
+		if len(b) > 1 {
+			return 1, os.ErrDeadlineExceeded
+		}
+		return 1, nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		both(t.Context(), here, there, nil, limits{linger: long, silence: 200 * time.Millisecond})
+	}()
+	<-refused
+	answer := bytes.Repeat([]byte("0123456789"), 6)
+	if _, err := program.Write(answer); err != nil {
+		t.Fatal(err)
+	}
+	_ = program.Close()
+	soon(t, done)
+	if !bytes.Equal(took, answer) || there.first != "closed" {
+		t.Errorf("the peer took %d of %d bytes and was %s, want all of them and its end", len(took), len(answer), there.first)
+	}
+}
+
+// What a program is owed is not waited for once the program is gone, though its
+// peer was gone before it.
+func TestAProgramThatBreaksIsOwedNothing(t *testing.T) {
+	hung, broken := make(chan struct{}), make(chan struct{})
+	here := owing{idle(), func() int64 { return 1000 }}
+	said := false
+	here.read = func(b []byte) (int, error) {
+		if !said {
+			said = true
+			return copy(b, "to nobody"), nil
+		}
+		close(hung) // the peer has refused that
+		<-broken
+		return 0, system(syscall.ECONNRESET)
+	}
+	there := idle()
+	there.write = func([]byte) (int, error) { return 0, system(syscall.EPIPE) }
+	asked := false
+	there.read = func(b []byte) (int, error) {
+		if !asked {
+			asked = true
+			return copy(b, "a request"), nil
+		}
+		<-hung
+		return 0, system(syscall.ECONNRESET)
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); both(t.Context(), here, there, nil, patient) }()
+	<-there.closed
+	select {
+	case <-done:
+		t.Fatal("what the program is owed was not waited for")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(broken)
+	soon(t, done)
+}
+
+// A program that has finished, and takes nothing of what its peer goes on
+// sending, is given up after the linger.
+func TestAProgramThatHasFinishedAndTakesNothingIsGivenUp(t *testing.T) {
+	c := carries(t, limits{linger: 300 * time.Millisecond, silence: long})
+	pours(c.peer)
+	finishes(t, c.program)
+	c.over()
+}
+
+// A peer that is still taking its answer when the linger has passed has all of
+// it before its connection is closed.
+func TestWhatAPeerIsOwedAtTheLingerIsDelivered(t *testing.T) {
+	here := idle()
+	here.read = func([]byte) (int, error) { return 0, io.EOF }
+	left := int64(10)
+	there := owing{idle(), func() int64 { left = max(left-1, 0); return left }}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		both(t.Context(), here, there, nil, limits{linger: 50 * time.Millisecond, silence: long})
+	}()
+	soon(t, done)
+	if left != 0 {
+		t.Errorf("the peer was closed with %d still owed to it", left)
+	}
+}
+
+// A limit on what a side takes is only ever made shorter.
+func TestALimitIsNotLoosened(t *testing.T) {
+	e := endOf(idle())
+	e.takesWithin(time.Second, time.Minute)
+	first := *e.takes.Load()
+	e.takesWithin(time.Hour, 0)
+	if now := *e.takes.Load(); now != first {
+		t.Errorf("the limit was %+v and is %+v", first, now)
+	}
+	e.takesWithin(time.Millisecond, time.Second)
+	if now := *e.takes.Load(); now.quiet != time.Millisecond || !now.until.Before(first.until) {
+		t.Errorf("a shorter limit left it at %+v", now)
 	}
 }
