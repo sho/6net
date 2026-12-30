@@ -1603,9 +1603,10 @@ For an actor that reads:
   `Idempotency-Key` is neither used nor answered from.
 - `GET /services/:service_id/lease-request` is 403 `read_only` too. What it
   answers opens a connection.
-- `GET /refusals` lists only the connections that a device of the acting
-  person's is an end of, `GET /refusals/:refusal_id` is 404 `not_found` for any
-  other, and `can_allow` is false.
+- `GET /refusals` lists only the connections that a device the acting person
+  holds now is an end of, and of those only what was refused since they have
+  held it. `GET /refusals/:refusal_id` is 404 `not_found` for any other, and
+  `can_allow` is false.
 - Every other `GET` answers as it does without the header.
 
 The role is the client's to say, as the actor is. This service does not know
@@ -1691,7 +1692,7 @@ How a network is doing, under the same path:
 | `GET /health` | Whether the head answers and is keeping up, which nodes need attention, and whether the network has its gateway |
 | `GET /traffic?machine=&peer=&window=&top=` | Bytes for a node, or between two, over `15m`, `1h`, `24h`, `7d` or `30d`. `top` is 1 to 50 |
 | `GET /traffic/live` | [The same as it is measured](#live-traffic), until the caller leaves |
-| `GET /timeline?limit=&before=&node_id=` | What was done in the network and by whom, newest first: `events`, 50 of them or `limit`, up to 200. For the next page send the last one's `at` as `before`, which leaves out any other event of that same instant. `node_id` is a node the tenant has, or had, in this network, and letting one go is `revoked` whether or not another tenant still has it. An event's `subject` is a `kind`, an `id`, and the `node_id` and `name` of the device it is about, as the tenant calls that device now: for a path, the device it leads to. An enrolment no device has joined with has a null `node_id`, and the label it was made with for a `name`. The exit and the policy have a null `node_id` and the network's name |
+| `GET /timeline?limit=&before=&node_id=` | What was done in the network and by whom, newest first: `events`, 50 of them or `limit`, up to 200. For the next page send the last one's `at` as `before`, which leaves out any other event of that same instant. `node_id` is a node the tenant has, or had, in this network, and letting one go is `revoked` whether or not another tenant still has it. An event's `subject` is a `kind`, an `id`, and the `node_id` and `name` of the device it is about, as the tenant calls that device now: for a path, the device it leads to. An enrolment no device has joined with has a null `node_id`, and a label for a `name`: a person's has the one it was made with, and a machine's or a runtime's has the label the machine or runtime has now, also once it has been removed. The exit and the policy have a null `node_id` and the network's name |
 
 `world` answers a `world` and a `config`, each with its own `revision`. The two
 are separate counts, so a config's number, from `config.revision` or from

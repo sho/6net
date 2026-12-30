@@ -17,6 +17,7 @@ defmodule SixnetWeb.Api.ServiceKindsSweepTest do
   import Sixnet.OverlayFixtures
   import SixnetWeb.ApiHelpers
 
+  alias Sixnet.Actor
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
@@ -187,6 +188,7 @@ defmodule SixnetWeb.Api.ServiceKindsSweepTest do
     for code <- @codes do
       assert %{"error" => ^code} =
                build_conn()
+               |> assign(:actor, Actor.new("tenant", role: :manage))
                |> Reply.run([], fn _conn -> Reply.refuse(String.to_existing_atom(code)) end)
                |> Map.fetch!(:resp_body)
                |> Jason.decode!()

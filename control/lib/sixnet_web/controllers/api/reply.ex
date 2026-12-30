@@ -22,10 +22,11 @@ defmodule SixnetWeb.Api.Reply do
 
   ## An actor that only reads
 
-  An actor whose role is `:read` (`SixnetWeb.Plugs.TenantAuth`) changes
-  nothing. Every action that is not a `GET` is 403 `read_only` for it, before
-  the action or its key is looked at, so an action added later is refused
-  without saying so. The `unkeyed:` ones change nothing and are answered.
+  Only an actor whose role is `:manage` (`SixnetWeb.Plugs.TenantAuth`) changes
+  anything. For any other, every action that is not a `GET` is 403
+  `read_only`, before the action or its key is looked at, so an action added
+  later is refused without saying so. The `unkeyed:` ones change nothing and
+  are answered. A connection with no actor at all raises, and no action is run.
 
   `manage:` names the `GET`s that are more than a reading, and are refused a
   reader too.
@@ -170,9 +171,9 @@ defmodule SixnetWeb.Api.Reply do
   @doc false
   @spec run(Plug.Conn.t(), keyword([atom()]), (Plug.Conn.t() -> t())) :: Plug.Conn.t()
   def run(conn, opts, fun) do
-    if conn.assigns.actor.role == :read and not reading?(conn, opts),
-      do: reply(conn, encode(refuse(:read_only))),
-      else: carry_out(conn, opts, fun)
+    if conn.assigns.actor.role == :manage or reading?(conn, opts),
+      do: carry_out(conn, opts, fun),
+      else: reply(conn, encode(refuse(:read_only)))
   end
 
   defp reading?(conn, opts) do

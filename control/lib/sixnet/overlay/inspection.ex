@@ -853,7 +853,8 @@ defmodule Sixnet.Overlay.Inspection do
   A subject has the `node_id` of the device it is about and the `name` this
   organization has for that device now, in its own claim. A path is about the
   device it leads to. An enrollment is about the device that joined with it,
-  and until one has it has no `node_id` and is named as it was labelled. The
+  and until one has it has no `node_id`: a person's is named as it was
+  labelled, and a machine's or runtime's as that is labelled now. The
   exit and the policy are the organization's: no `node_id`, and its name.
 
   Under a node filter, `org_egress_events` is excluded: its subject is the

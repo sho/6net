@@ -1945,17 +1945,22 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       # Nobody else has had this one.
       alone = join_laptop!(ctx.one)
 
-      last_words = fn tenant, laptop ->
-        ask(tenant, :delete, "/nodes/#{laptop.id}", 200)
+      last_words = fn tenant, %{id: id} ->
+        %{"name" => name} = ask(tenant, :get, "/nodes/#{id}", 200)
+        ask(tenant, :delete, "/nodes/#{id}", 200)
         run_jobs()
 
-        tenant
-        |> read("/timeline?limit=200&node_id=#{laptop.id}")
-        |> Map.fetch!("events")
-        |> Enum.find(&(&1["ledger"] == "node_events"))
-        |> Map.take(~w(type actor subject))
-        |> put_in(["subject", "id"], nil)
-        |> put_in(["subject", "name"], nil)
+        told =
+          tenant
+          |> read("/timeline?limit=200&node_id=#{id}")
+          |> Map.fetch!("events")
+          |> Enum.find(&(&1["ledger"] == "node_events"))
+          |> Map.take(~w(type actor subject))
+
+        # It is about the device let go, by the name this tenant had for it.
+        # The rest is the same of any device.
+        assert %{"id" => ^id, "node_id" => ^id, "name" => ^name} = told["subject"]
+        Map.update!(told, "subject", &Map.drop(&1, ~w(id node_id name)))
       end
 
       first = last_words.(ctx.one, ctx.laptop)
@@ -1977,6 +1982,90 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
         ask(tenant, :delete, "/nodes/#{ctx.laptop.id}", 200)
         ask(tenant, :get, "/networks/#{never}#{query}", 404)
       end
+    end
+  end
+
+  describe "the refusals at a device one person had, and another has now," do
+    setup ctx do
+      attach!(ctx)
+      network = hd(ctx.two.networks)
+      second = member!(ctx.two.credential, network)
+
+      place = fn node ->
+        NodeGrant
+        |> Repo.get_by!(node_id: node, organization_id: network)
+        |> Repo.preload(:organization)
+      end
+
+      refused = fn port, at ->
+        [from, to] = [place.(ctx.two.server), place.(ctx.laptop.id)]
+        node = Repo.get!(Node, ctx.laptop.id)
+        reach_refusal_fixture(node, from, to, port: port, at: at).id
+      end
+
+      Map.merge(ctx, %{base: "/networks/#{network}/refusals", second: second, refused: refused})
+    end
+
+    defp hand_over!(ctx) do
+      material = mint!(ctx.two, ctx.second)
+      revoke!(ctx.two, ctx.laptop)
+      run_jobs()
+      assert {200, _attached} = attach(ctx.laptop, material)
+      run_jobs()
+    end
+
+    # `{port, id, count}` of each that is listed to this person.
+    defp refusals(ctx, person, role) do
+      headers = Map.put(acting(person), "x-sixnet-actor-role", role)
+      told = call!(ctx.two.credential, :get, ctx.base, 200, %{}, headers)["refusals"]
+      told |> Enum.map(&{&1["port"], &1["id"], &1["count"]}) |> Enum.sort()
+    end
+
+    defp refusal(ctx, person, role, id, status) do
+      headers = Map.put(acting(person), "x-sixnet-actor-role", role)
+      call!(ctx.two.credential, :get, "#{ctx.base}/#{id}", status, %{}, headers)
+    end
+
+    test "are read by each for the time it was theirs, and by a manager all together", ctx do
+      %{refused: refused, second: second, two: %{person: first}} = ctx
+      before = DateTime.utc_now()
+      [old, gone] = for port <- [22, 23], do: refused.(port, before)
+      assert refusals(ctx, first, "read") == [{22, old, 1}, {23, gone, 1}]
+      assert refusals(ctx, second, "read") == []
+      refusal(ctx, second, "read", old, 404)
+
+      hand_over!(ctx)
+      assert refusals(ctx, second, "read") == []
+
+      # The same connection again, and one that is only the second person's.
+      now = DateTime.utc_now()
+      [new, own] = for port <- [22, 24], do: refused.(port, now)
+      assert refusals(ctx, second, "read") == [{22, new, 1}, {24, own, 1}]
+      assert %{"id" => ^new, "count" => 1} = refusal(ctx, second, "read", new, 200)
+
+      for id <- [old, gone],
+          do: assert(refusal(ctx, second, "read", id, 404) == %{"error" => "not_found"})
+
+      # The first has it no more, and reads none of either time.
+      assert refusals(ctx, first, "read") == []
+      for id <- [old, gone, new, own], do: refusal(ctx, first, "read", id, 404)
+
+      for person <- [first, second] do
+        assert refusals(ctx, person, "manage") == [{22, new, 2}, {23, gone, 1}, {24, own, 1}]
+        for id <- [old, gone, new, own], do: refusal(ctx, person, "manage", id, 200)
+      end
+    end
+
+    test "are of the first person's time if either clock says so", ctx do
+      # Recorded before the change, by a device whose clock is ahead.
+      ahead = ctx.refused.(22, DateTime.add(DateTime.utc_now(), 3600))
+      tried = DateTime.utc_now()
+      hand_over!(ctx)
+      # Tried before the change, and reported after it.
+      late = ctx.refused.(23, tried)
+
+      assert refusals(ctx, ctx.second, "read") == []
+      for id <- [ahead, late], do: refusal(ctx, ctx.second, "read", id, 404)
     end
   end
 

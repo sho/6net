@@ -14,10 +14,12 @@ defmodule SixnetWeb.Api.ActorRoleTest do
   import Sixnet.OverlayFixtures
   import SixnetWeb.ApiHelpers
 
+  alias Sixnet.Actor
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Repo
+  alias SixnetWeb.Api.Reply
 
   @reads %{"x-sixnet-actor-role" => "read"}
   @manages %{"x-sixnet-actor-role" => "manage"}
@@ -337,6 +339,49 @@ defmodule SixnetWeb.Api.ActorRoleTest do
         assert call!("nobody", :get, path, 401, %{}, %{"x-sixnet-actor-role" => word}) ==
                  %{"error" => "unauthorized"}
       end
+    end
+
+    # Every route is behind `TenantAuth`, which gives an actor one of the two
+    # roles. This is what the gate does should one ever not be.
+    test "changes nothing where a connection comes to the gate with it" do
+      gate = fn verb, action, role ->
+        build_conn(verb, "/")
+        |> put_private(:phoenix_action, action)
+        |> assign(:actor, Actor.new("user", id: "ada", role: role))
+        |> Reply.run([unkeyed: [:look], manage: [:open]], &ran/1)
+      end
+
+      for role <- [nil, :read, :admin, "manage"] do
+        for {verb, action} <- [post: :make, put: :make, delete: :make, get: :open] do
+          conn = gate.(verb, action, role)
+          assert {conn.status, conn.resp_body} == {403, ~s({"error":"read_only"})}, inspect(role)
+          refute_received :ran
+        end
+
+        for {verb, action} <- [post: :look, get: :look] do
+          assert gate.(verb, action, role).status == 200
+          assert_received :ran
+        end
+      end
+
+      for {verb, action} <- [post: :make, put: :make, delete: :make, get: :open] do
+        assert gate.(verb, action, :manage).status == 200
+        assert_received :ran
+      end
+    end
+
+    test "is not guessed for a connection that has no actor: its action is not run" do
+      for verb <- [:get, :post, :put, :delete] do
+        conn = build_conn(verb, "/")
+        assert_raise KeyError, ~r/:actor/, fn -> Reply.run(conn, [], &ran/1) end
+      end
+
+      refute_received :ran
+    end
+
+    defp ran(_conn) do
+      send(self(), :ran)
+      {200, %{}}
     end
   end
 end
