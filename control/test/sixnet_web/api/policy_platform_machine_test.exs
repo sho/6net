@@ -35,6 +35,7 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
 
   alias Sixnet.Actor
   alias Sixnet.Overlay
+  alias Sixnet.Overlay.ClaimExpirySweeper
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.NetworkPolicyEvent
@@ -239,15 +240,22 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
   end
 
   # What a report prints, the same line for line with the claim on the
-  # tenant's laptop as it was, lapsed, and renewed.
+  # tenant's laptop as it was, lapsed, lapsed and recorded so, and renewed.
   defp same_through_a_lapse!(tenant, report) do
     printed = capture_io(report)
     assert claim_until!(tenant, tenant.laptop, :lapsed)
+    refute lapse_recorded?(tenant.laptop)
+    assert capture_io(report) == printed
+    ClaimExpirySweeper.sweep()
+    assert lapse_recorded?(tenant.laptop)
     assert capture_io(report) == printed
     refute claim_until!(tenant, tenant.laptop, :an_hour_from_now)
     assert capture_io(report) == printed
     printed
   end
+
+  defp lapse_recorded?(device),
+    do: Repo.one!(from(c in NodeClaim, where: c.node_id == ^device, select: c.lapsed_at)) != nil
 
   @nothing {[], []}
   @the_door {[[@door, @door]], [[@door, @door]]}
@@ -1603,6 +1611,27 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
       assert printed =~ ctx.to_old
       assert printed =~ "loses from such a machine: 1 paths"
       assert printed =~ ctx.from_old
+    end
+
+    # Its place has ended, and no renewal brings that back.
+    test "is in no report once it is removed from the network", %{one: one} = ctx do
+      reports = fn ->
+        capture_io(fn ->
+          Release.policy_gateway_report()
+          Release.gateway_move_report()
+          Release.policy_platform_machine_report()
+        end)
+      end
+
+      assert claim_until!(one, one.laptop, :lapsed)
+      assert reports.() =~ ctx.to_old
+      assert reports.() =~ ctx.from_old
+
+      call!(one.credential, :delete, "/networks/#{one.network}/nodes/#{one.laptop}", 200)
+      refute reports.() =~ cidr(one, one.laptop)
+
+      move!(one)
+      refute reports.() =~ cidr(one, one.laptop)
     end
 
     test "is in none of what a check of the policy counts", %{one: one} do
