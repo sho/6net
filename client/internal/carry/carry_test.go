@@ -18,6 +18,10 @@ import (
 // long is a limit that no test waits for, and patient is nothing but those.
 const long = time.Minute
 
+// noRoom is more than there is room for between two sides that do not read: a
+// kernel gives each end of a connection a few megabytes, and there are four.
+const noRoom = 48 << 20
+
 var patient = limits{linger: long, silence: long}
 
 // pair is two ends of one TCP connection over loopback.
@@ -416,7 +420,7 @@ func TestAnEndReadAfterAWriteMetTheBreakIsNotPassedOn(t *testing.T) {
 // waiting for room, and that write loses nothing by being asked.
 func TestAnEndIsPassedOnWhileTheOtherDirectionWaitsForRoom(t *testing.T) {
 	c := carries(t, patient)
-	sent := bytes.Repeat([]byte("0123456789abcdef"), 1<<20)
+	sent := bytes.Repeat([]byte("0123456789abcdef"), noRoom/16)
 	wrote := make(chan error, 1)
 	go func() {
 		_, err := c.peer.Write(sent)
@@ -425,7 +429,7 @@ func TestAnEndIsPassedOnWhileTheOtherDirectionWaitsForRoom(t *testing.T) {
 	}()
 	select {
 	case err := <-wrote:
-		t.Fatalf("the peer's 16 MiB found room with nobody reading: %v", err)
+		t.Fatalf("the peer's %d bytes found room with nobody reading: %v", len(sent), err)
 	case <-time.After(300 * time.Millisecond):
 	}
 
@@ -466,8 +470,8 @@ func TestStoppingResetsBoth(t *testing.T) {
 	for name, before := range map[string]func(c *carried){
 		"idle": func(*carried) {},
 		"both ways full": func(c *carried) {
-			pours(c.t, c.peer)
-			pours(c.t, c.program)
+			pours(c.peer)
+			pours(c.program)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

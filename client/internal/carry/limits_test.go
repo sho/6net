@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -69,21 +70,22 @@ func saysAndBreaks(what []byte) *scripted {
 	}
 }
 
-// pours writes to conn for as long as it takes anything, and returns once it
-// has taken nothing for a while.
-func pours(t *testing.T, conn *net.TCPConn) {
-	t.Helper()
-	block := make([]byte, 64<<10)
-	for {
-		_ = conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-		if n, err := conn.Write(block); err != nil {
-			if !errors.Is(err, os.ErrDeadlineExceeded) {
-				t.Fatal(err)
-			}
-			if n == 0 {
+// pours writes to conn until a write fails, and returns once nothing has been
+// taken for a while. A system can make room after that, and what it makes is
+// filled too, so that the way conn writes stays full.
+func pours(conn net.Conn) {
+	var took atomic.Int64
+	go func() {
+		for block := make([]byte, 64<<10); ; {
+			n, err := conn.Write(block)
+			took.Add(int64(n))
+			if err != nil {
 				return
 			}
 		}
+	}()
+	for had := int64(-1); had != took.Load(); time.Sleep(200 * time.Millisecond) {
+		had = took.Load()
 	}
 }
 
@@ -257,8 +259,8 @@ func TestABreakReachesASideThatIsNotReading(t *testing.T) {
 	for name, programBreaks := range map[string]bool{"the program breaks": true, "the peer breaks": false} {
 		t.Run(name, func(t *testing.T) {
 			c := carries(t, most)
-			pours(t, c.peer)
-			pours(t, c.program)
+			pours(c.peer)
+			pours(c.program)
 			first, other := c.program, c.peer
 			if !programBreaks {
 				first, other = other, first
@@ -358,13 +360,13 @@ func TestAnEndIsBelievedWhereTheWritesErrorIsNotTheSystems(t *testing.T) {
 // a peer that broke, though what the peer sent it is unread.
 func TestAProgramThatIsStillSayingItIsReadOnceItsPeerIsGone(t *testing.T) {
 	c := carries(t, patient)
-	much := bytes.Repeat([]byte("0123456789abcdef"), 1<<20)
+	much := bytes.Repeat([]byte("0123456789abcdef"), noRoom/16)
 	go func() { _, _ = c.peer.Write(much) }()
 	wrote := make(chan error, 1)
 	go func() { _, err := c.program.Write(much); wrote <- err }()
 	select {
 	case err := <-wrote:
-		t.Fatalf("16 MiB found room with nobody reading: %v", err)
+		t.Fatalf("%d bytes found room with nobody reading: %v", len(much), err)
 	case <-time.After(300 * time.Millisecond):
 	}
 	breaks(t, c.peer)

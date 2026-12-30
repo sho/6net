@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -90,15 +91,26 @@ func TestAPeerCarriedOverANode(t *testing.T) {
 		}
 	})
 
-	pours := func(conn net.Conn) (poured int64) {
-		for {
-			_ = conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-			n, err := conn.Write(make([]byte, 64<<10))
-			poured += int64(n)
-			if err != nil && n == 0 {
-				return poured
+	// pours writes to conn until a write fails, and answers with its error. It
+	// returns once nothing has been taken for a while. The stack can make room
+	// after that, and what it makes is filled too.
+	pours := func(conn net.Conn) <-chan error {
+		var took atomic.Int64
+		failed := make(chan error, 1)
+		go func() {
+			for block := make([]byte, 64<<10); ; {
+				n, err := conn.Write(block)
+				took.Add(int64(n))
+				if err != nil {
+					failed <- err
+					return
+				}
 			}
+		}()
+		for had := int64(-1); had != took.Load(); time.Sleep(200 * time.Millisecond) {
+			had = took.Load()
 		}
+		return failed
 	}
 	for name, full := range map[string]bool{"stopped while idle": false, "stopped while both ways are full": true} {
 		t.Run(name, func(t *testing.T) {
@@ -122,26 +134,28 @@ func TestAPeerCarriedOverANode(t *testing.T) {
 		})
 	}
 
-	// A write that waits for room on a connection that is then closed here says
-	// that it was.
+	// A write that was all taken before the connection was closed here is not
+	// told of the close. The first that was not says that it was closed, whether
+	// it was waiting for room or there is some.
 	t.Run("a write on a connection the node closed", func(t *testing.T) {
-		near, _ := connectedOver(t, ctx, node, first, second)
-		pours(near)
-		_ = near.SetWriteDeadline(time.Time{})
-		wrote := make(chan error, 1)
-		go func() { _, err := near.Write(make([]byte, 64<<10)); wrote <- err }()
-		time.Sleep(100 * time.Millisecond)
-		_ = near.Close()
-		select {
-		case err := <-wrote:
-			if !errors.Is(err, net.ErrClosed) {
-				t.Errorf("the write said %v, want %v", err, net.ErrClosed)
+		for _, full := range []bool{true, false} {
+			near, _ := connectedOver(t, ctx, node, first, second)
+			if full {
+				failed := pours(near)
+				_ = near.Close()
+				select {
+				case err := <-failed:
+					if !errors.Is(err, net.ErrClosed) {
+						t.Errorf("a write that was waiting said %v, want %v", err, net.ErrClosed)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("the write is still waiting")
+				}
 			}
-		case <-time.After(10 * time.Second):
-			t.Fatal("the write is still waiting")
-		}
-		if _, err := near.Write([]byte(".")); !errors.Is(err, net.ErrClosed) {
-			t.Errorf("a write after the close said %v, want %v", err, net.ErrClosed)
+			_ = near.Close()
+			if _, err := near.Write([]byte(".")); !errors.Is(err, net.ErrClosed) {
+				t.Errorf("a write after the close, full %v, said %v, want %v", full, err, net.ErrClosed)
+			}
 		}
 	})
 }
