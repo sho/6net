@@ -79,10 +79,11 @@ A move is announced to tenants beforehand for all of this.
 
 It prints, for each network whose policy names its gateway or would lose a
 path, the entries and the paths, and one last line with the totals. A path
-lost from the gateway's node is one a rule from the gateway gives it. `UNREAD`
-is a stored policy that could not be read: read that network's policy by
-hand. `FAULT` is a path the move would open or would close elsewhere: do not
-go on, and report the line.
+lost from the gateway's node is one a rule from the gateway gives it. One to a
+device whose claim has lapsed is listed too: it does not come back when the
+claim is renewed. `UNREAD` is a stored policy that could not be read: read that
+network's policy by hand. `FAULT` is a path the move would open or would close
+elsewhere: do not go on, and report the line.
 
 **2. Tell the tenants.** Every tenant whose policy names the gateway's node
 at either end, with what stops working when its network is moved, and that the

@@ -123,6 +123,9 @@ defmodule Sixnet.Overlay.Policies do
   only takes away, so anything in it is a fault in the rule and a reason not
   to deploy.
 
+  A device whose claim has lapsed counts as there. An edge of its that the rule
+  takes away does not come back when the claim is renewed.
+
   A stored policy the compiler raises on is not a reason to say nothing of the
   others: it is in `unread`, with what was raised.
   """
@@ -154,7 +157,7 @@ defmodule Sixnet.Overlay.Policies do
   # or a hand may have stored in a shape it does not take. What is raised is
   # that organization's answer and not the report's.
   defp gateway_report(%Network{} = network, %NetworkPolicy{} = policy) do
-    loaded = load_eval_opts(network)
+    loaded = as_it_stands(network)
     listener = Enum.find(loaded.services, &(&1.kind == :gateway and &1.status != :removed))
 
     # This report is of the gateway alone. What a policy is not given at a
@@ -208,17 +211,15 @@ defmodule Sixnet.Overlay.Policies do
   `/128` as an edge names it: none for a network with no policy. `:unread` for
   a stored policy the compiler could not take. Reads only.
 
-  A device whose claim has lapsed counts as there, at either end, unlike
-  everywhere else a policy is read here. This is for telling a tenant which
-  edges a change ends for good (`Sixnet.Overlay.OrgLinks.hand_overs/0`), and
-  those of a lapsed device do not come back at its renewal either.
+  A device whose claim has lapsed counts as there, at either end, as in the
+  reports above: this is for one that tells a tenant which edges a change ends
+  (`Sixnet.Overlay.OrgLinks.hand_overs/0`).
   """
   @spec edges_to(Network.t(), [String.t()]) :: {:ok, [Compiler.edge()]} | :unread
   def edges_to(%Network{id: org_id} = network, cidrs) do
     case get(org_id) do
       %NetworkPolicy{parsed_policy: %{} = parsed} ->
-        opts = eval_opts(network, active_places(network))
-        edges = parsed |> Compiler.compile(opts) |> Enum.uniq()
+        edges = parsed |> Compiler.compile(as_it_stands(network)) |> Enum.uniq()
         {:ok, Enum.filter(edges, &(elem(&1, 1) in cidrs))}
 
       _no_policy ->
@@ -286,6 +287,9 @@ defmodule Sixnet.Overlay.Policies do
   entries are the ones that name it. The node the gateway moves to has no
   address in the organization until it is placed, so what a range would give
   it there is not in the report.
+
+  Either way a device whose claim has lapsed counts as there, as it does for
+  `gateway_report/0`.
   """
   @spec platform_machine_report(moved: boolean()) :: %{
           read: non_neg_integer(),
@@ -314,7 +318,7 @@ defmodule Sixnet.Overlay.Policies do
   end
 
   defp machine_report(%Network{} = network, %NetworkPolicy{} = policy, moved?) do
-    loaded = load_eval_opts(network)
+    loaded = as_it_stands(network)
 
     # The compiler's facts before and after what the report is of: the rule
     # itself, or a move of the gateway under the rule.
@@ -427,8 +431,12 @@ defmodule Sixnet.Overlay.Policies do
     end
   end
 
-  # What a policy is checked against, all of one moment. The clock is read
-  # before that moment, as a render reads it before its own
+  # What a policy is checked against, all of one moment. A place whose claim has
+  # lapsed is among the grants and inactive, as a render reads it. Whether one
+  # has is asked here and nowhere after, so the tests, the warnings and the
+  # count of the edges are of the same devices.
+  #
+  # The clock is read before that moment, as a render reads it before its own
   # (`Sixnet.Overlay.Render.Store.locked_snapshot/1`): a claim renewed after the
   # moment is read with the expiry it had, which a later clock could be past.
   # The first statement of the transaction fixes the moment, one that asks only
@@ -438,7 +446,8 @@ defmodule Sixnet.Overlay.Policies do
 
     {:ok, read} =
       Snapshot.transact(fn ->
-        {:ok, Map.put(load_eval_opts(network, now), :link_places, link_places(network, parsed))}
+        read = eval_opts(network, network |> active_places() |> ClaimExpiry.view(now))
+        {:ok, Map.put(read, :link_places, link_places(network, parsed))}
       end)
 
     read
@@ -796,13 +805,10 @@ defmodule Sixnet.Overlay.Policies do
     |> Repo.all()
   end
 
-  # What a policy is read against. A place whose claim has lapsed at `now` is
-  # among the grants and inactive, as a render reads it. Whether one has is
-  # asked here and nowhere after, so all that is said of a policy from one
-  # reading is said of the same devices. `now` is read before the places are,
-  # for the reason `read/2` gives.
-  defp load_eval_opts(network, now \\ ClaimExpiry.clock()),
-    do: eval_opts(network, network |> active_places() |> ClaimExpiry.view(now))
+  # What a stored policy is read against to say what a deploy or a move ends
+  # of it. A device whose claim has lapsed is there: the claim's renewal brings
+  # back its place, and not an edge that has gone meanwhile.
+  defp as_it_stands(network), do: eval_opts(network, active_places(network))
 
   defp active_places(%Network{id: org_id}) do
     NodeGrant
@@ -811,6 +817,7 @@ defmodule Sixnet.Overlay.Policies do
     |> Repo.all()
   end
 
+  # What a policy is read against, with these places.
   defp eval_opts(%Network{id: org_id}, grants) do
     services =
       NodeService

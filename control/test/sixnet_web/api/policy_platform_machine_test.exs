@@ -238,6 +238,17 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
     lapsed
   end
 
+  # What a report prints, the same line for line with the claim on the
+  # tenant's laptop as it was, lapsed, and renewed.
+  defp same_through_a_lapse!(tenant, report) do
+    printed = capture_io(report)
+    assert claim_until!(tenant, tenant.laptop, :lapsed)
+    assert capture_io(report) == printed
+    refute claim_until!(tenant, tenant.laptop, :an_hour_from_now)
+    assert capture_io(report) == printed
+    printed
+  end
+
   @nothing {[], []}
   @the_door {[[@door, @door]], [[@door, @door]]}
 
@@ -1245,17 +1256,14 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
       assert capture_io(fn -> Release.policy_platform_machine_report() end) =~
                "; 2 default paths to a service are held by a node that is not the gateway there"
 
-      # While the claim the holder's place stands on has lapsed, no render
-      # draws anything to it or from it, and there is nothing to list.
-      assert claim_until!(one, one.laptop, :lapsed)
-      assert Grants.default_paths_beside_the_gateway() == []
-
-      refute claim_until!(one, one.laptop, :an_hour_from_now)
-      assert length(Grants.default_paths_beside_the_gateway()) == 2
+      # A lapse of the claim the holder's place stands on takes neither out:
+      # they are not drawn after the renewal either.
+      printed = same_through_a_lapse!(one, &Release.policy_platform_machine_report/0)
+      assert printed =~ "; 2 default paths to a service are held by a node that is not"
     end
 
     # The same at the other end: the service is on a device whose claim lapses.
-    test "is not listed while the claim on the service's own node has lapsed",
+    test "is listed while the claim on the service's own node has lapsed",
          %{one: one, old: old} do
       service = "/networks/#{one.network}/nodes/#{one.laptop}/services/8443"
       call!(one.credential, :put, service, 200, %{kind: "api", approve: true})
@@ -1263,11 +1271,8 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
       move!(one)
       assert [%{node_id: ^old}] = Grants.default_paths_beside_the_gateway()
 
-      assert claim_until!(one, one.laptop, :lapsed)
-      assert Grants.default_paths_beside_the_gateway() == []
-
-      refute claim_until!(one, one.laptop, :an_hour_from_now)
-      assert [%{node_id: ^old}] = Grants.default_paths_beside_the_gateway()
+      printed = same_through_a_lapse!(one, &Release.policy_platform_machine_report/0)
+      assert printed =~ "#{cidr(one, one.laptop)} api 8443 is held by node #{old}, which"
     end
   end
 
@@ -1561,6 +1566,59 @@ defmodule SixnetWeb.Api.PolicyPlatformMachineTest do
                "1 policies read: 0 lose a path at a machine of the platform's that is not " <>
                  "their gateway (0 paths), 0 lose a path from one (0 paths), 2 FAULTS"
              ]
+    end
+  end
+
+  # What a deploy or a move ends does not come back at a renewal, so the reports
+  # of it read a lapsed device as there. A check of the same policy does not.
+  describe "a device whose claim has lapsed" do
+    setup %{one: one, old: old} do
+      laptop = label(one, one.laptop)
+      policy = %{acls: [rule(laptop, "was:#{@door}"), rule("was", "#{laptop}:22")]}
+      policy!(one, old, policy)
+      [at_old, at_laptop] = for node <- [old, one.laptop], do: cidr(one, node)
+
+      %{
+        to_old: "#{at_laptop} -> #{at_old} tcp #{@door}",
+        from_old: "#{at_old} -> #{at_laptop} tcp 22"
+      }
+    end
+
+    test "is in the gateway's report, with the path the rule took from it", ctx do
+      printed = same_through_a_lapse!(ctx.one, &Release.policy_gateway_report/0)
+      assert printed =~ "loses at the gateway: 1 paths"
+      assert printed =~ ctx.to_old
+    end
+
+    test "is in the report of a move, with the path the move would take from it", ctx do
+      printed = same_through_a_lapse!(ctx.one, &Release.gateway_move_report/0)
+      assert printed =~ "would lose from the gateway's node: 1 paths"
+      assert printed =~ ctx.from_old
+    end
+
+    test "is in the machine's report, with the paths the rule took from it at both ends", ctx do
+      move!(ctx.one)
+      printed = same_through_a_lapse!(ctx.one, &Release.policy_platform_machine_report/0)
+      assert printed =~ "loses at such a machine: 1 paths"
+      assert printed =~ ctx.to_old
+      assert printed =~ "loses from such a machine: 1 paths"
+      assert printed =~ ctx.from_old
+    end
+
+    test "is in none of what a check of the policy counts", %{one: one} do
+      path = "/networks/#{one.network}/policy"
+      %{"policy" => policy} = call!(one.credential, :get, path, 200)
+
+      counted = fn ->
+        body = %{policy: policy}
+        call!(one.credential, :post, path <> "/validate", 200, body)["compiled_rules"]
+      end
+
+      assert counted.() == 1
+      assert claim_until!(one, one.laptop, :lapsed)
+      assert counted.() == 0
+      refute claim_until!(one, one.laptop, :an_hour_from_now)
+      assert counted.() == 1
     end
   end
 
