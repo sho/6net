@@ -392,6 +392,12 @@ func (s Service) uninstall(ctx context.Context, goos, root string, euid int, run
 	removing := s.unit(goos, root)
 	removing.Out = s.Output
 	if err := supervise.Uninstall(ctx, removing, runner); err != nil {
+		var unstopped *supervise.StopError
+		if iface && errors.As(err, &unstopped) {
+			// The cleanup below is for a daemon that is gone, and this one
+			// may not be: it is left to whoever stops it.
+			return fmt.Errorf("%w. The system's resolver configuration may still need restoring: run `sudo %s cleanup --interface` once the daemon has stopped", err, p.Name)
+		}
 		return err
 	}
 	if iface {
