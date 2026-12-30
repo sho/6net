@@ -88,6 +88,11 @@ type Relay struct {
 	// knobs, as HeaderDeadline is.
 	max, each int
 
+	// maxWaiting and eachWaiting are how many connections may wait at once, in
+	// all and from one client address: MaxWaiting and MaxClientWaiting, when
+	// zero. Tests' knobs, as HeaderDeadline is.
+	maxWaiting, eachWaiting int
+
 	// alive is how clients are asked whether they are there; zero means
 	// tunnelAlive. A test's knob, as HeaderDeadline is.
 	alive asking
@@ -107,6 +112,12 @@ type Relay struct {
 	active   int
 	accepted map[net.Conn]struct{}
 	shutdown bool
+
+	// waiting has each accepted connection whose request has neither a place
+	// nor a refusal yet, with the address it came from, and waitingFrom how many
+	// of them each address has.
+	waiting     map[net.Conn]netip.Addr
+	waitingFrom map[netip.Addr]int
 
 	// places is how many are taken, and from how many of them each client
 	// address has.
@@ -151,6 +162,18 @@ const MaxTunnels = 1024
 // client is not always one program: 6net's gateway is a client of an exit, and
 // stands for everything 6net itself sends through it.
 const MaxClientTunnels = 256
+
+// MaxWaiting is how many connections a relay has at once whose request it has
+// not read and given a place or refused, and MaxClientWaiting how many of them
+// one client address may have.
+//
+// They are counted beside the places and are as many. A client that opens every
+// tunnel it may have in one moment is not refused, and one that has more
+// waiting than that asks for more than it could be given.
+const (
+	MaxWaiting       = MaxTunnels
+	MaxClientWaiting = MaxClientTunnels
+)
 
 // asking is how one end of a tunnel's connection over the overlay asks the
 // other whether it is there while nothing passes: first after idle and up to
@@ -291,20 +314,72 @@ func (r *Relay) lifeLocked() context.Context {
 
 // accept registers a freshly accepted connection and increments the in-flight
 // counter under r.mu so WaitIdle and Shutdown cannot race against Serve.
-// Returns false if Shutdown has already begun, and resets c then.
+// Returns false if Shutdown has already begun, or as many connections wait as
+// may, and resets c then: nothing on it has been read, so there is no answer.
 func (r *Relay) accept(c net.Conn) bool {
+	// One with no address is counted with the others that have none.
+	at, _ := tsnode.AddrPort(c.RemoteAddr())
+	client := at.Addr()
+
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.shutdown {
+	full := r.waitsLocked(client)
+	if r.shutdown || full != "" {
+		shut := r.shutdown
+		r.mu.Unlock()
+		if !shut {
+			r.logf("refused %s: %s", client, full)
+		}
 		carry.Reset(c)
 		return false
 	}
+	defer r.mu.Unlock()
 	if r.accepted == nil {
 		r.accepted = make(map[net.Conn]struct{})
+		r.waiting = make(map[net.Conn]netip.Addr)
+		r.waitingFrom = make(map[netip.Addr]int)
 	}
 	r.accepted[c] = struct{}{}
+	r.waiting[c] = client
+	r.waitingFrom[client]++
 	r.active++
 	return true
+}
+
+// waitsLocked says why one more connection from client may not wait, if it may
+// not.
+func (r *Relay) waitsLocked(client netip.Addr) (full string) {
+	most, each := r.maxWaiting, r.eachWaiting
+	if most == 0 {
+		most = MaxWaiting
+	}
+	if each == 0 {
+		each = MaxClientWaiting
+	}
+	if r.waitingFrom[client] >= each {
+		return fmt.Sprintf("this address has %d connections waiting already, which is the most one has at once", each)
+	}
+	if len(r.waiting) >= most {
+		return fmt.Sprintf("this exit has %d connections waiting already, which is the most at once", most)
+	}
+	return ""
+}
+
+// waited says that c waits no more. It can be said again.
+func (r *Relay) waited(c net.Conn) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.waitedLocked(c)
+}
+
+func (r *Relay) waitedLocked(c net.Conn) {
+	client, ok := r.waiting[c]
+	if !ok {
+		return
+	}
+	delete(r.waiting, c)
+	if r.waitingFrom[client]--; r.waitingFrom[client] == 0 {
+		delete(r.waitingFrom, client)
+	}
 }
 
 // refuse answers a request that is not let through. The answer is whole, and
@@ -314,6 +389,7 @@ func (r *Relay) refuse(c net.Conn, code int, reason string) {
 	r.mu.Lock()
 	shut := r.shutdown
 	delete(r.accepted, c)
+	r.waitedLocked(c)
 	r.mu.Unlock()
 	if !shut {
 		writeStatus(c, code, reason)
@@ -369,6 +445,7 @@ func (r *Relay) logf(format string, args ...any) {
 func (r *Relay) unaccept(c net.Conn) {
 	r.mu.Lock()
 	delete(r.accepted, c)
+	r.waitedLocked(c)
 	r.active--
 	if r.active == 0 && r.cond != nil {
 		r.cond.Broadcast()
@@ -462,6 +539,7 @@ func (r *Relay) handle(client net.Conn) {
 		r.refuse(client, http.StatusTooManyRequests, full)
 		return
 	}
+	r.waited(client)
 	give := sync.OnceFunc(func() { r.give(src) })
 	defer give()
 	refuse := func(code int, reason string) {
