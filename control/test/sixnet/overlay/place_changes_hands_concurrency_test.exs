@@ -29,9 +29,11 @@ defmodule Sixnet.Overlay.PlaceChangesHandsConcurrencyTest do
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.NodeService
+  alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.OrgLink
   alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.Policies
@@ -338,6 +340,134 @@ defmodule Sixnet.Overlay.PlaceChangesHandsConcurrencyTest do
       own!(ctx)
       assert {:ok, %NodeGrant{status: :inactive}} = resume(ending)
       assert %NodeGrant{status: :active, link_id: nil} = place(ctx)
+    end
+  end
+
+  describe "a decision about one device's place" do
+    for decide <- [:put_place, :end_place] do
+      test "waits for a release of the device and finds no claim after it: #{decide}", ctx do
+        test = self()
+
+        releasing =
+          Task.async(fn ->
+            unboxed(fn ->
+              Repo.transact(fn ->
+                :ok = UserGrants.lock(ctx.owner.id)
+                {:ok, locked} = UserGrants.lock_organizations(ctx.owner.id)
+                tenant_id = NodeClaims.tenant_of(ctx.provider.id)
+                {:ok, node} = Nodes.release(actor(), ctx.phone, tenant_id, "let go", locked)
+                send(test, :held)
+
+                receive do
+                  :resume -> {:ok, node}
+                after
+                  20_000 -> raise "never told to resume"
+                end
+              end)
+            end)
+          end)
+
+        assert_receive :held, 10_000
+
+        deciding =
+          Task.async(fn ->
+            unboxed(fn ->
+              apply(UserGrants, unquote(decide), [actor(), ctx.phone, ctx.provider, nil])
+            end)
+          end)
+
+        assert eventually(fn -> waiting_for_advisory_lock() == 1 end)
+        send(releasing.pid, :resume)
+        assert {:ok, _node} = Task.await(releasing, 20_000)
+        assert {:error, :node_not_claimed} = Task.await(deciding, 20_000)
+      end
+    end
+
+    # Neither claim is by an enrollment, so nothing but the claim itself says
+    # that it is another.
+    test "waits, and is refused where the claim is another after it", ctx do
+      test = self()
+
+      claiming =
+        Task.async(fn ->
+          unboxed(fn ->
+            Repo.transact(fn ->
+              :ok = UserGrants.lock(ctx.owner.id)
+              claims = from(c in NodeClaim, where: c.node_id == ^ctx.phone.id)
+              {1, _} = Repo.update_all(claims, set: [id: UUIDv7.generate()])
+              send(test, :held)
+
+              receive do
+                :resume -> {:ok, :claimed}
+              after
+                20_000 -> raise "never told to resume"
+              end
+            end)
+          end)
+        end)
+
+      assert_receive :held, 10_000
+
+      ending =
+        Task.async(fn ->
+          unboxed(fn -> UserGrants.end_place(actor(), ctx.phone, ctx.provider, nil) end)
+        end)
+
+      assert eventually(fn -> waiting_for_advisory_lock() == 1 end)
+      send(claiming.pid, :resume)
+      assert {:ok, :claimed} = Task.await(claiming, 20_000)
+      assert {:error, :claim_changed} = Task.await(ending, 20_000)
+    end
+
+    test "waits for a reconcile, and what it ends stays ended", ctx do
+      join!(ctx)
+      taking = held_before_the_end(fn -> UserGrants.reconcile(ctx.owner.id) end)
+
+      ending =
+        Task.async(fn ->
+          unboxed(fn -> UserGrants.end_place(actor(), ctx.phone, ctx.consumer, nil) end)
+        end)
+
+      assert eventually(fn -> waiting_for_advisory_lock() == 1 end)
+      assert {:ok, %{ensured: [_place]}} = resume(taking)
+      assert {:ok, %NodeGrant{status: :inactive, link_id: nil}} = Task.await(ending, 20_000)
+
+      assert {:ok, %{ensured: []}} = unboxed(fn -> UserGrants.reconcile(ctx.owner.id) end)
+      assert %NodeGrant{status: :inactive} = place(ctx)
+    end
+
+    # In a transaction of its caller's, which alone can let go of the locks. On
+    # its own it starts again.
+    test "is refused where the device has a place in a network it has not locked", ctx do
+      test = self()
+
+      granting =
+        Task.async(fn ->
+          unboxed(fn ->
+            Repo.transact(fn ->
+              {:ok, place} = Grants.grant(actor(), ctx.laptop, ctx.provider)
+              send(test, :held)
+
+              receive do
+                :resume -> {:ok, place}
+              after
+                20_000 -> raise "never told to resume"
+              end
+            end)
+          end)
+        end)
+
+      assert_receive :held, 10_000
+      ending = fn -> UserGrants.end_place(actor(), ctx.laptop, ctx.consumer, nil) end
+      deciding = Task.async(fn -> unboxed(fn -> Repo.transact(ending) end) end)
+      assert eventually(fn -> waiting_for_advisory_lock() == 1 end)
+
+      send(granting.pid, :resume)
+      assert {:ok, _place} = Task.await(granting, 20_000)
+      id = ctx.laptop.id
+      assert {:error, {:revocation_orgs_changed, ^id}} = Task.await(deciding, 20_000)
+
+      assert {:ok, %NodeGrant{status: :inactive}} = unboxed(ending)
     end
   end
 

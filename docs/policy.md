@@ -356,6 +356,9 @@ changes hands:
 - **They leave.** If a link's export names the device it is there by the link
   again, as `<name>.<provider-slug>`, and `link:` rules match it. If none
   does, it has no place there.
+- **The consumer takes it out** while they are a member
+  (`DELETE …/nodes/:node_id/place`). It has no place there, and none by a link
+  either, until the consumer gives it back or it is joined anew.
 
 Either way it keeps its address, and the name it had the other way stops
 resolving. A name a device has had as its own in an organisation is not given

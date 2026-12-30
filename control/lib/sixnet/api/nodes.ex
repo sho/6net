@@ -123,7 +123,7 @@ defmodule Sixnet.Api.Nodes do
 
   # The key must be there: a body without one is not a request for never.
   defp expires_at(%{"expires_at" => nil}), do: {:ok, nil}
-  defp expires_at(%{"expires_at" => at}), do: Params.time(at)
+  defp expires_at(%{"expires_at" => at}), do: Params.stored_time(at)
   defp expires_at(_attrs), do: {:error, :invalid}
 
   defp network_ids(%Node{id: node_id}, tenant_id) do
@@ -157,6 +157,43 @@ defmodule Sixnet.Api.Nodes do
     with {:ok, node} <- Lookup.past_node(tenant, id),
          do: actor |> Overlay.release_node(node, tenant.id, reason) |> released()
   end
+
+  @doc """
+  Gives a person's device its own place in one of the tenant's networks, or
+  brings back the one it had there. `"enrollment_id"` is the enrolment of the
+  claim the caller decided about, null for one no enrolment made: any other
+  claim is `{:error, :claim_changed}`. See
+  `Sixnet.Overlay.UserGrants.put_place/4`.
+  """
+  @spec put_place(Tenant.t(), Actor.t(), term(), term(), map()) ::
+          {:ok, NodeGrant.t()} | error()
+  def put_place(tenant, actor, network_id, id, attrs),
+    do: place(tenant, actor, network_id, id, attrs, &Overlay.put_place/4)
+
+  @doc """
+  Ends a person's device's own place in one of the tenant's networks, and in no
+  other. It stays the tenant's. `"enrollment_id"` is as in `put_place/5`. Ending
+  it again answers the same. See `Sixnet.Overlay.UserGrants.end_place/4`.
+  """
+  @spec end_place(Tenant.t(), Actor.t(), term(), term(), map()) ::
+          {:ok, NodeGrant.t()} | error()
+  def end_place(tenant, actor, network_id, id, attrs),
+    do: place(tenant, actor, network_id, id, attrs, &Overlay.end_place/4)
+
+  defp place(%Tenant{} = tenant, %Actor{} = actor, network_id, id, attrs, decide) do
+    with {:ok, network} <- Lookup.network(tenant, network_id),
+         {:ok, node} <- Lookup.node(tenant, id),
+         {:ok, enrollment_id} <- enrollment_id(attrs) do
+      %{actor | network_id: network.id}
+      |> decide.(node, network, enrollment_id)
+      |> released()
+    end
+  end
+
+  # The key must be there: a body without one says of no claim that it is the one.
+  defp enrollment_id(%{"enrollment_id" => nil}), do: {:ok, nil}
+  defp enrollment_id(%{"enrollment_id" => id}), do: Params.uuid(id)
+  defp enrollment_id(_attrs), do: {:error, :invalid}
 
   @doc """
   Whether `credential` is the one the node holds, for a client a node has

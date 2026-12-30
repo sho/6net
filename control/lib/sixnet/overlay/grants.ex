@@ -1162,11 +1162,22 @@ defmodule Sixnet.Overlay.Grants do
   the order structural rather than a property of which rows happen to exist.
   An advisory lock nobody contends is a hash and a memory write; five of them
   are cheaper than one deadlock.
+
+  `:claim_id` in `opts` is the tenant's claim on the device that a decision
+  about the place was made under, and is kept with the reason
+  (`Sixnet.Overlay.UserGrants.ended_by_an_administrator?/1`).
   """
-  @spec deactivate(term(), NodeGrant.t(), String.t()) ::
+  @spec deactivate(term(), NodeGrant.t(), String.t(), keyword()) ::
           {:ok, NodeGrant.t()} | {:error, term()}
-  def deactivate(actor, %NodeGrant{node_id: node_id, organization_id: org_id} = place, reason) do
-    case end_place(actor, place, reason) do
+  def deactivate(actor, place, reason, opts \\ [])
+
+  def deactivate(
+        actor,
+        %NodeGrant{node_id: node_id, organization_id: org_id} = place,
+        reason,
+        opts
+      ) do
+    case end_place(actor, place, reason, opts) do
       {:ok, %NodeGrant{link_id: nil} = grant} ->
         OrgLinks.deactivate_node_exports(actor, node_id, org_id)
         {:ok, grant}
@@ -1180,13 +1191,14 @@ defmodule Sixnet.Overlay.Grants do
   defp end_place(
          actor,
          %NodeGrant{id: grant_id, node_id: node_id, organization_id: org_id},
-         reason
+         reason,
+         opts \\ []
        ) do
     withdrawal = "the node's grant was deactivated: #{reason}"
 
     AfterCommit.transact(fn ->
       with :ok <- lock_ledgers_in_order(org_id),
-           {:ok, grant} <- end_once(actor, grant_id, org_id, reason),
+           {:ok, grant} <- end_once(actor, grant_id, org_id, reason, opts),
            :ok <- remove_services(actor, node_id, org_id, withdrawal),
            {:ok, _withdrawn} <-
              ReachGrants.revoke_for_grantee_in_org(actor, node_id, org_id, withdrawal) do
@@ -1195,10 +1207,12 @@ defmodule Sixnet.Overlay.Grants do
     end)
   end
 
-  defp end_once(actor, grant_id, org_id, reason) do
+  defp end_once(actor, grant_id, org_id, reason, opts \\ []) do
     case Repo.get!(NodeGrant, grant_id) do
       %NodeGrant{status: :active} ->
-        append(actor, grant_id, org_id, [%{kind: "deactivated", payload: %{"reason" => reason}}])
+        under = for {:claim_id, id} <- opts, into: %{}, do: {"claim_id", id}
+        payload = Map.put(under, "reason", reason)
+        append(actor, grant_id, org_id, [%{kind: "deactivated", payload: payload}])
 
       %NodeGrant{} = ended ->
         {:ok, ended}

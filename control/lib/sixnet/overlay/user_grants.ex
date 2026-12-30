@@ -32,8 +32,9 @@ defmodule Sixnet.Overlay.UserGrants do
       that lacks an active one. A grant that reconciliation itself ended
       (its last `deactivated` says "membership ended") is reactivated, see
       `Sixnet.Overlay.Grants.ensure_in_transaction/4`; a grant an admin ended,
-      through `Sixnet.Overlay.deactivate_address/3`, stands and is left alone,
-      by a link as well (`ended_by_an_administrator?/1`).
+      through `Sixnet.Overlay.deactivate_address/3` or `end_place/4`, stands
+      and is left alone, by a link as well (`ended_by_an_administrator?/1`),
+      until `put_place/4` brings it back.
     * it **ends** the active grants in organizations where the person has no
       live membership at all, as "membership ended". Only in organizations of
       the person's own tenant: their device may be another tenant's as well
@@ -119,6 +120,10 @@ defmodule Sixnet.Overlay.UserGrants do
   # The reason reconciliation ends a grant with, and the mark by which it
   # knows a grant is its own to bring back.
   @membership_ended "membership ended"
+
+  # The reason `end_place/4` gives. Never the one above, which would have the
+  # next reconciliation bring the place back.
+  @removed "removed from the network"
 
   @type outcome :: %{ensured: [NodeGrant.t()], ended: [NodeGrant.t()]}
 
@@ -260,6 +265,112 @@ defmodule Sixnet.Overlay.UserGrants do
     case Repo.get_by(NodeGrant, node_id: node_id, organization_id: org_id) do
       %NodeGrant{status: :active} -> :ok
       grant -> if ours_to_ensure?(grant), do: :ok, else: {:error, :obsolete}
+    end
+  end
+
+  @doc """
+  Gives a person's device its own place in one network, by a decision about
+  that device there: one that was ended, by `end_place/4` too, is brought back
+  on the terms of `Sixnet.Overlay.Grants.ensure/4`, and one that is a link's
+  becomes the device's own. A place it has already is answered as it is.
+
+  `enrollment_id` is the enrollment of the claim the decision was about, nil
+  for a claim none made. Everything is read under the locks:
+
+    * `{:error, :node_not_claimed}`: the network's tenant has no claim on it;
+    * `{:error, :not_a_persons_device}`: the claim is a machine's or a runtime's;
+    * `{:error, :claim_changed}`: it is not the claim that was named;
+    * `{:error, :organization_closed}`, `{:error, :not_a_member}`: a person's
+      device has a place of its own only where the person is a live member;
+    * `{:error, :no_gateway}`: a device with a place in a network without one
+      is given no new World in any (`Sixnet.Overlay.RenderWorker`).
+
+  In a caller's transaction it may answer `{:error, {:revocation_orgs_changed,
+  node_id}}`, as `Sixnet.Overlay.Nodes.with_fresh_orgs/1` says.
+  """
+  @spec put_place(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
+          {:ok, NodeGrant.t()} | {:error, term()}
+  def put_place(%Actor{} = actor, %Node{id: node_id}, %Network{id: org_id}, enrollment_id) do
+    deciding(node_id, org_id, enrollment_id, fn %NodeClaim{user_id: user_id} ->
+      organization = Repo.get!(Network, org_id)
+
+      cond do
+        Network.closed?(organization) ->
+          {:error, :organization_closed}
+
+        is_nil(Subjects.live_membership(org_id, user_id)) ->
+          {:error, :not_a_member}
+
+        true ->
+          with {:ok, _gateway} <- Grants.gateway_endpoint(org_id) do
+            node = Repo.get!(Node, node_id)
+            Grants.ensure_in_transaction(actor, node, organization, owner_id: user_id)
+          end
+      end
+    end)
+  end
+
+  @doc """
+  Ends the place of its own that a person's device has in one network, and
+  nothing in any other but the places that network's links gave it
+  (`Sixnet.Overlay.Grants.deactivate/3`). It stands: no membership and no link
+  brings the place back under this claim, only `put_place/4`.
+
+  Ending it again answers the same. `{:error, :not_found}` where there is no
+  such place to end, and `{:error, :link_place}` where the device is there by a
+  link, which ends with the link or the export. The other refusals are
+  `put_place/4`'s of the same names. A closed network is no bar.
+  """
+  @spec end_place(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
+          {:ok, NodeGrant.t()} | {:error, term()}
+  def end_place(%Actor{} = actor, %Node{id: node_id}, %Network{id: org_id}, enrollment_id) do
+    deciding(node_id, org_id, enrollment_id, fn %NodeClaim{id: claim_id} ->
+      case Repo.get_by(NodeGrant, node_id: node_id, organization_id: org_id) do
+        %NodeGrant{status: :active, link_id: nil} = place ->
+          Grants.deactivate(actor, place, @removed, claim_id: claim_id)
+
+        %NodeGrant{status: :active} ->
+          {:error, :link_place}
+
+        %NodeGrant{link_id: nil} = ended ->
+          if ended_by_an_administrator?(ended), do: {:ok, ended}, else: {:error, :not_found}
+
+        _none_or_a_links_that_ended ->
+          {:error, :not_found}
+      end
+    end)
+  end
+
+  # Runs `fun` with the claim the decision names, holding what decides about
+  # it: the person's lock, those of every organization the device is in, for
+  # the places at the far ends of links that end with this one, and then the
+  # device's own, under which the claim is read again.
+  defp deciding(node_id, org_id, enrollment_id, fun) do
+    Nodes.with_fresh_orgs(fn ->
+      AfterCommit.transact(fn ->
+        with {:ok, %{id: claim_id, user_id: user_id}} <- named(node_id, org_id, enrollment_id),
+             :ok <- lock(user_id),
+             {:ok, locked} <- lock_organizations(user_id, [org_id]),
+             :ok <- Ledger.lock_now(NodeEvent.ledger_spec(), node_id, Repo),
+             {:ok, %{id: ^claim_id} = claim} <- named(node_id, org_id, enrollment_id),
+             :ok <- Nodes.check_revocation_orgs(node_id, locked) do
+          fun.(claim)
+        else
+          {:ok, %NodeClaim{}} -> {:error, :claim_changed}
+          {:error, reason} -> {:error, reason}
+        end
+      end)
+    end)
+  end
+
+  # The person's claim that the decision names. An enrollment makes one claim,
+  # but where none is named two claims may be meant one after the other.
+  defp named(node_id, org_id, enrollment_id) do
+    case NodeClaims.live_for(node_id, NodeClaims.tenant_of(org_id)) do
+      nil -> {:error, :node_not_claimed}
+      %NodeClaim{user_id: nil} -> {:error, :not_a_persons_device}
+      %NodeClaim{enrollment_id: ^enrollment_id} = claim -> {:ok, claim}
+      %NodeClaim{} -> {:error, :claim_changed}
     end
   end
 
@@ -563,6 +674,10 @@ defmodule Sixnet.Overlay.UserGrants do
   The reason its last `deactivated` gives is what says so. It is not such an
   end where reconciliation wrote it, or where the network's tenant has claimed
   the device since. An end nothing recorded is taken for one.
+
+  An end that names the claim it was decided under (`end_place/4`) stands for
+  as long as the tenant's claim is that one. For any other the claim's time is
+  held against the end's, and each is the clock of the host that wrote it.
   """
   @spec ended_by_an_administrator?(NodeGrant.t()) :: boolean()
   def ended_by_an_administrator?(%NodeGrant{
@@ -573,17 +688,22 @@ defmodule Sixnet.Overlay.UserGrants do
         link_id: nil
       }) do
     case last_end(grant_id) do
-      {@membership_ended, _ended_at} ->
+      %{reason: @membership_ended} ->
         false
 
-      {_reason, ended_at} ->
+      %{} = last ->
         claim = NodeClaims.live_for(node_id, NodeClaims.tenant_of(org_id))
-        is_nil(claim) or not DateTime.before?(ended_at, claim.claimed_at)
+        is_nil(claim) or ended_under?(last, claim)
 
       nil ->
         true
     end
   end
+
+  defp ended_under?(%{claim_id: nil, at: at}, claim),
+    do: not DateTime.before?(at, claim.claimed_at)
+
+  defp ended_under?(%{claim_id: claim_id}, claim), do: claim_id == claim.id
 
   defp last_end(grant_id) do
     Repo.one(
@@ -591,7 +711,11 @@ defmodule Sixnet.Overlay.UserGrants do
         where: e.node_grant_id == ^grant_id and e.kind == "deactivated",
         order_by: [desc: e.seq],
         limit: 1,
-        select: {e.payload["reason"], e.occurred_at}
+        select: %{
+          reason: e.payload["reason"],
+          claim_id: e.payload["claim_id"],
+          at: e.occurred_at
+        }
       )
     )
   end

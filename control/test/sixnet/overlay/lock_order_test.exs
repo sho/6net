@@ -569,6 +569,33 @@ defmodule Sixnet.Overlay.LockOrderTest do
       # decided under the node's lock, and ending it then takes every one.
       assert tables == @order ++ ["node_events"]
     end
+
+    # Its place elsewhere is one that may end with this one, over a link.
+    test "a decision about a person's device takes every lock before the node's own", ctx do
+      elsewhere = bound_to(ctx.scope, organization_fixture())
+      {:ok, _grant} = Overlay.grant_address(elsewhere, ctx.mac, network_of(elsewhere))
+      gateway_fixture(ctx.scope)
+
+      # Its person is one of the platform's too, by the fixture above.
+      platform = Sixnet.Overlay.Network.platform_id()
+      ids = Enum.sort([platform, ctx.scope.network_id, elsewhere.network_id])
+
+      for decide <- [&Overlay.end_place/4, &Overlay.put_place/4] do
+        keys =
+          capture_lock_keys(fn ->
+            {:ok, _place} = decide.(ctx.scope, ctx.mac, network_of(ctx.scope), nil)
+          end)
+
+        assert ["user_grants:" <> _person | keys] = keys
+        {before, [_node | later]} = Enum.split_while(keys, &(&1 != "node_events:#{ctx.mac.id}"))
+
+        assert before ==
+                 for(id <- ids, do: "enrollment_events:org:#{id}") ++
+                   for(id <- ids, table <- @order, do: "#{table}:org:#{id}")
+
+        assert Enum.filter(later, &(&1 =~ ":org:")) == []
+      end
+    end
   end
 
   defp issued_enrollment(scope) do

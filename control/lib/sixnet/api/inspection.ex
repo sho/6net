@@ -148,7 +148,7 @@ defmodule Sixnet.Api.Inspection do
   defp limit(limit), do: positive(limit, @timeline_max)
 
   defp before(nil), do: {:ok, nil}
-  defp before(at), do: Params.time(at)
+  defp before(at), do: Params.queried_time(at)
 
   defp timeline_node(_tenant, _network, nil), do: {:ok, nil}
 
