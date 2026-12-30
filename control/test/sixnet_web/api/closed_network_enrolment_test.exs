@@ -148,10 +148,10 @@ defmodule SixnetWeb.Api.ClosedNetworkEnrolmentTest do
 
       reopen!(ctx)
 
-      assert %{"replaced" => [replaced]} =
+      assert %{"replaced" => [], "replaces" => [replaces]} =
                enrol(ctx, 201, machine_of(ctx.server), %{replace: true})
 
-      assert replaced == ctx.server
+      assert replaces == ctx.server
     end
 
     test "places no gateway there, and is not found for what is no machine of it", ctx do

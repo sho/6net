@@ -122,9 +122,9 @@ defmodule SixnetWeb.Api.RosterController do
     }
   end
 
-  defp enrolment(%{enrollment: material} = done) do
-    %{enrollment: material, replaced: Map.get(done, :replaced, [])}
-  end
+  # `replaced` is a list in every answer. `replaces` is a machine's alone.
+  defp enrolment(%{enrollment: _material} = done),
+    do: Map.merge(%{replaced: []}, Map.take(done, [:enrollment, :replaced, :replaces]))
 
   defp node_view(node) do
     %{id: node.id, name: node.name, status: node.status}

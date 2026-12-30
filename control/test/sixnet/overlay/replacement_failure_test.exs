@@ -1,7 +1,9 @@
 defmodule Sixnet.Overlay.ReplacementFailureTest do
   @moduledoc """
   A replacement whose second node cannot be revoked: both nodes stay on the
-  network and connected, and the enrolment minted to replace them is ended.
+  network and connected. Where the revocation is the join's (`replace: true`),
+  the new node stays too and the job is run again. Where it is the call's own (a
+  share's, a computer's), the enrolment minted to replace them is ended.
   """
 
   # Not async: the trigger below locks the node events table.
@@ -18,9 +20,11 @@ defmodule Sixnet.Overlay.ReplacementFailureTest do
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Connections
   alias Sixnet.Overlay.Enrollment
+  alias Sixnet.Overlay.EnrollmentFlow
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.Nodes
+  alias Sixnet.Overlay.ReplacementWorker
   alias Sixnet.Repo
   alias Sixnet.Subjects.Subject
 
@@ -101,15 +105,62 @@ defmodule Sixnet.Overlay.ReplacementFailureTest do
     assert_received {:withdrawn, ^key}
   end
 
-  test "an exception part way ends the new enrolment, and a retry leaves one open", ctx do
+  # A node that has joined by an enrolment that replaces, and the job it queued.
+  defp join_replacing!(ctx) do
     path = "/networks/#{ctx.network}/subjects/#{ctx.machine}/enrollments"
-    headers = %{"idempotency-key" => "replace"}
-    send = fn -> call(ctx.credential, :post, path, %{replace: true}, headers) end
-    watch_head()
+    body = call!(ctx.credential, :post, path, 201, %{replace: true})
+    assert %{"replaced" => [], "replaces" => replaces, "enrollment" => material} = body
+    assert Enum.sort(replaces) == Enum.sort([ctx.first, ctx.second])
+
+    node = Repo.get!(Node, register!(material).id)
+    trade = %{enrollment_id: material["enrollment_id"], nonce: material["nonce"]}
+    assert {:ok, _exchanged} = EnrollmentFlow.exchange(node, trade)
+
+    [job] = for job <- Repo.all(Oban.Job), job.worker == inspect(ReplacementWorker), do: job
+    {node.id, job}
+  end
+
+  test "a job that fails part way revokes neither, and run again revokes both", ctx do
+    {new, job} = join_replacing!(ctx)
+
+    refuse_revoking(ctx.second, :handled)
+    assert {:error, %Ecto.Changeset{}} = ReplacementWorker.perform(job)
+    assert Enum.map([ctx.first, ctx.second, new], &status/1) == [:active, :active, :active]
+    refute_received {:node_connection, :credential_revoked}
+
+    Repo.query!("DROP FUNCTION refuse_revoking() CASCADE")
     refuse_revoking(ctx.second, :raised)
+    assert_raise Postgrex.Error, ~r/database is broken/, fn -> ReplacementWorker.perform(job) end
+    assert Enum.map([ctx.first, ctx.second, new], &status/1) == [:active, :active, :active]
+    refute_received {:node_connection, :credential_revoked}
+
+    allow_revoking()
+    assert ReplacementWorker.perform(job) == :ok
+    assert Enum.map([ctx.first, ctx.second, new], &status/1) == [:revoked, :revoked, :active]
+    assert_received {:node_connection, :credential_revoked}
+    assert_received {:node_connection, :credential_revoked}
+    refute_received {:node_connection, :credential_revoked}
+  end
+
+  test "an exception part way ends the new enrolment, and a retry leaves one open", ctx do
+    subjects = "/networks/#{ctx.network}/subjects"
+    [computer, machine] = [UUIDv7.generate(), UUIDv7.generate()]
+    made = %{kind: "computer", label: "guest", runner: "test-runner"}
+    call!(ctx.credential, :put, "#{subjects}/#{computer}", 200, made)
+    made = %{kind: "machine", label: "guest", computer_id: computer}
+    call!(ctx.credential, :put, "#{subjects}/#{machine}", 200, made)
+    node = node!(ctx.network, %{machine_id: machine})
+    :ok = Connections.subscribe(node)
+
+    path = "/networks/#{ctx.network}/computers/#{computer}/enrollments"
+    headers = %{"idempotency-key" => "replace"}
+    send = fn -> call(ctx.credential, :post, path, %{machine_id: machine}, headers) end
+    refuse_revoking(node, :raised)
 
     assert_raise Postgrex.Error, ~r/database is broken/, send
-    assert_nothing_replaced(ctx)
+    assert status(node) == :active
+    refute_received {:node_connection, :credential_revoked}
+    assert states(machine) == [:expired]
 
     # The key stays claimed: its call was cut short, and a retry waits.
     allow_revoking()
@@ -122,10 +173,9 @@ defmodule Sixnet.Overlay.ReplacementFailureTest do
     |> Ecto.Changeset.change(claimed_at: claimed)
     |> Repo.update!()
 
-    assert %{"replaced" => replaced} = json_response(send.(), 201)
-    assert Enum.sort(replaced) == Enum.sort([ctx.first, ctx.second])
-    assert states(ctx.machine) == [:expired, :issued]
-    assert_received {:node_connection, :credential_revoked}
+    assert %{"status" => "minted"} = json_response(send.(), 201)
+    assert status(node) == :revoked
+    assert states(machine) == [:expired, :issued]
     assert_received {:node_connection, :credential_revoked}
   end
 
@@ -146,7 +196,10 @@ defmodule Sixnet.Overlay.ReplacementFailureTest do
     log =
       capture_log(fn ->
         assert_raise Postgrex.Error, ~r/database is broken/, fn ->
-          Overlay.enroll_machine(ctx.actor, %{machine_id: ctx.machine, name: nil}, replace: true)
+          Overlay.enroll_for_share(
+            %{ctx.actor | kind: "desk_share"},
+            Repo.get!(Subject, ctx.machine)
+          )
         end
       end)
 

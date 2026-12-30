@@ -45,6 +45,7 @@ defmodule Sixnet.Overlay.Nodes do
   alias Sixnet.Overlay.ClaimExpiry
   alias Sixnet.Overlay.ClaimLapseWorker
   alias Sixnet.Overlay.DerpRevocations
+  alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.Enrollments
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Node
@@ -128,7 +129,41 @@ defmodule Sixnet.Overlay.Nodes do
   again.
   """
   @spec claim(Actor.t(), Node.t(), map()) :: {:ok, Node.t()} | {:error, term()}
-  def claim(%Actor{} = actor, %Node{id: node_id}, attrs) do
+  def claim(%Actor{} = actor, %Node{} = node, attrs) do
+    with {:ok, {:claimed, node}} <- claim_or_renew(actor, node, attrs, nil), do: {:ok, node}
+  end
+
+  @typedoc """
+  What an enrollment that replaces brings to a claim: who asked for the
+  replacement and why (`Sixnet.Overlay.Enrollments.replacement/1`), and the
+  organizations whose locks the caller holds.
+  """
+  @type renewal :: %{actor: Actor.t(), reason: String.t(), locked: MapSet.t(Ecto.UUID.t())}
+
+  @doc """
+  `claim/3` by an enrollment that replaces a machine's nodes, for a device that
+  may be the machine's node already.
+
+  Where the tenant's live claim on the node is the same machine's, it is
+  renewed: it ends as `release/4` ends one, by whoever asked for the
+  replacement and with their reason, and the new one is made in the same
+  transaction. So the node is never without the tenant's claim and never has
+  two. The node stays on the network, also where no other tenant has it, and no
+  other tenant's claim is touched. A claim of another of the tenant's machines,
+  or of a person's, is `{:error, :already_claimed}` still.
+
+  Its place in the tenant's networks ends with the older claim, and the caller
+  gives it back (`Sixnet.Overlay.Grants.ensure_in_transaction/4`).
+
+  The caller holds the locks of every organization in `renewal.locked`. If the
+  node is in one that is not there, that is `{:error,
+  {:revocation_orgs_changed, node_id}}`, for `with_fresh_orgs/1`.
+
+  With no renewal it is `claim/3`.
+  """
+  @spec claim_or_renew(Actor.t(), Node.t(), map(), renewal() | nil) ::
+          {:ok, {:claimed | :renewed, Node.t()}} | {:error, term()}
+  def claim_or_renew(%Actor{} = actor, %Node{id: node_id}, attrs, renewal) do
     payload = claimed_payload(attrs)
     tenant_id = payload["tenant_id"]
 
@@ -137,18 +172,37 @@ defmodule Sixnet.Overlay.Nodes do
            {:ok, _locked} <- lock_node(node_id),
            :ok <- active(node_id),
            :ok <- shareable(node_id),
-           nil <- NodeClaims.live_for(node_id, tenant_id),
-           {:ok, stored} <- stored(node_id) do
-        payload = Map.put(payload, "stored", stored)
-
-        actor
-        |> append(node_id, [%{kind: "claimed", payload: payload}], tenant_id)
-        |> lapse_at_deadline(attrs[:claim_expires_at])
-      else
-        %NodeClaim{} -> {:error, :already_claimed}
-        {:error, reason} -> {:error, reason}
+           {:ok, held} <- renewable(NodeClaims.live_for(node_id, tenant_id), attrs, renewal),
+           {:ok, stored} <- stored(node_id),
+           {:ok, how} <- end_renewed(held, renewal),
+           event = %{kind: "claimed", payload: Map.put(payload, "stored", stored)},
+           {:ok, node} <-
+             actor
+             |> append(node_id, [event], tenant_id)
+             |> lapse_at_deadline(attrs[:claim_expires_at]) do
+        {:ok, {how, node}}
       end
     end)
+  end
+
+  # The claim to end for the new one: none, or the same machine's.
+  defp renewable(nil, _attrs, _renewal), do: {:ok, nil}
+
+  defp renewable(
+         %NodeClaim{node_id: node_id, machine_id: machine_id} = held,
+         %{machine_id: machine_id},
+         %{locked: locked}
+       )
+       when is_binary(machine_id) do
+    with :ok <- check_revocation_orgs(node_id, locked), do: {:ok, held}
+  end
+
+  defp renewable(%NodeClaim{}, _attrs, _renewal), do: {:error, :already_claimed}
+
+  defp end_renewed(nil, _renewal), do: {:ok, :claimed}
+
+  defp end_renewed(%NodeClaim{} = held, %{actor: actor, reason: reason}) do
+    with {:ok, _node} <- end_claim(actor, held, reason), do: {:ok, :renewed}
   end
 
   # The numbers of the node's newest stored World and config, read under the
@@ -590,6 +644,61 @@ defmodule Sixnet.Overlay.Nodes do
   def release_together(actor, nodes, tenant_id, reason) do
     false = Repo.in_transaction?()
     attempt(Enum.map(nodes, & &1.id), &release(actor, &1, tenant_id, reason, &2))
+  end
+
+  @doc """
+  Ends the tenant's claim on every live node a machine had before the one this
+  enrollment put on the network: all of them, or none. Answers their ids.
+
+  Each is `release/4`. The enrollment's own node is locked with them, and which
+  of them are older is read again under the locks. If the claim the enrollment
+  made has ended, nothing is: the machine's other nodes are not taken for one it
+  no longer has.
+
+  `{:error, :node_not_in_organization}` where one of them is not the
+  enrollment's organization's to revoke (`revocable_in/2`).
+  """
+  @spec release_older(term(), Enrollment.t(), String.t()) ::
+          {:ok, [Ecto.UUID.t()]} | {:error, term()}
+  def release_older(actor, %Enrollment{id: enrollment_id} = enrollment, reason) do
+    false = Repo.in_transaction?()
+
+    with_fresh_orgs(fn ->
+      AfterCommit.transact(fn ->
+        case older_than(enrollment_id) do
+          {_claim, []} -> {:ok, []}
+          {claim, older} -> release_older_locked(actor, enrollment, claim, older, reason)
+        end
+      end)
+    end)
+  end
+
+  defp release_older_locked(actor, enrollment, claim, older, reason) do
+    seeded = older |> Enum.flat_map(&revocation_org_ids/1) |> MapSet.new()
+
+    with :ok <- Grants.lock_organizations(MapSet.to_list(seeded)),
+         {:ok, _locked} <- each_node(Enum.sort([claim.node_id | older]), &lock_node/1),
+         {_claim, still} = older_than(enrollment.id),
+         nodes = for(id <- still, id in older, do: Repo.get!(Node, id)),
+         :ok <- all_revocable_in(nodes, enrollment.organization_id) do
+      each_node(nodes, fn node ->
+        with {:ok, _released} <- release(actor, node, claim.tenant_id, reason, seeded),
+             do: {:ok, node.id}
+      end)
+    end
+  end
+
+  defp older_than(enrollment_id) do
+    case NodeClaims.live_by(enrollment_id) do
+      nil -> {nil, []}
+      %NodeClaim{} = claim -> {claim, NodeClaims.older(claim)}
+    end
+  end
+
+  defp all_revocable_in(nodes, org_id) do
+    Enum.find_value(nodes, :ok, fn node ->
+      with :ok <- revocable_in(node, %{id: org_id}), do: nil
+    end)
   end
 
   @doc """

@@ -270,15 +270,16 @@ defmodule Sixnet.Api do
 
   A machine that already has a live node is
   `{:error, {:machine_has_live_node, %{node_ids: ids}}}` unless `"replace"`
-  is true, which revokes those nodes once the new key is minted: an enrolment
-  that fails leaves them as they were. Each call mints a new key; one that is
-  never used expires.
+  is true. Then `replaces` names them, and they are revoked once a device has
+  joined with the new key: until then, and if none does, they are as they were.
+  `replaced` is always `[]`, since nothing is revoked by this call. Each call
+  mints a new key; one that is never used expires.
 
   A closed network is `{:error, :organization_closed}`, with nothing minted and
   no node revoked, as it is for a computer's machine (`enroll_computer/5`).
   """
   @spec enroll_machine(Tenant.t(), Actor.t(), term(), term(), map()) ::
-          {:ok, %{enrollment: map(), replaced: [Ecto.UUID.t()]}} | error()
+          {:ok, %{enrollment: map(), replaced: [], replaces: [Ecto.UUID.t()]}} | error()
   def enroll_machine(%Tenant{} = tenant, %Actor{} = actor, network_id, id, attrs) do
     with :ok <- no_claim_expiry(attrs),
          {:ok, %Network{closed_at: closed_at} = network} <- get_network(tenant, network_id),
@@ -292,7 +293,7 @@ defmodule Sixnet.Api do
              %{machine_id: machine.id, name: nil},
              enrol_options(attrs)
            ) do
-      {:ok, Map.take(done, [:enrollment, :replaced])}
+      {:ok, Map.take(done, [:enrollment, :replaced, :replaces])}
     else
       {:ok, %Subject{}} -> {:error, :not_found}
       %DateTime{} -> {:error, :organization_closed}
