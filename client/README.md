@@ -2265,7 +2265,8 @@ leases", below).
   the last, and a program that asks for a tunnel meanwhile gets none. What is
   still open towards the end of that second is reset at once. Those resets may
   not arrive, and neither may one that is sent while other tunnels fill the
-  way to the relay. The relay then has a client that is gone without a word.
+  way to the relay. The relay then has a client that is gone without a word,
+  and gives its places back as it does for one (below).
 - **How many tunnels an exit relay carries.** At most 1024 at once for each
   organization the node is an exit for, and at most 256 of them from one
   client address. One more is answered `429 Too Many Requests`, with
@@ -2281,9 +2282,21 @@ leases", below).
   none. A tunnel is not closed for being quiet while
   neither end has finished, so a client can keep all 256 of its places for as
   long as it likes, and an address that has none left is refused while others
-  are not. A client whose machine is gone without a word keeps its places
-  until its hosts end their tunnels, or for a little over two hours. 6net's
-  gateway is one client address, for everything it sends through an exit.
+  are not. A client whose machine is gone without a word gives its places
+  back in about five minutes: a tunnel on which nothing passes has its client
+  asked after 40 to 60 seconds, and then every twenty, and one that has not
+  answered twelve times is gone. A client whose machine has started again
+  answers the first question with a reset, and its old places are given back
+  then. One that is cut off or asleep for a minute or two keeps its quiet
+  tunnels, and one that is for more than a few minutes can lose them. The
+  program behind the loopback proxy is told: the proxy asks the relay in the
+  same way, and resets the program when the tunnel is over. A node asks the
+  same in userspace mode and with an interface of its own. Either end is
+  asked only where nothing is waiting to be acknowledged: where an end that is
+  gone was sent something it never acknowledged, or had stopped reading, the
+  system gives up by its own count, in a quarter to half an hour, unless the
+  host ends the tunnel before that. 6net's gateway is one client address, for
+  everything it sends through an exit.
 - **What the dialling end does not close.** A connection a node dialled is
   held to its rules from the first time they admit it, asked as the dial
   begins and as it returns: until then the far end's rules let it in, and

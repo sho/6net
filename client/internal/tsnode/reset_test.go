@@ -2,6 +2,7 @@ package tsnode
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http/httptest"
@@ -413,5 +414,64 @@ func TestAConnectionThatIsOverAsItsDialReturnsHasTheAddressesDialled(t *testing.
 	conn := newDialled(near.TCPConn, m.stack, netip.MustParseAddrPort(from).Addr(), dst)
 	if local, remote := conn.LocalAddr(), conn.RemoteAddr(); local.String() != from || remote.String() != to {
 		t.Errorf("it says it is from %v to %v, want %s and %s", local, remote, from, to)
+	}
+}
+
+// A connection of the netstack is asked whether its far end is there as it is
+// told to, and one that is over is not told anything.
+func TestAConnectionOfTheNetstackIsToldHowToAskWhetherItsFarEndIsThere(t *testing.T) {
+	m := newInMemory(t)
+	conn, far := m.dial()
+	defer far.Close()
+	set := func(config net.KeepAliveConfig) {
+		t.Helper()
+		if err := (&held{Conn: conn}).SetKeepAliveConfig(config); err != nil {
+			t.Fatal(err)
+		}
+	}
+	has := func(on bool, idle, interval time.Duration, count int) {
+		t.Helper()
+		var i tcpip.KeepaliveIdleOption
+		var v tcpip.KeepaliveIntervalOption
+		if err := conn.own.GetSockOpt(&i); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.own.GetSockOpt(&v); err != nil {
+			t.Fatal(err)
+		}
+		n, err := conn.own.GetSockOptInt(tcpip.KeepaliveCountOption)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := conn.own.SocketOptions().GetKeepAlive(); got != on || time.Duration(i) != idle || time.Duration(v) != interval || n != count {
+			t.Errorf("it asks (%v) after %s, every %s, %d times, want (%v) %s, %s, %d", got, time.Duration(i), time.Duration(v), n, on, idle, interval, count)
+		}
+	}
+	set(net.KeepAliveConfig{Enable: true, Idle: 50 * time.Second, Interval: 20 * time.Second, Count: 12})
+	has(true, 50*time.Second, 20*time.Second, 12)
+	// What is not positive is left as it is.
+	set(net.KeepAliveConfig{Enable: true, Idle: -1, Count: 3})
+	has(true, 50*time.Second, 20*time.Second, 3)
+	set(net.KeepAliveConfig{})
+	has(false, 50*time.Second, 20*time.Second, 3)
+
+	_ = conn.Reset()
+	if err := conn.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true}); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("a connection that is closed answered %v, want that it is", err)
+	}
+}
+
+// A connection that was over before its endpoint was found has nobody to ask.
+func TestAConnectionThatWasOverBeforeItWasFoundHasNobodyToAsk(t *testing.T) {
+	m := newInMemory(t)
+	conn, far := m.dial()
+	defer far.Close()
+	_ = conn.Reset()
+	over := newResettable(conn.TCPConn, m.stack, conn.LocalAddr(), conn.RemoteAddr())
+	if over.own != nil {
+		t.Fatal("the endpoint of a connection that is over was found")
+	}
+	if err := over.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: 1, Interval: 1, Count: 1}); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("it answered %v, want that it is closed", err)
 	}
 }

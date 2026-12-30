@@ -38,6 +38,10 @@ type Preflight struct {
 	// already certain.
 	DialTimeout time.Duration
 
+	// alive is how the relay is asked whether it is there; zero means
+	// tunnelAlive. A test's knob, as DialTimeout is.
+	alive asking
+
 	// mu guards the connections there are to the relay. open has each that is
 	// being dialled or carried, the oldest first. carried says there has been
 	// one, and draining that there is to be no other.
@@ -261,6 +265,7 @@ func (p *Preflight) handle(client net.Conn) {
 		return
 	}
 	defer upstream.Close()
+	p.alive.ask(upstream)
 
 	// Forwarded verbatim: the relay re-parses the request line itself, and
 	// rewriting it here would put a second opinion in the path.
