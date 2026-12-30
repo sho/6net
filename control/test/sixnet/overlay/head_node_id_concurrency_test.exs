@@ -112,6 +112,33 @@ defmodule Sixnet.Overlay.HeadNodeIdConcurrencyTest do
     end
   end
 
+  # One of the two is a node's first registration, which has no row to move.
+  test "the second has the id where the first is not committed, and is told so by the index where it is",
+       %{scope: scope, nodes: [a, _b, _c]} do
+    for {ending, kept?} <- [undo: false, commit: true] do
+      id = fresh()
+
+      first =
+        held_open(fn ->
+          Overlay.enroll_node(scope, %{user_id: scope.id, name: "n", head_node_id: id})
+        end)
+
+      second = Task.async(fn -> move(scope, a, id) end)
+      assert Task.yield(second, 500) == nil
+      send(first.pid, ending)
+      Task.await(first, 10_000)
+      answer = Task.await(second, 5_000)
+
+      if kept? do
+        assert_on_record(answer)
+        unboxed(fn -> Repo.delete!(Repo.get_by!(Node, head_node_id: id)) end)
+      else
+        assert {:ok, %Node{head_node_id: ^id}} = answer
+        assert head(a) == id
+      end
+    end
+  end
+
   # Each has written its own node, in a transaction that is still open, when
   # they ask. Nothing of it is kept.
   defp once_written(scope, moves) do
@@ -165,6 +192,7 @@ defmodule Sixnet.Overlay.HeadNodeIdConcurrencyTest do
 
             receive do
               :commit -> :ok
+              :undo -> Repo.rollback(:undone)
             end
           end)
         end)

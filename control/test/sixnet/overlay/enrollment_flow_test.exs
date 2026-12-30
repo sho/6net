@@ -262,6 +262,14 @@ defmodule Sixnet.Overlay.EnrollmentFlowTest do
       assert [head_node_id: _taken] = moving.errors
     end
 
+    test "a node that is not valid is told that, whoever has its head node id", ctx do
+      {:ok, %{node_id: other_id}} = EnrollmentFlow.register(ctx.callback)
+      taken = %{user_id: ctx.scope.id, head_node_id: Repo.get!(Node, other_id).head_node_id}
+
+      assert {:error, refused} = Overlay.enroll_node(ctx.scope, taken)
+      assert [name: {_message, validation: :required}] = refused.errors
+    end
+
     test "a head node id is looked up only where a node's changes", ctx do
       {{:ok, %{node_id: node_id}}, queries} =
         queries(fn -> EnrollmentFlow.register(ctx.callback) end)
