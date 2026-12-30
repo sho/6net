@@ -2294,6 +2294,21 @@ a device removed.
   own keep-alive. A lease closed for a withdrawal, or because the gateway
   stops, is reset towards its caller in the same way, and its service reads
   the end of the stream, as above.
+
+  A lease whose two ends have ended their sides is over when its service's
+  system has everything the caller sent. The gateway delivers what it still
+  holds, and the lease keeps its slot until then, so the slots bound how much
+  is held. That is so too where the caller's connection breaks after the
+  caller ended its side: the service is given the whole request, and what it
+  goes on answering is thrown away. A service whose system takes none of it for
+  ten minutes is given up, with the line `the service took nothing of what its
+  caller sent`, and what was held is dropped. If it reads again, it reads what
+  had reached it and then an error. The gateway looks at this limit when it
+  next asks the service for room, so it can be up to two minutes late. A lease
+  closed for a withdrawal gives its slot back at once: what is held for its
+  service is delivered if the service reads it, and dropped by the same limit
+  if it does not.
+
   `OVERLAY_LEASE_SILENCE` sets another time, of a minute or more.
 
   What this does not do:
@@ -2307,9 +2322,10 @@ a device removed.
   - A service that says a byte inside each ten minutes keeps a lease whose
     caller ended its side and stays, for as long as it goes on. A service
     that takes a trickle of what its caller sent keeps the lease after the
-    caller has gone, while there is more to take. Each such lease holds one
-    slot, and its organization can hold no more of them than its number
-    (next).
+    caller has gone, while there is more to take. So does a service whose host
+    is gone when both ends have ended, until it is given up. Each such lease
+    holds one slot, and its organization can hold no more of them than its
+    number (next).
   - A caller that goes without a word, its host stopped or its close lost
     on the way, has not ended its direction, and none of the above sees it.
     What does is keep-alive on the caller's connection, which the gateway
@@ -2630,9 +2646,10 @@ asked for from then on is answered 503, and a lease whose caller has not
 connected yet has no listener any more. Where a lease was open the node stays
 up at least 300 milliseconds for those closes to leave, inside the time the
 stop already takes; on the stack the far end heard within 3 milliseconds of the
-caller, directly and through the relay. A stop with no lease open is as long
-as it was. `OVERLAY_LEAVE_WITHDRAWN_OPEN` does not change this: a gateway that
-stops takes its leases with it either way.
+caller, directly and through the relay. A service that is behind is given what
+it takes in that time, and the rest goes with the gateway. A stop with no
+lease open is as long as it was. `OVERLAY_LEAVE_WITHDRAWN_OPEN` does not
+change this: a gateway that stops takes its leases with it either way.
 
 ## Embed the client
 

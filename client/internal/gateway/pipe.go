@@ -80,6 +80,12 @@ import (
 // connection that is closed with something on it unread is closed by the
 // system with a reset, and the answer that is queued on it is lost.
 //
+// **A request that ended is not cut either, and is not kept for ever.** When
+// both directions are done, what is queued for the service is delivered, and
+// the lease is over when the service's system has all of it, or has taken
+// nothing for Silence. The service is then given up as above. What it says
+// meanwhile is thrown away: its caller has gone (finish).
+//
 // **A lease whose caller has not ended its direction is not touched** for
 // saying nothing, nor is the service: a connection held open and idle, as one
 // in a pool is, stays open.
@@ -454,6 +460,22 @@ func timedOut(err error) bool {
 	}
 	var timeout net.Error
 	return errors.As(err, &timeout) && timeout.Timeout()
+}
+
+// finish closes the connection to a service, once it has all that was sent to
+// it. It answers true where the service took nothing of it for the whole of
+// quiet and was given up. A connection that was closed before, or is while it
+// waits, is not waited for; what is queued on it is kept no longer than quiet
+// all the same.
+//
+// The node's connections do this themselves (tsnode, Finish). Any other is
+// closed, and what is queued on it is its system's.
+func finish(conn net.Conn, quiet time.Duration) (gaveUp bool) {
+	if c, ok := conn.(interface{ Finish(time.Duration) bool }); ok {
+		return c.Finish(quiet)
+	}
+	_ = conn.Close()
+	return false
 }
 
 // reset closes a connection so that its other end reads an error and not the

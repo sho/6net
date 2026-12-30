@@ -1,0 +1,257 @@
+package tsnode
+
+import (
+	"io"
+	"net"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+)
+
+// finishLimit is the limit these tests give a far end that takes nothing. The
+// stack looks at it when it next asks the far end for room, so it is over a
+// few times that at the most.
+const finishLimit = time.Second
+
+// queuedOn is how many bytes the stack holds for the far end of near.
+func queuedOn(t *testing.T, near *resettable) func() int {
+	t.Helper()
+	used := reflect.ValueOf(near.own).Elem().FieldByName("sndQueueInfo").FieldByName("SndBufUsed")
+	if !used.IsValid() || !used.CanInt() {
+		t.Fatal("gVisor's endpoint does not count its queue where this looks: the pinned library has moved")
+	}
+	return func() int {
+		near.own.LockUser()
+		defer near.own.UnlockUser()
+		return int(used.Int())
+	}
+}
+
+// fills writes to conn until it takes no more, and answers how much it took.
+func fills(t *testing.T, conn net.Conn) int {
+	t.Helper()
+	took := 0
+	for {
+		_ = conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		n, err := conn.Write(make([]byte, 64<<10))
+		took += n
+		if err != nil {
+			_ = conn.SetWriteDeadline(time.Time{})
+			return took
+		}
+	}
+}
+
+// finishing is near.Finish, and what it answers when it does.
+func finishing(near *resettable, limit time.Duration) <-chan bool {
+	done := make(chan bool, 1)
+	go func() { done <- near.Finish(limit) }()
+	return done
+}
+
+func finished(t *testing.T, done <-chan bool, within time.Duration, want bool) {
+	t.Helper()
+	select {
+	case gaveUp := <-done:
+		if gaveUp != want {
+			t.Errorf("Finish answered %t to whether the far end was given up, want %t", gaveUp, want)
+		}
+	case <-time.After(within):
+		t.Fatalf("the connection was not finished with in %s", within)
+	}
+}
+
+// A far end that takes nothing for the limit is given up: nothing is queued
+// for it any more, and when it reads again it reads what had reached it and
+// an error, not the end of the stream.
+func TestAFarEndThatTakesNothingIsGivenUpAndItsQueueWithIt(t *testing.T) {
+	for name, close := range map[string]bool{"finished": false, "closed first": true} {
+		t.Run(name, func(t *testing.T) {
+			near, far := newInMemory(t).dial()
+			queued := queuedOn(t, near)
+			sent := fills(t, near)
+			if queued() < 1<<20 {
+				t.Fatalf("%d bytes are queued: the far end is not behind", queued())
+			}
+
+			if close {
+				_ = near.Close()
+				// Its place is not waited on once it was closed.
+				finished(t, finishing(near, finishLimit), finishLimit/2, false)
+			} else {
+				finished(t, finishing(near, finishLimit), 20*finishLimit, true)
+			}
+			for until := time.Now().Add(20 * finishLimit); queued() != 0; time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(until) {
+					t.Fatalf("%d bytes are still queued", queued())
+				}
+			}
+
+			_ = far.SetReadDeadline(time.Now().Add(10 * time.Second))
+			got, err := io.Copy(io.Discard, far)
+			if err == nil || !strings.Contains(err.Error(), "reset") {
+				t.Errorf("the far end read %d of %d bytes and then %v, want a reset", got, sent, err)
+			}
+		})
+	}
+}
+
+// One that is only slow has all of it, though it needs many times the limit.
+func TestAFarEndThatTakesSlowlyIsGivenAllOfIt(t *testing.T) {
+	near, far := newInMemory(t).dial()
+	sent := fills(t, near)
+	// The far end's system makes room in steps of half of what it holds, so
+	// a step is a few of these reads.
+	const limit = 3 * finishLimit
+	done := finishing(near, limit)
+
+	began, got := time.Now(), 0
+	some := make([]byte, sent/16)
+	for {
+		time.Sleep(limit / 7)
+		_ = far.SetReadDeadline(time.Now().Add(10 * time.Second))
+		n, err := io.ReadFull(far, some)
+		got += n
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("the far end read %d of %d bytes and then %v", got, sent, err)
+		}
+	}
+	if got != sent {
+		t.Errorf("the far end read %d bytes and the end of the stream, want %d", got, sent)
+	}
+	if took := time.Since(began); took < 2*limit {
+		t.Errorf("it took %s, so this did not show a far end that needs more than the limit", took)
+	}
+	finished(t, done, 5*time.Second, false)
+}
+
+// What the far end says meanwhile does not cost it what is queued for it: a
+// connection closed with something on it unread is reset by the stack.
+func TestAFarEndThatIsStillTalkingIsGivenAllOfIt(t *testing.T) {
+	near, far := newInMemory(t).dial()
+	sent := fills(t, near)
+	fills(t, far)
+	done := finishing(near, 30*time.Second)
+	go func() {
+		for {
+			if _, err := far.Write(make([]byte, 64<<10)); err != nil {
+				return
+			}
+		}
+	}()
+
+	time.Sleep(300 * time.Millisecond)
+	_ = far.SetReadDeadline(time.Now().Add(20 * time.Second))
+	got, err := io.CopyN(io.Discard, far, int64(sent))
+	if err != nil {
+		t.Errorf("the far end read %d of %d bytes and then %v", got, sent, err)
+	}
+	// It has all there was, so it is not listened to for as long as it talks.
+	finished(t, done, 5*time.Second, false)
+}
+
+// Nothing is waited for where nothing is owed, or nobody is left to take it.
+func TestNothingIsWaitedForWhereNothingIsOwed(t *testing.T) {
+	const limit = time.Minute
+	for name, c := range map[string]func(t *testing.T, near *resettable, far net.Conn){
+		"the far end has all of it and says nothing": func(*testing.T, *resettable, net.Conn) {},
+		"the far end has ended its side":             func(_ *testing.T, _ *resettable, far net.Conn) { _ = far.Close() },
+		"the far end hung up with it unread": func(t *testing.T, near *resettable, far net.Conn) {
+			fills(t, near)
+			_ = far.Close()
+		},
+		"the connection was reset": func(t *testing.T, near *resettable, _ net.Conn) {
+			fills(t, near)
+			_ = near.Reset()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			near, far := newInMemory(t).dial()
+			open(t, near, far)
+			c(t, near, far)
+			finished(t, finishing(near, limit), 5*time.Second, false)
+		})
+	}
+}
+
+// A far end that is gone is given up as one that takes nothing.
+func TestAFarEndThatIsGoneIsGivenUp(t *testing.T) {
+	m := newInMemory(t)
+	near, _ := m.dial()
+	m.link.lost.Store(true)
+	if _, err := near.Write([]byte("lost")); err != nil {
+		t.Fatal(err)
+	}
+	finished(t, finishing(near, finishLimit), 20*finishLimit, true)
+	if state := tcp.EndpointState(near.own.State()); state != tcp.StateError {
+		t.Errorf("the connection is in %v, want it over", state)
+	}
+}
+
+// A connection closed for another reason while its far end is waited for is
+// not waited for any more: its access was withdrawn, or the gateway stops.
+func TestAConnectionThatIsClosedMeanwhileIsNotWaitedFor(t *testing.T) {
+	near, _ := newInMemory(t).dial()
+	fills(t, near)
+	done := finishing(near, time.Minute)
+	select {
+	case <-done:
+		t.Fatal("the far end, which has not taken all of it, was not waited for")
+	case <-time.After(5 * finishLook):
+	}
+	_ = near.Close()
+	finished(t, done, 5*time.Second, false)
+}
+
+// canFinish is a connection that keeps the limit it was finished with.
+type canFinish struct {
+	*ending
+	limit time.Duration
+	then  func()
+}
+
+func (f *canFinish) Finish(limit time.Duration) bool {
+	f.limit = limit
+	f.then()
+	return true
+}
+
+// A connection in the node's record stays in it, held to the node's rules,
+// until its far end has been finished with, and one that cannot be finished
+// with is closed.
+func TestAHeldConnectionIsHeldUntilItIsFinishedWith(t *testing.T) {
+	s := newStanding()
+	kept := func() int {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return len(s.open)
+	}
+
+	under := &canFinish{ending: &ending{}}
+	under.then = func() {
+		if kept() != 1 {
+			t.Error("the connection left the record before it was finished with")
+		}
+	}
+	c := &held{Conn: under, set: s}
+	s.open[c] = struct{}{}
+	if gaveUp := c.Finish(time.Minute); !gaveUp || under.limit != time.Minute {
+		t.Errorf("finishing answered %t with a limit of %s, want what the connection under it does", gaveUp, under.limit)
+	}
+	if kept() != 0 {
+		t.Error("the connection is in the record still")
+	}
+
+	cannot := &ending{}
+	c = &held{Conn: cannot, set: s}
+	s.open[c] = struct{}{}
+	if gaveUp := c.Finish(time.Minute); gaveUp || len(cannot.how) != 1 || cannot.how[0] != "closed" || kept() != 0 {
+		t.Errorf("finishing answered %t and the connection was %v, want it closed and out of the record", gaveUp, cannot.how)
+	}
+}

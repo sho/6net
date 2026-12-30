@@ -804,6 +804,15 @@ func (l *Lease) forward(ctx context.Context, held *carried, conn net.Conn) {
 	}
 
 	pipe(client, upstream, l.Silence, func(why stall) { l.abandon(held, why) })
+
+	// The caller is done with. Its service may still be owed what the caller
+	// sent, and the lease is not over until it has it: what is queued for it
+	// is this gateway's memory, and the slot is what bounds how much of that
+	// there is.
+	_ = client.Close()
+	if finish(upstream, l.Silence) {
+		l.abandon(held, serviceTookNothing)
+	}
 }
 
 // What a lease refused for want of a slot is refused with.
