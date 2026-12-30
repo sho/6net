@@ -33,4 +33,7 @@
     </tbody>
   </table>
 </div>
+<%= if @more? do %>
+<p class="measure dim">The newest <%= length(@refusals) %> are shown. There are more.</p>
+<% end %>
 <% end %>

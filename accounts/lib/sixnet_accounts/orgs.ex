@@ -250,6 +250,7 @@ defmodule SixnetAccounts.Orgs do
           %{
             node_id: Ecto.UUID.t(),
             name: String.t() | nil,
+            account_id: Ecto.UUID.t(),
             owner: String.t() | nil,
             address: String.t()
           }
@@ -263,7 +264,13 @@ defmodule SixnetAccounts.Orgs do
         on: o.id == d.account_id,
         where: a.org_id == ^id and is_nil(d.removed_at),
         order_by: [o.label, d.name, d.node_id],
-        select: %{node_id: d.node_id, name: d.name, owner: o.label, address: a.address}
+        select: %{
+          node_id: d.node_id,
+          name: d.name,
+          account_id: o.id,
+          owner: o.label,
+          address: a.address
+        }
       )
     )
   end

@@ -20,7 +20,11 @@ defmodule SixnetAccounts.RateLimit do
     cli_login_by_caller: {20, 3_600},
     wrong_device_code_by_account: {10, 600},
     wrong_device_code_everyone: {1_000, 3_600},
-    node_withdrawal_by_caller: {10, 600}
+    node_withdrawal_by_caller: {10, 600},
+    # One every ten seconds for ten minutes, or sixty at once: more than a
+    # person picks two devices and a port, and each has the control API read
+    # the whole network.
+    access_check_by_account: {60, 600}
   }
 
   @type refusal :: {:error, {:rate_limited, retry_after_seconds :: pos_integer()}}

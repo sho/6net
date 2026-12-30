@@ -6,8 +6,12 @@ defmodule SixnetAccounts.Orgs.Inspection do
 
   ## Who may ask
 
-  Any member may ask about two devices: the policy that decides it is every
-  member's to read. The refused connections and the activity are for owners.
+  An owner may ask about any two devices of the organisation's. A member may
+  ask where at least one of the two is their own, and is told whether, and as
+  the reason only what the policy or the organisation as a whole gives.
+  Whatever else the reason is, it may be about the other person's device, and
+  the member is told that it is an owner's to see. The refused connections and
+  the activity are for owners.
 
   That is decided here, from this service's own rows, before anything is
   asked. The control API answers for a network as a whole and does not know an
@@ -28,9 +32,14 @@ defmodule SixnetAccounts.Orgs.Inspection do
   alias SixnetAccounts.Control.Commands
   alias SixnetAccounts.Orgs
   alias SixnetAccounts.Orgs.Org
+  alias SixnetAccounts.RateLimit
 
   @read_ms 10_000
   @page 50
+
+  # No network is older than the first, and a clock may be somewhat ahead.
+  @first_time ~U[2000-01-01 00:00:00Z]
+  @ahead_seconds 86_400
 
   @type error :: :not_found | :forbidden | :org_not_ready | :not_ready | :retry
   @type device :: %{name: String.t() | nil, owner: String.t() | nil}
@@ -55,6 +64,16 @@ defmodule SixnetAccounts.Orgs.Inspection do
     "stale_filter" => :stale_filter
   }
   @bases %{"acl_policy" => :policy, "same_owner" => :same_owner, "explicit" => :opened}
+
+  # Those a member is told where one of the two devices is another person's.
+  @for_a_member [:policy, :no_grant, :port_not_declared, :network_closed]
+
+  @doc "Whether there are two devices here that this person may ask about."
+  @spec may_ask?(Account.t(), :owner | :member, [map()]) :: boolean()
+  def may_ask?(%Account{}, :owner, devices), do: length(devices) > 1
+
+  def may_ask?(%Account{id: id}, _member, devices),
+    do: length(devices) > 1 and Enum.any?(devices, &(&1.account_id == id))
 
   @doc """
   Reads a question off a form: two different devices of the organisation's, by
@@ -91,22 +110,47 @@ defmodule SixnetAccounts.Orgs.Inspection do
   defp port(_other), do: {:error, :invalid_port}
 
   @doc """
-  Whether one device may reach another now, and why. For any member. `why` is
-  nil where the control API gave no reason that is known here.
+  Whether one device may reach another now, and why. For an owner, and for a
+  member one of whose own devices is asked about. `why` is nil where the
+  control API gave no reason that is known here, and `:an_owners` for a refusal
+  whose reason is not this member's to read.
   """
   @spec check(Account.t(), String.t(), question()) ::
-          {:ok, %{allowed: boolean(), why: atom() | nil}} | {:error, error()}
+          {:ok, %{allowed: boolean(), why: atom() | nil}}
+          | {:error, error() | :not_yours}
+          | RateLimit.refusal()
   def check(%Account{} = account, slug, %{} = question) do
-    with {:ok, org, _role} <- Orgs.for_member(account, slug),
+    with {:ok, org, role} <- Orgs.for_member(account, slug),
          :ok <- ready(org),
+         {:ok, reads} <- reads(account, org, role, question),
+         :ok <- RateLimit.hit(:access_check_by_account, account.id),
          {:ok, body} <- ask(account, org, "/check", question) do
       case body do
-        %{"allowed" => true} -> {:ok, %{allowed: true, why: word(@bases, body["basis"])}}
-        %{"allowed" => false} -> {:ok, %{allowed: false, why: word(@reasons, body["reason"])}}
+        %{"allowed" => true} -> {:ok, told(true, word(@bases, body["basis"]), reads)}
+        %{"allowed" => false} -> {:ok, told(false, word(@reasons, body["reason"]), reads)}
         _unread -> {:error, :retry}
       end
     end
   end
+
+  # Whether this person reads every reason, or those for a member.
+  defp reads(_account, _org, :owner, _question), do: {:ok, :every_reason}
+
+  defp reads(%Account{id: id}, org, _member, %{from: from, to: to}) do
+    own = for device <- Orgs.devices(org), device.account_id == id, do: device.node_id
+
+    case Enum.count([from, to], &(&1 in own)) do
+      0 -> {:error, :not_yours}
+      1 -> {:ok, :a_members}
+      2 -> {:ok, :every_reason}
+    end
+  end
+
+  defp told(allowed, why, reads) when reads == :every_reason or why in @for_a_member,
+    do: %{allowed: allowed, why: why}
+
+  defp told(true, _why, :a_members), do: %{allowed: true, why: nil}
+  defp told(false, _why, :a_members), do: %{allowed: false, why: :an_owners}
 
   ## Refused connections
 
@@ -130,7 +174,8 @@ defmodule SixnetAccounts.Orgs.Inspection do
          {:ok, body} <- ask(account, org, "/refusals"),
          {:ok, rows} <- rows(body, "refusals") do
       known = known(org)
-      {:ok, org, Enum.flat_map(rows, &refusal(&1, known))}
+      refusals = Enum.flat_map(rows, &refusal(&1, known))
+      {:ok, org, Enum.sort_by(refusals, & &1.last_seen_at, {:desc, DateTime})}
     end
   end
 
@@ -166,35 +211,49 @@ defmodule SixnetAccounts.Orgs.Inspection do
   @doc """
   What was done in the network and by whom, newest first, #{@page} at a time.
   For owners. `before` is a time as the last page gave it in `older`, and
-  anything else is the first page. `older` is nil on the last page.
+  anything else is the first page, which `first?` says. `older` is nil on the
+  last page.
 
   `device` is what the device is called, where the control API says or this
   service knows, and nil where neither does. `by` is the person who did it, and
   nil for what 6net did itself, whoever its operators are.
   """
   @spec activity(Account.t(), String.t(), term()) ::
-          {:ok, Org.t(), %{events: [event()], older: String.t() | nil}} | {:error, error()}
+          {:ok, Org.t(), %{events: [event()], older: String.t() | nil, first?: boolean()}}
+          | {:error, error()}
   def activity(%Account{} = account, slug, before \\ nil) do
-    page =
-      case time(before) do
-        {:ok, _at} -> %{limit: @page, before: before}
-        :error -> %{limit: @page}
-      end
+    before = cursor(before)
+    page = if before, do: %{limit: @page, before: before}, else: %{limit: @page}
 
     with {:ok, org} <- owned(account, slug),
          {:ok, body} <- ask(account, org, "/timeline", page),
          {:ok, rows} <- rows(body, "events") do
       known = known(org)
-      {:ok, org, %{events: Enum.flat_map(rows, &event(&1, known)), older: older(rows)}}
+      events = Enum.flat_map(rows, &event(&1, known))
+      {:ok, org, %{events: events, older: older(rows), first?: is_nil(before)}}
     end
   end
 
   # From what was sent and not from what could be read of it, so that a row
-  # left out does not end the pages.
+  # left out does not end the pages: the last of them that has a time.
   defp older(rows) when length(rows) < @page, do: nil
 
   defp older(rows) do
-    with %{"at" => at} <- List.last(rows), {:ok, _at} <- time(at), do: at, else: (_ -> nil)
+    rows
+    |> Enum.reverse()
+    |> Enum.find_value(fn row -> with %{"at" => at} <- row, do: cursor(at), else: (_ -> nil) end)
+  end
+
+  # A time to read the page before, as this service writes one, or nil. What
+  # `older` is comes from here, so a page's own link is always read.
+  defp cursor(text) do
+    with {:ok, at} <- time(text),
+         false <- DateTime.before?(at, @first_time),
+         false <- DateTime.diff(at, DateTime.utc_now()) > @ahead_seconds do
+      DateTime.to_iso8601(at)
+    else
+      _no_time -> nil
+    end
   end
 
   defp event(row, known) do
@@ -225,8 +284,16 @@ defmodule SixnetAccounts.Orgs.Inspection do
 
   defp about(_none, _known), do: nil
 
-  defp by(%{"kind" => "user"} = actor), do: named(actor["display"]) || "Somebody"
+  # Where the control API has no name for a person it may give their id.
+  defp by(%{"kind" => "user"} = actor) do
+    name = named(actor["display"])
+    if name && not id?(name), do: name, else: "Somebody"
+  end
+
   defp by(_ours), do: nil
+
+  defp id?(name),
+    do: name =~ ~r/\A\s*[[:xdigit:]]{8}(-?[[:xdigit:]]{4}){3}-?[[:xdigit:]]{12}\s*\z/
 
   ## Asking
 

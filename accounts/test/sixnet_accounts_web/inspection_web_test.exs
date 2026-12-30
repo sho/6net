@@ -7,6 +7,7 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
   use SixnetAccountsWeb.ConnCase, async: false
 
   alias SixnetAccounts.Accounts.Account
+  alias SixnetAccounts.Orgs.Device
   alias SixnetAccounts.Orgs.DeviceAddress
   alias SixnetAccounts.Orgs.Inspection
   alias SixnetAccounts.Orgs.Membership
@@ -216,7 +217,7 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
             {%{allowed: true, basis: "a word from later"}, "port 5432."}
           ] do
         control("check", {200, answer})
-        page = read(ctx.ada_conn, ask(ctx))
+        page = read(ctx.bob_conn, ask(ctx))
         assert page =~ "</svg>Allowed</h2>"
         refute page =~ "Not allowed"
         refute page =~ "a word from later"
@@ -228,14 +229,14 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
       for reason <- ~w(no_grant port_not_declared grant_expired claim_expired not_in_network
               network_closed) do
         control("check", {200, %{allowed: false, reason: reason}})
-        page = read(ctx.ada_conn, ask(ctx))
+        page = read(ctx.bob_conn, ask(ctx))
         assert page =~ "Not allowed"
         refute page =~ "did not say why"
         refute page =~ reason
       end
 
       control("check", {200, %{allowed: false, reason: "a word from later"}})
-      page = read(ctx.ada_conn, ask(ctx, %{"proto" => "udp"}))
+      page = read(ctx.bob_conn, ask(ctx, %{"proto" => "udp"}))
       assert page =~ "Not allowed"
       assert page =~ "UDP port 5432. 6net did not say why."
       refute page =~ "a word from later"
@@ -248,18 +249,140 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
              }
     end
 
-    test "gives each reason its own sentence", ctx do
-      for {reason, said} <- [
-            {"no_grant", "no rule of the policy and no share"},
-            {"port_not_declared", "but not on this port"},
-            {"grant_expired", "It was allowed, and that has ended"},
-            {"claim_expired", "The sign-in of one of the two has expired"},
-            {"not_in_network", "has no address here any more"},
-            {"network_closed", "network is closed"}
-          ] do
+    # What each word of the control API's is to an owner, and whether a member
+    # reads it where the other device is somebody else's: what the policy or
+    # the organisation as a whole gives, and nothing that may be about that
+    # device or whoever has it.
+    @reasons [
+      {"no_grant", "Nothing here allows it: no rule of the policy and no share.", :told},
+      {"port_not_declared", "may reach the other, but not on this port.", :told},
+      {"network_closed", "network is closed.", :told},
+      {"grant_expired", "It was allowed, and that has ended.", :an_owners},
+      {"claim_expired", "The sign-in of one of the two has expired.", :an_owners},
+      {"not_in_network", "One of the two has no address here any more.", :an_owners},
+      {"stale_filter", "had not been told of that yet.", :an_owners},
+      {"a word from later", "6net did not say why.", :an_owners},
+      {nil, "6net did not say why.", :an_owners}
+    ]
+    @bases [
+      {"acl_policy", "The access policy allows it.", :told},
+      {"same_owner", "Both devices are the same person&#39;s", :untold},
+      {"explicit", "was opened for this device", :untold},
+      {"a word from later", "port 5432. </p>", :untold}
+    ]
+    @an_owners "the reason is for an owner of this organisation to see."
+
+    test "gives an owner every reason, and a member those that are not another's", ctx do
+      phone = placed!(ctx.org, ctx.ada, "phone.ada", "fd06:6e7:0:3::4")
+      out = ask(ctx)
+      back = ask(ctx, %{"from" => ctx.server, "to" => ctx.laptop})
+      own = ask(ctx, %{"to" => phone})
+
+      for {reason, said, member} <- @reasons do
         control("check", {200, %{allowed: false, reason: reason}})
-        assert read(ctx.ada_conn, ask(ctx)) =~ said, reason
+
+        for {conn, asked} <- [{ctx.bob_conn, out}, {ctx.bob_conn, own}, {ctx.ada_conn, own}] do
+          page = read(conn, asked)
+          assert page =~ said, inspect(reason)
+          refute page =~ @an_owners, inspect(reason)
+        end
+
+        for asked <- [out, back] do
+          page = read(ctx.ada_conn, asked)
+          assert page =~ "Not allowed</h2>"
+          assert page =~ said == (member == :told), inspect(reason)
+          assert page =~ @an_owners == (member == :an_owners), inspect(reason)
+        end
       end
+    end
+
+    test "is the same to a member for every reason that is an owner's to see", ctx do
+      pages =
+        for {reason, _said, :an_owners} <- @reasons do
+          control("check", {200, %{allowed: false, reason: reason}})
+          [_all, answer] = Regex.run(~r{<section(.*?)</section>}s, read(ctx.ada_conn, ask(ctx)))
+          answer
+        end
+
+      assert [_one] = Enum.uniq(pages)
+    end
+
+    test "tells a member what allows it where that is the policy, and else only that", ctx do
+      for {basis, said, member} <- @bases do
+        control("check", {200, %{allowed: true, basis: basis}})
+        assert read(ctx.bob_conn, ask(ctx)) =~ said, basis
+        page = read(ctx.ada_conn, ask(ctx))
+        assert page =~ "</svg>Allowed</h2>"
+        assert page =~ "The access policy allows it." == (member == :told), basis
+        unless member == :told, do: assert(page =~ ~r/port 5432\. <\/p>/, basis)
+      end
+    end
+
+    test "is of a device of the member's own, or asks nothing", ctx do
+      desktop = placed!(ctx.org, ctx.bob, "desktop.bob", "fd06:6e7:0:3::5")
+      ControlStub.expect_silence()
+
+      for {from, to} <- [{ctx.server, desktop}, {desktop, ctx.server}] do
+        page = read(ctx.ada_conn, ask(ctx, %{"from" => from, "to" => to}), 422)
+        assert page =~ "One of the two devices has to be yours."
+        refute page =~ "answer-title"
+      end
+
+      # What was refused so is not counted as asked.
+      counted = from(h in "rate_hits", where: h.limit == "access_check_by_account")
+      assert Repo.aggregate(counted, :count) == 0
+
+      control("check", {200, %{allowed: true, basis: "acl_policy"}})
+      assert read(ctx.bob_conn, ask(ctx, %{"to" => desktop, "from" => ctx.server})) =~ "Allowed"
+
+      # Their device stops being theirs to ask about once it is removed.
+      ControlStub.expect_silence()
+      gone = from(d in Device, where: d.node_id == ^ctx.laptop)
+      Repo.update_all(gone, set: [removed_at: DateTime.utc_now()])
+      read(ctx.ada_conn, ask(ctx), 422)
+      page = read(ctx.ada_conn, "check")
+      assert page =~ "You have no device with an address here to ask about."
+      refute page =~ ~s(<form class="box-body)
+      assert read(ctx.bob_conn, "check") =~ ~s(<form class="box-body)
+    end
+
+    test "is asked sixty times in ten minutes by one account, and then not", ctx do
+      control("check", {200, %{allowed: true, basis: "acl_policy"}})
+      now = DateTime.utc_now()
+
+      hit = fn at ->
+        %{limit: "access_check_by_account", subject: ctx.ada.id, at: DateTime.add(now, at)}
+      end
+
+      Repo.insert_all("rate_hits", for(_n <- 1..59, do: hit.(-60)) ++ [hit.(-700)])
+      assert read(ctx.ada_conn, ask(ctx)) =~ "Allowed"
+      ControlStub.calls()
+
+      ControlStub.expect_silence()
+      conn = get(ctx.ada_conn, "/orgs/acme/" <> ask(ctx))
+      page = html_response(conn, 429)
+      assert page =~ "You have asked as often as you may for now. Try again in 9 minutes."
+      refute page =~ "answer-title"
+      assert [seconds] = get_resp_header(conn, "retry-after")
+      assert String.to_integer(seconds) in 480..540
+
+      # The page itself is not limited, nor is anybody else.
+      read(ctx.ada_conn, "check")
+      control("check", {200, %{allowed: true, basis: "acl_policy"}})
+      assert read(ctx.bob_conn, ask(ctx)) =~ "Allowed"
+    end
+
+    test "tells devices of one name apart by their addresses", ctx do
+      for last <- [6, 7], do: placed!(ctx.org, ctx.ada, nil, "fd06:6e7:0:3::#{last}")
+      page = read(ctx.bob_conn, "check")
+
+      options =
+        for [_all, said] <- Regex.scan(~r{<option value="[^"]+">(.*?)</option>}, page), do: said
+
+      ada = ctx.ada.label
+      assert "a device at fd06:6e7:0:3::6 (#{ada})" in options
+      assert "a device at fd06:6e7:0:3::7 (#{ada})" in options
+      assert "laptop.ada (#{ada})" in options
     end
 
     test "shows no more of the answer than that", ctx do
@@ -381,6 +504,28 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
       refute page =~ "times since"
     end
 
+    test "are the newest hundred, and say so where there are more", ctx do
+      row = fn n ->
+        at = DateTime.add(~U[2026-12-30 09:00:00Z], n)
+        refusal(ctx, %{port: 1000 + n, last_seen_at: DateTime.to_iso8601(at)})
+      end
+
+      ports = fn page ->
+        for [_all, port] <- Regex.scan(~r{<code>(\d+)</code>}, page), do: String.to_integer(port)
+      end
+
+      # In no order, so that the order is this service's own.
+      control("refusals", {200, %{refusals: Enum.shuffle(for n <- 1..101, do: row.(n))}})
+      page = read(ctx.bob_conn, "refusals")
+      assert ports.(page) == Enum.to_list(1101..1002//-1)
+      assert page =~ "The newest 100 are shown. There are more."
+
+      control("refusals", {200, %{refusals: for(n <- 1..100, do: row.(n))}})
+      page = read(ctx.bob_conn, "refusals")
+      assert length(ports.(page)) == 100
+      refute page =~ "There are more"
+    end
+
     test "may be none", ctx do
       assert read(ctx.bob_conn, "refusals") =~ "Nothing was refused lately."
     end
@@ -462,6 +607,11 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
       for {actor, by} <- [
             {%{kind: "user", display: "<b>ada"}, "&lt;b&gt;ada"},
             {%{kind: "user", display: nil}, "Somebody"},
+            # The control API may have only the person's id to give.
+            {%{kind: "user", display: ctx.ada.id}, "Somebody"},
+            {%{kind: "user", display: String.upcase(ctx.ada.id)}, "Somebody"},
+            {%{kind: "user", display: String.replace(ctx.ada.id, "-", "")}, "Somebody"},
+            {%{kind: "user", display: "sixteen letters!"}, "sixteen letters!"},
             {%{kind: "admin", display: "Operator Olga"}, "6net"},
             {%{kind: "system", display: "link_sweep"}, "6net"},
             {%{kind: "tenant", display: "accounts-tenant"}, "6net"},
@@ -471,6 +621,7 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
         page = read(ctx.bob_conn, "activity")
         assert page =~ "09:15 UTC · #{by}<"
         for unsaid <- ~w(Olga link_sweep accounts-tenant), do: refute(page =~ unsaid)
+        refute page =~ ctx.ada.id
       end
     end
 
@@ -498,12 +649,55 @@ defmodule SixnetAccountsWeb.InspectionWebTest do
       assert second == %{"limit" => "50", "before" => at.(10)}
     end
 
-    test "is the first page for a time that is none", ctx do
-      for before <- ["before=yesterday", "before=", "before[]=1"] do
-        read(ctx.bob_conn, "activity?" <> before)
+    test "goes on from the last event that has a time, where the last has none", ctx do
+      at = fn second -> "2026-12-30T09:00:#{second}.123456Z" end
+      full = for second <- 59..10//-1, do: event(%{at: at.(second)})
+
+      for unread <- [
+            nil,
+            "a row",
+            %{},
+            event(%{at: "junk"}),
+            event(%{at: "9999-12-31T00:00:00Z"})
+          ] do
+        events = full |> List.replace_at(49, unread) |> List.replace_at(48, unread)
+        control("timeline", {200, %{events: events}})
+        older = "/orgs/acme/activity?" <> URI.encode_query(before: at.(12))
+        assert read(ctx.bob_conn, "activity") =~ ~s(href="#{older}"), inspect(unread)
       end
 
-      assert Enum.map(ControlStub.full_calls(), & &1.query) == List.duplicate("limit=50", 3)
+      control("timeline", {200, %{events: List.duplicate("a row", 50)}})
+      refute read(ctx.bob_conn, "activity") =~ "Older"
+    end
+
+    test "is the first page for a time that no page of these gave", ctx do
+      ahead = DateTime.utc_now() |> DateTime.add(2, :day) |> DateTime.to_iso8601()
+
+      junk =
+        ["yesterday", "", "1999-12-31T23:59:59Z", "-0001-01-01T00:00:00Z", ahead] ++
+          ["9999-12-31T23:59:59Z", "2026-12-30", "2026-12-30T09:00:00", <<0>>]
+
+      for query <- ["before[]=1", "before[a]=1" | Enum.map(junk, &URI.encode_query(before: &1))] do
+        page = read(ctx.bob_conn, "activity?" <> query)
+        assert page =~ "Nothing has happened here yet.", query
+        refute page =~ "There is nothing older.", query
+        refute page =~ "Newest", query
+        assert [%{query: "limit=50"}] = ControlStub.full_calls()
+      end
+    end
+
+    test "sends on a time as it writes one itself", ctx do
+      now = DateTime.utc_now()
+
+      for {given, sent} <- [
+            {"2026-12-30T16:00:00.5+07:00", "2026-12-30T09:00:00.5Z"},
+            {DateTime.to_iso8601(now), DateTime.to_iso8601(now)}
+          ] do
+        page = read(ctx.bob_conn, "activity?" <> URI.encode_query(before: given))
+        assert page =~ "There is nothing older."
+        assert [%{query: query}] = ControlStub.full_calls()
+        assert URI.decode_query(query) == %{"limit" => "50", "before" => sent}
+      end
     end
 
     test "has a sentence for whatever the control API may say" do

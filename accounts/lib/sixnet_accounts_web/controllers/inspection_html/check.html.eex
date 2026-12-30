@@ -7,7 +7,7 @@
   </div>
 </header>
 
-<p class="measure dim">Ask whether one device may open a connection to another. The answer is about what is allowed now, and not about whether either device is on.</p>
+<p class="measure dim">Ask whether one device may open a connection to another. The answer is about what is allowed now, and not about whether either device is on.<%= if @role != :owner do %> One of the two has to be yours.<% end %></p>
 
 <%= case @result do %>
 <% {:ok, result} -> %>
@@ -20,9 +20,9 @@
 <% nil -> %>
 <% end %>
 
-<%= if length(@devices) < 2 do %>
+<%= if not @may_ask? do %>
 <div class="box">
-  <p class="empty">There have to be two devices with an address here to ask about.</p>
+  <p class="empty"><%= if length(@devices) < 2, do: "There have to be two devices with an address here to ask about.", else: "You have no device with an address here to ask about." %></p>
 </div>
 <% else %>
 <div class="box">
@@ -32,7 +32,7 @@
         <select id="from" name="from" required>
           <option value="">Choose a device</option>
 <%= for device <- @devices do %>
-          <option value="<%= device.node_id %>"<%= if device.node_id == @asked["from"] do %> selected<% end %>><%= called(device) %> (<%= device.owner %>)</option>
+          <option value="<%= device.node_id %>"<%= if device.node_id == @asked["from"] do %> selected<% end %>><%= listed(device, @devices) %> (<%= device.owner %>)</option>
 <% end %>
         </select>
     </div>
@@ -41,7 +41,7 @@
         <select id="to" name="to" required>
           <option value="">Choose a device</option>
 <%= for device <- @devices do %>
-          <option value="<%= device.node_id %>"<%= if device.node_id == @asked["to"] do %> selected<% end %>><%= called(device) %> (<%= device.owner %>)</option>
+          <option value="<%= device.node_id %>"<%= if device.node_id == @asked["to"] do %> selected<% end %>><%= listed(device, @devices) %> (<%= device.owner %>)</option>
 <% end %>
         </select>
     </div>

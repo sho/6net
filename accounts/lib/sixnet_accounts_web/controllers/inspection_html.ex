@@ -8,7 +8,15 @@ defmodule SixnetAccountsWeb.InspectionHTML do
   @doc "What a device is called, where anybody knows."
   def called(%{name: name}), do: name || "a device"
 
-  def chosen(devices, node_id), do: devices |> Enum.find(&(&1.node_id == node_id)) |> called()
+  def chosen(devices, node_id),
+    do: devices |> Enum.find(&(&1.node_id == node_id)) |> listed(devices)
+
+  @doc "What one of a list of devices is called, with its address where another is called that too."
+  def listed(device, devices) do
+    if Enum.count(devices, &(&1.name == device.name)) > 1,
+      do: "#{called(device)} at #{device.address}",
+      else: called(device)
+  end
 
   @doc "Why a connection is let through."
   def allowed_by(:policy), do: "The access policy allows it."
@@ -32,6 +40,11 @@ defmodule SixnetAccountsWeb.InspectionHTML do
 
   def refused_for(:stale_filter),
     do: "It is allowed, and the device had not been told of that yet."
+
+  def refused_for(:an_owners),
+    do:
+      "One of the two devices is somebody else's, so the reason is for an owner of this " <>
+        "organisation to see."
 
   def refused_for(nil), do: "6net did not say why."
 
@@ -99,7 +112,15 @@ defmodule SixnetAccountsWeb.InspectionHTML do
   def problem(:org_not_ready), do: "This organisation's network is not ready yet."
   def problem(:choose_devices), do: "Choose two of the devices listed here."
   def problem(:same_device), do: "Choose two different devices."
+  def problem(:not_yours), do: "One of the two devices has to be yours."
   def problem(:invalid_port), do: "A port is a number from 1 to 65535."
   def problem(:invalid_proto), do: "Choose TCP or UDP."
+
+  def problem({:rate_limited, seconds}),
+    do: "You have asked as often as you may for now. Try again in #{minutes(seconds)}."
+
   def problem(_no_answer), do: "6net could not answer that right now. Please try again."
+
+  defp minutes(seconds) when seconds <= 60, do: "a minute"
+  defp minutes(seconds), do: "#{ceil(seconds / 60)} minutes"
 end
