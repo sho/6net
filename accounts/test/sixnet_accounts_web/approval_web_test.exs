@@ -217,7 +217,7 @@ defmodule SixnetAccountsWeb.ApprovalWebTest do
           ] do
         control(%{"waiting" => answer})
         page = page(ctx.bob_conn, status)
-        assert page =~ "gives it its place the next time it is here"
+        assert page =~ "A device that is let in may be in this organisation from then on."
         assert page =~ "person can keep it out of a network"
         assert page =~ "taken out of this organisation is listed as waiting like any other"
         refute page(ctx.ada_conn, status) =~ "keep it out"
@@ -477,6 +477,22 @@ defmodule SixnetAccountsWeb.ApprovalWebTest do
 
       assert error(set(ctx.bob_conn, "off")) == ApprovalHTML.problem(:unsure)
       assert length(ControlStub.calls()) == 1
+    end
+
+    test "that was looked at and refused changed nothing, whatever the first try met", ctx do
+      for second <- [{404, %{error: "not_found"}}, {422, %{error: "invalid"}}],
+          act <- [&set(&1, "on"), &set(&1, "off"), &let_in(&1, ctx.devices.ada)] do
+        ControlStub.answer_in_turn([:no_answer, second])
+        assert error(act.(ctx.bob_conn)) =~ "Nothing was changed.", inspect(second)
+      end
+    end
+
+    test "that was told to try again changed nothing, whoever refused the second try", ctx do
+      for second <- [{401, %{error: "unauthorized"}}, {429, %{error: "rate_limited"}}],
+          act <- [&set(&1, "on"), &set(&1, "off"), &let_in(&1, ctx.devices.ada)] do
+        ControlStub.answer_in_turn([{503, %{error: "retry"}}, second])
+        assert error(act.(ctx.bob_conn)) =~ "Nothing was changed.", inspect(second)
+      end
     end
 
     test "is not said to be undone where the second try was refused unread", ctx do

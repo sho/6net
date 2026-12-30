@@ -580,8 +580,8 @@ Nothing of either is kept here, so:
 
 - a page that could not be told says so, and answers 503. It never shows an
   empty list, or a setting that is off, for want of an answer;
-- the answer to letting a device in is the same whatever the device's state,
-  and nothing 6net shows states that a device is kept out by its person;
+- the answer to letting a device in is the same whether or not its person keeps
+  it out, and nothing 6net shows states that a person does;
 - each press is one call, sent once more with the same key where there was no
   answer. It is no command in a lane, and nothing sends it again later;
 - a device that was taken out is on the list like any other that waits, and

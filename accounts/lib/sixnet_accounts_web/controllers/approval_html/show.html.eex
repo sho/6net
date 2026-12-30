@@ -43,7 +43,7 @@
 <% end %>
   </div>
 <%= if @role == :owner do %>
-  <p class="dim small">Letting a device in gives it its place the next time it is here. A device's person can keep it out of a network. A device that was taken out of this organisation is listed as waiting like any other, and 6net does not mark it: ask the other owners if you are not sure.</p>
+  <p class="dim small">A device that is let in may be in this organisation from then on. A device's person can keep it out of a network. A device that was taken out of this organisation is listed as waiting like any other, and 6net does not mark it: ask the other owners if you are not sure.</p>
 <% end %>
 <%= cond do %>
 <% @waiting == :unknown -> %>
