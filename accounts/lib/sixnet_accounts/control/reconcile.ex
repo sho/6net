@@ -12,11 +12,17 @@ defmodule SixnetAccounts.Control.Reconcile do
   these removals. What the control API has that we do not know of is reported
   and left alone.
 
-  Shares are kept as they are here, whatever was still on its way: one that
-  was withdrawn is closed, unless its port has been shared again since, and
-  each one that is live is opened again after its owner's "add", so that
-  neither an unsent `unshare` nor an unsent `share` is lost with its command.
-  Opening one that is already open changes nothing there.
+  A share does not come back by itself, so no port is opened that nobody asked
+  for. One that was withdrawn here is closed there, unless its port has been
+  shared again since. One that is live here is held against the service that the
+  control API has on its port (`fate/3`):
+
+    * approved there: it is kept, and nothing is sent;
+    * asked for, never finished, and not removed there: it is asked for after
+      its owner's "add", so that it is not lost with its command;
+    * anything else: it is withdrawn, and its person shares it again. That goes
+      for one asked for again whose service is removed there as well, because
+      the control API does not say which came first.
   """
 
   import Ecto.Query
@@ -45,9 +51,13 @@ defmodule SixnetAccounts.Control.Reconcile do
           missing_networks: [Ecto.UUID.t()],
           unknown_nodes: [%{node_id: String.t(), network_id: Ecto.UUID.t()}],
           removed_devices_active: [Ecto.UUID.t()],
+          shares_to_withdraw: non_neg_integer(),
           unfinished_commands: non_neg_integer(),
           unanswered: [String.t()]
         }
+
+  # What the control API has on each port of a network's devices, by network.
+  @typep services :: %{Ecto.UUID.t() => %{{String.t(), pos_integer()} => map()}}
 
   ## Looking
 
@@ -56,7 +66,11 @@ defmodule SixnetAccounts.Control.Reconcile do
   because it cannot list them.
   """
   @spec report() :: report()
-  def report do
+  def report, do: elem(look(), 0)
+
+  # With the services that were read for it, which is what `run/1` goes by.
+  @spec look() :: {report(), services()}
+  defp look do
     # A report writes nothing: not the state row, and not the tenant. Where no
     # tenant is recorded yet it shows the one the credential names, which is
     # the one that would be.
@@ -72,12 +86,13 @@ defmodule SixnetAccounts.Control.Reconcile do
       missing_networks: [],
       unknown_nodes: [],
       removed_devices_active: [],
+      shares_to_withdraw: 0,
       unfinished_commands:
         Repo.aggregate(from(c in Command, where: c.state in ^Command.unfinished()), :count),
       unanswered: []
     }
 
-    if tenant == :ok, do: compare(report), else: report
+    if tenant == :ok, do: compare(report), else: {report, %{}}
   end
 
   defp credential_tenant do
@@ -90,21 +105,44 @@ defmodule SixnetAccounts.Control.Reconcile do
   defp compare(report) do
     made = Repo.all(from(o in Org, where: not is_nil(o.prefix), order_by: o.id, select: o.id))
 
-    seen =
-      Enum.reduce(made, %{report | networks_made: length(made)}, fn org_id, report ->
+    start = {%{report | networks_made: length(made)}, %{}}
+
+    {seen, services} =
+      Enum.reduce(made, start, fn org_id, {report, all} ->
         case read("/networks/#{org_id}") do
           {:ok, %{"id" => ^org_id}} ->
-            report |> Map.update!(:networks_found, &(&1 + 1)) |> compare_nodes(org_id)
+            report
+            |> Map.update!(:networks_found, &(&1 + 1))
+            |> compare_nodes(org_id)
+            |> read_services(org_id, all)
 
           :not_found ->
-            Map.update!(report, :missing_networks, &(&1 ++ [org_id]))
+            {Map.update!(report, :missing_networks, &(&1 ++ [org_id])), Map.put(all, org_id, %{})}
 
           other ->
-            no_answer(report, org_id, other)
+            {no_answer(report, org_id, other), all}
         end
       end)
 
-    Map.update!(seen, :removed_devices_active, &Enum.uniq/1)
+    # Of a network that did not answer, nothing can be said.
+    withdrawn =
+      for org <- networked_orgs(), is_map_key(services, org.id), reduce: 0 do
+        count -> count + length(shares(org, services).withdraw)
+      end
+
+    seen = Map.update!(seen, :removed_devices_active, &Enum.uniq/1)
+    {%{seen | shares_to_withdraw: withdrawn}, services}
+  end
+
+  # Removed ones included, which the nodes' own lists leave out.
+  defp read_services(report, org_id, all) do
+    case read("/networks/#{org_id}/services") do
+      {:ok, %{"services" => services}} when is_list(services) ->
+        {report, Map.put(all, org_id, Map.new(services, &{{&1["node_id"], &1["port"]}, &1}))}
+
+      other ->
+        {no_answer(report, org_id, other), all}
+    end
   end
 
   defp compare_nodes(report, org_id) do
@@ -164,15 +202,26 @@ defmodule SixnetAccounts.Control.Reconcile do
   `tenant_id` is the operator's confirmation of which tenant this is. Refused,
   with the reason, unless the service is paused, the tenant is that one, and
   the control API answered for every network we made and knows at least one.
+
+  No call begins while the service is paused. So once none is being made, what
+  is read of the control API is what each of them left there.
   """
   @spec run(String.t()) :: {:ok, commands :: non_neg_integer()} | {:error, String.t()}
   def run(tenant_id) do
-    report = report()
-
     cond do
-      report.paused == nil ->
+      State.read().paused_at == nil ->
         {:error, "the service is not paused: run pause_control/1 first"}
 
+      working?() ->
+        still_working()
+
+      true ->
+        run(tenant_id, look())
+    end
+  end
+
+  defp run(tenant_id, {report, services}) do
+    cond do
       match?({:error, _reason}, report.tenant) ->
         {:error, elem(report.tenant, 1)}
 
@@ -186,11 +235,13 @@ defmodule SixnetAccounts.Control.Reconcile do
         {:error, "the control API knows none of the networks we made"}
 
       true ->
-        replace()
+        replace(services)
     end
   end
 
-  defp replace do
+  defp still_working, do: {:error, "a call is still being made: try again in a minute"}
+
+  defp replace(services) do
     Repo.transact(
       fn ->
         # Whoever is changing an account or an organisation holds one of its
@@ -199,10 +250,12 @@ defmodule SixnetAccounts.Control.Reconcile do
         Repo.query!("LOCK TABLE accounts, orgs IN EXCLUSIVE MODE")
 
         if working?() do
-          {:error, "a call is still being made: try again in a minute"}
+          still_working()
         else
+          # Before the commands that say what was still being asked for go.
+          shares = for org <- networked_orgs(), do: {org, shares(org, services)}
           cancel_unfinished()
-          written = Enum.sum_by(networked_orgs(), &org/1) + people()
+          written = Enum.sum_by(shares, fn {org, shares} -> org(org, shares) end) + people()
           resume()
           Alarm.sound(:control_reconciled, commands: written)
           {:ok, written}
@@ -249,21 +302,9 @@ defmodule SixnetAccounts.Control.Reconcile do
     do: Repo.all(from(o in Org, where: not is_nil(o.network_requested_at), order_by: o.id))
 
   # Everything about one organisation, as one lane.
-  defp org(org) do
-    members =
-      Repo.all(
-        from(m in Membership,
-          join: a in Account,
-          on: a.id == m.account_id,
-          where: m.org_id == ^org.id,
-          group_by: a.id,
-          order_by: a.id,
-          select: {a, fragment("bool_or(? IS NULL)", m.ended_at)}
-        )
-      )
-
-    {live, gone} =
-      Enum.split_with(members, fn {account, live?} -> live? and account.state == :active end)
+  defp org(org, shares) do
+    {live, gone} = members(org)
+    withdraw(shares.withdraw)
 
     removed =
       for({account, _live?} <- gone, do: Commands.remove_member(org, account.id, nil, opts())) ++
@@ -276,13 +317,25 @@ defmodule SixnetAccounts.Control.Reconcile do
       else
         [Commands.put_network(org, nil, opts())] ++
           for({account, _live?} <- live, do: Commands.add_member(org, account, nil, opts())) ++
-          for(
-            share <- live_shares(org, Enum.map(live, &elem(&1, 0).id)),
-            do: Commands.share_port(org, share, nil, opts())
-          )
+          for(share <- shares.send, do: Commands.share_port(org, share, nil, opts()))
       end
 
     length(removed) + length(rest)
+  end
+
+  # Those who are in it, and those who were.
+  defp members(org) do
+    Repo.all(
+      from(m in Membership,
+        join: a in Account,
+        on: a.id == m.account_id,
+        where: m.org_id == ^org.id,
+        group_by: a.id,
+        order_by: a.id,
+        select: {a, fragment("bool_or(? IS NULL)", m.ended_at)}
+      )
+    )
+    |> Enum.split_with(fn {account, live?} -> live? and account.state == :active end)
   end
 
   # A device is revoked through its owner's personal organisation.
@@ -321,9 +374,45 @@ defmodule SixnetAccounts.Control.Reconcile do
     )
   end
 
-  # The live shares of live members, on devices not removed. One whose
-  # `share` was not sent, or not answered, would otherwise be lost with its
-  # command, and the port left closed while it shows as shared here.
+  # The organisation's live shares, by what becomes of each.
+  defp shares(org, services) do
+    {live, _gone} = members(org)
+    there = Map.get(services, org.id, %{})
+    asked = asked_for(org)
+
+    org
+    |> live_shares(Enum.map(live, &elem(&1, 0).id))
+    |> Enum.group_by(&fate(&1, there[{&1.node_id, &1.port}], &1.id in asked))
+    |> Enum.into(%{keep: [], send: [], withdraw: []})
+  end
+
+  # `service` is what the control API has on the share's port, if anything, and
+  # `asked?` is whether a command that asks for it is unfinished.
+  defp fate(%Share{kind: kind}, %{"state" => "approved", "kind" => kind}, _asked?), do: :keep
+  defp fate(_share, %{"state" => "removed"}, _asked?), do: :withdraw
+  defp fate(_share, _service, true), do: :send
+  defp fate(_share, _service, false), do: :withdraw
+
+  defp asked_for(%Org{id: id}) do
+    Repo.all(
+      from(c in Command,
+        where: c.lane == ^id and c.kind == :share_port,
+        where: c.state in ^Command.unfinished(),
+        select: fragment("?->>'share_id'", c.body)
+      )
+    )
+  end
+
+  # From here they are among `withdrawn_shares/1`, which are closed there.
+  defp withdraw(shares) do
+    now = DateTime.utc_now()
+
+    Repo.update_all(from(s in Share, where: s.id in ^Enum.map(shares, & &1.id)),
+      set: [removed_at: now, updated_at: now]
+    )
+  end
+
+  # The live shares of live members, on devices not removed.
   defp live_shares(%Org{id: id}, members) do
     removed =
       from(d in Device,

@@ -11,6 +11,7 @@ defmodule SixnetAccounts.Control.ReconcileTest do
   alias SixnetAccounts.Control.Lanes
   alias SixnetAccounts.Control.State
   alias SixnetAccounts.Orgs.Org
+  alias SixnetAccounts.Orgs.Share
   alias SixnetAccounts.Release
 
   setup do
@@ -68,6 +69,29 @@ defmodule SixnetAccounts.Control.ReconcileTest do
         order_by: c.seq,
         select: {c.kind, c.account_id}
       )
+    )
+  end
+
+  # The control API as it has these services, each in its own network.
+  defp there(services) do
+    ControlStub.answer_with(fn call ->
+      case {call.method, String.split(call.path, "/", trim: true)} do
+        {"GET", ["networks", id, "services"]} -> {200, %{services: services[id] || []}}
+        _other -> :ok
+      end
+    end)
+  end
+
+  defp service(share, state, fields \\ %{}) do
+    Map.merge(
+      %{
+        id: share.service_id || UUIDv7.generate(),
+        node_id: share.node_id,
+        port: share.port,
+        kind: share.kind,
+        state: state
+      },
+      fields
     )
   end
 
@@ -162,6 +186,30 @@ defmodule SixnetAccounts.Control.ReconcileTest do
       assert seen.removed_devices_active == [removed.node_id]
     end
 
+    test "counts the shares that reconciling would withdraw, and withdraws none" do
+      {ada, org} = settled!()
+      [open, closed, unknown] = for port <- 1..3, do: share!(org, ada, port: port)
+      asked = share!(org, ada, port: 4)
+      command!(fn -> Commands.share_port(org, asked, nil) end)
+      shares = Repo.all(from(s in Share, order_by: s.id))
+
+      there(%{org.id => [service(open, "approved"), service(closed, "removed")]})
+      assert %{shares_to_withdraw: 2, unanswered: []} = report()
+      assert Repo.all(from(s in Share, order_by: s.id)) == shares
+      refute Repo.reload!(unknown).removed_at
+
+      # A network that is not there has none of them.
+      ControlStub.answer_with(fn _call -> {404, %{error: "not_found"}} end)
+      assert %{shares_to_withdraw: 3} = report()
+
+      # Of one that did not answer, nothing is said.
+      ControlStub.answer_with(fn call ->
+        if call.path =~ "/services", do: :no_answer, else: :ok
+      end)
+
+      assert %{shares_to_withdraw: 0, unanswered: [_org]} = report()
+    end
+
     test "asks nothing with a credential that names another tenant" do
       settled!()
       ControlStub.full_calls()
@@ -187,13 +235,32 @@ defmodule SixnetAccounts.Control.ReconcileTest do
       ControlStub.answer_with(fn _call -> {401, %{error: "unauthorized"}} end)
       assert refused!() =~ "did not answer"
 
+      # Its services are read as well, and all of it must be answered.
+      for answer <- [
+            :no_answer,
+            {404, %{error: "not_found"}},
+            {503, %{error: "unavailable"}},
+            {200, %{services: nil}}
+          ] do
+        ControlStub.answer_with(fn call ->
+          if call.path == "/networks/#{org.id}/services", do: answer, else: :ok
+        end)
+
+        assert refused!() =~ "did not answer"
+      end
+
       ControlStub.answer_with(fn _call -> :ok end)
+      ControlStub.full_calls()
 
       Repo.update_all(from(l in Lane, where: l.lane == ^org.id),
         set: [lease_expires_at: DateTime.add(DateTime.utc_now(), 30)]
       )
 
+      # Nothing is read before that call has ended: it may change what is read.
       assert refused!() =~ "still being made"
+      assert ControlStub.calls() == []
+
+      Repo.update_all(from(l in Lane, where: l.lane == ^org.id), set: [lease_expires_at: nil])
 
       ControlStub.configure(credential: "sixnet_0193a000-0000-7000-8000-0000000000ff_x")
       assert refused!("0193a000-0000-7000-8000-0000000000ff") =~ "another tenant"
@@ -337,10 +404,108 @@ defmodule SixnetAccounts.Control.ReconcileTest do
     test "leaves a port that has been shared again open" do
       {ada, personal} = settled!()
       old = share!(personal, ada, service_id: UUIDv7.generate(), removed_at: DateTime.utc_now())
-      share!(personal, ada, service_id: old.service_id, node_id: old.node_id)
+      again = share!(personal, ada, service_id: old.service_id, node_id: old.node_id)
+      closing = command!(fn -> Commands.unshare_port(personal, old, nil) end)
+      there(%{personal.id => [service(again, "approved")]})
       pause!()
       reconcile!()
-      assert written(personal.id) == [put_network: nil, add_member: ada.id, share_port: ada.id]
+      assert Repo.reload!(closing).state == :cancelled
+      assert written(personal.id) == [put_network: nil, add_member: ada.id]
+      refute Repo.reload!(again).removed_at
+    end
+
+    test "opens no port again: a live share is kept, asked for or withdrawn" do
+      {ada, personal} = settled!()
+
+      cases = [
+        # Whether it is still being asked for, what is on its port there, and
+        # what becomes of it.
+        {:finished, "approved", :kept},
+        {:finished, "declared", :withdrawn},
+        {:finished, "removed", :withdrawn},
+        {:finished, nil, :withdrawn},
+        {:finished, "another kind", :withdrawn},
+        {:queued, "approved", :kept},
+        {:queued, "declared", :sent},
+        {:queued, "removed", :withdrawn},
+        {:queued, nil, :sent},
+        {:queued, "another kind", :sent},
+        {:unanswered, nil, :sent},
+        {:waiting, nil, :sent}
+      ]
+
+      shares =
+        for {{asked, state, fate}, port} <- Enum.with_index(cases, 1) do
+          share = share!(personal, ada, port: port, service_id: UUIDv7.generate())
+          command = command!(fn -> Commands.share_port(personal, share, nil) end)
+          asked = if asked == :finished, do: :delivered, else: asked
+          Repo.update_all(from(c in Command, where: c.id == ^command.id), set: [state: asked])
+
+          service =
+            case state do
+              nil -> nil
+              "another kind" -> service(share, "approved", %{kind: "db"})
+              state -> service(share, state)
+            end
+
+          {share, service, fate}
+        end
+
+      # The same ports of another device, which say nothing of this one's.
+      others = for {share, _, _} <- shares, do: service(share, "approved", %{node_id: "other"})
+      services = for {_share, service, _fate} <- shares, service, do: service
+      there(%{personal.id => services ++ others})
+      pause!()
+      assert %{shares_to_withdraw: 5} = report()
+      reconcile!()
+
+      fates =
+        for {share, _service, _fate} <- shares do
+          kinds =
+            Repo.all(
+              from(c in Command,
+                where: c.reconciling and fragment("?->>'share_id'", c.body) == ^share.id,
+                select: c.kind
+              )
+            )
+
+          case {Repo.reload!(share).removed_at, kinds} do
+            {nil, []} -> :kept
+            {nil, [:share_port]} -> :sent
+            {%DateTime{}, [:unshare_port]} -> :withdrawn
+          end
+        end
+
+      assert fates == for({_asked, _state, fate} <- cases, do: fate)
+
+      # Closed first, and opened last.
+      kinds = personal.id |> written() |> Keyword.keys()
+
+      assert kinds ==
+               List.duplicate(:unshare_port, 5) ++
+                 [:put_network, :add_member] ++ List.duplicate(:share_port, 5)
+    end
+
+    test "withdraws the shares of a network that is not there, but for one still asked for" do
+      {ada, personal} = settled!()
+      {_bob, _found} = settled!()
+      had = share!(personal, ada, service_id: UUIDv7.generate())
+      asked = share!(personal, ada, port: 80)
+      command!(fn -> Commands.share_port(personal, asked, nil) end)
+
+      ControlStub.answer_with(fn call ->
+        if call.path == "/networks/#{personal.id}",
+          do: {404, %{error: "not_found"}},
+          else: :ok
+      end)
+
+      pause!()
+      reconcile!()
+      assert Repo.reload!(had).removed_at
+      refute Repo.reload!(asked).removed_at
+
+      assert written(personal.id) ==
+               [unshare_port: ada.id, put_network: nil, add_member: ada.id, share_port: ada.id]
     end
 
     test "loses neither an unfinished share nor an unfinished unshare, and restores neither" do

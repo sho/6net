@@ -93,17 +93,51 @@ defmodule SixnetAccountsWeb.SharesWebTest do
       end
     end
 
-    test "the same share again sends nothing more; another kind on the port is refused", ctx do
+    test "the same share again is asked for again; another kind on the port is refused", ctx do
       body = %{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"}
       assert %{"in_force" => true} = ctx.text |> share(body) |> json_response(200)
-      ControlStub.full_calls()
+      first = ControlStub.full_calls()
+      [before] = Repo.all(Share)
 
       assert %{"in_force" => true} = ctx.text |> share(body) |> json_response(200)
-      assert ControlStub.calls() == []
-      assert length(commands(:share_port)) == 1
+      again = ControlStub.full_calls()
+      assert Enum.map(again, &{&1.method, &1.path}) == Enum.map(first, &{&1.method, &1.path})
+      # A call of its own, not the first one's answer over again.
+      assert MapSet.disjoint?(MapSet.new(first, & &1.key), MapSet.new(again, & &1.key))
+      assert Enum.all?(again, &(&1.actor.id == ctx.ada.id))
+
+      # The same share, and when it was last asked for.
+      assert [share] = Repo.all(Share)
+      assert %{share | updated_at: before.updated_at} == before
+      assert DateTime.after?(share.updated_at, before.updated_at)
 
       assert %{"error" => "port_taken"} =
                ctx.text |> share(%{body | "kind" => "api"}) |> json_response(409)
+
+      assert length(commands(:share_port)) == 2
+    end
+
+    test "again while it is on its way, it is not asked for twice", ctx do
+      body = %{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"}
+      ControlStub.answer_with(fn _call -> :no_answer end)
+      assert %{"in_force" => false} = ctx.text |> share(body) |> json_response(200)
+      [before] = Repo.all(Share)
+      assert %{"in_force" => false} = ctx.text |> share(body) |> json_response(200)
+      assert [%Command{state: :unanswered}] = commands(:share_port)
+      assert [share] = Repo.all(Share)
+      assert DateTime.after?(share.updated_at, before.updated_at)
+    end
+
+    test "again, and refused, the port is not shared", ctx do
+      body = %{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"}
+      assert %{"in_force" => true} = ctx.text |> share(body) |> json_response(200)
+
+      ControlStub.answer_with(fn call ->
+        if call.path =~ "/services/", do: {409, %{error: "node_not_active"}}, else: :ok
+      end)
+
+      assert %{"error" => "device_not_in_org"} = ctx.text |> share(body) |> json_response(409)
+      assert [%Share{removed_at: %DateTime{}}] = Repo.all(Share)
     end
 
     test "refuses what is not a share of this device in a named organisation", ctx do
@@ -361,11 +395,7 @@ defmodule SixnetAccountsWeb.SharesWebTest do
     end
 
     test "a share never sent is cancelled, and nothing is sent", ctx do
-      # Held, so nothing is sent while the share is written.
-      Repo.insert_all(SixnetAccounts.Control.Lane, [%{lane: ctx.acme.id, next_seq: 1}],
-        on_conflict: [set: [stopped_at: DateTime.utc_now()]],
-        conflict_target: :lane
-      )
+      hold_lane!(ctx.acme)
 
       assert %{"in_force" => false} =
                ctx.text
@@ -378,6 +408,52 @@ defmodule SixnetAccountsWeb.SharesWebTest do
       assert [%Command{state: :cancelled}] = commands(:share_port)
       assert commands(:unshare_port) == []
       assert ControlStub.calls() == []
+    end
+  end
+
+  # Nothing is sent in it until it is let go on.
+  defp hold_lane!(org, stopped_at \\ DateTime.utc_now()) do
+    Repo.insert_all(SixnetAccounts.Control.Lane, [%{lane: org.id, next_seq: 1}],
+      on_conflict: [set: [stopped_at: stopped_at]],
+      conflict_target: :lane
+    )
+  end
+
+  describe "unsharing what was asked for again" do
+    test "closes the port though the second asking was not sent", ctx do
+      body = %{"org" => ctx.acme.slug, "port" => 22, "kind" => "ssh"}
+
+      for first <- [:delivered, :unanswered] do
+        Repo.delete_all(Command)
+        Repo.delete_all(Share)
+        # Her "add", which sharing goes by.
+        command = add!(ctx.acme, ctx.ada)
+        Repo.update_all(from(c in Command, where: c.id == ^command.id), set: [state: :delivered])
+
+        if first == :unanswered, do: ControlStub.answer_with(fn _call -> :no_answer end)
+        share(ctx.text, body)
+        ControlStub.answer_with(fn _call -> :ok end)
+        assert [%Command{state: ^first} = sent] = commands(:share_port)
+
+        # An operator's reconciliation puts another in the place of one that
+        # was sent and never answered.
+        if first == :unanswered do
+          Repo.update_all(from(c in Command, where: c.id == ^sent.id), set: [state: :cancelled])
+        end
+
+        hold_lane!(ctx.acme)
+        assert %{"in_force" => false} = ctx.text |> share(body) |> json_response(200)
+        assert [_first, %Command{state: :queued}] = commands(:share_port)
+        ControlStub.full_calls()
+
+        ctx.text |> unshare(%{"org" => ctx.acme.slug, "port" => 22}) |> json_response(200)
+        assert [_first, %Command{state: :cancelled}] = commands(:share_port)
+        assert [%Command{state: :queued}] = commands(:unshare_port)
+
+        hold_lane!(ctx.acme, nil)
+        assert Lanes.deliver(ctx.acme.id) == :done
+        assert [%Command{state: :delivered}] = commands(:unshare_port)
+      end
     end
   end
 

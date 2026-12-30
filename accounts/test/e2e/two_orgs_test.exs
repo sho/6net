@@ -1810,17 +1810,43 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     share!(ctx, token, den, 22, "ssh")
     assert [%{"port" => 22}] = shares_of(ctx, token, laptop)
 
-    # Kept out with nobody here to hear of it, the reader withdraws the share.
-    %Device{enrollment_id: claim} = Repo.get!(Device, laptop)
+    # Kept out, or let back, with nobody here to hear of it.
+    unheard = fn method ->
+      %Device{enrollment_id: claim} = Repo.get!(Device, laptop)
 
-    assert {:ok, %{"absent" => true}} =
-             Direct.change(ada, "abs", %{
-               method: :put,
-               path: "/networks/#{den.id}/nodes/#{laptop}/absence",
-               body: %{"enrollment_id" => claim}
-             })
+      assert {:ok, %{"absent" => absent}} =
+               Direct.change(ada, "abs", %{
+                 method: method,
+                 path: "/networks/#{den.id}/nodes/#{laptop}/absence",
+                 body: %{"enrollment_id" => claim}
+               })
+
+      assert absent == (method == :put)
+    end
+
+    service = fn ->
+      path = "/networks/#{den.id}/services?node_id=#{laptop}"
+      assert %{"services" => [%{"port" => 22} = service]} = api!(native, :get, path, 200)
+      service["state"]
+    end
 
     live = from(s in Share, where: s.org_id == ^den.id and is_nil(s.removed_at))
+
+    # It lost its place and has it again between two reads, so the share is live
+    # here still. The port is closed, and opens when `6net share` asks for it.
+    unheard.(:put)
+    unheard.(:delete)
+    addressed!(native, den.id, laptop)
+    assert [%Share{id: share}] = Repo.all(live)
+    assert service.() == "removed"
+    assert shares_of(ctx, token, laptop) == []
+    share!(ctx, token, den, 22, "ssh")
+    assert service.() == "approved"
+    assert [%{"port" => 22}] = shares_of(ctx, token, laptop)
+    assert [%Share{id: ^share}] = Repo.all(live)
+
+    # Kept out so, and not let back, the reader withdraws the share.
+    unheard.(:put)
     assert Repo.exists?(live)
     read_events_until(fn -> not Repo.exists?(live) end)
     deliver_all()
