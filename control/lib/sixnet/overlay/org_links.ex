@@ -90,6 +90,7 @@ defmodule Sixnet.Overlay.OrgLinks do
   alias Sixnet.Overlay.OrgEgress
   alias Sixnet.Overlay.OrgLink
   alias Sixnet.Overlay.PlaceAbsence
+  alias Sixnet.Overlay.PlaceStanding
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Policy.Compiler
   alias Sixnet.Overlay.ReachGrant
@@ -669,7 +670,8 @@ defmodule Sixnet.Overlay.OrgLinks do
   a device that waits for approval there, which no reconcile does
   (`Sixnet.Overlay.DeviceApproval`): it is the link's until it is approved. Nor
   one of a device its person keeps out of the network
-  (`Sixnet.Overlay.PlaceAbsence`).
+  (`Sixnet.Overlay.PlaceAbsence`) or that the network has taken out
+  (`Sixnet.Overlay.PlaceStanding`).
 
   In an open network with a gateway: a reconcile places a device in no other.
   Reads only. In the order of the network's slug, then the device's label.
@@ -700,6 +702,7 @@ defmodule Sixnet.Overlay.OrgLinks do
             is_nil(membership.ended_at),
         where: not is_nil(place.link_id) and is_nil(network.closed_at),
         where: not exists(waiting) and not exists(PlaceAbsence.here()),
+        where: not exists(PlaceStanding.here(:removed)),
         select: %{
           network: network,
           node_id: place.node_id,
@@ -801,7 +804,7 @@ defmodule Sixnet.Overlay.OrgLinks do
   end
 
   # Of these nodes, the people's whose own place in the link's consumer has
-  # ended, not by an administrator, and who are no members there. Not one its
+  # ended, not by a decision, and who are no members there. Not one its
   # person keeps out.
   defp ended_of_people(%OrgLink{consumer_org: consumer, provider_org: provider}, node_ids) do
     node_ids =
@@ -816,7 +819,7 @@ defmodule Sixnet.Overlay.OrgLinks do
       select: place
     )
     |> Repo.all()
-    |> Enum.reject(&UserGrants.ended_by_an_administrator?/1)
+    |> Enum.reject(&UserGrants.taken_out?(&1.node_id, consumer.id, &1))
     |> Enum.map(fn %NodeGrant{node_id: node_id, dns_label: label} ->
       %{network: consumer, node_id: node_id, label: label, to: provider.slug}
     end)
@@ -1081,14 +1084,15 @@ defmodule Sixnet.Overlay.OrgLinks do
       guests = active_guests(link)
 
       # Not those in the consumer in their own right, or to be, nor those their
-      # person keeps out of it. The writer asks this again under its locks; here
-      # it saves asking the writer.
+      # person keeps out of it or it has taken out. The writer asks this again
+      # under its locks; here it saves asking the writer.
       node_ids = Map.keys(exported)
 
       theirs =
         exported
         |> Map.drop(of_members(consumer.id, node_ids))
         |> Map.drop(PlaceAbsence.node_ids(consumer.id, node_ids))
+        |> Map.drop(PlaceStanding.removed(consumer.id, node_ids))
 
       wanted =
         case mode do
@@ -1163,7 +1167,7 @@ defmodule Sixnet.Overlay.OrgLinks do
 
   # The exported nodes that need nothing made in the consumer: one with an
   # active place of its own there, which a guest never replaces; one whose own
-  # there has ended, where it is a machine's or an administrator ended it; one
+  # there has ended, where it is a machine's or a decision ended it; one
   # whose guest is active under this link and named for its provider; and one
   # whose guest is active under another link that is itself active, which is
   # left to that link.
@@ -1185,7 +1189,7 @@ defmodule Sixnet.Overlay.OrgLinks do
     |> Repo.all()
     |> Enum.filter(fn
       {%NodeGrant{link_id: nil, status: :inactive} = own, owner_id} ->
-        is_nil(owner_id) or UserGrants.ended_by_an_administrator?(own)
+        is_nil(owner_id) or UserGrants.taken_out?(own.node_id, consumer_id, own)
 
       {%NodeGrant{link_id: ^link_id} = guest, _owner_id} ->
         NodeGrant.named_for?(guest, link.provider_org.slug)

@@ -32,6 +32,7 @@ defmodule Sixnet.Overlay.PlaceAbsenceConcurrencyTest do
   alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.PlaceAbsence
+  alias Sixnet.Overlay.PlaceStanding
   alias Sixnet.Overlay.Roster
   alias Sixnet.Overlay.UserGrants
   alias Sixnet.Overlay.UserGrantWorker
@@ -94,14 +95,47 @@ defmodule Sixnet.Overlay.PlaceAbsenceConcurrencyTest do
     assert place(ctx) == nil
   end
 
-  test "a decision of the network's made meanwhile waits, and is refused", ctx do
+  test "a decision of the network's made meanwhile waits, and is written down", ctx do
     keeping = held_after(fn -> keep_out(ctx) end)
     letting_in = Task.async(fn -> unboxed(fn -> put_place(ctx) end) end)
     assert eventually(fn -> waiting_for_advisory_lock() == 1 end)
 
     assert {:ok, %{absent: true}} = resume(keeping)
-    assert {:error, :absent} = Task.await(letting_in, 20_000)
+    assert {:ok, :absent} = Task.await(letting_in, 20_000)
     assert place(ctx) == nil
+    assert standing(ctx) == :in
+  end
+
+  test "a removal beside the run that gives the place back holds, whichever is first", ctx do
+    assert :ok = unboxed(fn -> grant(ctx) end)
+
+    for {first, second} <- [{&run/1, &end_place/1}, {&end_place/1, &run/1}] do
+      {:ok, _place} = unboxed(fn -> put_place(ctx) end)
+      {:ok, _absent} = unboxed(fn -> keep_out(ctx) end)
+      {:ok, _let_back} = unboxed(fn -> let_back(ctx) end)
+      assert standing(ctx) == :in
+
+      going = held_after(fn -> {:ok, first.(ctx)} end)
+      after_it = Task.async(fn -> unboxed(fn -> second.(ctx) end) end)
+      assert eventually(fn -> waiting_for_advisory_lock() == 1 end)
+      assert {:ok, _done} = resume(going)
+      Task.await(after_it, 20_000)
+
+      assert :ok = unboxed(fn -> run(ctx) end)
+      assert %NodeGrant{status: :inactive} = place(ctx)
+    end
+  end
+
+  test "a decision beside the end of the membership does not outlast it", ctx do
+    assert {:ok, _absent} = unboxed(fn -> keep_out(ctx) end)
+    person = unboxed(fn -> Repo.get!(Subject, ctx.person) end)
+
+    deciding = held_after(fn -> put_place(ctx) end)
+    ending = Task.async(fn -> unboxed(fn -> Roster.end_membership(person, ctx.network) end) end)
+    assert eventually(fn -> waiting_for_advisory_lock() == 1 end)
+    assert {:ok, :absent} = resume(deciding)
+    assert {:ok, _ended} = Task.await(ending, 20_000)
+    assert standing(ctx) in [nil, :left]
   end
 
   test "keeping it out while its place is made waits, and ends the place", ctx do
@@ -160,6 +194,12 @@ defmodule Sixnet.Overlay.PlaceAbsenceConcurrencyTest do
 
   defp let_back(ctx),
     do: UserGrants.end_absence(actor(ctx), %Node{id: ctx.laptop}, ctx.network, nil)
+
+  defp end_place(ctx),
+    do: UserGrants.end_place(actor(ctx), %Node{id: ctx.laptop}, ctx.network, nil)
+
+  defp standing(ctx),
+    do: unboxed(fn -> PlaceStanding.of(ctx.laptop, ctx.network.id) end)
 
   defp put_place(ctx),
     do: UserGrants.put_place(actor(ctx), %Node{id: ctx.laptop}, ctx.network, nil)

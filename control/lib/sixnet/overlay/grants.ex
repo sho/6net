@@ -129,6 +129,7 @@ defmodule Sixnet.Overlay.Grants do
   alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.OwnerReach
   alias Sixnet.Overlay.PlaceAbsence
+  alias Sixnet.Overlay.PlaceStanding
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Policy.Validator
   alias Sixnet.Overlay.Prefix
@@ -215,8 +216,10 @@ defmodule Sixnet.Overlay.Grants do
              :ok <- node_active(node.id),
              %Node{status: :active} = node <-
                Node |> Repo.get!(node.id) |> NodeClaims.seen_in(org_id),
-             false <- PlaceAbsence.absent?(node.id, org_id) do
-          place_grant(actor, grant_id, node, org_id, [])
+             false <- PlaceAbsence.absent?(node.id, org_id),
+             {:ok, grant} <- place_grant(actor, grant_id, node, org_id, []) do
+          :ok = PlaceStanding.drop(node.id, org_id)
+          {:ok, grant}
         else
           true -> {:error, :absent}
           %Node{} -> {:error, :node_not_claimed}
@@ -276,7 +279,8 @@ defmodule Sixnet.Overlay.Grants do
 
   ## A network that asks for approval
 
-  A person's device that waits there (`Sixnet.Overlay.DeviceApproval.waiting?/2`)
+  A person's device that it has not let in
+  (`Sixnet.Overlay.DeviceApproval.unapproved?/2`)
   is `:obsolete`: no place is made, none is brought back and a link's is not
   taken over. It is asked under the locks, which the setting is written under too.
   `:approved` in `opts` says that somebody decided about this device in this
@@ -285,10 +289,18 @@ defmodule Sixnet.Overlay.Grants do
 
   ## A device its person keeps out
 
-  One that is absent from the network (`Sixnet.Overlay.PlaceAbsence`) is
-  `:obsolete` too, whatever is in `opts`. It is asked under the locks an absence
-  is written under, and so it is by `grant/3`, `{:error, :absent}`, and by
-  `ensure_link_guest/5`.
+  Where a place would be made or brought back for one that is absent from the
+  network (`Sixnet.Overlay.PlaceAbsence`), whatever is in `opts`, none is. That it
+  would have one is written down (`Sixnet.Overlay.PlaceStanding`) and the answer
+  is `{:ok, :absent}`: not an `{:error, _}`, which would take what is written with
+  it. It is asked under the locks an absence is written under, and so it is by
+  `grant/3`, `{:error, :absent}`, and by `ensure_link_guest/5`.
+
+  A device that the network took out meanwhile is `:obsolete`, and `:approved` is
+  what brings it back. A place that is made ends the device's standing. One that
+  somebody decided while the device was absent is made here later, by a job: its
+  `granted` or `reactivated` is by whoever decided, with the time in its payload as
+  `decided_at`.
 
   ## A place that is a link's
 
@@ -309,7 +321,7 @@ defmodule Sixnet.Overlay.Grants do
   is active is answered as it stands, and one that has ended is `:obsolete`.
   """
   @spec ensure(term(), Node.t(), Network.ref(), keyword()) ::
-          {:ok, NodeGrant.t()} | {:error, term()}
+          {:ok, NodeGrant.t() | :absent} | {:error, term()}
   def ensure(actor, node, organization, opts \\ [])
 
   def ensure(actor, %Node{} = node, %{id: org_id} = organization, opts) do
@@ -343,7 +355,7 @@ defmodule Sixnet.Overlay.Grants do
   inside another transaction (the moduledoc).
   """
   @spec ensure_in_transaction(term(), Node.t(), Network.ref(), keyword()) ::
-          {:ok, NodeGrant.t()} | {:error, term()}
+          {:ok, NodeGrant.t() | :absent} | {:error, term()}
   def ensure_in_transaction(
         actor,
         %Node{} = node,
@@ -385,36 +397,64 @@ defmodule Sixnet.Overlay.Grants do
   # `place_grant/5` mints the `dns_label` from, so the label reflects the name as
   # it stands at grant time (the moduledoc rule) and not a pre-lock snapshot.
   defp ensure_under_locks(actor, grant_id, node_id, org_id, opts) do
-    causation = Keyword.take(opts, [:causation_id])
-
     case owned_node(node_id, org_id, opts[:owner_id]) do
       %Node{status: :active} = node ->
-        place = existing_grant(node_id, org_id)
+        case existing_grant(node_id, org_id) do
+          %NodeGrant{status: :active, link_id: nil} = own ->
+            {:ok, own}
 
-        cond do
-          match?(%NodeGrant{status: :active, link_id: nil}, place) ->
-            {:ok, place}
-
-          PlaceAbsence.absent?(node_id, org_id) ->
-            {:error, :obsolete}
-
-          opts[:approved] != true and DeviceApproval.waiting?(node_id, org_id) ->
-            {:error, :obsolete}
-
-          is_nil(place) ->
-            place_grant(actor, grant_id, node, org_id, causation)
-
-          is_nil(place.link_id) ->
-            reactivate(actor, place, causation)
-
-          true ->
-            take_from_link(actor, place, node, causation)
+          place ->
+            standing = PlaceStanding.get(node_id, org_id)
+            ensure_own_place(actor, grant_id, node, org_id, place, standing, opts)
         end
 
       _revoked_or_gone ->
         {:error, :obsolete}
     end
   end
+
+  defp ensure_own_place(actor, grant_id, node, org_id, place, standing, opts) do
+    approved? = opts[:approved] == true
+
+    cond do
+      not approved? and match?(%PlaceStanding{standing: :removed}, standing) ->
+        {:error, :obsolete}
+
+      not approved? and DeviceApproval.unapproved?(node.id, org_id) ->
+        {:error, :obsolete}
+
+      PlaceAbsence.absent?(node.id, org_id) ->
+        :ok = PlaceStanding.put(node.id, org_id, :in, if(approved?, do: actor))
+        {:ok, :absent}
+
+      true ->
+        {actor, payload} = in_whose_name(actor, if(not approved?, do: standing))
+        opts = opts |> Keyword.take([:causation_id]) |> Keyword.put(:payload, payload)
+
+        with {:ok, own} <- own_place(actor, grant_id, node, org_id, place, opts) do
+          :ok = PlaceStanding.drop(node.id, org_id)
+          {:ok, own}
+        end
+    end
+  end
+
+  # A place that was decided while its device was kept out is made by a job, later.
+  # Its event is by whoever decided, and says when they did.
+  defp in_whose_name(actor, standing) do
+    case PlaceStanding.decision(standing) do
+      {decider, at} -> {decider, %{"decided_at" => DateTime.to_iso8601(at)}}
+      nil -> {actor, %{}}
+    end
+  end
+
+  defp own_place(actor, grant_id, node, org_id, nil, opts),
+    do: place_grant(actor, grant_id, node, org_id, opts)
+
+  defp own_place(actor, _grant_id, _node, _org_id, %NodeGrant{link_id: nil} = ended, opts),
+    do: reactivate(actor, ended, opts)
+
+  defp own_place(actor, _grant_id, node, _org_id, %NodeGrant{} = a_links, opts),
+    do: take_from_link(actor, a_links, node, opts)
 
   # A place that is a link's, asked for in the device's own right.
   defp take_from_link(_actor, %NodeGrant{status: status} = place, %Node{user_id: nil}, _opts),
@@ -462,11 +502,17 @@ defmodule Sixnet.Overlay.Grants do
     with {:ok, %NodeGrant{status: :inactive}} <- end_place(actor, place, reason) do
       moved = %{
         kind: "reactivated",
-        payload: %{
-          "link_id" => to.link_id,
-          "dns_label" => mint_dns_label(to.segments, org_id, grant_id)
-        }
+        payload:
+          with_decision(
+            %{
+              "link_id" => to.link_id,
+              "dns_label" => mint_dns_label(to.segments, org_id, grant_id)
+            },
+            opts
+          )
       }
+
+      opts = Keyword.take(opts, [:causation_id])
 
       events = if(is_nil(to.link_id), do: clear_tags(place), else: []) ++ [moved]
 
@@ -569,7 +615,7 @@ defmodule Sixnet.Overlay.Grants do
                actor,
                grant_id,
                org_id,
-               [%{kind: "granted", payload: payload}],
+               [%{kind: "granted", payload: with_decision(payload, opts)}],
                Keyword.take(opts, [:causation_id])
              ),
            {:ok, _derived} <- derive_for_grant(actor, grant, List.last(appended).id) do
@@ -577,6 +623,8 @@ defmodule Sixnet.Overlay.Grants do
       end
     end
   end
+
+  defp with_decision(payload, opts), do: Map.merge(payload, Keyword.get(opts, :payload, %{}))
 
   # A grant deactivated while its node stayed active — a membership that ended
   # and came back — is the same grant again: the slot was never given up and
@@ -589,7 +637,8 @@ defmodule Sixnet.Overlay.Grants do
   # the place ended. That is in the same append, so no reader sees the place
   # active with it.
   defp reactivate(actor, %NodeGrant{id: grant_id, organization_id: org_id} = ended, opts) do
-    events = clear_tags(ended) ++ [%{kind: "reactivated", payload: %{}}]
+    events = clear_tags(ended) ++ [%{kind: "reactivated", payload: with_decision(%{}, opts)}]
+    opts = Keyword.take(opts, [:causation_id])
 
     # This grant's subject lock is taken here, after `node_events`. Safe: we
     # already hold its org lock, and every holder of that subject lock takes
@@ -1239,7 +1288,9 @@ defmodule Sixnet.Overlay.Grants do
 
   defp end_once(actor, grant_id, org_id, reason, opts \\ []) do
     case Repo.get!(NodeGrant, grant_id) do
-      %NodeGrant{status: :active} ->
+      %NodeGrant{status: :active, node_id: node_id} ->
+        # What was said of the device while it had no place is over.
+        :ok = PlaceStanding.drop(node_id, org_id)
         under = for {:claim_id, id} <- opts, into: %{}, do: {"claim_id", id}
         payload = Map.put(under, "reason", reason)
         append(actor, grant_id, org_id, [%{kind: "deactivated", payload: payload}])
@@ -1351,8 +1402,8 @@ defmodule Sixnet.Overlay.Grants do
   So is any device with an active place of its own there, and a machine's with
   one that has ended. A person's own place that has ended is the link's to take
   once the person is no member: it is the same row, on the same host index,
-  under the link's name for it. One an administrator ended is not
-  (`Sixnet.Overlay.UserGrants.ended_by_an_administrator?/1`), and is
+  under the link's name for it. One of a device that a decision took out is not
+  (`Sixnet.Overlay.UserGrants.taken_out?/3`), and is
   `{:ok, :already_member}` as well.
 
   A place that is active under another link stays that link's for as long as the
@@ -1457,20 +1508,24 @@ defmodule Sixnet.Overlay.Grants do
     end
   end
 
-  defp place_link_guest(actor, node_id, org_id, {link_id, name}, owner_id) do
+  defp place_link_guest(actor, node_id, org_id, link, owner_id) do
+    place = existing_grant(node_id, org_id)
+
+    if owner_id && UserGrants.taken_out?(node_id, org_id, place),
+      do: {:ok, :already_member},
+      else: link_place(actor, node_id, org_id, link, owner_id, place)
+  end
+
+  defp link_place(actor, node_id, org_id, {link_id, name}, owner_id, place) do
     {_source_label, provider_slug} = name
 
-    case existing_grant(node_id, org_id) do
+    case place do
       %NodeGrant{link_id: nil, status: :inactive} = own when not is_nil(owner_id) ->
         to = %{link_id: link_id, segments: link_segments(name)}
 
-        if UserGrants.ended_by_an_administrator?(own) do
-          {:ok, :already_member}
-        else
-          with {:ok, grant, _event_id} <-
-                 hand_over(actor, own, to, "its owner is not a member", []),
-               do: {:ok, grant}
-        end
+        with {:ok, grant, _event_id} <-
+               hand_over(actor, own, to, "its owner is not a member", []),
+             do: {:ok, grant}
 
       %NodeGrant{link_id: nil} ->
         {:ok, :already_member}
