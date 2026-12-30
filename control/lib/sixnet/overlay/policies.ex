@@ -441,6 +441,9 @@ defmodule Sixnet.Overlay.Policies do
       organization's lock, which is what decides.
     * `:clock` — what the tests' time is told by, as
       `Sixnet.Overlay.Policy.Tester` takes it.
+    * `:record` — called with what this answers, the policy and what its check
+      found, as the last thing in the transaction that writes the policy.
+      Anything but `:ok` is the save's answer, and nothing is written.
 
   The policy is checked, its tests run and its warnings found before the
   organization's policy lock is taken, and outside any transaction. So nobody
@@ -457,6 +460,12 @@ defmodule Sixnet.Overlay.Policies do
   there, that it is still open, and `:expected_etag`. Without the last, two
   saves that overlap are both written, and the one that takes the lock last is
   the policy in force.
+
+  A save that has committed is whole, whatever becomes of the process. The
+  nodes of the organizations this one exports to are queued with its own, since
+  the ports an export allows are in what they are given. The guests are made and
+  ended after it, in transactions of their own, and by the next
+  `Sixnet.Overlay.OrgLinks.sweep/2` where that did not run.
   """
   @spec set(term(), Network.t(), String.t(), keyword()) ::
           {:ok, NetworkPolicy.t(), %{tests_passed: non_neg_integer()}}
@@ -476,13 +485,12 @@ defmodule Sixnet.Overlay.Policies do
     do: {:error, :no_prefix}
 
   def set(actor, %Network{id: org_id} = network, raw_policy, opts) do
-    expected_etag = Keyword.get(opts, :expected_etag)
-
-    with :ok <- still_expected(org_id, expected_etag),
+    with :ok <- still_expected(org_id, opts[:expected_etag]),
          {:ok, checked, _read} <- check(network, raw_policy, opts),
-         {:ok, policy} <- write(actor, org_id, raw_policy, checked.parsed, expected_etag) do
+         {parsed, said} = Map.pop!(checked, :parsed),
+         {:ok, policy} <- write(actor, org_id, raw_policy, parsed, said, opts) do
       OrgLinks.sync_provider(actor, org_id)
-      {:ok, policy, Map.take(checked, [:tests_passed, :warnings])}
+      {:ok, policy, said}
     end
   end
 
@@ -491,12 +499,14 @@ defmodule Sixnet.Overlay.Policies do
   defp still_expected(org_id, expected), do: org_id |> get() |> check_etag(expected)
 
   # All a save does with the organization's lock.
-  defp write(actor, org_id, raw_policy, parsed, expected_etag) do
+  defp write(actor, org_id, raw_policy, parsed, said, opts) do
+    record = Keyword.get(opts, :record, fn _policy, _said -> :ok end)
+
     AfterCommit.transact(fn ->
       with :ok <- lock_org(org_id),
            :ok <- still_open(org_id),
            current = get(org_id),
-           :ok <- check_etag(current, expected_etag),
+           :ok <- check_etag(current, opts[:expected_etag]),
            etag = compute_etag(raw_policy),
            next_rev = current.revision + 1,
            event = %{
@@ -517,8 +527,10 @@ defmodule Sixnet.Overlay.Policies do
                [event],
                organization_id: org_id
              ),
-           {:ok, _renders} <- RenderWorker.enqueue_organization(org_id) do
-        ResourceChanges.announce(org_id, "network_policies", nil)
+           {:ok, _renders} <- RenderWorker.enqueue_organization(org_id),
+           {:ok, _far_ends} <- OrgLinks.enqueue_consumers(org_id),
+           :ok <- ResourceChanges.announce(org_id, "network_policies", nil),
+           :ok <- record.(policy, said) do
         {:ok, policy}
       end
     end)

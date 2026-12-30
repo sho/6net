@@ -1244,9 +1244,10 @@ defmodule Sixnet.Overlay.OrgLinks do
   `provider_org_id` exports to over an active link, in the caller's
   transaction.
 
-  For the close of the provider and its reopen (`Sixnet.Overlay.Roster`),
-  which change what every such node is given and append to no ledger, so
-  nothing else would find those nodes owed a render. A render of a
+  For what changes what every such node is given and is in no ledger of
+  theirs, so that nothing else would find them owed a render: the provider's
+  policy (`Sixnet.Overlay.Policies.set/4`), whose exports say which ports they
+  reach, and its close and its reopen (`Sixnet.Overlay.Roster`). A render of a
   consumer's node reads the links whose two ends are open
   (`consumer_link_context/1`): after the close it leaves the provider's
   nodes out of the consumer's paths and names, and after the reopen it

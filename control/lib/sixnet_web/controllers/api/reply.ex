@@ -13,7 +13,8 @@ defmodule SixnetWeb.Api.Reply do
   `claimed:` names the actions that cannot share a transaction with their key:
   an enrolment calls the head part way through, a revocation starts again when
   the networks it must lock have changed, and a policy's tests may take seconds
-  that no transaction should be open for.
+  that no transaction should be open for. One that makes its change in one last
+  transaction calls `record/2` there, with the answer it will give.
 
   `unkeyed:` names the actions that change nothing though they are not a `GET`.
   Their key is ignored and nothing is stored for it, not even a hash of what
@@ -23,6 +24,9 @@ defmodule SixnetWeb.Api.Reply do
   import Plug.Conn
 
   alias Sixnet.Idempotency
+
+  # Where a claimed call's connection keeps its `t:Sixnet.Idempotency.recorder/0`.
+  @record :sixnet_record_answer
 
   @type t :: {status :: pos_integer(), body :: map()}
 
@@ -75,6 +79,8 @@ defmodule SixnetWeb.Api.Reply do
     not_for_gateway: {409, "not_allowable"},
     not_same_owner: {409, "not_same_owner"},
     etag_mismatch: {409, "etag_mismatch"},
+    # Another call has taken this one's key over (`Sixnet.Idempotency`).
+    claim_lost: {409, "idempotency_key_in_use"},
     no_prefix: {409, "no_prefix"},
     invalid_tag: {422, "invalid_tag"},
     tag_not_allowed: {403, "tag_not_allowed"},
@@ -95,7 +101,7 @@ defmodule SixnetWeb.Api.Reply do
       import SixnetWeb.Api.Reply, only: [answer: 2, created: 2, refuse: 1]
 
       def action(conn, _opts) do
-        SixnetWeb.Api.Reply.run(conn, unquote(opts), fn ->
+        SixnetWeb.Api.Reply.run(conn, unquote(opts), fn conn ->
           apply(__MODULE__, action_name(conn), [conn, conn.params])
         end)
       end
@@ -139,16 +145,26 @@ defmodule SixnetWeb.Api.Reply do
     Enum.any?(changeset.errors, fn {_field, {_message, opts}} -> opts[:constraint] == :unique end)
   end
 
+  @doc """
+  Keeps the answer an action is about to give with the change it is making. For
+  an action named in `claimed:`, in the transaction of its change and as the
+  last thing in it. Anything but `:ok` must roll that transaction back, and is
+  what the action then refuses with. It is `:ok` where the call has no key.
+  """
+  @spec record(Plug.Conn.t(), t()) :: :ok | {:error, :claim_lost}
+  def record(%Plug.Conn{private: %{@record => record}}, answer), do: record.(encode(answer))
+  def record(%Plug.Conn{}, _answer), do: :ok
+
   @doc false
-  @spec run(Plug.Conn.t(), keyword([atom()]), (-> t())) :: Plug.Conn.t()
-  def run(%Plug.Conn{method: "GET"} = conn, _opts, fun), do: reply(conn, encode(fun.()))
+  @spec run(Plug.Conn.t(), keyword([atom()]), (Plug.Conn.t() -> t())) :: Plug.Conn.t()
+  def run(%Plug.Conn{method: "GET"} = conn, _opts, fun), do: reply(conn, encode(fun.(conn)))
 
   def run(conn, opts, fun) do
     action = Phoenix.Controller.action_name(conn)
 
     case {action in Keyword.get(opts, :unkeyed, []), get_req_header(conn, "idempotency-key")} do
-      {true, _any} -> reply(conn, encode(fun.()))
-      {false, []} -> reply(conn, encode(fun.()))
+      {true, _any} -> reply(conn, encode(fun.(conn)))
+      {false, []} -> reply(conn, encode(fun.(conn)))
       {false, [key]} -> keyed(conn, key, mode(action, opts), fun)
       {false, _several} -> reply(conn, encode({422, %{error: "invalid_idempotency_key"}}))
     end
@@ -159,12 +175,18 @@ defmodule SixnetWeb.Api.Reply do
 
   defp keyed(conn, key, mode, fun) do
     if key =~ ~r/\A[\x21-\x7e]{1,255}\z/ do
-      took_effect = fn ->
-        {status, _body} = reply = encode(fun.())
+      took_effect = fn conn ->
+        {status, _body} = reply = encode(fun.(conn))
         {if(status in 200..299, do: :ok, else: :error), reply}
       end
 
-      case Idempotency.run(conn.assigns.tenant, key, fingerprint(conn), mode, took_effect) do
+      call =
+        case mode do
+          :atomic -> fn -> took_effect.(conn) end
+          :claimed -> fn record -> took_effect.(put_private(conn, @record, record)) end
+        end
+
+      case Idempotency.run(conn.assigns.tenant, key, fingerprint(conn), mode, call) do
         {:ok, reply} ->
           reply(conn, reply)
 

@@ -153,6 +153,11 @@ defmodule Sixnet.Overlay do
   `user_grants` lock while it holds the organizations'. It never waits for it,
   so it cannot be half of a cycle.
 
+  The row of a call's `Idempotency-Key` is no advisory lock. A call that shares
+  its transaction with its key holds that row from before everything above. A
+  policy's save takes it after everything above, and nothing after it
+  (`Sixnet.Idempotency`).
+
   ## What a reducer does with a word it does not know
 
   Both halves of this are deliberate, and they are opposite:

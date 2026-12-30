@@ -187,7 +187,7 @@ defmodule SixnetWeb.Api.ServiceKindsSweepTest do
     for code <- @codes do
       assert %{"error" => ^code} =
                build_conn()
-               |> Reply.run([], fn -> Reply.refuse(String.to_existing_atom(code)) end)
+               |> Reply.run([], fn _conn -> Reply.refuse(String.to_existing_atom(code)) end)
                |> Map.fetch!(:resp_body)
                |> Jason.decode!()
     end

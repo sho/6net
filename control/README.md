@@ -2347,9 +2347,10 @@ days.
 - 409 `idempotency_key_in_use` means the first is still running: send it again
   later. If the service died during an enrolment, a node's revocation or the
   save of a policy this lasts up to five minutes, and the call then runs again.
-  A policy that had been written by then is written once more, as another
-  revision, or with `If-Match` is 409 `etag_mismatch`: read the policy to see
-  which one is in force.
+- A policy is written at most once for a key, and its answer is kept with it.
+  From the moment it is written the key answers with that, whatever became of
+  the service. A save that finds another call has taken its key over writes
+  nothing, and is 409 `idempotency_key_in_use` too.
 - A call that was refused does not spend its key. Nothing it began is left
   open, so it can be sent again with the same key.
 - 503 `retry` means what the call was about changed while it ran: ending a

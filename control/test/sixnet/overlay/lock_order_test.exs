@@ -20,6 +20,7 @@ defmodule Sixnet.Overlay.LockOrderTest do
   import Sixnet.AccountsFixtures
   import Sixnet.OrgLinkFixtures
   import Sixnet.OverlayFixtures
+  import SixnetWeb.ApiHelpers, only: [call!: 6]
 
   alias Sixnet.Actor
   alias Sixnet.Overlay
@@ -388,6 +389,30 @@ defmodule Sixnet.Overlay.LockOrderTest do
     assert Repo.reload!(guest).status == :inactive
   end
 
+  # The key's row, which a call that takes over a stale claim takes as well. It
+  # holds no lock that a policy's writer waits for, so what matters is that the
+  # writer waits for nothing once it has the row.
+  test "a policy write with a key takes the key's row last, and nothing after it" do
+    %{cred: cred, partner: network} = linked!()
+    path = "/networks/#{network}/policy"
+
+    queries =
+      capture_queries(fn ->
+        call!(cred, :put, path, 200, %{policy: "{}"}, %{"idempotency-key" => "one"})
+      end)
+
+    queries |> lock_transactions() |> assert_policy_last()
+
+    [write] =
+      for statements <- transactions(queries),
+          Enum.any?(statements, &org_lock_for?(&1, "network_policy_events", network)),
+          do: Enum.map(statements, &elem(&1, 0))
+
+    assert {before, [last]} = Enum.split(write, -1)
+    assert last =~ ~s(UPDATE "idempotency_keys")
+    refute Enum.any?(before, &(&1 =~ "idempotency_keys"))
+  end
+
   test "a policy's clearing takes no ledger's lock after the policy's that comes before it" do
     %{partner_org: network, guests: [guest]} = linked!()
 
@@ -583,12 +608,16 @@ defmodule Sixnet.Overlay.LockOrderTest do
 
   # The ledgers each of the caller's transactions locked, in the order first
   # taken. One with no lock is left out.
-  defp capture_lock_transactions(fun) do
-    fun
-    |> capture_queries()
+  defp capture_lock_transactions(fun), do: fun |> capture_queries() |> lock_transactions()
+
+  defp lock_transactions(queries),
+    do: queries |> transactions() |> Enum.map(&lock_tables/1) |> Enum.reject(&(&1 == []))
+
+  # What was asked between one of these and the next.
+  defp transactions(queries) do
+    queries
     |> Enum.chunk_by(fn {query, _params} -> query in ["begin", "commit", "rollback"] end)
-    |> Enum.map(&lock_tables/1)
-    |> Enum.reject(&(&1 == []))
+    |> Enum.reject(fn [{query, _params} | _rest] -> query in ["begin", "commit", "rollback"] end)
   end
 
   defp capture_lock_tables(fun), do: fun |> capture_queries() |> lock_tables()
