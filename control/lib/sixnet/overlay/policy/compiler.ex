@@ -89,12 +89,14 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   the whole compile gives: the same edges, as many times each. Their order
   differs. Nothing is promised of the order of the edges either way.
 
-  The edges to a device that is there by a link are the exception to how many.
-  They open the same ports for the same protocols, in as few ranges of each as
-  hold them, however many openings of the policy and entries of the provider's
-  `exports` those ports are in.
+  Without `:touching` every edge is compiled.
 
-  Without `:touching` every edge is compiled, as before.
+  ## A device that is there by a link
+
+  It is opened the ports that both a rule and its provider's `exports` hold.
+  An edge to it is of a pair of devices and not of a rule: the ports the pair
+  has, in as few ranges of each protocol as hold them, however many openings
+  of the policy and entries of the `exports` they are in.
   """
   @spec compile(map() | nil, map()) :: [edge()]
   def compile(nil, _opts), do: []
@@ -112,26 +114,27 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   end
 
   @doc """
-  How many edges `compile/2` gives, and none is built. `opts` as for
-  `compile/2`; `:touching` is not read.
+  How many device-to-device rules a policy comes to: one for each source of a
+  rule, each device its destination entry names, and each range of ports it is
+  given there. `opts` as for `compile/2`; `:touching` is not read.
 
-  An edge is one source of a rule, one device its destination entry names, and
-  one range of ports it is given there. So an entry's edges are counted a
-  destination at a time: the sources there are beside the destination's own
-  node, times the ranges they are given at it (`each_opening/4`). Nothing is
-  taken for the same edge written twice, as nothing is in `compile/2`. A
-  device two entries name, or two rules open on one port, is counted for each.
-  A device that a rule's `src` names twice is one source, there and here.
+  To the organization's own devices they are the edges `compile/2` gives. A
+  device that is there by a link is given a range for each range the entry asks
+  for and each its provider exports that have a port in common, and here each
+  counts, where `compile/2` merges a pair's.
 
-  A device that is there by a link is given a range for each range the entry
-  asks for and each its provider exports that have a port in common. Those are
-  counted from the ends of the ranges (`how_many/3`).
+  None is built. An entry's are counted a destination at a time: the sources
+  there are beside the destination's own node, times the ranges they are given
+  at it (`each_opening/4`), which at a link's device is worked out from the
+  ends of the ranges (`how_many/3`). A device two entries name, or two rules
+  open on one port, is counted for each. A device that a rule's `src` names
+  twice is one source, there and here.
   """
   @spec count(map() | nil, map()) :: non_neg_integer()
   def count(nil, _opts), do: 0
 
   def count(%{} = policy, opts) do
-    ctx = %{build_ctx(policy, opts) | ceilings_last?: true}
+    ctx = build_ctx(policy, opts)
     ceilings = Map.new(ctx.link_ceilings, fn {guest, caps} -> {guest, ends_by_proto(caps)} end)
 
     each_opening(policy, ctx, 0, fn destination, sources, caps, count ->
@@ -152,7 +155,11 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   that either has changed, so it is not kept past that, nor handed to another.
   """
   @spec prepare(map(), map()) :: prepared()
-  def prepare(%{} = policy, opts), do: {policy, build_ctx(policy, opts)}
+  def prepare(%{} = policy, opts) do
+    ctx = build_ctx(policy, opts)
+    exported = Map.new(ctx.link_ceilings, fn {guest, caps} -> {guest, ranges_by_proto(caps)} end)
+    {policy, Map.put(ctx, :exported, exported)}
+  end
 
   @typedoc """
   What `opened_from/4` is asked: from which addresses, to which, each as an
@@ -207,7 +214,6 @@ defmodule Sixnet.Overlay.Policy.Compiler do
 
     ctx =
       Map.merge(ctx, %{
-        ceilings_last?: true,
         endpoints: added ++ ctx.endpoints,
         step: step,
         asked: %{asked | ports: asked.ports |> Enum.map(&{&1, &1}) |> merge_port_ranges()}
@@ -237,12 +243,16 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     do: for({proto, range} <- caps, stands_for?(proto, asked), do: range)
 
   # What a link guest's provider exports to it of the ranges its rules open,
-  # in the one protocol asked about. Both are merged before they meet.
+  # in the one protocol asked about. `prepare/2` merged what is exported, so it
+  # is done once for all that is asked.
   defp let_through(ranges, nil, _asked, _ctx), do: ranges
 
   defp let_through(ranges, guest, asked, ctx) do
-    exported = ctx.link_ceilings |> Map.get(guest, []) |> ranges_for(asked)
-    overlaps(ranges, merge_port_ranges(exported))
+    for {proto, exported} <- Map.get(ctx.exported, guest, %{}), stands_for?(proto, asked) do
+      overlaps(ranges, exported)
+    end
+    |> Enum.concat()
+    |> merge_port_ranges()
   end
 
   # What a rule's destination entries open, a destination at a time: `fun` is
@@ -255,7 +265,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   # the pairs are not made to be counted, or to be asked whether there is one.
   #
   # A link guest's caps are those the entry asks for. What its provider exports
-  # of them is for the caller to say (`ceilings_last?`).
+  # of them is for the caller to say.
   #
   # With `:asked`, only what could answer it: the rules and the caps on its
   # ports, from its sources to its destinations.
@@ -352,11 +362,11 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     acls = Map.get(policy, "acls", [])
     grants = Map.get(policy, "grants", [])
 
-    edges =
-      Enum.flat_map(acls, &compile_acl_rule(&1, ctx)) ++
-        Enum.flat_map(grants, &compile_grant_rule(&1, ctx))
-
-    if ctx.ceilings_last?, do: within_ceilings(edges, ctx), else: edges
+    within_ceilings(
+      Enum.flat_map(Enum.with_index(acls), &compile_acl_rule(&1, ctx)) ++
+        Enum.flat_map(Enum.with_index(grants), &compile_grant_rule(&1, ctx)),
+      ctx
+    )
   end
 
   # The context of a narrowed compile: the set, and the devices in it that
@@ -369,7 +379,7 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       |> Enum.filter(&MapSet.member?(touching, &1.cidr))
       |> Enum.group_by(& &1.user_id)
 
-    Map.merge(ctx, %{touching: touching, held_by_user: held_by_user, ceilings_last?: true})
+    ctx |> Map.put(:touching, touching) |> Map.put(:held_by_user, held_by_user)
   end
 
   @typedoc """
@@ -553,7 +563,9 @@ defmodule Sixnet.Overlay.Policy.Compiler do
         |> own_edges(caps, %{ctx | gateway_as_named?: true})
 
       true ->
-        emit_pairs(sources, gateways, caps, ctx)
+        sources
+        |> emit_pairs(gateways, whole(written(entry), caps, :one), ctx)
+        |> within_ceilings(ctx)
     end
   end
 
@@ -661,21 +673,6 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       Enum.reduce(forbidden_list, ranges, fn port, acc ->
         Enum.flat_map(acc, &split_around(&1, port))
       end)
-    end
-  end
-
-  @doc """
-  Intersects a `{proto, {first, last}}` capability with a provider's list of
-  exported `{proto, {first, last}}` capabilities.
-  """
-  @spec intersect_cap(cap(), [cap()]) :: [cap()]
-  def intersect_cap({proto, {a1, a2}}, ceiling_caps) do
-    for {c_proto, {b1, b2}} <- ceiling_caps,
-        first = max(a1, b1),
-        last = min(a2, b2),
-        first <= last,
-        out_proto <- intersect_proto(proto, c_proto) do
-      {out_proto, {first, last}}
     end
   end
 
@@ -803,12 +800,6 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   defp closed_to_the_gateway?(%{status: :removed}), do: false
   defp closed_to_the_gateway?(service), do: Kinds.reach(service) == :closed
 
-  defp intersect_proto(nil, nil), do: [nil]
-  defp intersect_proto(nil, p) when p in @default_protos, do: [p]
-  defp intersect_proto(p, nil) when p in @default_protos, do: [p]
-  defp intersect_proto(p, p), do: [p]
-  defp intersect_proto(_a, _b), do: []
-
   defp split_around({first, last}, port) when port < first or port > last, do: [{first, last}]
   defp split_around({port, port}, port), do: []
   defp split_around({port, last}, port), do: [{port + 1, last}]
@@ -872,7 +863,6 @@ defmodule Sixnet.Overlay.Policy.Compiler do
       closed_ports: closed_ports,
       link_ceilings: link_ceilings,
       gateway_as_named?: as_named?,
-      ceilings_last?: false,
       facts: facts,
       step: fn -> :ok end
     }
@@ -924,20 +914,22 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   # ── Rule compilation ──────────────────────────────────────────────────────
 
   defp compile_acl_rule(
-         %{"action" => "accept", "proto" => proto, "src" => srcs, "dst" => dsts},
+         {%{"action" => "accept", "proto" => proto, "src" => srcs, "dst" => dsts}, at},
          ctx
        ) do
     src_endpoints = rule_sources(srcs, ctx)
 
-    Enum.flat_map(dsts, fn %{"target" => target, "port_ranges" => raw_ranges} ->
+    dsts
+    |> Enum.with_index()
+    |> Enum.flat_map(fn {%{"target" => target, "port_ranges" => raw_ranges}, nth} ->
       caps = Enum.map(raw_ranges, fn [a, b] -> {proto, {a, b}} end)
-      compile_target(src_endpoints, srcs, target, caps, ctx)
+      compile_target(src_endpoints, srcs, target, whole(target, caps, {:acls, at, nth}), ctx)
     end)
   end
 
   defp compile_acl_rule(_other, _ctx), do: []
 
-  defp compile_grant_rule(%{"src" => srcs, "dst" => dsts, "ip" => ips}, ctx) do
+  defp compile_grant_rule({%{"src" => srcs, "dst" => dsts, "ip" => ips}, at}, ctx) do
     src_endpoints = rule_sources(srcs, ctx)
 
     caps =
@@ -945,8 +937,10 @@ defmodule Sixnet.Overlay.Policy.Compiler do
         Enum.map(raw_ranges, fn [a, b] -> {proto, {a, b}} end)
       end)
 
-    Enum.flat_map(dsts, fn target ->
-      compile_target(src_endpoints, srcs, target, caps, ctx)
+    dsts
+    |> Enum.with_index()
+    |> Enum.flat_map(fn {target, nth} ->
+      compile_target(src_endpoints, srcs, target, whole(target, caps, {:grants, at, nth}), ctx)
     end)
   end
 
@@ -1044,20 +1038,11 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     end
   end
 
-  # A link guest's ceiling, where it is met after the rules are read: every
-  # opening of them at once, or as a number.
-  defp effective_caps(_src, %{link_id: link_id}, caps, %{ceilings_last?: true})
-       when not is_nil(link_id),
-       do: caps
-
-  # For link-guest destinations, intersect with the provider's export ceiling.
-  # For local destinations, strip gateway-only ports for non-gateway sources,
-  # and from the gateway the ports of services nobody reaches.
-  defp effective_caps(_src, %{link_id: link_id, node_id: dst_node_id}, caps, ctx)
-       when not is_nil(link_id) do
-    ceiling = Map.get(ctx.link_ceilings, {link_id, dst_node_id}, [])
-    Enum.flat_map(caps, &intersect_cap(&1, ceiling))
-  end
+  # A link guest is given what the entry asks for, and its provider's ceiling
+  # is met after the rules are read. For local destinations, strip gateway-only
+  # ports for non-gateway sources, and from the gateway the ports of services
+  # nobody reaches.
+  defp effective_caps(_src, %{link_id: link_id}, caps, _ctx) when not is_nil(link_id), do: caps
 
   defp effective_caps(%{gateway_source?: true}, %{node_id: dst_node_id}, caps, ctx),
     do: without_ports(caps, Map.get(ctx.closed_ports, dst_node_id, MapSet.new()))
@@ -1082,37 +1067,44 @@ defmodule Sixnet.Overlay.Policy.Compiler do
   defp guest(%{link_id: nil}), do: nil
   defp guest(%{link_id: link_id, node_id: node_id}), do: {link_id, node_id}
 
-  # The edges to link guests, held to what their providers export. The rules
-  # write one for each opening, whatever its provider exports of it, and here
-  # those of a pair are one set of ranges a protocol, as the provider's are,
-  # before the two meet. So a pair costs what the two hold together and not
-  # the one times the other.
+  # What an entry opens at link guests, whom only a `link:` selector names: its
+  # caps as one, with the entry's name, which is where it is in the policy. A
+  # pair is then built once for an entry, whatever the number of its caps, and
+  # pairs that the same entries open are told by the names.
+  defp whole("link:" <> _, caps, name), do: [{:entry, {name, caps}}]
+  defp whole(_target, caps, _name), do: caps
+
+  # The edges, with what the entries open at link guests held to what the
+  # guests' providers export. What a pair is opened by all its entries is one
+  # set of ranges a protocol, as what is exported is, before the two meet. The
+  # first is found once for all pairs the same entries open, and the second
+  # once for a guest.
   defp within_ceilings(edges, ctx) do
-    guests =
-      for endpoint <- ctx.endpoints,
-          guest = guest(endpoint),
-          into: %{},
-          do: {endpoint.cidr, guest}
-
-    {to_guests, others} =
-      Enum.split_with(edges, fn {_src, dst, _proto, _range} -> is_map_key(guests, dst) end)
-
-    ceilings =
-      for dst <- to_guests |> Enum.map(&elem(&1, 1)) |> Enum.uniq(), into: %{} do
-        {dst, ctx.link_ceilings |> Map.get(guests[dst], []) |> ranges_by_proto()}
-      end
-
-    met =
-      for {{src, dst}, opened} <- Enum.group_by(to_guests, &{elem(&1, 0), elem(&1, 1)}, &cap/1),
-          {proto, ranges} <- opened |> ranges_by_proto() |> meet(ceilings[dst]),
-          range <- ranges do
-        {src, dst, proto, range}
-      end
-
-    others ++ met
+    case Enum.split_with(edges, &match?({_src, _dst, :entry, _caps}, &1)) do
+      {[], edges} -> edges
+      {to_guests, edges} -> edges ++ let_in(to_guests, ctx)
+    end
   end
 
-  defp cap({_src, _dst, proto, range}), do: {proto, range}
+  defp let_in(to_guests, ctx) do
+    asked = MapSet.new(to_guests, &elem(&1, 1))
+
+    exported =
+      for %{cidr: cidr} = endpoint <- ctx.endpoints, cidr in asked, into: %{} do
+        {cidr, ctx.link_ceilings |> Map.get(guest(endpoint), []) |> ranges_by_proto()}
+      end
+
+    pairs = Enum.group_by(to_guests, &{elem(&1, 0), elem(&1, 1)}, &elem(&1, 3))
+    alike = Enum.group_by(pairs, fn {_pair, entries} -> Enum.map(entries, &elem(&1, 0)) end)
+
+    for {_names, [{_pair, entries} | _] = pairs} <- alike,
+        opened = entries |> Enum.flat_map(&elem(&1, 1)) |> ranges_by_proto(),
+        {dst, pairs} <- Enum.group_by(pairs, fn {{_src, dst}, _entries} -> dst end),
+        {proto, ranges} <- meet(opened, exported[dst]),
+        {{src, _dst}, _entries} <- pairs,
+        range <- ranges,
+        do: {src, dst, proto, range}
+  end
 
   defp by_proto(caps),
     do: Enum.group_by(caps, fn {proto, _range} -> proto end, fn {_proto, range} -> range end)
@@ -1121,8 +1113,8 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     do:
       caps |> by_proto() |> Map.new(fn {proto, ranges} -> {proto, merge_port_ranges(ranges)} end)
 
-  # What is in both, each by protocol: `intersect_cap/2` of two sets. One
-  # protocol may be met by two of the other's, so it is merged again.
+  # What is in both, each by protocol. One protocol may be met by two of the
+  # other's, so it is merged again.
   defp meet(opened, ceiling) do
     met =
       for {proto, ranges} <- opened,
@@ -1134,7 +1126,8 @@ defmodule Sixnet.Overlay.Policy.Compiler do
     ranges_by_proto(met)
   end
 
-  # The protocols of a ceiling that `intersect_proto/2` has an answer for.
+  # The protocols of what is exported that a protocol opened meets: itself, and
+  # none given for TCP, UDP and ICMPv6, whichever of the two gives none.
   defp met_by(nil), do: [nil | @default_protos]
   defp met_by(proto) when proto in @default_protos, do: [proto, nil]
   defp met_by(proto), do: [proto]
@@ -1149,9 +1142,9 @@ defmodule Sixnet.Overlay.Policy.Compiler do
 
   defp overlaps(_one, _other), do: []
 
-  # How many ranges `effective_caps/4` would give of an entry's: the entry's
-  # own, or at a link guest each of them once for every range of the ceiling
-  # it has a port in common with.
+  # How many ranges an entry's caps come to at a destination: as many as they
+  # are, or at a link guest each of them once for every range its provider
+  # exports that it has a port in common with.
   defp how_many(caps, destination, ceilings) do
     case guest(destination) do
       nil ->

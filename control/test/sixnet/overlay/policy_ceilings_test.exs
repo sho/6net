@@ -8,10 +8,10 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
   long way's, entry for entry and in the same order; the count is how many
   edges the long way has; and a test is answered as they answer it.
 
-  The renderer and the tests of a policy merge the ranges of each side before
-  the two meet, and the count is worked out from the ranges' ends, so the last
-  test counts work: it goes with what the two sides hold and not with the one
-  times the other.
+  A compile and the tests of a policy merge the ranges of each side before the
+  two meet, and the count is worked out from the ranges' ends, so the last
+  tests count work: it goes with what the two sides hold and not with the one
+  times the other, nor with the devices times what is not exported.
   """
 
   use ExUnit.Case, async: true
@@ -20,6 +20,7 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
 
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.Policy.Compiler
   alias Sixnet.Overlay.Policy.Tester
   alias Sixnet.Overlay.Policy.Validator
@@ -68,7 +69,7 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
       platform_machines: %{@network.id => MapSet.new()},
       links_by_org: %{@network.id => %{@link => %{provider_slug: "prov"}}},
       link_ceilings_by_org: %{@network.id => ceilings},
-      node_id: node.node_id,
+      node_id: node && node.node_id,
       now: DateTime.utc_now()
     })
   end
@@ -98,10 +99,12 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
         do: {{cidr(src), cidr(dst), proto}, range}
   end
 
-  # A node's rules of them, as a render writes them.
+  # A node's rules of them, or every node's, as a render writes them.
   defp rules(edges, node) do
     edges
-    |> Enum.filter(fn {{src, dst, _proto}, _range} -> cidr(node) in [src, dst] end)
+    |> Enum.filter(fn {{src, dst, _proto}, _range} ->
+      is_nil(node) or cidr(node) in [src, dst]
+    end)
     |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
     |> Enum.map(fn {{src, dst, proto}, ranges} ->
       ports = for {first, last} <- Compiler.merge_port_ranges(ranges), do: [first, last]
@@ -127,6 +130,9 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
 
   defp named("*", _policy, devices), do: Enum.filter(devices, &is_nil(&1.link_id))
   defp named("link:prov/*", _policy, devices), do: Enum.filter(devices, & &1.link_id)
+
+  defp named("link:prov/" <> label, _policy, devices),
+    do: Enum.filter(devices, &(&1.dns_label == "#{label}.prov"))
 
   defp named("group:" <> _ = group, policy, devices),
     do: Enum.flat_map(policy["groups"][group], &named(&1, policy, devices))
@@ -167,7 +173,11 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
   end
 
   defp source, do: Enum.random(["*", "group:g", "h1", "h2", prefix(), prefix()])
-  defp target, do: Enum.random(["link:prov/*", "link:prov/*", source()])
+
+  # Every guest or one of them, so that two entries of a rule name different
+  # ones.
+  defp target,
+    do: Enum.random(["link:prov/*", "link:prov/d500", "link:prov/d501", source()])
 
   # Ports close together, so that ranges overlap, touch and repeat.
   defp ports do
@@ -255,6 +265,9 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
 
           assert Compiler.count(policy, opts(devices, ceilings)) == length(edges), inspect(policy)
 
+          # Every node's at once, which is what the network's map is read from.
+          assert rendered(policy, devices, ceilings, nil) == rules(edges, nil), inspect(policy)
+
           for node <- [Enum.random(own) | guests] do
             rules = rendered(policy, devices, ceilings, node)
             assert rules == rules(edges, node), inspect(policy)
@@ -323,10 +336,25 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
     ceilings = %{{@link, guest.node_id} => [{nil, {3, 6}}, {6, {5, 25}}]}
     opts = opts(devices, ceilings)
 
-    edges = Compiler.compile(policy, Map.put(opts, :touching, MapSet.new(any)))
+    edges = Compiler.compile(policy, opts)
+    assert Compiler.compile(policy, Map.put(opts, :touching, MapSet.new(any))) == edges
 
     assert Enum.sort(edges) ==
              for(ports <- [{3, 9}, {20, 25}], do: List.to_tuple(any ++ [6, ports]))
+
+    # And where it has the organization's gateway, what an entry that names it
+    # would open there is held to the exports too.
+    gateway = %NodeService{
+      id: UUIDv7.generate(),
+      node_id: guest.node_id,
+      kind: :gateway,
+      port: 8443,
+      status: :approved
+    }
+
+    at_gateway = %{opts | services: [gateway], platform_machines: MapSet.new([guest.node_id])}
+    assert [%{side: :dst, at_gateway: would}] = Compiler.naming_the_gateway(policy, at_gateway)
+    assert Enum.sort(would) == Enum.sort(edges)
 
     opened = fn ceilings ->
       %{opts | link_ceilings: ceilings}
@@ -386,6 +414,7 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
 
         %{
           "a render" => fn -> [_rule] = rendered(policy, devices, ceilings, guest) end,
+          "every node's rules" => fn -> [_rule] = rendered(policy, devices, ceilings, nil) end,
           "the count" => fn -> assert Compiler.count(policy, opts) >= count end,
           "a test" => fn -> assert Tester.run(policy, @network, opts) == {:ok, 1} end
         }
@@ -398,6 +427,51 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
         assert more < 6 * once[part], "#{part}, #{name}, #{as}: #{once[part]}, then #{more}"
       end
     end
+  end
+
+  # A rule asks for so many ports at every guest, and none of them is exported.
+  test "what is not exported is asked for once, and not once for each device" do
+    [source | _] = own = Enum.map(@indices, &device/1)
+    guests = Enum.map(500..599, &device(&1, @link))
+    ceilings = Map.new(guests, &{{@link, &1.node_id}, [{6, {1, 1}}]})
+
+    work = fn count, node ->
+      ips = for at <- 1..count, do: "tcp:#{at * 2}"
+      policy = parsed!(%{"grants" => [%{"src" => ["*"], "dst" => ["link:prov/*"], "ip" => ips}]})
+      reductions(fn -> [] = rendered(policy, own ++ guests, ceilings, node) end)
+    end
+
+    for {what, node} <- [{"a device's rules", source}, {"every node's rules", nil}] do
+      [once, more] = for count <- [60, 240], do: work.(count, node)
+      assert more < 2 * once, "#{what}: #{once}, then #{more}"
+    end
+  end
+
+  test "what is exported is read once for all the tests of a policy" do
+    [source, guest] = devices = [device(1), device(500, @link)]
+    [label, _slug] = String.split(guest.dns_label, ".")
+    test = %{"src" => cidr(source), "accept" => ["link:prov/#{label}:2"]}
+
+    # What so many more entries of the exports cost, with so many tests.
+    of_exports = fn tests ->
+      policy =
+        parsed!(%{
+          "grants" => [%{"src" => ["*"], "dst" => ["link:prov/*"], "ip" => ["tcp:2"]}],
+          "tests" => List.duplicate(test, tests)
+        })
+
+      [few, many] =
+        for count <- [1, 240] do
+          exported = for at <- 1..count, do: {6, {at * 2, at * 2}}
+          opts = opts(devices, %{{@link, guest.node_id} => exported})
+          reductions(fn -> assert Tester.run(policy, @network, opts) == {:ok, tests} end)
+        end
+
+      many - few
+    end
+
+    [once, more] = Enum.map([1, 40], of_exports)
+    assert more < 3 * once, "one test: #{once}, forty: #{more}"
   end
 
   defp reductions(run) do

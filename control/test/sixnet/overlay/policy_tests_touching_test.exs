@@ -24,6 +24,7 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
 
   import SixnetWeb.ApiHelpers
 
+  alias Sixnet.CountedRules
   alias Sixnet.GeneratedInstallation
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Policies
@@ -49,11 +50,11 @@ defmodule Sixnet.Overlay.PolicyTestsTouchingTest do
     assert answer.tests_passed == length(cells)
 
     # One question for each test, from its source's addresses, and no edge:
-    # the count is of what a compile would give.
+    # the count is of what the rules come to.
     %{policy: policy, opts: opts, asked: tests, compiled: 0, counted: [count]} = compiled
     assert length(tests) == length(cells)
     assert answer.compiled_rules == count
-    assert count == length(Compiler.compile(policy, opts))
+    assert count == CountedRules.count(policy, opts)
 
     stored = MapSet.new(asked.places, &cidr/1)
 

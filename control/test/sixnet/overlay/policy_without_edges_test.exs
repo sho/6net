@@ -4,7 +4,8 @@ defmodule Sixnet.Overlay.PolicyWithoutEdgesTest do
   and what comes out is what the edges say.
 
   `Sixnet.Overlay.Policy.Compiler.compile/2` builds the edges, and is the
-  comparison here: `count/2` is held to how many it gives, and
+  comparison here: `count/2` is held to how many it gives, with those to a
+  link's devices counted before they are merged (`Sixnet.CountedRules`), and
   `Sixnet.Overlay.Policy.Tester` to whether it gives one from a test's source
   to a target. Both on networks and policies made at random
   (`Sixnet.RandomPolicy`), whose rules overlap and repeat, and then on the
@@ -19,6 +20,7 @@ defmodule Sixnet.Overlay.PolicyWithoutEdgesTest do
 
   use ExUnit.Case, async: false
 
+  alias Sixnet.CountedRules
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeService
@@ -32,14 +34,16 @@ defmodule Sixnet.Overlay.PolicyWithoutEdgesTest do
   alias Sixnet.TracedCalls
 
   describe "the same as the edges" do
-    test "the count is how many edges a compile gives, on random policies" do
+    test "the count is how many edges the rules give, on random policies" do
       seen =
         for seed <- 1..1_500, as_named? <- [false, true] do
           %{policy: policy, opts: opts, document: document} = RandomPolicy.build(seed)
           opts = Map.put(opts, :gateway_as_named, as_named?)
           edges = Compiler.compile(policy, opts)
 
-          assert Compiler.count(policy, opts) == length(edges),
+          counted = CountedRules.count(policy, opts)
+
+          assert Compiler.count(policy, opts) == counted,
                  "seed #{seed}, as named #{as_named?}: #{inspect(document, limit: :infinity)}"
 
           # Its rules to a group alone, which an `acls` rule names with ports.
@@ -47,14 +51,16 @@ defmodule Sixnet.Overlay.PolicyWithoutEdgesTest do
           grouped = length(Compiler.compile(to_groups, opts))
           assert Compiler.count(to_groups, opts) == grouped, "seed #{seed}, to groups"
 
-          {length(edges), length(Enum.uniq(edges)), grouped}
+          own = length(Compiler.compile(policy, %{opts | link_ceilings: %{}}))
+          {length(edges), length(Enum.uniq(edges)), grouped, counted - own}
         end
 
       # Not an empty agreement: many have edges, and in many of those the same
       # edge comes more than once, which a count of what is open would miss.
-      assert Enum.count(seen, fn {edges, _unlike, _grouped} -> edges > 0 end) > 1_500
-      assert Enum.count(seen, fn {edges, unlike, _grouped} -> unlike < edges end) > 500
-      assert Enum.count(seen, fn {_edges, _unlike, grouped} -> grouped > 0 end) > 200
+      assert Enum.count(seen, fn {edges, _, _, _} -> edges > 0 end) > 1_500
+      assert Enum.count(seen, fn {edges, unlike, _, _} -> unlike < edges end) > 500
+      assert Enum.count(seen, fn {_, _, grouped, _} -> grouped > 0 end) > 200
+      assert Enum.count(seen, fn {_, _, _, to_guests} -> to_guests > 0 end) > 200
       assert Compiler.count(nil, %{}) == 0
     end
 
