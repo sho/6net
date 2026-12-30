@@ -1262,40 +1262,79 @@ defmodule Sixnet.Release do
 
   @doc """
   Lists the places whose name is not the one their events give them, and with
-  `rewrite: true` writes each again from its events:
+  `rewrite: true` puts each right:
 
       bin/sixnet eval 'Sixnet.Release.misnamed_places()'
       bin/sixnet eval 'Sixnet.Release.misnamed_places(rewrite: true)'
 
-  Run it once only this release runs. An instance of the release before the
-  rule that a place's name says whose it is
-  (`Sixnet.Overlay.Grants`, "The label is minted once") writes a place it
-  touches without reading the name in its later events.
+  Run it only once this release alone serves. An instance of an earlier one
+  writes a place it touches without reading the name in its later events.
 
   Without `rewrite: true` it writes nothing. It starts no listener, so it is
   safe beside the release that is serving, which does the renders. It prints,
-  for each network:
+  for each network, each place's name, its node and the name its events give it,
+  with the node that has that name where another does:
 
       network <id> (<slug>), tenant <id>
         phone.partner (node <id>): phone by its events
-      1 places have another name than their events give them, in 1 networks
+        laptop.partner (node <id>): laptop by its events, which node <id> has
+      2 places have another name than their events give them, in 1 networks
 
-  and with `rewrite: true` a last line that says how many it rewrote and how
-  many were refused, with a `REFUSED` line for each of those: its node, its
-  network and the kind of error. A place whose name another device has is
-  refused and is left as it is. Each run asks again for every place it lists.
-  Rewriting appends no event, and queues a render of each node whose documents
-  have the name.
+  With `rewrite: true` a place is written again from its events, which appends
+  none. One whose name another device has is given a new name by a `relabeled`,
+  and a line for each says so once it is committed. The last line has how many of
+  each there were:
+
+      RENAMED: node <id> in network <id>: laptop.partner is now laptop-2
+      rewrote 1, renamed 1, refused 0
+
+  A network's places are put right together or not at all. Where a write fails
+  they are left as they are, with a `REFUSED` line that has the network and the
+  kind of error, and the next network goes on. Each node whose documents have
+  one of the names is queued a render.
   """
   def misnamed_places(opts \\ []) do
-    {places, rewritten} =
-      with_services(fn ->
-        places = Grants.misnamed()
-        rewrite? = Keyword.get(opts, :rewrite, false)
-        {places, if(rewrite?, do: Enum.map(places, &{&1, Grants.rewrite_from_events(&1)}))}
-      end)
+    with_services(fn ->
+      places = Grants.misnamed()
+      IO.puts(Enum.join(misnamed_lines(places), "\n"))
 
-    IO.puts(Enum.join(misnamed_lines(places) ++ rewritten_lines(rewritten), "\n"))
+      if Keyword.get(opts, :rewrite, false) do
+        done =
+          for {network, listed} <- chunk_by(places, & &1.network),
+              do: put_names_right(network, length(listed))
+
+        [rewrote, renamed, refused] = Enum.zip_with([[0, 0, 0] | done], &Enum.sum/1)
+        IO.puts("rewrote #{rewrote}, renamed #{renamed}, refused #{refused}")
+      end
+    end)
+
+    :ok
+  end
+
+  # How many of a network's places were written again, renamed and refused.
+  # Printed as each network is done, so that a new name is told though a later
+  # network stops the command.
+  defp put_names_right(network, listed) do
+    case Grants.put_names_right(network) do
+      {:ok, places} ->
+        {renamed, rewritten} = Enum.split_with(places, & &1.holder)
+
+        for place <- renamed do
+          IO.puts(
+            "RENAMED: node #{place.node_id} in network #{network.id}: " <>
+              "#{place.label} is now #{place.now}"
+          )
+        end
+
+        [length(rewritten), length(renamed), 0]
+
+      {:error, reason} ->
+        IO.puts(
+          "REFUSED: network #{network.id} (#{network.slug}): #{Grants.refusal_kind(reason)}"
+        )
+
+        [0, 0, listed]
+    end
   end
 
   defp misnamed_lines(places) do
@@ -1303,13 +1342,7 @@ defmodule Sixnet.Release do
 
     lines =
       for {network, in_network} <- networks,
-          line <- [
-            network_line(network)
-            | Enum.map(
-                in_network,
-                &"  #{&1.label} (node #{&1.node_id}): #{&1.named} by its events"
-              )
-          ],
+          line <- [network_line(network) | Enum.map(in_network, &misnamed_line/1)],
           do: line
 
     lines ++
@@ -1319,16 +1352,9 @@ defmodule Sixnet.Release do
       ]
   end
 
-  defp rewritten_lines(nil), do: []
-
-  defp rewritten_lines(rewritten) do
-    refused =
-      for {place, {:error, reason}} <- rewritten do
-        "REFUSED: node #{place.node_id} in network #{place.network.id}: " <>
-          Grants.refusal_kind(reason)
-      end
-
-    refused ++ ["rewrote #{length(rewritten) - length(refused)}, refused #{length(refused)}"]
+  defp misnamed_line(%{holder: holder} = place) do
+    "  #{place.label} (node #{place.node_id}): #{place.named} by its events" <>
+      if(holder, do: ", which node #{holder} has", else: "")
   end
 
   defp to_owner_lines(%{edges: :unread} = place) do

@@ -349,6 +349,11 @@ and allowed again if they are wanted. Tags the consumer set on it as a
 member's device are kept while it is there by a link, when nothing reads
 them, and are its tags again if the person comes back under the same claim.
 
+Two devices never have one name in an organisation. A device whose name another
+device there has is given a new one, with the next free number after its first
+part: `<name>-2`, or `<name>-2.<provider-slug>` by a link. Its address stays, and
+a rule that names it needs the new name.
+
 A machine belongs to an organisation and not to a person, so an exported
 server stays there by the link whoever joins or leaves.
 

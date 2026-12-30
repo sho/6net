@@ -95,10 +95,11 @@ defmodule Sixnet.Import.Gentility.Tables do
         enums: enums(Overlay.NodeGrant, [:status]),
         added_columns: ["tags", "link_id"]
       ),
-      # `tags_set` is this service's own: Gentility has no org-scoped node tags.
+      # `tags_set` and `relabeled` are this service's own: Gentility has no
+      # org-scoped node tags, and gives no place a second name.
       table("node_grant_events",
         refs: [organization(), {"node_grant_id", "node_grants", :drop}],
-        enums: %{"kind" => Overlay.NodeGrantEvent.kinds() -- ~w(tags_set)},
+        enums: %{"kind" => Overlay.NodeGrantEvent.kinds() -- ~w(tags_set relabeled)},
         free_text: ["payload", "actor_subject_id"],
         ledger: true
       ),

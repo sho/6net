@@ -18,7 +18,7 @@ defmodule Sixnet.Overlay.NodeGrantReducer do
   other end. Expressing it here rather than trusting the writer is what makes
   it a property of the aggregate.
 
-  Four kinds: `granted`, `deactivated`, `reactivated` and `tags_set`. A
+  Five kinds: `granted`, `deactivated`, `reactivated`, `relabeled` and `tags_set`. A
   `reactivated` brings the grant back on the host index it already had. With
   nothing in it, that is the grant as it was: a membership that ended and
   returned, under the same label. It may carry a `link_id`, which is whose the
@@ -30,9 +30,11 @@ defmodule Sixnet.Overlay.NodeGrantReducer do
 
   The `dns_label` is the one field a later `granted` would change, though no
   writer appends one. **A rename does not relabel**: the label is minted at
-  grant time, and again only when the place changes hands
-  (`Sixnet.Overlay.Grants`), out of the node's name as it stood then. A
-  relabelling for a rename would be a new event kind, and a future amendment.
+  grant time, and again only when the place changes hands or when another
+  device's place shows the name (`Sixnet.Overlay.Grants`). The second is a
+  `relabeled`, which changes the label of a place, active or ended, and nothing
+  else. It carries the `link_id` the place has, for whoever asks whose the name
+  was, and this fold does not read it.
 
   An unrecognised kind is ignored rather than fatal, so a stream written by a
   newer deploy does not break an older reader mid-rollout.
@@ -90,6 +92,9 @@ defmodule Sixnet.Overlay.NodeGrantReducer do
         dns_label: payload["dns_label"] || state.dns_label
     }
   end
+
+  defp apply_kind("relabeled", payload, state),
+    do: %{state | dns_label: payload["dns_label"] || state.dns_label}
 
   defp apply_kind("tags_set", payload, state) do
     %{state | tags: payload["tags"] || []}
