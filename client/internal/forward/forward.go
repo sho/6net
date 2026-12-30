@@ -563,15 +563,17 @@ type binding struct {
 
 	mu     sync.Mutex
 	closed bool
-	conns  map[net.Conn]struct{}
-	wg     sync.WaitGroup
+	// conns is every connection that is open, and whether it is carried: what
+	// carries it ends it when the binding does.
+	conns map[net.Conn]bool
+	wg    sync.WaitGroup
 }
 
 // serve accepts on ln until ctx ends or the binding is stopped, and hands each
 // connection to carry.
 func serve(ctx context.Context, t target, ln net.Listener, carry func(context.Context, *binding, net.Conn)) *binding {
 	ctx, cancel := context.WithCancel(ctx)
-	b := &binding{target: t, cancel: cancel, ln: ln, conns: map[net.Conn]struct{}{}}
+	b := &binding{target: t, cancel: cancel, ln: ln, conns: map[net.Conn]bool{}}
 
 	b.wg.Add(1)
 	go func() {
@@ -620,14 +622,7 @@ func (f *Forwarder) carry(ctx context.Context, b *binding, peer net.Conn) {
 		f.logf("forward %s: closed %s: the socket did not answer: %v", f.Spec, peer.RemoteAddr(), err)
 		return
 	}
-	if !b.track(local) {
-		_ = local.Close()
-		return
-	}
-	defer b.untrack(local)
-	defer local.Close()
-
-	both(local, peer, lingerOr(f.linger))
+	b.both(ctx, local, peer, lingerOr(f.linger))
 }
 
 // Linger is how long the peer may go on sending once the program on this
@@ -642,10 +637,20 @@ func lingerOr(d time.Duration) time.Duration {
 	return d
 }
 
-// both carries between a program on this machine and its peer until it is over
-// (carry.Both).
-func both(local, peer net.Conn, linger time.Duration) {
-	carry.Both(local, peer, nil, linger)
+// both carries between a program on this machine and its peer until it is over,
+// or ctx, which is the binding's, ends (carry.Both). Then it closes both.
+func (b *binding) both(ctx context.Context, local, peer net.Conn, linger time.Duration) {
+	defer local.Close()
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
+	b.conns[local], b.conns[peer] = true, true
+	b.mu.Unlock()
+	defer b.untrack(local)
+
+	carry.Both(ctx, local, peer, nil, linger)
 }
 
 // admit is the second check after the reach rules: the head attributes the
@@ -678,7 +683,7 @@ func (b *binding) track(conn net.Conn) bool {
 	if b.closed {
 		return false
 	}
-	b.conns[conn] = struct{}{}
+	b.conns[conn] = false
 	return true
 }
 
@@ -688,17 +693,20 @@ func (b *binding) untrack(conn net.Conn) {
 	delete(b.conns, conn)
 }
 
+// closeAll closes the listener and every connection that is not carried yet.
 func (b *binding) closeAll() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.closed = true
 	_ = b.ln.Close()
-	for conn := range b.conns {
-		_ = conn.Close()
+	for conn, carried := range b.conns {
+		if !carried {
+			_ = conn.Close()
+		}
 	}
 }
 
-// stop closes the listener and every connection, and waits for them.
+// stop closes the listener, ends every connection, and waits for them.
 func (b *binding) stop() {
 	b.cancel()
 	b.wg.Wait()

@@ -7,6 +7,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/sho/6net/client/internal/carry"
 )
 
 // half is a connection that can end its sending half alone.
@@ -92,7 +94,7 @@ func TestASideThatHasFinishedSendingStillGetsTheReply(t *testing.T) {
 			peer, peerHere := pair(t)
 			program, localHere := pair(t)
 			done := make(chan struct{})
-			go func() { both(localHere, peerHere, time.Minute); close(done) }()
+			go func() { carry.Both(t.Context(), localHere, peerHere, nil, time.Minute); close(done) }()
 
 			if peerFirst {
 				asksThenListens(t, peer, program)
@@ -127,9 +129,9 @@ func TestADirectionThatFailsEndsBoth(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				if peerFails {
-					both(here, failing, time.Minute)
+					carry.Both(t.Context(), here, failing, nil, time.Minute)
 				} else {
-					both(failing, here, time.Minute)
+					carry.Both(t.Context(), failing, here, nil, time.Minute)
 				}
 				close(done)
 			}()
@@ -197,6 +199,31 @@ func TestASideOfAShareWhoseOtherSideBreaksIsReset(t *testing.T) {
 	}
 }
 
+// A share that ends resets both sides of a connection that is open through it:
+// neither has ended its stream.
+func TestAShareThatEndsResetsBothSides(t *testing.T) {
+	h := newShared(t)
+	programs := make(chan *net.TCPConn, 1)
+	h.programs(func(conn *net.TCPConn) { programs <- conn })
+	h.apply(document(share("api", 8080, "approved")))
+
+	peer := h.connect(nodeAddress, 8080)
+	program := <-programs
+	defer program.Close()
+	// Something through it, so that it is carried and not only accepted.
+	if _, err := io.WriteString(peer, "part"); err != nil {
+		t.Fatal(err)
+	}
+	_ = program.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(program, make([]byte, 4)); err != nil {
+		t.Fatal(err)
+	}
+	h.apply(document())
+	wasReset(t, peer)
+	wasReset(t, program)
+	h.none()
+}
+
 // Through a forward, a gateway that breaks ends the program's connection. A
 // Unix socket has no reset to send, so the program reads an end.
 func TestAForwardWhoseGatewayBreaksEndsItsProgram(t *testing.T) {
@@ -228,7 +255,7 @@ func TestAConnectionThatCannotEndOneDirectionEndsBoth(t *testing.T) {
 	program, localHere := net.Pipe()
 	defer program.Close()
 	done := make(chan struct{})
-	go func() { both(localHere, peerHere, time.Minute); close(done) }()
+	go func() { carry.Both(t.Context(), localHere, peerHere, nil, time.Minute); close(done) }()
 
 	if err := peer.CloseWrite(); err != nil {
 		t.Fatal(err)

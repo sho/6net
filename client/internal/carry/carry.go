@@ -5,9 +5,19 @@
 // **An end is told that its stream has ended only where the other side ended
 // it.** The end of a stream says that everything has been said. Where the other
 // side broke instead (its connection was reset, it stopped answering, or access
-// to it was withdrawn), what an end has is a part, and it is reset: it reads an
-// error. An end that had been told of the end before the other side broke has a
-// whole stream, and is closed the ordinary way.
+// to it was withdrawn), or where the carrying was stopped, what an end has is a
+// part, and it is reset: it reads an error. An end that had been told of the end
+// before then has a whole stream, and is closed the ordinary way.
+//
+// **What a side said is delivered first.** A reset drops what the system still
+// holds for the far side, so an end whose other side broke is reset once its
+// system has everything the other side said. It has to go on taking it: an end
+// that takes nothing for Linger, or has not got it all in Silence, is reset
+// with what it has. Stopping the carrying waits for nobody.
+//
+// **Nothing is carried for ever once a side is done.** While both sides are
+// open a connection may be as quiet as it likes. When one has ended its stream,
+// or takes no more, the other has the limits below.
 //
 // What cannot be seen cannot be passed on. A program that is killed with
 // nothing unread is closed by its system the ordinary way, which reads as an
@@ -20,6 +30,7 @@ package carry
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -27,10 +38,13 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/sho/6net/client/internal/undelivered"
 )
 
 // Linger is how long the peer may go on sending once the program has finished
-// sending. Then the connection is closed, whatever the peer is doing.
+// sending. Then the connection is closed, whatever the peer is sending; one that
+// is still taking what the program said is given that first.
 //
 // What is owed after the program's last byte is what the peer had still to
 // send when it heard that: the end of a reply, its own goodbye. Thirty seconds
@@ -39,7 +53,26 @@ import (
 // never closes would otherwise keep its connection for as long as it liked
 // after the program had hung up on it, and a program's own time limits, sshd's
 // two minutes to log in for one, would end nothing.
+//
+// It is also how long a side may take nothing of what is owed to it, once the
+// other side is gone.
 const Linger = 30 * time.Second
+
+// Silence is how long one side may say nothing once the other has ended its
+// stream, and how long the one that ended it may take nothing of the answer.
+// Then the side that did nothing is reset, and so is the other unless its
+// stream had ended.
+//
+// A side that has ended its stream may have hung up, which looks the same from
+// here, and nobody would say so again. Ten minutes is what a gateway gives the
+// two sides of a lease.
+//
+// It is also the longest that a side is given to take what is owed to it, once
+// the other side is gone.
+const Silence = 10 * time.Minute
+
+// limits are Linger and Silence, and shorter in a test.
+type limits struct{ linger, silence time.Duration }
 
 // Both copies each way until both sides have finished, and then closes both.
 // It answers how many bytes each was given. early is what the peer said before
@@ -57,56 +90,72 @@ const Linger = 30 * time.Second
 // still delivered, and what it said last, an end or a break, is what the other
 // side is told. What the other side goes on sending is thrown away meanwhile.
 //
-// The two sides are not held to the same thing. The program may take as long
-// as it likes over its reply once the peer has finished: it has its own limits.
-// The peer has linger, and no longer, once the program has finished: a program
-// that has hung up looks the same from here as one that has only finished
-// sending, and a peer that then says nothing would keep the connection for
-// ever. The program has linger too, once the peer takes nothing more.
+// The two sides are not held to the same thing. The program may be Silence over
+// each thing it says once the peer has finished. The peer has linger, and no
+// longer, once the program has finished: a program that has hung up looks the
+// same from here as one that has only finished sending, and a peer that then
+// says nothing would keep the connection for ever.
 //
-// Whoever closes one of the two connections while they are carried ends both
-// the ordinary way.
-func Both(program, peer net.Conn, early []byte, linger time.Duration) (toProgram, toPeer int64) {
+// **When ctx ends the carrying is stopped**: each side is reset at once, except
+// one whose stream had ended, which is closed the ordinary way. Whoever holds
+// the two connections stops the carrying that way and does not close them:
+// closing one tells its far side of an end that nobody said.
+func Both(ctx context.Context, program, peer net.Conn, early []byte, linger time.Duration) (toProgram, toPeer int64) {
+	return both(ctx, program, peer, early, limits{linger: linger, silence: Silence})
+}
+
+func both(ctx context.Context, program, peer net.Conn, early []byte, most limits) (toProgram, toPeer int64) {
 	here, there := endOf(program), endOf(peer)
+	stopped := context.AfterFunc(ctx, func() {
+		here.cut()
+		there.cut()
+	})
+	defer stopped()
+
 	peerDone := make(chan struct{})
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		defer close(peerDone)
 		n, how := pass(here, io.MultiReader(bytes.NewReader(early), there))
+		toProgram = n
 		if how == refused {
 			// What the program had still to say, and how it ended, is the
 			// other direction's.
+			gone(here, there, most)
 			if how = discard(there); how == ended {
-				toProgram = n
+				waits(there, here, most)
 				return
 			}
 		}
-		toProgram = n
-		over(here, there, how)
-	}()
-	go func() {
-		defer wg.Done()
+		over(here, there, how, most)
+	})
+	wg.Go(func() {
 		n, how := pass(there, here)
 		toPeer = n
 		if how == refused {
 			// The peer is gone, and the other direction finds out how. Until
 			// then the program is not left waiting to be read.
-			wg.Add(1)
-			go func() { defer wg.Done(); discard(here) }()
-		} else {
-			over(there, here, how)
+			gone(there, here, most)
+			wg.Go(func() { discard(here) })
+			<-peerDone
+			here.deliver(most)
+			there.cut()
+			return
 		}
-		timer := time.NewTimer(linger)
+		over(there, here, how, most)
+		timer := time.NewTimer(most.linger)
 		defer timer.Stop()
 		select {
 		case <-peerDone:
 		case <-timer.C:
+			// What it has not taken yet, and then no more of what it says.
+			there.deliver(most)
+			here.takesWithin(most.linger, most.silence)
+			<-peerDone
 		}
 		here.cut()
 		there.cut()
-	}()
+	})
 	wg.Wait()
 	return toProgram, toPeer
 }
@@ -117,12 +166,11 @@ type outcome int
 const (
 	// ended: the side that was read ended its stream.
 	ended outcome = iota
-	// broke: it had more to say, or may have had, and cannot.
+	// broke: it had more to say, or may have had, and cannot, or it said
+	// nothing for its limit, or this end closed it.
 	broke
 	// refused: the side that was written to takes no more.
 	refused
-	// closed: whoever holds the two connections closed one.
-	closed
 )
 
 // pass copies from src to dst until one of them is done with.
@@ -133,10 +181,7 @@ func pass(dst *end, src io.Reader) (n int64, how outcome) {
 		if got > 0 {
 			wrote, err := dst.Write(buf[:got])
 			n += int64(wrote)
-			switch {
-			case errors.Is(err, net.ErrClosed):
-				return n, closed
-			case err != nil:
+			if err != nil {
 				return n, refused
 			}
 		}
@@ -154,33 +199,52 @@ func discard(src *end) outcome {
 
 // whyRead is what the error that ended the reading of a side says of it.
 func whyRead(err error) outcome {
-	switch {
-	case err == nil, errors.Is(err, io.EOF):
+	if err == nil || errors.Is(err, io.EOF) {
 		return ended
-	case errors.Is(err, net.ErrClosed):
-		return closed
 	}
 	return broke
 }
 
 // over tells dst how the stream it was given came to its end: src's.
-func over(dst, src *end, how outcome) {
-	switch how {
-	case ended:
-		if !dst.finish() {
-			// All of it is over, and src was told no end.
-			src.cut()
-			_ = dst.Close()
-		}
-	case closed:
-		_ = dst.Close()
-		_ = src.Close()
-	default:
-		// The reset first: closing src ends the other direction, which would
-		// close dst the ordinary way.
-		dst.cut()
-		_ = src.Close()
+func over(dst, src *end, how outcome, most limits) {
+	if how == ended && dst.finish() {
+		waits(src, dst, most)
+		return
 	}
+	// Either src is done for, or dst could not be told of an end and stay open,
+	// and then all of it is over and src was told no end.
+	src.cut()
+	dst.deliver(most)
+}
+
+// waits sets the limits of two sides one of which has ended its stream and
+// waits for the other's.
+func waits(finished, other *end, most limits) {
+	other.saysWithin(most.silence)
+	finished.takesWithin(most.silence, 0)
+}
+
+// gone sets the limits of two sides one of which takes no more. What it said
+// before is still on its way to the other, and it may have stopped reading
+// alone and be saying more.
+//
+// Only a Unix socket can do that. A TCP connection that takes no more is over,
+// and what is left of it is what this end's system has, so there is a time by
+// which that has been taken.
+func gone(refuses, other *end, most limits) {
+	refuses.refuses.Store(true)
+	if other.refuses.Load() {
+		// Neither can be told anything more, however much either says.
+		refuses.cut()
+		other.cut()
+		return
+	}
+	refuses.saysWithin(most.silence)
+	longest := most.silence
+	if _, unix := refuses.Conn.(*net.UnixConn); unix {
+		longest = 0
+	}
+	other.takesWithin(most.linger, longest)
 }
 
 // end is one of the two connections, as it is read, written and closed here.
@@ -207,22 +271,97 @@ type end struct {
 	answered chan struct{}
 	broken   bool
 
-	// ending is held through finish and cut, and whole says the far side has
-	// been told that its stream has ended.
+	// hears is how long a read may wait, and zero is for ever. takes is how
+	// long the writes may, and nil is for ever. Each is only ever made shorter,
+	// under limiting.
+	limiting sync.Mutex
+	hears    atomic.Int64
+	takes    atomic.Pointer[patience]
+
+	// refuses says a write was refused, so nothing is on its way to the far
+	// side.
+	refuses atomic.Bool
+
+	// ending is held through finish and cut. whole says the far side has been
+	// told that its stream has ended, and shut that the connection was closed
+	// here.
 	ending sync.Mutex
 	whole  bool
+	shut   bool
+	// done is closed when the connection is, or when a read finds it over.
+	isDone sync.Once
+	done   chan struct{}
 }
 
-func endOf(conn net.Conn) *end { return &end{Conn: conn, answered: make(chan struct{})} }
+// patience is how long a far side is given to take what is written to it.
+type patience struct {
+	// quiet is how long it may take nothing, and since is from when, at the
+	// earliest.
+	quiet time.Duration
+	since time.Time
+	// until is when it has had all the time there is. Zero is never.
+	until time.Time
+}
 
-// errBroke is what a read ends with where the connection broke and a write was
-// told how.
-var errBroke = errors.New("carry: the connection broke before its far side ended the stream")
+func endOf(conn net.Conn) *end {
+	return &end{Conn: conn, answered: make(chan struct{}), done: make(chan struct{})}
+}
+
+var (
+	// errBroke is what a read ends with where the connection broke and a write
+	// was told how.
+	errBroke = errors.New("carry: the connection broke before its far side ended the stream")
+	// errTookNothing is what a write ends with where the far side was given all
+	// the time it has.
+	errTookNothing = errors.New("carry: the far side took nothing for its limit")
+)
+
+// saysWithin gives each read from here on, and one that is waiting, quiet to be
+// told something in.
+func (e *end) saysWithin(quiet time.Duration) {
+	e.limiting.Lock()
+	defer e.limiting.Unlock()
+	if had := e.hears.Load(); had != 0 && had <= int64(quiet) {
+		return
+	}
+	e.hears.Store(int64(quiet))
+	_ = e.Conn.SetReadDeadline(time.Now().Add(quiet))
+}
+
+// takesWithin gives the writes from here on, and one that is waiting, quiet to
+// have something taken in, and longest over everything. A longest of zero is
+// none.
+func (e *end) takesWithin(quiet, longest time.Duration) {
+	e.limiting.Lock()
+	defer e.limiting.Unlock()
+	now := time.Now()
+	want := patience{quiet: quiet, since: now}
+	if longest > 0 {
+		want.until = now.Add(longest)
+	}
+	if had := e.takes.Load(); had != nil {
+		if had.quiet <= want.quiet {
+			want.quiet, want.since = had.quiet, had.since
+		}
+		if want.until.IsZero() || !had.until.IsZero() && had.until.Before(want.until) {
+			want.until = had.until
+		}
+	}
+	e.takes.Store(&want)
+	// A write that is waiting is called back, and goes on with its limit.
+	_ = e.Conn.SetWriteDeadline(time.Unix(1, 0))
+}
 
 func (e *end) Read(b []byte) (int, error) {
+	if quiet := time.Duration(e.hears.Load()); quiet > 0 {
+		_ = e.Conn.SetReadDeadline(time.Now().Add(quiet))
+	}
 	n, err := e.Conn.Read(b)
 	if errors.Is(err, io.EOF) && e.brokeWriting() {
 		err = errBroke
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		e.isDone.Do(func() { close(e.done) })
 	}
 	return n, err
 }
@@ -253,28 +392,68 @@ func (e *end) brokeWriting() bool {
 	return e.broken
 }
 
+// Write writes all of b. Where the far side has a limit it ends with
+// errTookNothing once that has passed, and the connection is reset: the far
+// side has only a part of what it was owed.
 func (e *end) Write(b []byte) (wrote int, err error) {
+	took := time.Now()
 	for {
 		n, again, err := e.write(b[wrote:])
 		wrote += n
 		if !again {
 			return wrote, err
 		}
-		<-e.answered
+		if n > 0 {
+			took = time.Now()
+		}
+		if e.asked.Load() {
+			<-e.answered
+		}
+		if limit := e.takes.Load(); limit != nil && limit.passed(took) {
+			e.cut()
+			return wrote, errTookNothing
+		}
 	}
 }
 
-// write is one write, and whether it was called back because the reading half
-// asked what had become of the writes. Nothing else sets a deadline on a write.
+// passed reports whether a far side that last took something at took has had
+// its time.
+func (p *patience) passed(took time.Time) bool {
+	if took.Before(p.since) {
+		took = p.since
+	}
+	now := time.Now()
+	return now.Sub(took) >= p.quiet || !p.until.IsZero() && !now.Before(p.until)
+}
+
+// writeTries is how many times in its limit a write that is waiting is tried
+// again: it is not told of all the room there is.
+const writeTries = 10
+
+// write is one write, and whether it is to be made again: because the reading
+// half asked what had become of the writes, or because it was given a limit,
+// which is looked at a step at a time. Nothing else sets a deadline on a write.
 func (e *end) write(b []byte) (n int, again bool, err error) {
 	e.writing.Lock()
 	defer e.writing.Unlock()
+	if limit := e.takes.Load(); limit != nil {
+		_ = e.Conn.SetWriteDeadline(time.Now().Add(limit.quiet / writeTries))
+		// The deadline that asks may have been the one just replaced.
+		if e.asked.Load() {
+			select {
+			case <-e.answered:
+			default:
+				return 0, true, nil
+			}
+		}
+	}
 	n, err = e.Conn.Write(b)
 	if err == nil {
 		return n, false, nil
 	}
 	var timeout net.Error
-	if errors.As(err, &timeout) && timeout.Timeout() && !errors.Is(err, syscall.ETIMEDOUT) && e.asked.Load() {
+	if errors.As(err, &timeout) && timeout.Timeout() && !errors.Is(err, syscall.ETIMEDOUT) &&
+		(e.asked.Load() || e.takes.Load() != nil) {
 		return n, true, nil
 	}
 	if e.failed == nil {
@@ -291,6 +470,9 @@ func (e *end) write(b []byte) (n int, again bool, err error) {
 func (e *end) finish() bool {
 	e.ending.Lock()
 	defer e.ending.Unlock()
+	if e.shut {
+		return true
+	}
 	e.whole = true
 	half, ok := e.Conn.(interface{ CloseWrite() error })
 	if ok {
@@ -299,14 +481,32 @@ func (e *end) finish() bool {
 	return ok
 }
 
-// cut closes the connection so that a far side whose stream has not ended reads
-// an error and not its end, where the connection can say so: one of the node's
-// says how itself, and a kernel's TCP connection closed with no linger is
+// deliver is cut once the far side's system has all that was written, or the
+// far side has had its time to take it, or is gone. Whatever else the far side
+// says is for whoever reads it meanwhile.
+func (e *end) deliver(most limits) {
+	defer e.cut()
+	if e.refuses.Load() {
+		return
+	}
+	e.takesWithin(most.linger, most.silence)
+	limit := e.takes.Load()
+	undelivered.Wait(e.Conn, limit.quiet, limit.until, e.done)
+}
+
+// cut closes the connection now, so that a far side whose stream has not ended
+// reads an error and not its end, where the connection can say so: one of the
+// node's says how itself, and a kernel's TCP connection closed with no linger is
 // closed with a reset. A far side whose stream has ended is closed the ordinary
-// way.
+// way. It is closed once: how it was closed first is how it was closed.
 func (e *end) cut() {
 	e.ending.Lock()
 	defer e.ending.Unlock()
+	if e.shut {
+		return
+	}
+	e.shut = true
+	e.isDone.Do(func() { close(e.done) })
 	if !e.whole {
 		switch c := e.Conn.(type) {
 		case interface{ Reset() error }:

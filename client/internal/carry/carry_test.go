@@ -2,6 +2,7 @@ package carry
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -14,8 +15,10 @@ import (
 	"time"
 )
 
-// long is a linger that no test waits for.
+// long is a limit that no test waits for, and patient is nothing but those.
 const long = time.Minute
+
+var patient = limits{linger: long, silence: long}
 
 // pair is two ends of one TCP connection over loopback.
 func pair(t *testing.T) (far, here *net.TCPConn) {
@@ -43,19 +46,21 @@ type carried struct {
 	t             *testing.T
 	program, peer *net.TCPConn
 	here, there   *net.TCPConn
+	stop          context.CancelFunc
 	done          chan struct{}
 
 	toProgram, toPeer int64
 }
 
-func carries(t *testing.T, linger time.Duration) *carried {
+func carries(t *testing.T, most limits) *carried {
 	t.Helper()
-	c := &carried{t: t, done: make(chan struct{})}
+	ctx, stop := context.WithCancel(t.Context())
+	c := &carried{t: t, stop: stop, done: make(chan struct{})}
 	c.program, c.here = pair(t)
 	c.peer, c.there = pair(t)
 	go func() {
 		defer close(c.done)
-		c.toProgram, c.toPeer = Both(c.here, c.there, nil, linger)
+		c.toProgram, c.toPeer = both(ctx, c.here, c.there, nil, most)
 	}()
 	return c
 }
@@ -134,11 +139,11 @@ func isEnded(t *testing.T, who string, conn net.Conn, want string) {
 func sides(t *testing.T, test func(t *testing.T, c *carried, first, other *net.TCPConn, name string)) {
 	t.Helper()
 	t.Run("the program", func(t *testing.T) {
-		c := carries(t, long)
+		c := carries(t, patient)
 		test(t, c, c.program, c.peer, "peer")
 	})
 	t.Run("the peer", func(t *testing.T) {
-		c := carries(t, long)
+		c := carries(t, patient)
 		test(t, c, c.peer, c.program, "program")
 	})
 }
@@ -248,7 +253,7 @@ func arrives(t *testing.T, conn *net.TCPConn) {
 // A program can refuse a request without reading all of it, answer, and hang
 // up. The peer reads all of the answer and its end though it is still sending.
 func TestAnAnswerIsWholeThoughItsProgramStoppedReading(t *testing.T) {
-	c := carries(t, long)
+	c := carries(t, patient)
 	stop := make(chan struct{})
 	var sending sync.WaitGroup
 	sending.Add(1)
@@ -288,7 +293,7 @@ func TestAnAnswerIsWholeThoughItsProgramStoppedReading(t *testing.T) {
 // A peer that is gone, after it had ended its side, does not leave its program
 // saying the rest of its answer to nobody for ever.
 func TestAProgramThatAnswersNobodyIsClosed(t *testing.T) {
-	c := carries(t, long)
+	c := carries(t, patient)
 	says(t, c.peer, "a request")
 	finishes(t, c.peer)
 	isEnded(t, "program", c.program, "a request")
@@ -314,7 +319,10 @@ func TestAProgramThatReadsNothingIsClosedAfterItsPeerIsGone(t *testing.T) {
 	// The peer reads for ever and sends for ever, and takes nothing.
 	there := &deaf{flood: true, gone: make(chan struct{})}
 	done := make(chan struct{})
-	go func() { defer close(done); Both(here, there, nil, 300*time.Millisecond) }()
+	go func() {
+		defer close(done)
+		both(t.Context(), here, there, nil, limits{linger: 300 * time.Millisecond, silence: long})
+	}()
 	says(t, program, "to nobody")
 	select {
 	case <-done:
@@ -373,6 +381,7 @@ func (d *deaf) Write([]byte) (int, error) {
 func (d *deaf) Close() error                     { d.once.Do(func() { close(d.gone) }); return nil }
 func (d *deaf) CloseWrite() error                { return nil }
 func (d *deaf) SetWriteDeadline(time.Time) error { return nil }
+func (d *deaf) SetReadDeadline(time.Time) error  { return nil }
 
 // A system gives the error of a connection that broke to one call. Where that
 // is a write, the read that then says the end of the stream is not believed,
@@ -388,7 +397,7 @@ func TestAnEndReadAfterAWriteMetTheBreakIsNotPassedOn(t *testing.T) {
 				peer, there := pair(t)
 				here := &deaf{refuses: c.refuses, still: "answer", written: make(chan struct{}), gone: make(chan struct{})}
 				done := make(chan struct{})
-				go func() { defer close(done); Both(here, there, nil, long) }()
+				go func() { defer close(done); both(t.Context(), here, there, nil, patient) }()
 				says(t, peer, "a request")
 				hears(t, peer, "answer"[:5])
 				if c.ended {
@@ -406,7 +415,7 @@ func TestAnEndReadAfterAWriteMetTheBreakIsNotPassedOn(t *testing.T) {
 // The end of one side's stream is passed on though a write to that side is
 // waiting for room, and that write loses nothing by being asked.
 func TestAnEndIsPassedOnWhileTheOtherDirectionWaitsForRoom(t *testing.T) {
-	c := carries(t, long)
+	c := carries(t, patient)
 	sent := bytes.Repeat([]byte("0123456789abcdef"), 1<<20)
 	wrote := make(chan error, 1)
 	go func() {
@@ -441,7 +450,7 @@ func TestAnEndIsPassedOnWhileTheOtherDirectionWaitsForRoom(t *testing.T) {
 // A peer that goes on past the linger is cut off, and its program is not told
 // that the peer had finished.
 func TestThePeerThatGoesOnPastTheLingerDidNotEndItsStream(t *testing.T) {
-	c := carries(t, 300*time.Millisecond)
+	c := carries(t, limits{linger: 300 * time.Millisecond, silence: long})
 	says(t, c.peer, "part")
 	hears(t, c.program, "part")
 	says(t, c.program, "all of it")
@@ -451,22 +460,44 @@ func TestThePeerThatGoesOnPastTheLingerDidNotEndItsStream(t *testing.T) {
 	c.over()
 }
 
-// Whoever holds the two connections and closes one ends both the ordinary way.
-func TestAHoldersCloseEndsBoth(t *testing.T) {
-	for name, closes := range map[string]func(c *carried){
-		"the program's": func(c *carried) { _ = c.here.Close() },
-		"the peer's":    func(c *carried) { _ = c.there.Close() },
+// Carrying that is stopped resets both sides, whatever they are doing: neither
+// has ended its stream.
+func TestStoppingResetsBoth(t *testing.T) {
+	for name, before := range map[string]func(c *carried){
+		"idle": func(*carried) {},
+		"both ways full": func(c *carried) {
+			pours(c.t, c.peer)
+			pours(c.t, c.program)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			c := carries(t, long)
+			c := carries(t, patient)
 			says(t, c.peer, "one")
 			hears(t, c.program, "one")
-			closes(c)
+			before(c)
+			c.stop()
 			c.over()
-			isEnded(t, "program", c.program, "")
-			isEnded(t, "peer", c.peer, "")
+			for who, conn := range map[string]net.Conn{"program": c.program, "peer": c.peer} {
+				if got, err := rest(t, conn); err == nil {
+					t.Errorf("the %s read %d bytes and the end of the stream, which nobody ended", who, len(got))
+				}
+			}
 		})
 	}
+}
+
+// A side whose stream had ended before the carrying was stopped has all of it,
+// and the end.
+func TestStoppingCutsNothingThatHadEnded(t *testing.T) {
+	sides(t, func(t *testing.T, c *carried, first, other *net.TCPConn, who string) {
+		says(t, first, "all of it")
+		finishes(t, first)
+		arrives(t, other)
+		c.stop()
+		c.over()
+		isEnded(t, who, other, "all of it")
+		isCut(t, "first side", first)
+	})
 }
 
 // What the peer said before the carrying began comes first, and is counted.
@@ -475,7 +506,7 @@ func TestWhatWasSaidEarlyComesFirst(t *testing.T) {
 	peer, there := pair(t)
 	done := make(chan int64, 1)
 	go func() {
-		n, _ := Both(here, there, []byte("early, "), long)
+		n, _ := Both(t.Context(), here, there, []byte("early, "), long)
 		done <- n
 	}()
 	says(t, peer, "and late")
@@ -513,7 +544,7 @@ func TestAProgramBehindAUnixSocketIsClosedWhenItsPeerBreaks(t *testing.T) {
 
 	peer, there := pair(t)
 	done := make(chan struct{})
-	go func() { defer close(done); Both(here, there, nil, long) }()
+	go func() { defer close(done); both(t.Context(), here, there, nil, patient) }()
 	says(t, peer, "part")
 	hears(t, program, "part")
 	breaks(t, peer)

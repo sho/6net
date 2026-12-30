@@ -16,6 +16,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"tailscale.com/wgengine/netstack"
 
+	"github.com/sho/6net/client/internal/undelivered"
 	"github.com/sho/6net/client/internal/version"
 )
 
@@ -115,6 +116,25 @@ func (c *resettable) Read(b []byte) (int, error) {
 		err = c.readError(syscall.ECONNRESET)
 	}
 	return n, err
+}
+
+// Write is the connection's write, except that one on a connection this end
+// has closed says so. gVisor's own error for that is not net.ErrClosed.
+func (c *resettable) Write(b []byte) (int, error) {
+	n, err := c.TCPConn.Write(b)
+	if err != nil && c.closed.Load() {
+		err = &net.OpError{Op: "write", Net: "tcp", Source: c.LocalAddr(), Addr: c.RemoteAddr(), Err: net.ErrClosed}
+	}
+	return n, err
+}
+
+// Queued answers how much of what was written the far end's system does not
+// have yet (package undelivered). A connection that is over holds nothing.
+func (c *resettable) Queued() (int64, bool) {
+	if c.own == nil || c.closed.Load() {
+		return 0, true
+	}
+	return c.queued()(), true
 }
 
 // ended reports, for a connection that has no more to read, whether its far
@@ -219,6 +239,9 @@ func (l resettables) Accept() (net.Conn, error) {
 	}
 	return conn, nil
 }
+
+// Queued is what the connection under it answers.
+func (c *held) Queued() (int64, bool) { return undelivered.Bytes(c.Conn) }
 
 // Reset closes the connection as resettable's does, where the connection
 // under it can be reset, and closes it the ordinary way where it cannot.

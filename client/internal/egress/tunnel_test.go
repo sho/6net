@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -149,5 +150,36 @@ func TestAClientHasOnlySoLongOnceTheHostHasFinished(t *testing.T) {
 	relay.WaitIdle()
 	if took := time.Since(began); took < 300*time.Millisecond || took > 5*time.Second {
 		t.Errorf("the tunnel was closed %s after the host finished, want the linger of 300ms", took)
+	}
+}
+
+// A relay that is shut ends a tunnel that is full both ways at once, resets both
+// its ends, and reports it.
+func TestARelayThatIsShutResetsItsTunnelsAndReportsThem(t *testing.T) {
+	relay, rec, client, host := tunnel(t, time.Minute, "early")
+	for _, conn := range []*net.TCPConn{client, host} {
+		block := make([]byte, 64<<10)
+		for full := false; !full; {
+			_ = conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+			n, err := conn.Write(block)
+			if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatal(err)
+			}
+			full = err != nil && n == 0
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := relay.Shutdown(ctx); err != nil {
+		t.Fatalf("shutting the relay: %v", err)
+	}
+	if body := rec.seen(); !strings.Contains(body, `"bytes_to_host":`) {
+		t.Errorf("the tunnel was not reported: %q", body)
+	}
+	for who, conn := range map[string]net.Conn{"client": client, "host": host} {
+		if got, err := heard(t, conn); err == nil {
+			t.Errorf("the %s heard %d bytes and the end of a stream that nobody ended", who, len(got))
+		}
 	}
 }

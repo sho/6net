@@ -1,0 +1,8 @@
+//go:build !linux && !darwin
+
+package undelivered
+
+import "errors"
+
+// unacknowledged cannot tell here, and nothing is then waited for.
+func unacknowledged(int) (int, error) { return 0, errors.ErrUnsupported }
