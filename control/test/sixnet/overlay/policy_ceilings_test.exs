@@ -66,13 +66,13 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
     policy
   end
 
-  defp rendered(policy, devices, ceilings, node) do
+  defp rendered(policy, devices, ceilings, node, claims \\ %{}) do
     Render.filters_v2_for(%{
       reach_grants: [],
       grants: devices,
       services: [],
       policies: %{@network.id => policy},
-      claims: %{@network.id => %{}},
+      claims: %{@network.id => claims},
       platform_machines: %{@network.id => MapSet.new()},
       links_by_org: %{@network.id => %{@link => %{provider_slug: "prov"}}},
       link_ceilings_by_org: %{@network.id => ceilings},
@@ -371,13 +371,16 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
   end
 
   # Every other selector passes over a guest, though its address is in the
-  # prefix, the `hosts` entry holds it, it carries the tag and the group has a
-  # `link:` for a member.
+  # prefix, the `hosts` entry holds it, it carries the tag, the group has a
+  # `link:` for a member, and the person whose device the source is has a claim
+  # on it.
   test "a guest is held to its exports by whatever name a rule has it" do
     [source, guest] = devices = [device(1), device(500, @link)]
     rule = %{"src" => cidr(source), "dst" => cidr(guest)}
     open = Map.merge(rule, %{"port_ranges" => [[5432, 5432]], "protos" => [6]})
     near = "#{:inet.ntoa(tuple(guest))}/124"
+    ada = %{user_id: UUIDv7.generate(), handle: "ada@example.com"}
+    claims = Map.new(devices, &{&1.node_id, ada})
 
     base = %{
       "groups" => %{"group:g" => ["nobody"], "group:none" => []},
@@ -402,7 +405,9 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
       {near, false},
       {"d500.prov", false},
       {"d500", false},
-      {"user:#{UUIDv7.generate()}", false}
+      {"autogroup:self", false},
+      {ada.handle, false},
+      {"user:#{ada.user_id}", false}
     ]
 
     for {name, names?} <- names,
@@ -424,12 +429,14 @@ defmodule Sixnet.Overlay.PolicyCeilingsTest do
         ] do
       policy = base |> Map.merge(rules) |> parsed!() |> stored(["link:prov/*"])
       ceilings = %{{@link, guest.node_id} => exported}
-      opts = opts(devices, ceilings)
+      opts = %{opts(devices, ceilings) | claims: claims}
       about = "#{name}, #{inspect(rules)}, exported #{inspect(exported)}"
 
       for node <- [source, guest, nil] do
         to_guests =
-          policy |> rendered(devices, ceilings, node) |> Enum.filter(&(&1["dst"] == cidr(guest)))
+          policy
+          |> rendered(devices, ceilings, node, claims)
+          |> Enum.filter(&(&1["dst"] == cidr(guest)))
 
         assert to_guests == opened, about
       end
