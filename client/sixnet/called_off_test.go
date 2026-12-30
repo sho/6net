@@ -5,7 +5,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // calledOff is a runner whose caller gives up while a command runs.
@@ -58,5 +63,38 @@ func TestAnUninstallThatHasBegunRestoresTheResolver(t *testing.T) {
 				t.Errorf("what the cleanup wrote: %v", err)
 			}
 		})
+	}
+}
+
+// The cleanup runs in a session of its own, where a Ctrl-C in the terminal of
+// the command that uninstalls does not reach it.
+func TestTheResolverCleanupIsInASessionOfItsOwn(t *testing.T) {
+	at := t.TempDir()
+	in := func(name string) string { return filepath.Join(at, name) }
+	script := "#!/bin/sh\necho $$ > " + in("pid") + "\nwhile [ ! -e " + in("go") + " ]; do sleep 0.02; done\n"
+	if err := os.WriteFile(in("6net"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	service := serviceOn(t.TempDir())
+	service.self = func() (string, error) { return in("6net"), nil }
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	cleaned := make(chan error, 1)
+	go func() { cleaned <- service.cleanUpApart(ctx) }()
+
+	pid := 0
+	for pid == 0 && ctx.Err() == nil {
+		time.Sleep(5 * time.Millisecond)
+		text, _ := os.ReadFile(in("pid"))
+		pid, _ = strconv.Atoi(strings.TrimSpace(string(text)))
+	}
+	if session, err := unix.Getsid(pid); pid == 0 || err != nil || session != pid {
+		t.Errorf("the cleanup, process %d, is in session %d, %v, want one of its own", pid, session, err)
+	}
+	if err := os.WriteFile(in("go"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-cleaned; err != nil {
+		t.Errorf("the cleanup: %v", err)
 	}
 }

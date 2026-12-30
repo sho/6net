@@ -6,9 +6,12 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/supervise"
@@ -93,6 +96,54 @@ func TestLeaveAndLogoutCalledOffRoundTheServicesRemoval(t *testing.T) {
 			}
 			if got := seen.all(); got != tc.asked {
 				t.Errorf("6net was asked %q, want %q", got, tc.asked)
+			}
+		})
+	}
+}
+
+// A hangup, which is a terminal that closed, and a closed pipe, which is the
+// program the output went to gone, end none of the commands that remove the
+// service while they do.
+func TestTheServicesRemovalOutlivesTheTerminalAndThePipe(t *testing.T) {
+	const removes = "SIXNET_TEST_REMOVES_AT"
+	for _, command := range []string{"uninstall", "leave", "logout"} {
+		t.Run(command, func(t *testing.T) {
+			if finished := os.Getenv(removes); finished != "" {
+				// The command, with nobody left to read what it prints.
+				server := (&account{seen: &events{}, removes: joinedNode}).server(t)
+				dir, _, _ := signedIn(t, server.URL)
+				m := thisDirectory
+				m.events = &events{}
+				deps := m.deps()
+				deps.UninstallService = func(context.Context, sixnet.Service) error {
+					mustDo(t, syscall.Kill(os.Getpid(), syscall.SIGHUP))
+					time.Sleep(50 * time.Millisecond)
+					if _, err := os.Stdout.WriteString("ran a command\n"); !errors.Is(err, syscall.EPIPE) {
+						t.Errorf("writing to a closed pipe: %v", err)
+					}
+					return os.WriteFile(finished, nil, 0o600)
+				}
+				args := []string{command, "--state-dir", dir}
+				if command == "leave" {
+					args = append(args, "--yes")
+				}
+				runWithDeps(t.Context(), args, nil, os.Stdout, os.Stdout, func(sixnet.Service) error { return nil }, deps)
+				return
+			}
+
+			finished := filepath.Join(t.TempDir(), "finished")
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Close()
+			mustDo(t, r.Close())
+			program := exec.Command(os.Args[0], "-test.run=^TestTheServicesRemovalOutlivesTheTerminalAndThePipe$/^"+command+"$", "-test.timeout=30s")
+			program.Env = append(os.Environ(), removes+"="+finished)
+			program.Stdout = w
+			err = program.Run()
+			if _, unfinished := os.Lstat(finished); err != nil || unfinished != nil {
+				t.Errorf("%s with its terminal and its reader gone: %v, and what the removal wrote at its end: %v", command, err, unfinished)
 			}
 		})
 	}

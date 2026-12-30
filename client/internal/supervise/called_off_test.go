@@ -3,11 +3,19 @@ package supervise
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // An uninstall whose caller had given up before it began is the caller's
@@ -93,6 +101,72 @@ func TestAnUninstallThatHasBegunGoesToItsEnd(t *testing.T) {
 			}
 			if _, err := os.Lstat(p.unitPath); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("the unit is still there: %v", err)
+			}
+		})
+	}
+}
+
+// A Ctrl-C goes to the process group of the program that uninstalls, as a
+// terminal sends it, while the supervisor's command runs: the command is in a
+// session of its own, is not reached, and the uninstall goes to its end.
+func TestACtrlCDoesNotReachTheCommandsOfAnUninstall(t *testing.T) {
+	const uninstalls = "SIXNET_TEST_UNINSTALLS_WITH"
+	for goos, tool := range map[string]string{"linux": "systemctl", "darwin": "launchctl"} {
+		t.Run(goos, func(t *testing.T) {
+			if tools := os.Getenv(uninstalls); tools != "" {
+				// The program that uninstalls, in a process group of its own.
+				ctx, stop := signal.NotifyContext(t.Context(), os.Interrupt)
+				defer stop()
+				opts, _ := served(t, goos)
+				toolDirs = []string{tools}
+				if err := Uninstall(ctx, opts, Exec{Stderr: os.Stderr}); err != nil {
+					t.Errorf("Uninstall = %v", err)
+				}
+				if ctx.Err() == nil {
+					t.Error("no Ctrl-C came: the test set up nothing")
+				}
+				return
+			}
+
+			tools := t.TempDir()
+			in := func(name string) string { return filepath.Join(tools, name) }
+			script := fmt.Sprintf("#!/bin/sh\necho $$ >> %s\nwhile [ ! -e %s ]; do sleep 0.02; done\necho $$ >> %s\n", in("began"), in("go"), in("ended"))
+			if err := os.WriteFile(in(tool), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			program := exec.Command(os.Args[0], "-test.run=^TestACtrlCDoesNotReachTheCommandsOfAnUninstall$/^"+goos+"$", "-test.timeout=30s")
+			program.Env = append(os.Environ(), uninstalls+"="+tools)
+			program.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			var said strings.Builder
+			program.Stdout, program.Stderr = &said, &said
+			if err := program.Start(); err != nil {
+				t.Fatal(err)
+			}
+			pids := func(name string) []string {
+				text, _ := os.ReadFile(in(name))
+				return strings.Fields(string(text))
+			}
+			for deadline := time.Now().Add(20 * time.Second); len(pids("began")) == 0 && time.Now().Before(deadline); {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if began := pids("began"); len(began) == 0 {
+				t.Error("no command was run")
+			} else if pid, err := strconv.Atoi(began[0]); err != nil {
+				t.Error(err)
+			} else if session, err := unix.Getsid(pid); err != nil || session != pid {
+				t.Errorf("the command, process %d, is in session %d, %v, want one of its own", pid, session, err)
+			}
+			if err := syscall.Kill(-program.Process.Pid, syscall.SIGINT); err != nil {
+				t.Error(err)
+			}
+			if err := os.WriteFile(in("go"), nil, 0o644); err != nil {
+				t.Error(err)
+			}
+			if err := program.Wait(); err != nil {
+				t.Errorf("the program that uninstalls: %v\n%s", err, said.String())
+			}
+			if began, ended := pids("began"), pids("ended"); strings.Join(began, " ") != strings.Join(ended, " ") {
+				t.Errorf("the commands %q began, and %q went to their end", began, ended)
 			}
 		})
 	}

@@ -55,6 +55,8 @@ type Runner interface {
 // and root's PATH may be one somebody else arranged.
 type Exec struct {
 	Stderr io.Writer
+	// apart runs each command in a session of its own (Apart).
+	apart bool
 }
 
 func (e Exec) Run(ctx context.Context, name string, args ...string) error {
@@ -65,6 +67,9 @@ func (e Exec) Run(ctx context.Context, name string, args ...string) error {
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Env = toolEnv()
 	cmd.Stdout, cmd.Stderr = e.Stderr, e.Stderr
+	if e.apart {
+		cmd.SysProcAttr = Apart()
+	}
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("%s: %w", strings.Join(append([]string{name}, args...), " "), err)
 	}
@@ -2211,12 +2216,26 @@ func Finishing(ctx context.Context) (context.Context, context.CancelFunc) {
 	return own, func() { stop(); cancel() }
 }
 
+// Apart starts a command in a session of its own, and so in a process group of
+// its own. A Ctrl-C goes to every process of the group in the foreground of a
+// terminal, which a command is in with the program that ran it unless it is
+// started so. The terminal is not that session's either, so it does not stop
+// the command for writing to it (`stty tostop`), as it does stop one that is
+// only in another group.
+func Apart() *syscall.SysProcAttr { return &syscall.SysProcAttr{Setsid: true} }
+
 // runToItsEnd runs one command of an uninstall that has begun (Finishing).
 // Each has the time for itself: one that took all of it leaves the next, the
-// supervisor being told that the unit is gone, its own.
+// supervisor being told that the unit is gone, its own. And each runs apart
+// from the terminal (Apart): a Ctrl-C there is for the caller, and does not
+// end what goes to its end.
 func runToItsEnd(ctx context.Context, runner Runner, argv []string) error {
 	own, done := Finishing(ctx)
 	defer done()
+	if e, ok := runner.(Exec); ok {
+		e.apart = true
+		runner = e
+	}
 	return runner.Run(own, argv[0], argv[1:]...)
 }
 

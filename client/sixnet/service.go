@@ -445,8 +445,9 @@ func (e *ResolverError) Unwrap() error { return e.Err }
 // One that cannot be started, or that fails, is a ResolverError.
 //
 // It is the last of an uninstall that has begun, and is not called off with
-// the caller's context (supervise.Finishing): the service is gone by then,
-// and nothing else would restore the resolver after it.
+// the caller's context (supervise.Finishing), nor by a Ctrl-C, which does not
+// reach it (supervise.Apart): the service is gone by then, and nothing else
+// would restore the resolver after it.
 func (s Service) cleanUpApart(ctx context.Context) error {
 	self := s.self
 	if self == nil {
@@ -462,6 +463,7 @@ func (s Service) cleanUpApart(ctx context.Context) error {
 	cmd := exec.CommandContext(own, program, "cleanup", "--interface")
 	cmd.Env = sysenv.Env()
 	cmd.Stdout, cmd.Stderr = s.Output, s.Output
+	cmd.SysProcAttr = supervise.Apart()
 	if err := cmd.Run(); err != nil {
 		return &ResolverError{Product: name, Err: fmt.Errorf("`%s cleanup --interface`: %w", name, err)}
 	}

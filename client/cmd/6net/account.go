@@ -12,9 +12,11 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -129,7 +131,16 @@ func (d accountDeps) serviceInstalled(svc sixnet.Service) bool {
 	return thisMachine.installed(svc)
 }
 
+// uninstallService stops and removes the installed service.
+//
+// Stopping the daemon can end the session this command was typed in, when
+// that session arrives over the overlay, and a Ctrl-C ends the program its
+// output is piped to. The removal goes to its end all the same, and so does
+// what the command has left to do after it: neither a hangup nor a closed pipe
+// ends it. Interrupt and terminate call it off until it begins
+// (supervise.Uninstall).
 func (d accountDeps) uninstallService(ctx context.Context, svc sixnet.Service) error {
+	signal.Ignore(syscall.SIGHUP, syscall.SIGPIPE)
 	if d.UninstallService != nil {
 		return d.UninstallService(ctx, svc)
 	}
