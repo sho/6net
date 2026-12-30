@@ -1432,13 +1432,19 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
 
   # The place a renewed claim's end took, given back before the commit. It is
   # what the queued grant would do, and that one then finds nothing to do. A
-  # network with no prefix has given nobody a place yet.
+  # network with no prefix has given nobody a place yet. A place a link made and
+  # ended is the link's to bring back, and is left as the queued grant leaves it.
   defp place_again(:claimed, _actor, _node, _network, _enrollment, _event_id), do: :ok
   defp place_again(:renewed, _, _, %Network{overlay_prefix: nil}, _, _), do: :ok
 
   defp place_again(:renewed, actor, node, network, enrollment, event_id) do
     opts = [causation_id: event_id, owner_id: enrollment.machine_id]
-    with {:ok, _place} <- Grants.ensure_in_transaction(actor, node, network, opts), do: :ok
+
+    case Grants.ensure_in_transaction(actor, node, network, opts) do
+      {:ok, _place} -> :ok
+      {:error, :obsolete} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
   end
 
   # The machine key the device registered with, so that the head presenting this

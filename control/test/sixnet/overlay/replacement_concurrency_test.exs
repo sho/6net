@@ -18,6 +18,7 @@ defmodule Sixnet.Overlay.ReplacementConcurrencyTest do
   alias Sixnet.Actor
   alias Sixnet.AfterCommit
   alias Sixnet.Overlay
+  alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.EnrollmentFlow
   alias Sixnet.Overlay.GrantWorker
   alias Sixnet.Overlay.Network
@@ -32,6 +33,7 @@ defmodule Sixnet.Overlay.ReplacementConcurrencyTest do
   alias Sixnet.Subjects.Subject
   alias Sixnet.Tenants
   alias Sixnet.Tenants.Tenant
+  alias SixnetWeb.OverlayRouter
 
   setup do
     Sixnet.Unboxed.discard_commits_on_exit()
@@ -102,8 +104,14 @@ defmodule Sixnet.Overlay.ReplacementConcurrencyTest do
     unboxed(fn ->
       material = mint!(tenant, replace)
       node = register!(tenant, material)
-      {:ok, _exchanged} = EnrollmentFlow.exchange(node, material.trade)
-      %{id: node.id, enrollment: material.trade.enrollment_id, trade: material.trade}
+      {:ok, exchanged} = EnrollmentFlow.exchange(node, material.trade)
+
+      %{
+        id: node.id,
+        enrollment: material.trade.enrollment_id,
+        trade: material.trade,
+        credential: exchanged.node_credential
+      }
     end)
   end
 
@@ -132,6 +140,33 @@ defmodule Sixnet.Overlay.ReplacementConcurrencyTest do
   end
 
   ## Two at once
+
+  # Calls `fun` each time this process, in a transaction, has the first of its
+  # advisory locks: once in every try.
+  defp at_each_try(fun) do
+    handler = {__MODULE__, make_ref()}
+    Process.put(handler, :armed)
+
+    each = fn _event, _measurements, meta, _config ->
+      case Process.get(handler) do
+        :armed ->
+          if meta.query =~ "pg_advisory_xact_lock" do
+            Process.put(handler, :done)
+            fun.()
+          end
+
+        :done ->
+          if meta.query =~ ~r/^rollback$/i, do: Process.put(handler, :armed)
+
+        nil ->
+          :ok
+      end
+    end
+
+    :ok = :telemetry.attach(handler, [:sixnet, :repo, :query], each, nil)
+    on_exit(fn -> :telemetry.detach(handler) end)
+    fn -> Process.delete(handler) end
+  end
 
   # `first` has its first advisory lock, and holds it until `second` waits.
   defp in_turn(first, second) do
@@ -376,6 +411,52 @@ defmodule Sixnet.Overlay.ReplacementConcurrencyTest do
       assert log =~ "org set changed - node_id: #{ctx.old.id}"
       assert holders(ctx.old) == Enum.sort([ctx.one.id, ctx.two.id])
       assert reasons(ctx.old) == ["replaced"]
+    end
+
+    # Each try finds the node in one network more than it had locked.
+    test "that finds it so at each of three tries is to be sent again, and is good", ctx do
+      more = for _ <- 1..2, do: unboxed(&tenant!/0)
+      on_exit(fn -> cleanup(Enum.map(more, & &1.id)) end)
+      {:ok, others} = Agent.start_link(fn -> [ctx.two | more] end)
+
+      disarm =
+        at_each_try(fn ->
+          [other | rest] = Agent.get(others, & &1)
+          Agent.update(others, fn _ -> rest end)
+          fn -> share!(%{ctx | two: other}) end |> Task.async() |> Task.await(20_000)
+        end)
+
+      capture_log(fn ->
+        assert {503, %{"error" => "retry"}, ["1"]} = attach_over_http(ctx)
+      end)
+
+      disarm.()
+      assert Agent.get(others, & &1) == []
+      assert reasons(ctx.old) == []
+      assert length(holders(ctx.old)) == 4
+      minted = unboxed(fn -> Repo.get!(Enrollment, ctx.next.trade.enrollment_id) end)
+      assert {minted.state, minted.node_id} == {:issued, nil}
+
+      assert {200, %{"node_id" => id}, []} = attach_over_http(ctx)
+      assert id == ctx.old.id
+      assert reasons(ctx.old) == ["replaced"]
+      assert length(holders(ctx.old)) == 4
+    end
+
+    defp attach_over_http(ctx) do
+      unboxed(fn ->
+        conn =
+          :post
+          |> Plug.Test.conn("/overlay/enroll/attach", Jason.encode!(ctx.next.trade))
+          |> Plug.Conn.put_req_header("content-type", "application/json")
+          |> Plug.Conn.put_req_header("x-overlay-peer", address!(ctx.one.network, ctx.old.id))
+          |> Plug.Conn.put_req_header("x-node-capver", "2")
+          |> Plug.Conn.put_req_header("authorization", "Bearer " <> ctx.old.credential)
+          |> OverlayRouter.call(OverlayRouter.init([]))
+
+        {conn.status, Jason.decode!(conn.resp_body),
+         Plug.Conn.get_resp_header(conn, "retry-after")}
+      end)
     end
 
     # The claim is ended and made in one transaction, so nobody reads the node

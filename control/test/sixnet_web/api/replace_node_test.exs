@@ -16,11 +16,15 @@ defmodule SixnetWeb.Api.ReplaceNodeTest do
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Actor
+  alias Sixnet.Overlay
+  alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.EnrollmentFlow
   alias Sixnet.Overlay.EnrollmentSweeper
   alias Sixnet.Overlay.GrantWorker
+  alias Sixnet.Overlay.LinkSweepWorker
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
@@ -119,6 +123,22 @@ defmodule SixnetWeb.Api.ReplaceNodeTest do
       assert status(node) == :active
     end
 
+    test "is refused where the network may not revoke one of them, and mints nothing", ctx do
+      {:ok, _unplaced} =
+        Overlay.enroll_node(Actor.system(:test, network_id: ctx.network), %{
+          name: "unplaced",
+          head_node_id: "hn-unplaced",
+          machine_id: ctx.machine
+        })
+
+      path = "#{ctx.base}/subjects/#{ctx.machine}/enrollments"
+
+      assert %{"error" => "unavailable"} =
+               call!(ctx.credential, :post, path, 503, %{replace: true})
+
+      refute Repo.exists?(from(e in Enrollment, where: e.machine_id == ^ctx.machine))
+    end
+
     test "tells a person's enrolment of no `replaces`", ctx do
       path = "#{ctx.base}/members/#{member!(ctx.credential, ctx.network)}/enrollments"
       body = call!(ctx.credential, :post, path, 201, %{label: "laptop"})
@@ -192,7 +212,7 @@ defmodule SixnetWeb.Api.ReplaceNodeTest do
       assert {:ok, first} = trade(node, material)
 
       # The exchange queues it and does not wait for it.
-      assert [job] = jobs()
+      assert [%{max_attempts: 10} = job] = jobs()
       assert live(ctx) == [ctx.old, between, node.id]
 
       # An answer that was lost is asked for again, and queues no other.
@@ -393,6 +413,38 @@ defmodule SixnetWeb.Api.ReplaceNodeTest do
       assert {"node_service_events", "removed", "tenant"} in entries
     end
 
+    # The network exports to the machine's, and the tenant lets the device go
+    # from it before the machine has it.
+    test "is attached where its place there is a link's that has ended", ctx do
+      from = network!(ctx.credential)
+      place_gateway!(ctx.credential, from)
+      device = machine_node!(ctx.credential, from)
+      shared!(device)
+      consumer = Repo.get!(Network, ctx.network).slug
+      export = %{to: consumer, dst: ["tag:db"], ip: ["tcp:5432"]}
+      policy = Jason.encode!(%{tagOwners: %{"tag:db" => ["*"]}, exports: [export]})
+      call!(ctx.credential, :put, "/networks/#{from}/policy", 200, %{policy: policy})
+      path = "/networks/#{from}/nodes/#{device}/tags"
+      call!(ctx.credential, :put, path, 200, %{tags: ["tag:db"]})
+      path = "/networks/#{from}/links"
+      offer = call!(ctx.credential, :post, path, 201, %{consumer_slug: consumer})
+      path = "#{ctx.base}/links/accept"
+      call!(ctx.credential, :post, path, 200, %{token: offer["token"]})
+      assert LinkSweepWorker.perform(%Oban.Job{args: %{}}) == :ok
+      call!(ctx.credential, :delete, "/nodes/#{device}", 200)
+      assert %{status: :inactive, link_id: link} = place(ctx.network, device)
+      assert is_binary(link)
+
+      for _ <- 1..2 do
+        assert {:ok, %{node_id: ^device}} = attach(device, material!(ctx))
+        grants!()
+        assert %{status: :inactive, link_id: ^link} = place(ctx.network, device)
+      end
+
+      assert run(jobs()) == [:ok, :ok]
+      assert live(ctx) == [device]
+    end
+
     test "is refused where the tenant has it as another machine's or a person's", ctx do
       person = member!(ctx.credential, ctx.network)
 
@@ -456,6 +508,17 @@ defmodule SixnetWeb.Api.ReplaceNodeTest do
         assert run(for at <- unquote(ran), do: Enum.at(waiting, at)) == [:ok, :ok]
         assert live(ctx) == [List.last(nodes).id]
       end
+    end
+
+    # Neither would be older than the other, and both would stay.
+    test "and of two that registered at one time, the one with the later claim id", ctx do
+      nodes = for _ <- 1..2, do: ctx |> material!() |> joined!()
+      claims = from(claim in NodeClaim, where: claim.node_id in ^nodes)
+      Repo.update_all(claims, set: [claimed_at: DateTime.utc_now()])
+      last = Repo.one!(from(c in claims, order_by: [desc: c.id], limit: 1, select: c.node_id))
+
+      assert run(jobs()) == [:ok, :ok]
+      assert live(ctx) == [last]
     end
 
     test "a job that comes after a newer join revokes nothing of it", ctx do
