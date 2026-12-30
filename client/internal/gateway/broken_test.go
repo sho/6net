@@ -540,6 +540,23 @@ func readsAll(t *testing.T, conn net.Conn, want string, sending bool) {
 	}
 }
 
+// A lease that is over does not cut an answer that ended. Both ends have ended
+// their sides, the gateway has closed the caller's connection and given the
+// slot back, and what the caller has not read yet is still its to read.
+func TestALeaseThatIsOverDoesNotCutAnAnswerThatEnded(t *testing.T) {
+	c := carries(t, approvedService())
+	caller, service := c.opened()
+	held := c.held()
+	answer := c.answeredAtLength(caller, service)
+	_ = caller.(*net.TCPConn).CloseWrite()
+	settled(t, "the lease gives its slot back", func() bool { return c.lease.slotsTaken() == 0 })
+	if err := held.SetDeadline(time.Time{}); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("the caller's connection of a lease that is over answers %v, want that it is closed", err)
+	}
+
+	readsAll(t, caller, answer, false)
+}
+
 // A caller that does not take its answer is released when the limit is over
 // and not before, and one line says that the lease was closed. The gateway's
 // stop waits for such a caller no longer than it is told to.
