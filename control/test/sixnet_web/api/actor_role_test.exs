@@ -305,7 +305,17 @@ defmodule SixnetWeb.Api.ActorRoleTest do
       path = "/networks/#{ctx.network}"
       body = %{name: "Renamed", slug: Repo.get!(Network, ctx.network).slug}
 
-      for word <- ["", "Read", "MANAGE", " read", "read,manage", "admin", "owner", "nil"] do
+      for word <- [
+            "",
+            "Read",
+            "MANAGE",
+            " read",
+            "read,manage",
+            "admin",
+            "owner",
+            "nil",
+            "read\xFF"
+          ] do
         headers = as(ctx, %{"x-sixnet-actor-role" => word})
 
         for {verb, body} <- [get: %{}, put: body] do

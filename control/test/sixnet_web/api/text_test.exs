@@ -14,6 +14,7 @@ defmodule SixnetWeb.Api.TextTest do
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
+  alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Repo
   alias Sixnet.Subjects.Subject
   alias SixnetWeb.Api.Reply
@@ -92,26 +93,85 @@ defmodule SixnetWeb.Api.TextTest do
     assert rows() == before
   end
 
-  test "is refused in what is recorded of the actor, and leaves the key free", ctx do
-    place = "/networks/#{ctx.network}/nodes/#{ctx.node}"
-    join = "/networks/#{ctx.network}/members/#{ctx.person}/enrollments"
-    before = {rows(), Repo.aggregate(NodeGrantEvent, :count)}
+  # The one key serves both, so each leaves it free.
+  test "leaves the key free, kept in the call's transaction or claimed before it", ctx do
+    site = site_computer!(ctx.credential, ctx.network)
+    person = "/people/#{ctx.person}"
+    join = "/networks/#{ctx.network}/computers/#{site.computer}/enrollments"
+    key = %{"idempotency-key" => "one"}
 
-    for header <- ~w(kind id display),
-        # One whose key is kept in its own transaction, and one that claims it.
-        {verb, path, body} <- [
-          {:put, place <> "/services/7000", %{kind: "api"}},
-          {:post, join, %{label: "laptop"}},
-          {:delete, place, %{}}
-        ] do
-      headers = %{"x-sixnet-actor-#{header}" => @nul, "idempotency-key" => "one"}
-      refused(ctx, verb, path, body, headers)
+    refused(ctx, :put, person, %{label: @nul}, key)
+    refute Repo.get_by(Key, key: "one")
+    refused(ctx, :post, join, %{machine_id: site.machine, node_key: @nul}, key)
+    refute Repo.get_by(Key, key: "one")
+
+    ask(ctx, :put, person, 200, %{label: "Ada"}, key)
+    assert %Key{response_status: 200} = Repo.get_by(Key, key: "one")
+  end
+
+  # No text of a caller's comes as far as a policy's save, the one call that
+  # records its answer, so this is an action of the test's.
+  test "takes back what its transaction wrote, whatever its key's mode", ctx do
+    {:ok, tenant} = Sixnet.Tenants.authenticate(ctx.credential)
+
+    for opts <- [[], [claimed: [:change]], [recorded: [:change]]] do
+      changing = fn text ->
+        build_conn(:put, "/")
+        |> put_private(:phoenix_action, :change)
+        |> assign(:tenant, tenant)
+        |> assign(:actor, Sixnet.Actor.new("tenant", role: :manage))
+        |> put_req_header("idempotency-key", "one")
+        |> Map.put(:body_params, %{})
+        |> Reply.run(opts, fn conn ->
+          {:ok, _written} =
+            Repo.transact(fn ->
+              {:ok, _tenant, _credential} = Sixnet.Tenants.create("written")
+              :ok = Reply.record(conn, {200, %{}})
+              {:ok, Repo.query!("SELECT $1::text", [text])}
+            end)
+
+          {200, %{}}
+        end)
+      end
+
+      conn = changing.(@nul)
+      assert {conn.status, conn.resp_body} == {422, ~s({"error":"invalid"})}
+      refute Repo.get_by(Sixnet.Tenants.Tenant, name: "written")
       refute Repo.get_by(Key, key: "one")
-    end
 
-    assert {rows(), Repo.aggregate(NodeGrantEvent, :count)} == before
-    ask(ctx, :delete, place, 200, %{}, %{"idempotency-key" => "one"})
-    assert Repo.get_by(Key, key: "one")
+      # The same call, which the key does not know.
+      conn = changing.("text")
+      assert {conn.status, get_resp_header(conn, "idempotency-replayed")} == {200, []}
+      Repo.delete!(Repo.get_by!(Sixnet.Tenants.Tenant, name: "written"))
+      Repo.delete!(Repo.get_by!(Key, key: "one"))
+    end
+  end
+
+  # Of one code point each, and of several.
+  test "is not made of what names an actor by keeping the first of it", ctx do
+    path = "/networks/#{ctx.network}"
+    characters = ["é", "👩\u200D👩\u200D👧", "🇹🇭", "e\u0301"]
+
+    for {{name, kept}, m} <- Enum.with_index([{"kind", 255}, {"id", 255}, {"display", :all}]),
+        {character, n} <- Enum.with_index(characters) do
+      sent = String.duplicate(character, 200)
+      key = "#{name}-#{n}"
+      headers = %{"x-sixnet-actor-#{name}" => sent <> character}
+
+      ask(ctx, :get, path, 200, %{}, headers)
+      service = "#{path}/nodes/#{ctx.node}/services/#{7000 + 10 * m + n}"
+      headers = Map.put(headers, "idempotency-key", key)
+      %{"id" => id} = ask(ctx, :put, service, 200, %{kind: "api"}, headers)
+      assert %Key{response_status: 200} = Repo.get_by(Key, key: key)
+
+      declared = Repo.get_by!(NodeServiceEvent, node_service_id: id, kind: "declared")
+      points = String.codepoints(sent)
+      kept = if kept == :all, do: sent, else: points |> Enum.take(kept) |> Enum.join()
+      assert declared.actor_principal[name] == kept
+      if name == "kind", do: assert(declared.actor_kind == kept)
+      if name == "id", do: assert(declared.actor_subject_id == kept)
+      assert String.valid?(kept) and String.starts_with?(sent, kept)
+    end
   end
 
   test "is answered for its own sake where the database never sees it", ctx do

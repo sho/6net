@@ -9,6 +9,10 @@ defmodule SixnetWeb.Plugs.TenantAuth do
   The tenant says who is acting in three optional headers, which are
   recorded and not interpreted: `x-sixnet-actor-kind`, `x-sixnet-actor-id`
   and `x-sixnet-actor-display`. Without them the actor is the tenant itself.
+  Each is text the ledgers can hold: UTF-8, with no NUL byte. One that is not
+  is 422 `invalid` on any call, and nothing the call asks for is looked at.
+  The first 200 characters of each are kept, and of a kind or an id no more
+  than 255 code points, which is what their columns hold.
 
   A fourth, `x-sixnet-actor-role`, is what the tenant says the actor may do:
   `read` or `manage`, and `manage` where it is absent. It is read, and not
@@ -34,14 +38,17 @@ defmodule SixnetWeb.Plugs.TenantAuth do
   def call(conn, _opts) do
     with ["Bearer " <> credential] <- get_req_header(conn, "authorization"),
          {:ok, tenant} <- Tenants.authenticate(credential) do
-      case role(conn) do
-        {:ok, role} ->
+      case {role(conn), named_in_text?(conn)} do
+        {{:ok, role}, true} ->
           conn
           |> assign(:tenant, tenant)
           |> assign(:actor, actor(conn, tenant, role))
 
-        :error ->
+        {:error, _named} ->
           answer(conn, 422, "invalid_actor_role")
+
+        {_role, false} ->
+          answer(conn, 422, "invalid")
       end
     else
       _refused -> refuse(conn)
@@ -57,18 +64,32 @@ defmodule SixnetWeb.Plugs.TenantAuth do
     end
   end
 
+  @names ["x-sixnet-actor-kind", "x-sixnet-actor-id", "x-sixnet-actor-display"]
+
+  defp named_in_text?(conn) do
+    @names
+    |> Enum.flat_map(&get_req_header(conn, &1))
+    |> Enum.all?(&(String.valid?(&1) and not String.contains?(&1, <<0>>)))
+  end
+
   defp actor(conn, tenant, role) do
-    case header(conn, "x-sixnet-actor-id") do
+    case column(conn, "x-sixnet-actor-id") do
       nil ->
         Actor.new("tenant", id: tenant.id, display: tenant.name, role: role)
 
       id ->
-        Actor.new(header(conn, "x-sixnet-actor-kind") || "user",
+        Actor.new(column(conn, "x-sixnet-actor-kind") || "user",
           id: id,
           display: header(conn, "x-sixnet-actor-display"),
           role: role
         )
     end
+  end
+
+  # A character may be several code points, and a column counts those.
+  defp column(conn, name) do
+    with value when is_binary(value) <- header(conn, name),
+         do: value |> String.codepoints() |> Enum.take(255) |> Enum.join()
   end
 
   defp header(conn, name) do

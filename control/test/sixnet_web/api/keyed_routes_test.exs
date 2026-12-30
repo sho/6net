@@ -171,6 +171,37 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
 
   defp written, do: for(table <- [Event, Enrollment, Key], do: Repo.aggregate(table, :count))
 
+  # Each header that names the actor, with Latin-1, with a byte that is in no
+  # UTF-8, the same past what is kept of a value, and with a NUL.
+  defp not_text do
+    for name <- ~w(kind id display),
+        value <- ["Ren\xE9", "a\xFFb", String.duplicate("a", 250) <> "\xFF", "a\0b"],
+        do: {"x-sixnet-actor-" <> name, value}
+  end
+
+  # The rest of the API, the ones that take no key and the stream included. It
+  # comes before what a path names is looked for, so any id will do.
+  test "every other route is refused where what names the actor is not text", ctx do
+    others =
+      for %{path: "/api/v1" <> path, verb: verb} <- SixnetWeb.Router.__routes__(),
+          {verb, path} not in @routes,
+          do: {verb, Regex.replace(~r/:\w+/, path, UUIDv7.generate())}
+
+    assert {:post, _path} = List.keyfind(others, :post, 0)
+    assert length(others) > 20
+
+    for {verb, path} <- others, {name, value} <- not_text() do
+      conn = call(ctx.credential, verb, path, %{}, %{name => value})
+      assert {conn.status, conn.resp_body} == {422, ~s({"error":"invalid"})}, "#{verb} #{path}"
+    end
+
+    # Text of any script is.
+    for {name, _value} <- not_text() do
+      path = "/networks/#{ctx.ids["network_id"]}"
+      call!(ctx.credential, :get, path, 200, %{}, %{name => "Zoë 山田"})
+    end
+  end
+
   test "every changing route is tried below", ctx do
     assert ctx |> calls() |> Map.keys() |> Enum.sort() == Enum.sort(@routes)
   end
@@ -198,27 +229,22 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
       assert {other.status, other.resp_body} == {again, other.resp_body}
     end
 
-    # Only a call that records who acted has to store the name.
-    test "#{verb} #{path} by an actor whose name has a NUL is refused or answered", ctx do
+    test "#{verb} #{path} is refused where what names the actor is not text", ctx do
       {verb, path} = route = unquote(Macro.escape(route))
       {body, status, _again} = ctx |> calls() |> Map.fetch!(route)
+      path = fill(path, ids(ctx, route))
       before = written()
 
-      headers =
-        Map.merge(acting(ctx.ids["person_id"]), %{
-          "x-sixnet-actor-display" => "A\0da",
-          "idempotency-key" => "one"
-        })
-
-      conn = call(ctx.credential, verb, fill(path, ids(ctx, route)), body, headers)
-
-      if conn.status != status do
+      for {name, value} <- not_text(), key <- [%{}, %{"idempotency-key" => "one"}] do
+        headers = ctx.ids["person_id"] |> acting() |> Map.put(name, value) |> Map.merge(key)
+        conn = call(ctx.credential, verb, path, body, headers)
         assert {conn.status, conn.resp_body} == {422, ~s({"error":"invalid"})}
-        assert written() == before
-        first = send_keyed(ctx, route, body, "one")
-        assert {first.status, first.resp_body} == {status, first.resp_body}
-        refute replayed?(first)
       end
+
+      assert written() == before
+      first = send_keyed(ctx, route, body, "one")
+      assert {first.status, first.resp_body} == {status, first.resp_body}
+      refute replayed?(first)
     end
 
     # Defining a kind names nobody's record: another tenant's call defines a
