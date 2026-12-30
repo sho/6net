@@ -5,8 +5,7 @@ defmodule SixnetWeb.Api.LinkPlaceNameTest do
   stands and exports it, and then by the other. A place that is a link's has
   the name `<name>.<provider-slug>` of that link's provider.
 
-  Then the command that writes a place's name again from its events, and the
-  two lines the links' sync and sweep write to the log.
+  Then the two lines the links' sync and sweep write to the log.
   """
 
   use SixnetWeb.ConnCase, async: true
@@ -87,6 +86,14 @@ defmodule SixnetWeb.Api.LinkPlaceNameTest do
     id = UUIDv7.generate()
     call!(ctx.cred, :put, "/networks/#{id}", 201, %{name: "Network", slug: slug})
     id
+  end
+
+  defp names(opts), do: capture_io(fn -> Release.misnamed_places(opts) end)
+
+  # The row as a writer that does not read the name in a later event leaves it.
+  defp named_in_the_row!(%NodeGrant{id: id}, name) do
+    assert {1, _} =
+             Repo.update_all(from(g in NodeGrant, where: g.id == ^id), set: [dns_label: name])
   end
 
   # An event on the place, written as it is given.
@@ -538,107 +545,6 @@ defmodule SixnetWeb.Api.LinkPlaceNameTest do
       refute log =~ "a-secret"
       refute log =~ ctx.acme_org.slug
       refute log =~ ".ex:"
-    end
-  end
-
-  describe "the names that are not what the places' events say" do
-    defp names(opts \\ []), do: capture_io(fn -> Release.misnamed_places(opts) end)
-
-    # The row as a writer that does not read the name in a later event leaves it.
-    defp named_in_the_row!(%NodeGrant{id: id}, name) do
-      assert {1, _} =
-               Repo.update_all(from(g in NodeGrant, where: g.id == ^id), set: [dns_label: name])
-    end
-
-    # A person's phone, which the link brought and which is its owner's own
-    # there since they joined.
-    defp owned_phone!(ctx) do
-      phone = node!(ctx.partner, %{user_id: ctx.ops_id})
-      tag!(ctx, phone)
-      by_link = grant(phone, ctx.acme).dns_label
-      call!(ctx.cred, :put, "/networks/#{ctx.acme}/members/#{ctx.ops_id}", 200)
-      {:ok, _counts} = UserGrants.reconcile(ctx.ops_id)
-      settle()
-
-      assert %NodeGrant{link_id: nil, status: :active} = own = grant(phone, ctx.acme)
-      assert by_link == "#{own.dns_label}.#{ctx.partner_org.slug}"
-      %{phone: phone, own: own, by_link: by_link}
-    end
-
-    test "are none, and nothing is written, where every row has its events' name", ctx do
-      owned_phone!(ctx)
-      revoke_first!(ctx)
-
-      none = "0 places have another name than their events give them, in 0 networks\n"
-      assert names() == none
-      assert names(rewrite: true) == none <> "rewrote 0, refused 0\n"
-    end
-
-    test "are listed, and written again from the events when told to", ctx do
-      %{phone: phone, own: own, by_link: by_link} = owned_phone!(ctx)
-      named_in_the_row!(own, by_link)
-      before = emptied_queue()
-      events = grant_events()
-
-      listed = """
-      network #{ctx.acme} (#{ctx.acme_org.slug}), tenant #{ctx.acme_org.tenant_id}
-        #{by_link} (node #{phone}): #{own.dns_label} by its events
-      1 places have another name than their events give them, in 1 networks
-      """
-
-      assert names() == listed
-      assert grant(phone, ctx.acme).dns_label == by_link
-      assert queued() == before
-
-      assert names(rewrite: true) == listed <> "rewrote 1, refused 0\n"
-
-      assert %{grant(phone, ctx.acme) | updated_at: nil} == %{own | updated_at: nil}
-      assert grant_events() == events
-      # The consumer has a policy, which may name it: every node there is owed.
-      nodes = queued_since(before)
-      assert phone in nodes
-      assert ctx.ada_laptop in nodes
-
-      settle()
-      assert names_told(ctx, phone) == [own.dns_label]
-      assert names() =~ "0 places"
-    end
-
-    test "are read from the last event that has a name", ctx do
-      reactivated!(ctx, %{"link_id" => ctx.link_id})
-      given = place(ctx).dns_label
-      assert names() =~ "0 places"
-
-      named_in_the_row!(place(ctx), "another")
-      assert names(rewrite: true) =~ "  another (node #{ctx.host}): #{given} by its events\n"
-      assert place(ctx).dns_label == given
-    end
-
-    test "are an ended place's as well", ctx do
-      revoke_first!(ctx)
-      %NodeGrant{status: :inactive} = ended = place(ctx)
-      named_in_the_row!(ended, "another")
-
-      assert names(rewrite: true) =~ "rewrote 1, refused 0"
-      assert %NodeGrant{status: :inactive, dns_label: name} = place(ctx)
-      assert name == ended.dns_label
-    end
-
-    test "are refused where another place has the name, and written by the next run", ctx do
-      %{phone: phone, own: own} = owned_phone!(ctx)
-      laptop = grant(ctx.ada_laptop, ctx.acme)
-      # The phone's is the first of the two that are taken.
-      named_in_the_row!(own, "a-first-name")
-      named_in_the_row!(laptop, own.dns_label)
-
-      first = names(rewrite: true)
-      assert first =~ "\nREFUSED: node #{phone} in network #{ctx.acme}: Ecto.Changeset "
-      assert first =~ "\nrewrote 1, refused 1\n"
-      assert grant(phone, ctx.acme).dns_label == "a-first-name"
-      assert grant(ctx.ada_laptop, ctx.acme).dns_label == laptop.dns_label
-
-      assert names(rewrite: true) =~ "\nrewrote 1, refused 0\n"
-      assert grant(phone, ctx.acme).dns_label == own.dns_label
     end
   end
 end

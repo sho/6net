@@ -566,8 +566,8 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   # `issue/4` asks again under the same lock before the key is given to anybody.
   #
   # The row itself is not locked here, so a close does not wait for enrollments
-  # to stop: it waits its turn for this lock. A computer's has the row locked by
-  # its caller (`Sixnet.Overlay.enroll_computer/5`).
+  # to stop: it waits its turn for this lock. A computer's has asked already,
+  # under the same lock (`Sixnet.Overlay.begin_computer_enrollment/4`).
   defp begin(%Actor{} = actor, subject) do
     nonce = 32 |> :crypto.strong_rand_bytes() |> Base.url_encode64(padding: false)
 

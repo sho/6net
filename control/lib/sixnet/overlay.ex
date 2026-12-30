@@ -309,7 +309,6 @@ defmodule Sixnet.Overlay do
   alias Sixnet.Overlay.Render
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Overlay.Revocation
-  alias Sixnet.Overlay.Roster
   alias Sixnet.Overlay.Services
   alias Sixnet.Overlay.SelfRevocation
   alias Sixnet.Overlay.Traffic
@@ -2266,10 +2265,11 @@ defmodule Sixnet.Overlay do
   `{:ok, {:minted, join_material}}`, and the machine's live nodes are revoked,
   with `:reason`, before the head is asked for the key.
 
-  That the network is open and that neither subject has been removed is read
-  under locks a close and a removal wait for, so an enrollment is never begun
-  for a computer whose removal has committed:
-  `{:error, :organization_closed}` and `{:error, :not_found}`.
+  That neither subject has been removed is read under a lock a removal waits
+  for, and that the network is open under the organization's enrollment lock,
+  which a close takes too (`begin_computer_enrollment/4`). So an enrollment is
+  never begun for a computer whose removal has committed, or in a network whose
+  close has: `{:error, :not_found}` and `{:error, :organization_closed}`.
 
   If the second half fails, as it does when the network closes before the key
   is issued, the new enrollment is ended and the call may be made again. Nodes
@@ -2293,8 +2293,7 @@ defmodule Sixnet.Overlay do
 
       begun =
         AfterCommit.transact(fn ->
-          with :ok <- Roster.hold_open(organization.id),
-               :ok <- Subjects.hold_live([computer_id, machine.id]),
+          with :ok <- Subjects.hold_live([computer_id, machine.id]),
                do: keep_or_begin(actor, machine, opts[:node_key], gateway)
         end)
 
@@ -2340,6 +2339,12 @@ defmodule Sixnet.Overlay do
   The machine's admission locks come before its nodes are read, so a node that
   registers meanwhile is either among those replaced or finds its enrollment
   ended.
+
+  The organization's enrollment lock is one of them, and whether the network is
+  open is asked under it, as a machine's enrollment asks: a node is not kept in
+  a closed network either. No lock is taken on the network's row, so a close has
+  its turn among the enrollments and does not wait for them to stop.
+  `{:error, :organization_closed}`.
   """
   @spec begin_computer_enrollment(Actor.t(), Subject.t(), Ecto.UUID.t(), String.t() | nil) ::
           {:ok, computer_enrollment()} | {:error, term()}
@@ -2349,7 +2354,8 @@ defmodule Sixnet.Overlay do
         computer_id,
         node_key
       ) do
-    with :ok <- NodeSubject.lock(actor, %{machine_id: machine.id}) do
+    with :ok <- NodeSubject.lock(actor, %{machine_id: machine.id}),
+         :ok <- open_now(actor.network_id) do
       nodes = Nodes.active_for_machine(machine.id)
 
       if kept?(machine, nodes, node_key) do
@@ -2457,6 +2463,11 @@ defmodule Sixnet.Overlay do
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
+  end
+
+  # Read again, for a caller that holds the organization's enrollment lock.
+  defp open_now(org_id) do
+    with {:cancel, reason} <- Network.check_open(org_id), do: {:error, reason}
   end
 
   defp open(%Network{} = organization),

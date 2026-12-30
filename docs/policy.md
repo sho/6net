@@ -350,6 +350,16 @@ and allowed again if they are wanted. Tags the consumer set on it as a
 member's device are kept while it is there by a link, when nothing reads
 them, and are its tags again if the person comes back under the same claim.
 
+Two devices never have one name in an organisation. A device whose name another
+device there has is given a new one, with the next free number after its first
+part: `<name>-2`, or `<name>-2.<provider-slug>` by a link. Its address stays, and
+a rule that names it needs the new name.
+
+No part of a name between dots is longer than 63 characters, the number
+included. A longer first part is shortened to make room for the number, and the
+provider's slug never is. A `link:` rule names the device as it is in the
+consumer.
+
 A machine belongs to an organisation and not to a person, so an exported
 server stays there by the link whoever joins or leaves.
 

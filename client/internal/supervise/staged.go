@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -66,15 +64,18 @@ var ErrJoinBegun = errors.New("a daemon has begun to join with this enrollment a
 // a key the head has taken already. What tsnet's directory holds may also be
 // left from an identity that went, which cannot be told apart here: it is
 // refused as well, and the refusal says what goes on in either case.
-func (s staging) joinBegun(opts Options) error {
+//
+// daemon is the store on the state directory that is asked: the one that
+// holds the directory, once an install does.
+func (s staging) joinBegun(opts Options, daemon *state.Store) error {
 	if !s.discard || s.node != nil {
 		return nil
 	}
-	staged, err := (&state.Store{Dir: opts.StateDir}).LoadStagedEnrollment()
+	staged, err := daemon.LoadStagedEnrollment()
 	if err != nil || staged.EnrollmentID != s.offer.enrollment.EnrollmentID {
 		return nil
 	}
-	if _, err := os.Lstat(filepath.Join(opts.StateDir, state.TSNetDir)); err != nil {
+	if has, err := daemon.Has(state.TSNetDir); err != nil || !has {
 		return nil
 	}
 	return fmt.Errorf("supervise: %w: the one %s offers (%s) is staged in %s, which holds no identity yet, and what a join keeps is beside it. "+
@@ -340,9 +341,12 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	// daemon that was stopped ran until then, and one that was joining on a
 	// staged copy of this enrollment may have earned an identity with it
 	// after settleEnrollment read the directory.
+	//
+	// All that is read from here on, to decide by, is read in the directory
+	// that is held (occupied) and not by its name.
 	switch node, err := occupied.LoadNodeInPlace(); {
 	case err == nil:
-		if used := s.offer.usedFor(opts, node); used != nil {
+		if used := s.offer.usedFor(opts, occupied, node); used != nil {
 			used.Late = true
 			r.s.node = &node
 			free()
@@ -369,8 +373,12 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 		r.s.node = nil
 		free()
 		return nil, r.unchanged(err, advice)
+	default:
+		// The directory that is held has none, whatever was read before
+		// it was: the install decides on none.
+		s.node, r.s.node = nil, nil
 	}
-	if err := s.joinBegun(opts); err != nil {
+	if err := s.joinBegun(opts, occupied); err != nil {
 		free()
 		return nil, r.unchanged(err, awaitTheJoin+".")
 	}
@@ -394,12 +402,17 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 		if beforeDiscard != nil {
 			beforeDiscard()
 		}
-		before, listed := holds(opts.StateDir)
+		before, listed := holds(occupied)
 		if err := occupied.ClearIdentity(); err != nil {
 			cause := fmt.Errorf("supervise: discarding the identity in %s: %w", opts.StateDir, err)
-			if after, again := holds(opts.StateDir); listed == nil && again == nil && after == before && occupied.Held() == nil {
-				// Refused at the first thing it would have removed, by a
-				// listing of the directory it would have removed it from.
+			after, again := holds(occupied)
+			if discardFailed != nil {
+				discardFailed()
+			}
+			if listed == nil && again == nil && after == before && occupied.Held() == nil {
+				// Refused at the first thing it would have removed, by two
+				// listings of the directory that is held, which is the one
+				// it would have removed it from.
 				free()
 				return nil, r.unchanged(cause, "Run install again once the directory can be written.")
 			}
@@ -491,6 +504,10 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 // beforeDiscard is told that an install is about to discard the identity, with
 // the directory's name looked at. Nothing sets it but a test, as beforeStaging.
 var beforeDiscard func()
+
+// discardFailed is told that a discard failed, with the directory listed again
+// and its name not looked at yet. Nothing sets it but a test, as beforeStaging.
+var discardFailed func()
 
 // beforeStaging is told that an install is about to stage the enrollment,
 // with everything asked that it asks before. Nothing sets it but a test, which
@@ -746,19 +763,12 @@ func (r *stagedRun) unchanged(cause error, advice string) error {
 	return fmt.Errorf("%w. %s %s, which this install had stopped, was started again %s.%s%s", cause, kept, r.opts.Label, on, r.w.stays(startedAgain), advice)
 }
 
-// holds is every name under a state directory, as one string. It is taken
+// holds is every name under a store's directory, as one string. It is taken
 // before a discard and after one that failed, to tell a discard that was
 // refused at the first thing it would have removed from one that stopped
 // part of the way.
-func holds(dir string) (string, error) {
-	var names []string
-	err := filepath.WalkDir(dir, func(path string, _ fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		names = append(names, path)
-		return nil
-	})
+func holds(daemon *state.Store) (string, error) {
+	names, err := state.Under(daemon)
 	return strings.Join(names, "\n"), err
 }
 
