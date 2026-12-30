@@ -25,6 +25,7 @@ defmodule Sixnet.Overlay.ClosedNetworkEnrolmentConcurrencyTest do
   alias Sixnet.ActorHelpers
   alias Sixnet.AfterCommit
   alias Sixnet.Overlay
+  alias Sixnet.Overlay.CAKey
   alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.EnrollmentFlow
   alias Sixnet.Overlay.Head.Client
@@ -175,6 +176,8 @@ defmodule Sixnet.Overlay.ClosedNetworkEnrolmentConcurrencyTest do
 
   describe "a computer's join" do
     setup ctx do
+      # A join that is answered carries the platform's root, and mints it.
+      on_exit(fn -> unboxed(fn -> Repo.delete_all(CAKey) end) end)
       on_exit(fn -> forget_nodes(ctx.network) end)
 
       unboxed(fn ->
