@@ -3513,9 +3513,10 @@ scenario_v() {
 # tenant holds, and says so when asked. What keeps the door there is that
 # nothing of it listens.
 
-# behind SOCKET: a program on this machine that is no device and knows nothing
-# of 6net accepts streams on that socket, as the program behind a door does.
-behind() {
+# stands_behind SOCKET: a program on this machine that is no device and knows
+# nothing of 6net accepts streams on that socket, as the program behind a door
+# does.
+stands_behind() {
   "$RUN/bin/stackprobe" --door "$1" --streams "$RUN/streams" >> "$RUN/log/door.log" 2>&1 &
   started dev-door $!
   local deadline=$((SECONDS + 15))
@@ -3732,7 +3733,7 @@ scenario_w() {
   # A machine of the scripted tenant's own that runs computers, and the
   # program its runner is. Its heartbeat says it has a runner, which declares
   # the door and no more.
-  behind "$socket"
+  stands_behind "$socket"
   runner w1 "$north" "$socket"
   a_n=$(address w1 "$north")
   door_of "$north" w1
