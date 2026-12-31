@@ -577,6 +577,11 @@ func TestAnEndIsWholeForASideThatHasEndedItsOwnStream(t *testing.T) {
 					time.Sleep(wait[0])
 				}
 				finishes(t, from)
+				if who == "the program" {
+					hasArrived(t, c.here)
+				} else {
+					hasArrived(t, c.there)
+				}
 				if wait[1] >= 0 {
 					time.Sleep(wait[1])
 					finishes(t, to)
@@ -600,6 +605,7 @@ func TestAnEndIsWholeForAProgramBehindAUnixSocketThatHasEndedItsOwnStream(t *tes
 			_ = here.(*net.UnixConn).SetWriteBuffer(4 << 10)
 			_ = program.(*net.UnixConn).SetReadBuffer(4 << 10)
 			_ = peer.SetWriteBuffer(400 << 10)
+			_ = there.SetReadBuffer(400 << 10)
 			most := limits{linger: time.Second, silence: long}
 			done := make(chan struct{})
 			go func() { defer close(done); both(t.Context(), here, there, nil, most, func() {}) }()
@@ -615,10 +621,23 @@ func TestAnEndIsWholeForAProgramBehindAUnixSocketThatHasEndedItsOwnStream(t *tes
 			ends[0]()
 			time.Sleep(100 * time.Millisecond)
 			ends[1]()
+			hasArrived(t, there)
 			time.Sleep(3 * most.linger)
 			isEnded(t, "program", program, heldAnswer)
 			soon(t, done)
 		})
+	}
+}
+
+// hasArrived waits until the end of what a side said is here. One that is not is
+// not seen, and that is not what these tests are about: there has to be room for
+// all of it, though nobody reads it.
+func hasArrived(t *testing.T, conn net.Conn) {
+	t.Helper()
+	for deadline := time.Now().Add(500 * time.Millisecond); undelivered.Look(conn) != undelivered.Finished && !undelivered.Gone(conn); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the end has not arrived: this test needs more room for what is not read")
+		}
 	}
 }
 
@@ -629,10 +648,11 @@ var heldAnswer = strings.Repeat("01234567", 150<<7)
 func heldBack(t *testing.T, most limits, who string) (c *carried, first, other *net.TCPConn) {
 	t.Helper()
 	c = carries(t, most)
-	first, other, to := c.program, c.peer, c.there
+	first, other, from, to := c.program, c.peer, c.here, c.there
 	if who == "the peer" {
-		first, other, to = c.peer, c.program, c.here
+		first, other, from, to = c.peer, c.program, c.there, c.here
 	}
+	_ = from.SetReadBuffer(400 << 10)
 	_ = to.SetWriteBuffer(4 << 10)
 	_ = other.SetReadBuffer(4 << 10)
 	_ = first.SetWriteBuffer(400 << 10)
