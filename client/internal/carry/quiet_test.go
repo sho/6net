@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -420,6 +421,16 @@ func TestABreakThatALookWasToldOfIsRemembered(t *testing.T) {
 	if e.mayHaveFinished() {
 		t.Error("a port that was seen to break had finished")
 	}
+	// So is an end that a look saw.
+	e = endOf(&scripted{closed: make(chan struct{})})
+	e.failed = system(syscall.ECONNRESET)
+	if e.mayHaveFinished() {
+		t.Error("a side that nobody saw finish had finished")
+	}
+	e.finished.Store(true)
+	if !e.mayHaveFinished() {
+		t.Error("a side that was seen to finish had not")
+	}
 }
 
 // A side that takes nothing for the silence, once the other is seen to have
@@ -528,4 +539,241 @@ func TestTheOtherSideIsLookedAtOnlyWhileAWriteWaits(t *testing.T) {
 			t.Error("a side that was seen to break is not remembered to have")
 		}
 	})
+}
+
+// A look that was told of a break was the only one that was. Whoever takes the
+// rest in good time reads all of it, and that it broke.
+func TestABreakThatALookMetIsNotReadAsAnEnd(t *testing.T) {
+	if !canTell {
+		t.Skip("this system does not tell a break from an end that was reset")
+	}
+	for _, who := range []string{"the program", "the peer"} {
+		t.Run(who, func(t *testing.T) {
+			t.Parallel()
+			c, first, other := heldBack(t, patient, who)
+			breaks(t, first)
+			time.Sleep(looks)
+			if got, err := rest(t, other); err == nil || len(got) != len(heldAnswer) {
+				t.Errorf("the other read %d bytes of %d and %v, want all of them and a break", len(got), len(heldAnswer), err)
+			}
+			c.over()
+		})
+	}
+}
+
+// What a side said that has finished is all here, and the other has the silence
+// to take something of it, though it has ended its own stream too and pauses for
+// longer than the linger. Which of them ended first is all the same.
+func TestAnEndIsWholeForASideThatHasEndedItsOwnStream(t *testing.T) {
+	const a = 100 * time.Millisecond
+	for _, who := range []string{"the program", "the peer"} {
+		for when, wait := range map[string][2]time.Duration{"just before": {0, -1}, "before": {a, -1}, "after": {-1, a}} {
+			t.Run(who+", the other had ended "+when, func(t *testing.T) {
+				t.Parallel()
+				most := limits{linger: time.Second, silence: long}
+				c, from, to := heldBack(t, most, who)
+				if wait[0] >= 0 {
+					finishes(t, to)
+					time.Sleep(wait[0])
+				}
+				finishes(t, from)
+				if wait[1] >= 0 {
+					time.Sleep(wait[1])
+					finishes(t, to)
+				}
+				time.Sleep(3 * most.linger)
+				isEnded(t, "side that paused", to, heldAnswer)
+				c.over()
+			})
+		}
+	}
+}
+
+// So has a program behind a Unix socket, which could not be told from an end that
+// it has only a part.
+func TestAnEndIsWholeForAProgramBehindAUnixSocketThatHasEndedItsOwnStream(t *testing.T) {
+	for _, first := range []string{"the program", "the peer"} {
+		t.Run(first+" ends first", func(t *testing.T) {
+			t.Parallel()
+			program, here := aSocket(t)
+			peer, there := pair(t)
+			_ = here.(*net.UnixConn).SetWriteBuffer(4 << 10)
+			_ = program.(*net.UnixConn).SetReadBuffer(4 << 10)
+			_ = peer.SetWriteBuffer(400 << 10)
+			most := limits{linger: time.Second, silence: long}
+			done := make(chan struct{})
+			go func() { defer close(done); both(t.Context(), here, there, nil, most, func() {}) }()
+			ends := []func(){
+				func() { _ = program.(*net.UnixConn).CloseWrite() },
+				func() { finishes(t, peer) },
+			}
+			if first == "the peer" {
+				ends[0], ends[1] = ends[1], ends[0]
+			}
+			says(t, peer, heldAnswer)
+			time.Sleep(100 * time.Millisecond)
+			ends[0]()
+			time.Sleep(100 * time.Millisecond)
+			ends[1]()
+			time.Sleep(3 * most.linger)
+			isEnded(t, "program", program, heldAnswer)
+			soon(t, done)
+		})
+	}
+}
+
+var heldAnswer = strings.Repeat("01234567", 150<<7)
+
+// heldBack is a connection on which first has said heldAnswer, and other has
+// taken nothing: a part of it is not read here yet.
+func heldBack(t *testing.T, most limits, who string) (c *carried, first, other *net.TCPConn) {
+	t.Helper()
+	c = carries(t, most)
+	first, other, to := c.program, c.peer, c.there
+	if who == "the peer" {
+		first, other, to = c.peer, c.program, c.here
+	}
+	_ = to.SetWriteBuffer(4 << 10)
+	_ = other.SetReadBuffer(4 << 10)
+	_ = first.SetWriteBuffer(400 << 10)
+	says(t, first, heldAnswer)
+	time.Sleep(100 * time.Millisecond)
+	return c, first, other
+}
+
+// hasEnded is a program that has ended its stream, and takes what it is told to.
+type hasEnded struct{ *balks }
+
+func (hasEnded) Read([]byte) (int, error) { return 0, io.EOF }
+
+// tells is a peer that answers for itself, a look at a time, and once more of the
+// last.
+type tells struct {
+	*scripted
+	fars []undelivered.Far
+	gone bool
+}
+
+func (s *tells) Gone() bool { return s.gone }
+func (s *tells) Far() undelivered.Far {
+	far := s.fars[0]
+	if len(s.fars) > 1 {
+		s.fars = s.fars[1:]
+	}
+	return far
+}
+
+// A peer that has not ended its stream in the linger is closed, unless it can
+// have no more to say than is here. It is looked at as the program ends its own
+// stream, and at the end of the linger.
+func TestAPeerIsLookedAtBeforeItIsClosedAtTheLinger(t *testing.T) {
+	const there, finished, closed, broke = undelivered.There, undelivered.Finished, undelivered.Closed, undelivered.Broke
+	for name, c := range map[string]struct {
+		fars  []undelivered.Far
+		gone  bool
+		ends  error
+		whole bool
+		how   string
+	}{
+		"it is there":                          {[]undelivered.Far{there}, false, io.EOF, false, "reset"},
+		"it breaks":                            {[]undelivered.Far{there, broke}, true, io.EOF, false, "reset"},
+		"it finishes in the linger":            {[]undelivered.Far{there, finished}, false, io.EOF, true, "ended"},
+		"it had finished, and is reset":        {[]undelivered.Far{finished, broke}, true, io.EOF, true, "ended"},
+		"it had finished, and a read is told":  {[]undelivered.Far{finished}, true, system(syscall.ECONNRESET), true, "ended"},
+		"both have ended, and that is all":     {[]undelivered.Far{there}, true, io.EOF, true, "ended"},
+		"it is over, and nobody can say how":   {[]undelivered.Far{closed}, true, system(syscall.ECONNRESET), true, "reset"},
+		"it is over, and had ended its stream": {[]undelivered.Far{closed}, true, io.EOF, true, "ended"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			what := spoken
+			peer := &tells{scripted: idle(), fars: c.fars, gone: c.gone}
+			peer.read = func(b []byte) (int, error) {
+				if what == "" {
+					return 0, c.ends
+				}
+				n := copy(b[:512], what)
+				what = what[n:]
+				return n, nil
+			}
+			program := hasEnded{newBalks(t)}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				both(t.Context(), program, peer, nil, limits{linger: 100 * time.Millisecond, silence: long}, func() {})
+			}()
+			time.Sleep(500 * time.Millisecond)
+			got, how := program.takes(t, 512, 0)
+			if whole := string(got) == spoken; whole != c.whole || how != c.how {
+				t.Errorf("the program had %d bytes of %d and was %s, want all of them: %t, and it %s", len(got), len(spoken), how, c.whole, c.how)
+			}
+			soon(t, done)
+		})
+	}
+}
+
+// Nor does that wait go on for ever: the program has the silence to take
+// something, and the carrying can be stopped.
+func TestAProgramIsWaitedForNoLongerThanTheSilenceThoughItsPeerHasFinished(t *testing.T) {
+	for name, c := range map[string]struct {
+		silence time.Duration
+		stop    bool
+	}{"it takes nothing": {silence: 500 * time.Millisecond}, "it is stopped": {silence: long, stop: true}} {
+		t.Run(name, func(t *testing.T) {
+			peer := &tells{scripted: idle(), fars: []undelivered.Far{undelivered.Finished}}
+			said := false
+			peer.read = func(b []byte) (int, error) {
+				if said {
+					return 0, io.EOF
+				}
+				said = true
+				return copy(b, spoken), nil
+			}
+			program := hasEnded{newBalks(t)}
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				both(ctx, program, peer, nil, limits{linger: 50 * time.Millisecond, silence: c.silence}, func() {})
+			}()
+			select {
+			case <-done:
+				t.Fatal("the program was not waited for")
+			case <-time.After(250 * time.Millisecond):
+			}
+			if c.stop {
+				stop()
+			}
+			soon(t, done)
+			if program.how != "reset" {
+				t.Errorf("the program was %s, want it reset", program.how)
+			}
+		})
+	}
+}
+
+// slowToSay is a peer whose break is told to a look, which is slow to say so. A
+// read meanwhile is told the end of the stream.
+type slowToSay struct {
+	*scripted
+	told chan struct{}
+	once sync.Once
+}
+
+func (s *slowToSay) Gone() bool { return true }
+func (s *slowToSay) Far() undelivered.Far {
+	s.once.Do(func() { close(s.told) })
+	time.Sleep(100 * time.Millisecond)
+	return undelivered.Broke
+}
+
+func TestABreakThatALookIsStillBeingToldOfIsNotReadAsAnEnd(t *testing.T) {
+	peer := &slowToSay{scripted: idle(), told: make(chan struct{})}
+	peer.read = func([]byte) (int, error) { <-peer.told; return 0, io.EOF }
+	program := hasEnded{newBalks(t)}
+	both(t.Context(), program, peer, nil, patient, func() {})
+	if program.how != "reset" {
+		t.Errorf("the program of a peer that broke was %s, want it reset", program.how)
+	}
 }

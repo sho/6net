@@ -22,7 +22,8 @@
 // stream, or takes no more, the other has the limits below. That holds too where
 // the other takes nothing, so that what the first said last is not read yet:
 // while a write waits, the side it came from is looked at every two seconds
-// (lookout).
+// (lookout). And a peer is looked at before it is closed for going on too long
+// (Linger).
 //
 // An end that has not arrived is not seen. A side can hang up with more still
 // unsent than this end's system has room for, and that looks the same as one
@@ -55,6 +56,9 @@ import (
 // Linger is how long the peer may go on sending once the program has finished
 // sending. Then the connection is closed, whatever the peer is sending; one that
 // is still taking what the program said is given that first.
+//
+// A peer that has finished by then goes on with nothing, though not all it said
+// is read yet: the program is still taking it, and has Silence for that.
 //
 // What is owed after the program's last byte is what the peer had still to
 // send when it heard that: the end of a reply, its own goodbye. Thirty seconds
@@ -112,7 +116,8 @@ type limits struct{ linger, silence time.Duration }
 // each thing it says once the peer has finished. The peer has linger, and no
 // longer, once the program has finished: a program that has hung up looks the
 // same from here as one that has only finished sending, and a peer that then
-// says nothing would keep the connection for ever.
+// says nothing would keep the connection for ever. That is no reason to cut short
+// what a peer said that has finished too, so it is not held to that.
 //
 // **When ctx ends the carrying is stopped**: each side is reset at once, except
 // one whose stream had ended, which is closed the ordinary way. Whoever holds
@@ -172,12 +177,21 @@ func both(ctx context.Context, program, peer net.Conn, early []byte, most limits
 			there.cut()
 			return
 		}
+		// Before it is told an end itself: a system can say of a side that had
+		// finished that it broke, once both have ended and it is reset.
+		there.look()
 		over(there, here, how, most)
 		timer := time.NewTimer(most.linger)
 		defer timer.Stop()
 		select {
 		case <-peerDone:
 		case <-timer.C:
+			if there.hasSaidAll() {
+				// It is only still to be read, as the program takes it. The
+				// program has its limit (waits).
+				<-peerDone
+				break
+			}
 			// What it has not taken yet, and then no more of what it says.
 			there.deliver(most)
 			here.takesWithin(most.linger, most.silence)
@@ -226,7 +240,8 @@ func pass(src io.Reader, dst *lookout) (n int64, how outcome) {
 // would not be noticed for as long as the first takes nothing.
 //
 // It only looks, and only then: a side that is read says itself what becomes of
-// it. What it sees sets a limit on the writes, and nothing is closed here.
+// it. What it sees sets a limit on the writes, and nothing is closed here. (Both
+// looks at the peer twice besides, whether or not a write waits: hasSaidAll.)
 type lookout struct {
 	from, to *end
 	most     limits
@@ -271,17 +286,13 @@ func (l *lookout) look() {
 		// limit already (waits).
 		return
 	}
-	switch undelivered.Look(l.from.Conn) {
+	switch l.from.look() {
 	case undelivered.There:
 		l.over = false
 		l.timer.Reset(undelivered.Often)
-	case undelivered.Finished:
-		l.from.finished.Store(true)
-		l.to.takesWithin(l.most.silence, 0)
-	case undelivered.Closed:
+	case undelivered.Finished, undelivered.Closed:
 		l.to.takesWithin(l.most.silence, 0)
 	case undelivered.Broke:
-		l.from.isBroken.Store(true)
 		l.to.takesWithin(l.most.linger, l.most.silence)
 	}
 }
@@ -380,6 +391,9 @@ type end struct {
 	hears    atomic.Int64
 	takes    atomic.Pointer[patience]
 
+	// looking is held through each look, until what it was told is remembered in
+	// finished or isBroken.
+	looking sync.Mutex
 	// finished says the far side was seen to have ended its stream before that
 	// was read.
 	finished atomic.Bool
@@ -472,7 +486,7 @@ func (e *end) Read(b []byte) (int, error) {
 		if errors.As(err, &system) {
 			err = io.EOF
 		}
-	case errors.Is(err, io.EOF) && (e.isBroken.Load() || e.brokeWriting()):
+	case errors.Is(err, io.EOF) && (e.wasSeenToBreak() || e.brokeWriting()):
 		err = errBroke
 	}
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -507,10 +521,58 @@ func (e *end) brokeWriting() bool {
 	return e.broken
 }
 
+// look is what has become of the far side by now. Once it has finished or broken
+// that is remembered, and not asked again.
+func (e *end) look() undelivered.Far {
+	e.looking.Lock()
+	defer e.looking.Unlock()
+	switch {
+	case e.finished.Load():
+		return undelivered.Finished
+	case e.isBroken.Load():
+		return undelivered.Broke
+	}
+	far := undelivered.Look(e.Conn)
+	switch far {
+	case undelivered.Finished:
+		e.finished.Store(true)
+	case undelivered.Broke:
+		e.isBroken.Store(true)
+	}
+	return far
+}
+
+// wasSeenToBreak reports whether a look was told that the far side broke. A look
+// that is under way may have been told and not have said so yet, so it is waited
+// for: whoever asks here has been told less for that.
+func (e *end) wasSeenToBreak() bool {
+	e.looking.Lock()
+	defer e.looking.Unlock()
+	return e.isBroken.Load()
+}
+
+// hasSaidAll reports whether all that the far side will ever say has arrived,
+// though it is not all read yet: it has finished, or its connection is over and
+// the system does not say that it broke. How its stream ended is for the read to
+// say.
+func (e *end) hasSaidAll() bool {
+	// In this order: a connection that is over stays so.
+	gone := undelivered.Gone(e.Conn)
+	switch e.look() {
+	case undelivered.Finished, undelivered.Closed:
+		return true
+	case undelivered.There:
+		// Where both sides have ended their streams Linux closes the connection,
+		// and has no error to tell of it.
+		return gone && e.toldItsEnd()
+	}
+	return false
+}
+
 // mayHaveFinished reports, for a far side that takes no more, whether it had ended
 // its stream before, or the system does not say that it had not.
 func (e *end) mayHaveFinished() bool {
-	if e.finished.Load() || e.isBroken.Load() {
+	if e.finished.Load() || e.wasSeenToBreak() {
 		return e.finished.Load()
 	}
 	e.writing.Lock()
