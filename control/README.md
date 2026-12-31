@@ -1828,8 +1828,8 @@ the network's nodes.
 | 503 | `retry` | The device was joining another network meanwhile. Nothing was written: send the same call again |
 
 An absence is itself no [event](#events) and not in the timeline, and nor is a
-decision of the network's while it lasts. The end of a place and its return are
-both.
+decision of the network's about that device while it lasts. The end of a place and
+its return are both.
 
 **Deploying.** Two migrations make a table each, empty until a person keeps a device
 out: `place_absences`, what people have chosen, and `place_standings`, what the
@@ -2033,9 +2033,9 @@ devices in the network, with whoever did as the `actor`:
 | `approval_on` | `PUT /networks/:id/device-approval` | The network, with a null `node_id` |
 | `approval_off` | `DELETE /networks/:id/device-approval` | The network, with a null `node_id` |
 
-- A decision about a device is told where it gave or ended a place, and one about the
-  setting where it changed that. The place is told as itself too, `granted`,
-  `reactivated` or `deactivated` of `node_grant_events`.
+- A decision about a device is told with the place it gives or ends, at that time, and
+  one about the setting where it changed that. The place is told as itself too,
+  `granted`, `reactivated` or `deactivated` of `node_grant_events`.
 - The devices that `approval_off` lets in have no `let_in` each. Their places are made
   by a job, as this service's own.
 - With `node_id`, the timeline has the decisions about that device and not the two

@@ -6,10 +6,7 @@ defmodule SixnetWeb.Api.PlaceDecisionsTest do
   once.
   """
 
-  # Not beside other tests: two here read the timeline some fifty times, each in
-  # a transaction that holds the prefix's lock to its end, and a test that makes
-  # a network waits for that lock.
-  use SixnetWeb.ConnCase, async: false
+  use SixnetWeb.ConnCase, async: true
 
   import Ecto.Query
   import Sixnet.OrgLinkFixtures, only: [linked!: 0, tag!: 2, export!: 1]
@@ -199,7 +196,7 @@ defmodule SixnetWeb.Api.PlaceDecisionsTest do
       place(ctx, :put)
       absence(ctx, :delete)
       placed!(ctx)
-      assert story(ctx) == before ++ ["reactivated"]
+      assert story(ctx) == before ++ ~w(let_in reactivated)
       assert by_the_owner?(ctx)
 
       # The first place it is given in a network is told in the same way.
@@ -211,8 +208,43 @@ defmodule SixnetWeb.Api.PlaceDecisionsTest do
       assert place(ctx, :put) == "absent"
       absence(ctx, :delete)
       placed!(ctx)
-      assert story(ctx) == ["granted"]
+      assert story(ctx) == ~w(let_in granted)
       assert by_the_owner?(ctx)
+    end
+
+    test "is told of afterwards as one that was let in then", ctx do
+      [kept, another] =
+        for kept? <- [true, false] do
+          club = network!(ctx.cred)
+          place_gateway!(ctx.cred, club)
+          ctx = %{ctx | work: club}
+          asks(ctx, :put, %{})
+          call!(ctx.cred, :put, "/networks/#{club}/members/#{ctx.person}", 200)
+          placed!(ctx)
+          if kept?, do: absence(ctx, :put)
+          place(ctx, :put)
+          if kept?, do: absence(ctx, :delete)
+          placed!(ctx)
+
+          for event <- timeline(ctx, club, "&node_id=#{ctx.laptop}"),
+              do: {event["ledger"], event["type"], event["actor"]}
+        end
+
+      assert kept == another
+      assert {"place_decisions", "let_in", %{"display" => "Owner", "kind" => "user"}} in kept
+    end
+
+    test "has it told once that it was let in, though it was again before it had its place",
+         ctx do
+      absence(ctx, :put)
+      before = story(ctx)
+      place(ctx, :delete)
+      assert place(ctx, :put) == "absent"
+      absence(ctx, :delete)
+      assert story(ctx) == before
+      assert place(ctx, :put) == "active"
+      placed!(ctx)
+      assert story(ctx) == before ++ ~w(let_in reactivated)
     end
 
     test "is out once its person lets it back, where it was taken out", ctx do

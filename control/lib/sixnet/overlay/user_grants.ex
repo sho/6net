@@ -324,8 +324,8 @@ defmodule Sixnet.Overlay.UserGrants do
   In a caller's transaction it may answer `{:error, {:revocation_orgs_changed,
   node_id}}`, as `Sixnet.Overlay.Nodes.with_fresh_orgs/1` says.
 
-  Who let the device in is written down beside it, where that gave it a place of
-  its own (`Sixnet.Overlay.PlaceDecision`).
+  Who let the device in is written down with the place of its own that it is given,
+  now or once its person no longer keeps it out (`Sixnet.Overlay.PlaceDecision`).
   """
   @spec put_place(Actor.t(), Node.t(), Network.t(), Ecto.UUID.t() | nil) ::
           {:ok, NodeGrant.t() | :absent} | {:error, term()}

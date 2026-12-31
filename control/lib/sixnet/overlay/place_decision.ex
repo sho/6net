@@ -9,9 +9,11 @@ defmodule Sixnet.Overlay.PlaceDecision do
       longer does (`Sixnet.Overlay.DeviceApproval.put/3`). These name no device. The
       ones that waited are let in by the second, and none has a `let_in` for it.
 
-  A decision about a device is written where it gave or ended a place, and one about
-  the setting where it changed that. A row is written in the transaction of what was
-  decided, and is never changed.
+  A decision about a device is written with the place it gives or ends, in the same
+  transaction and at that time. One that gives or ends none is not written, and one
+  to let in a device that its person keeps out is written once that ends and the
+  place is made (`Sixnet.Overlay.Grants`). One about the setting is written where it
+  changes that. A row is never changed.
 
   ## Why the place's own events do not say it
 
