@@ -161,6 +161,8 @@ defmodule Sixnet.Overlay.DeviceApproval do
   def removed(network),
     do: with_no_place() |> where(^UserGrants.taken_out()) |> listed(network)
 
+  # Uncompiled (`Sixnet.Repo.uncompiled/1`): several things are asked of each
+  # device, and the estimate of that many is far above what they take.
   defp listed(devices, %{id: network_id}) do
     now = ClaimExpiry.clock()
 
@@ -171,7 +173,7 @@ defmodule Sixnet.Overlay.DeviceApproval do
       order_by: [claim.claimed_at, claim.node_id],
       select: {claim, person.label}
     )
-    |> Repo.all()
+    |> then(&Repo.uncompiled(fn -> Repo.all(&1) end))
     |> Enum.map(fn {%NodeClaim{} = claim, label} ->
       %{
         node_id: claim.node_id,

@@ -1637,8 +1637,8 @@ A place that is ended:
   asks for approval, where it then waits.
 
 `GET /networks/:id/removed` answers `{"removed": [...]}`: every device of a
-member of the network that a `DELETE` took out and no `PUT` has let in since,
-whether or not the network asks for approval. Each has `node_id`, `name`,
+member of the network that the network has taken out, and has not let in since,
+whether or not it asks for approval. Each has `node_id`, `name`,
 `owner`, `registered_at`, `enrollment_id`, `claim_expires_at` and
 `claim_lapsed`, which are what `GET /networks/:id/nodes` has for a device, and
 the one the tenant has had longest is first. `enrollment_id` is what the `PUT`
@@ -1757,6 +1757,10 @@ this service cannot tell that such an instance is running. So:
   they stay in when this one is back. One that was taken out with `DELETE
   /networks/:id/nodes/:node_id/place` stays out under either. Leave the
   migration where it is.
+
+What the device approval page of `accounts/` says of a device that was taken out
+is corrected together with the page that reads `GET /networks/:id/removed`, and
+that release of `accounts/` follows this one of `control/`.
 
 ### A device its person keeps out
 

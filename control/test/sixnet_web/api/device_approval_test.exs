@@ -24,6 +24,7 @@ defmodule SixnetWeb.Api.DeviceApprovalTest do
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.OrgLinks
+  alias Sixnet.Overlay.PlaceStanding
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.UserGrants
   alias Sixnet.Overlay.UserGrantWorker
@@ -304,6 +305,53 @@ defmodule SixnetWeb.Api.DeviceApprovalTest do
       place(cred, :delete, home, phone, enrollment, 200, person)
       place(cred, :delete, home, ctx.laptop, ctx.enrollment, 200, person)
       assert removed_ids(cred, home) == [ctx.laptop, phone]
+    end
+
+    test "is on neither list where its person took it out and nothing else is kept", ctx do
+      %{cred: cred, work: work, laptop: laptop, person: person} = ctx
+      place(cred, :put, work, laptop, ctx.enrollment, 200, person)
+      absence = "/networks/#{work}/nodes/#{laptop}/absence"
+      body = %{enrollment_id: ctx.enrollment}
+      call!(cred, :put, absence, 200, body, acting(person))
+
+      # An instance that knows of no standings ends the place and writes none.
+      assert {1, _} = Repo.delete_all(from(s in PlaceStanding, where: s.organization_id == ^work))
+      assert {waiting(cred, work), removed(cred, work)} == {[], []}
+      stops!(cred, work)
+      assert removed(cred, work) == []
+    end
+
+    test "that was taken out is on neither list once the tenant lets it go, and waits anew",
+         ctx do
+      %{cred: cred, work: work, laptop: laptop, person: person} = ctx
+      place(cred, :put, work, laptop, ctx.enrollment, 200, person)
+      place(cred, :delete, work, laptop, ctx.enrollment, 200, person)
+
+      # Another tenant has it too, so it is live when this one lets it go.
+      other = credential!()
+      theirs = network!(other)
+      claimed!(laptop, theirs, member!(other, theirs))
+      assert removed(other, theirs) == []
+      call!(cred, :delete, "/nodes/#{laptop}", 200)
+      assert {waiting(cred, work), removed(cred, work)} == {[], []}
+
+      claimed!(laptop, work, person)
+      assert {waiting_ids(cred, work), removed(cred, work)} == {[laptop], []}
+    end
+
+    test "is behind one the tenant has had longer, on either list", ctx do
+      %{cred: cred, work: work, laptop: laptop, person: person} = ctx
+      {tablet, enrollment} = join!(cred, ctx.home, person)
+      earlier = DateTime.add(DateTime.utc_now(), -3600)
+      claims = from(c in NodeClaim, where: c.node_id == ^tablet)
+      assert {1, _} = Repo.update_all(claims, set: [claimed_at: earlier])
+      assert waiting_ids(cred, work) == [tablet, laptop]
+
+      for {node, id} <- [{laptop, ctx.enrollment}, {tablet, enrollment}],
+          verb <- [:put, :delete],
+          do: place(cred, verb, work, node, id, 200, person)
+
+      assert removed_ids(cred, work) == [tablet, laptop]
     end
 
     test "is let in when the network stops asking, by what that call queued", ctx do
