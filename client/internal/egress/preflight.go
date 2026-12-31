@@ -315,7 +315,8 @@ func (c *carriage) watch(program, relay net.Conn, silence time.Duration) {
 	c.cut()
 }
 
-// hasAll waits until far's system has everything that was written to it, for a
+// hasAll waits until far's system has everything that was written to it, and the
+// end of the stream where the connection can tell (undelivered.WaitEnd), for a
 // tunnel whose client has finished sending and is gone. Until then the tunnel is
 // not over: far may be slow, or the way to it out.
 //
@@ -327,7 +328,7 @@ func hasAll(far net.Conn, silence time.Duration, over <-chan struct{}) {
 	if silence == 0 {
 		silence = carry.Silence
 	}
-	undelivered.Wait(far, silence, time.Now().Add(silence), over)
+	undelivered.WaitEnd(far, silence, time.Now().Add(silence), over)
 }
 
 // The name matched is the name dialled, so the preflight's fast refusal must be

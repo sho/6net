@@ -79,7 +79,25 @@ func Bytes(conn net.Conn) (n int64, known bool) {
 // It answers whether the far side has everything. A connection of the node's own
 // netstack holds nothing once it is over, and answers so however it ended.
 func Wait(conn net.Conn, quiet time.Duration, until time.Time, over <-chan struct{}) bool {
-	held, known := Bytes(conn)
+	return wait(func() (int64, bool) { return Bytes(conn) }, quiet, until, over)
+}
+
+// WaitEnd is Wait for whoever has ended conn's stream and is to reset it: on a
+// connection of the node's own netstack the end counts as something to come, for
+// a far side that is reset without it reads that the stream broke. A kernel's
+// connection is only waited for as Wait does.
+func WaitEnd(conn net.Conn, quiet time.Duration, until time.Time, over <-chan struct{}) bool {
+	return wait(func() (int64, bool) {
+		n, known := Bytes(conn)
+		if c, ok := conn.(interface{ EndQueued() bool }); ok && known && n <= 0 && c.EndQueued() {
+			n = 1
+		}
+		return n, known
+	}, quiet, until, over)
+}
+
+func wait(count func() (int64, bool), quiet time.Duration, until time.Time, over <-chan struct{}) bool {
+	held, known := count()
 	took := time.Now()
 	for next := time.Millisecond; known && held > 0; next = min(2*next, look) {
 		now := time.Now()
@@ -92,7 +110,7 @@ func Wait(conn net.Conn, quiet time.Duration, until time.Time, over <-chan struc
 		case <-time.After(next):
 		}
 		before := held
-		if held, known = Bytes(conn); held != before {
+		if held, known = count(); held != before {
 			took = time.Now()
 		}
 	}

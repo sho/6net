@@ -107,7 +107,7 @@ func TestARelayThatTakesNothingHasTheWholeLimit(t *testing.T) {
 // A tunnel that is ended while the relay is waited for is not waited for any
 // longer, and is not reset after it was closed.
 func TestATunnelThatIsEndedIsWaitedForNoLonger(t *testing.T) {
-	waits := func() bool { return running("(*carriage).watch(") && running("undelivered.Wait(") }
+	waits := func() bool { return running("(*carriage).watch(") && running("undelivered.WaitEnd(") }
 	proxy, conn, program := ahead(t, 0)
 	_ = program.CloseWrite()
 	<-conn.ended

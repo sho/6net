@@ -25,6 +25,7 @@ import (
 	"tailscale.com/tstest/integration/testcontrol"
 	"tailscale.com/wgengine/netstack"
 
+	"github.com/sho/6net/client/internal/undelivered"
 	"github.com/sho/6net/client/internal/version"
 )
 
@@ -534,5 +535,48 @@ func TestAConnectionSaysWhetherItsFarEndIsGone(t *testing.T) {
 	}
 	if !(&resettable{}).Gone() {
 		t.Error("a connection that was over before it was handed on is said to be there")
+	}
+}
+
+// The end of the stream is something to come until the far end's system has it,
+// for whoever is to reset the connection after it, and for nobody else.
+func TestTheEndOfTheStreamIsWaitedForWhereAskedFor(t *testing.T) {
+	m := newInMemory(t)
+	under, far := m.dial()
+	near := &held{Conn: under}
+	open(t, near, far)
+	eventually := func(what string, is func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(20 * time.Second); !is(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("waited 20 seconds for %s", what)
+			}
+		}
+	}
+	eventually("everything to arrive", func() bool { n, _ := near.Queued(); return n == 0 })
+	if near.EndQueued() {
+		t.Error("an end is on its way that nobody said")
+	}
+
+	m.link.lost.Store(true)
+	if err := under.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	short := func(wait func(net.Conn, time.Duration, time.Time, <-chan struct{}) bool) bool {
+		return wait(near, 200*time.Millisecond, time.Time{}, nil)
+	}
+	if !near.EndQueued() || short(undelivered.WaitEnd) {
+		t.Error("the end is said to have arrived, and it was lost")
+	}
+	if !short(undelivered.Wait) {
+		t.Error("the end is waited for by who only asks for what was written")
+	}
+	m.link.lost.Store(false)
+	if !undelivered.WaitEnd(near, 20*time.Second, time.Time{}, nil) || near.EndQueued() {
+		t.Error("the end is said not to have arrived, and it was sent again")
+	}
+	_ = under.Reset()
+	if near.EndQueued() {
+		t.Error("a connection that is over has an end on its way")
 	}
 }
