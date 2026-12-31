@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/listening"
 )
 
 // portPeers says who a client is by the port it dialled from, so that one test
@@ -78,8 +79,9 @@ func newExit(t *testing.T, most, each int, also ...func(*Relay)) *exit {
 	}
 
 	go func() {
+		arrivals := listening.Loop{Listener: host}
 		for {
-			conn, err := host.Accept()
+			conn, err := arrivals.Accept()
 			if err != nil {
 				return
 			}

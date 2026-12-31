@@ -5,17 +5,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/listening/listeningtest"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
@@ -23,6 +27,7 @@ import (
 )
 
 // A proxy that is stopped resets each connection it carried, at both ends.
+// Before that it says where it can accept nobody.
 func TestAProxyThatIsStoppedHasResetWhatItCarried(t *testing.T) {
 	const own, gateway, tunnels = "fd06:6e7:0:1::a", "fd06:6e7:0:1::1", 20
 	ctx, stop := context.WithTimeout(t.Context(), 60*time.Second)
@@ -91,12 +96,18 @@ func TestAProxyThatIsStoppedHasResetWhatItCarried(t *testing.T) {
 		return stored, base, hop, err
 	}
 
+	var said atomic.Bool // that a program could not be accepted
 	listening, ended := make(chan string, 1), make(chan error, 1)
 	go func() {
 		ended <- RunProxy(ctx, ProxyOptions{
 			Env:        Env{StateDir: store.Dir, Hostname: "box", GatewayAddr: netip.MustParseAddrPort("[" + gateway + "]:443")},
 			ListenAddr: "127.0.0.1:0",
 			OnListen:   func(address string) { listening <- address },
+			Log: func(format string, args ...any) {
+				if strings.HasPrefix(fmt.Sprintf(format, args...), "proxy: could not accept a connection, and is trying again: ") {
+					said.Store(true)
+				}
+			},
 		})
 	}()
 	var address string
@@ -106,6 +117,7 @@ func TestAProxyThatIsStoppedHasResetWhatItCarried(t *testing.T) {
 		t.Fatalf("the proxy ended with %v before it listened", err)
 	}
 	undeliveredtest.OnePath(t, address)
+	listeningtest.Later(t, address, said.Load).Close()
 
 	ends := map[net.Conn]string{}
 	for range tunnels {

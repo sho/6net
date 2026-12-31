@@ -18,6 +18,7 @@ import (
 
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/listening"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/version"
 )
@@ -130,8 +131,9 @@ func (h *harness) echo() {
 	}
 	h.t.Cleanup(func() { ln.Close() })
 	go func() {
+		arrivals := listening.Loop{Listener: ln}
 		for {
-			conn, err := ln.Accept()
+			conn, err := arrivals.Accept()
 			if err != nil {
 				return
 			}

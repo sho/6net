@@ -44,6 +44,10 @@ type Preflight struct {
 	// Log is told why no program can be accepted, while none can. Nil is silence.
 	Log func(format string, args ...any)
 
+	// Done, where it is set, has Serve end without finishing a pause between two
+	// accepts that failed, once the listener is closed.
+	Done <-chan struct{}
+
 	// alive is how the relay is asked whether it is there; zero means
 	// carry.Alive. A test's knob, as DialTimeout is.
 	alive carry.Asking
@@ -207,7 +211,7 @@ func (p *Preflight) Drain(within time.Duration) {
 }
 
 func (p *Preflight) Serve(ln net.Listener) error {
-	arrivals := listening.Loop{Listener: ln, Log: p.Log, Name: "proxy: "}
+	arrivals := listening.Loop{Listener: ln, Done: p.Done, Log: p.Log, Name: "proxy: "}
 	for {
 		conn, err := arrivals.Accept()
 		if err != nil {
