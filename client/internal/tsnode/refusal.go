@@ -54,6 +54,12 @@ func (e *refusalExtension) Init(host ipnext.Host) error {
 	}))
 	// Safe as a plain write: Init runs before Start, with no peers and so no inbound packets yet.
 	tun.PreFilterPacketInboundFromWireGuard = rejectedLogger(tun.PreFilterPacketInboundFromWireGuard)
+	// Interface mode has the rule already, from before its TUN was started, and
+	// is the mode that says who routes. tsnet's TUN is one no machine is behind,
+	// or one a test sends nothing to until the node is up.
+	if _, inInterfaceMode := e.sys.NetstackRouter.GetOK(); !inInterfaceMode {
+		onlyNames(tun)
+	}
 	return nil
 }
 

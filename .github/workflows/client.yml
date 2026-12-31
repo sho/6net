@@ -32,6 +32,13 @@ jobs:
       - run: go test -race -timeout 10m ./internal/tsnode
         env:
           CGO_ENABLED: '1'
+      # Interface mode's own start needs a TUN, and so root. A test that skips
+      # itself passes, so what is asked for is the line that says it ran.
+      - name: Interface mode lets only DNS through to the engine's service address
+        run: |
+          go test -tags interface_root -exec sudo -count=1 -v \
+            -run '^TestInterfaceModeLetsOnlyDNSThroughToTheServiceAddress$' ./internal/tsnode | tee "$RUNNER_TEMP/interface.log"
+          grep -F -e '--- PASS: TestInterfaceModeLetsOnlyDNSThroughToTheServiceAddress' "$RUNNER_TEMP/interface.log"
       - run: go build ./cmd/6net
       - run: go build ./cmd/6net-gateway
       - run: go test -tags "$TAGS" ./...

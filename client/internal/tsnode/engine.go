@@ -340,6 +340,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 		return nil, fmt.Errorf("tsnode: state store: %w", err)
 	}
 	sys.Set(stateStore)
+	onlyNames(sys.Tun.Get()) // before the machine's first packet
 	sys.Tun.Get().Start()
 
 	// tsnet's login flags.
