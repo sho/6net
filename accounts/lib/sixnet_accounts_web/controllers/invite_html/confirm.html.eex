@@ -1,15 +1,64 @@
 <div class="card-icon"><%= icon(:users) %></div>
 <h1>Join <%= @preview.org.name %>?</h1>
 <p class="lede"><%= if @preview.invited_by do %><%= @preview.invited_by %> has invited you<% else %>You have been invited<% end %> to <strong><%= @preview.org.name %></strong> on 6net, as a member.</p>
+<%= if @problem do %>
+<div class="callout callout-error" role="alert"><%= icon(:alert) %><span><%= @problem %></span></div>
+<% end %>
 <ul class="checklist">
   <li>Its members can see your name and your devices' names.</li>
-  <li>Each of your devices gets an address in it, and you can leave whenever you like.</li>
+  <li><%= becomes(@joining, @preview.org) %></li>
+<%= if asks = asks(@joining, @preview.org) do %>
+  <li><%= asks %></li>
+<% end %>
+  <li>You can leave whenever you like.</li>
 </ul>
 <p class="dim small">The invitation works until <%= day(@preview.expires_at) %>.</p>
+<%= if untold?(@joining) do %>
+<p class="callout callout-error" role="alert">6net could not show right now which devices you keep out of <%= @preview.org.name %>, so you cannot join here at the moment.</p>
+<%= if @said == %{} do %>
+<p><a class="btn block" href="<%= ~p"/invites/confirm" %>">Try again</a></p>
+<% else %>
 <form method="post" action="<%= ~p"/invites/accept" %>">
   <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <input type="hidden" name="org" value="<%= @preview.org.id %>">
+<%= for {name, value} <- as_said(@said) do %>
+  <input type="hidden" name="<%= name %>" value="<%= value %>">
+<% end %>
+  <button type="submit" class="block">Try again with what you chose</button>
+</form>
+<% end %>
+<% else %>
+<form method="post" action="<%= ~p"/invites/accept" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <input type="hidden" name="org" value="<%= @preview.org.id %>">
+<%= if listed?(@joining) do %>
+  <fieldset class="choices">
+    <legend>Your devices</legend>
+    <p class="dim small">A device you untick stays out of <%= @preview.org.name %> until you let it in, on its own page or another invitation's, or remove it from 6net and sign it in again. 6net does not tell the organisation that you keep it out.</p>
+    <ul class="box rows">
+<%= for device <- @joining.devices do %>
+      <li>
+        <input type="hidden" name="devices[<%= device.node_id %>][claim]" value="<%= device.claim %>">
+        <input type="hidden" name="devices[<%= device.node_id %>][shown]" value="<%= shown(device) %>">
+<%= if device.choice do %>
+        <label class="choice">
+          <input type="checkbox" name="devices[<%= device.node_id %>][in]" value="1"<%= if ticked?(device, @said), do: " checked" %>>
+          <span class="break"><%= device.name || "A device" %></span>
+        </label>
+<% else %>
+        <div class="row-main">
+          <span class="break"><%= device.name || "A device" %></span>
+          <span class="dim small"><%= no_choice(device) %></span>
+        </div>
+<% end %>
+      </li>
+<% end %>
+    </ul>
+  </fieldset>
+<% end %>
   <button type="submit" class="block">Join <%= @preview.org.name %></button>
 </form>
+<% end %>
 <form class="center" method="post" action="<%= ~p"/invites/decline" %>">
   <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
   <button type="submit" class="quiet">Not now</button>

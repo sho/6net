@@ -214,6 +214,32 @@ defmodule SixnetAccounts.Orgs.Invites do
   end
 
   @doc """
+  Whether the account could accept an invitation now, without using it or
+  holding anything: `accept/3` may still answer otherwise. Errors are as
+  `accept/3`'s, the invited address among them, which `peek/2` does not look at.
+  """
+  @spec open_to(Account.t(), term(), String.t()) ::
+          {:ok, :open | :already_member, Org.t()}
+          | {:error, atom() | {:rate_limited, pos_integer()}}
+  def open_to(%Account{} = account, text, caller) do
+    with {:ok, invite} <- find(text, caller),
+         org = Repo.get!(Org, invite.org_id),
+         {:ok, standing} <- standing(account, org, invite),
+         do: {:ok, standing, org}
+  end
+
+  defp standing(%Account{state: state}, _org, _invite) when state != :active,
+    do: {:error, :account_closed}
+
+  defp standing(account, org, invite) do
+    cond do
+      org.closed_at != nil -> {:error, :org_closed}
+      member?(org, account) -> {:ok, :already_member}
+      true -> with :ok <- may_join(account, org, invite), do: {:ok, :open}
+    end
+  end
+
+  @doc """
   Accepts an invitation, as a member, in one transaction: the account must be
   active, and the invitation still open, for this account, and for an
   organisation with room.
@@ -245,27 +271,32 @@ defmodule SixnetAccounts.Orgs.Invites do
   end
 
   defp take_place(account, org, invite) do
-    already? =
-      Repo.exists?(
-        from(m in Orgs.live(), where: m.org_id == ^org.id and m.account_id == ^account.id)
-      )
-
-    cond do
-      org.closed_at != nil -> {:error, :org_closed}
-      already? -> {:ok, {:already_member, org}}
-      true -> join_now(account, org, invite)
+    with {:ok, standing} <- standing(account, org, invite) do
+      case standing do
+        :already_member -> {:ok, {:already_member, org}}
+        :open -> join_now(account, org, invite)
+      end
     end
   end
 
+  defp member?(org, account) do
+    Repo.exists?(
+      from(m in Orgs.live(), where: m.org_id == ^org.id and m.account_id == ^account.id)
+    )
+  end
+
   defp join_now(account, org, invite) do
-    with :ok <- usable(invite, org),
-         :ok <- addressed_to(invite, account),
-         :ok <- room_for_members(org),
-         :ok <- use_up(invite, account) do
+    with :ok <- use_up(invite, account) do
       Repo.insert!(%Membership{org_id: org.id, account_id: account.id, role: :member})
       Commands.add_member(org, account, Commands.actor(account))
       {:ok, {:joined, org}}
     end
+  end
+
+  defp may_join(account, org, invite) do
+    with :ok <- usable(invite, org),
+         :ok <- addressed_to(invite, account),
+         do: room_for_members(org)
   end
 
   defp usable(%Invite{} = invite, %Org{} = org) do

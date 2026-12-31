@@ -8,13 +8,22 @@ defmodule SixnetAccountsWeb.InviteController do
   and the person signs in if they have not. Then a page says what the
   invitation is for (`confirm/2`), and only its form accepts it (`accept/2`).
   So neither a mail scanner nor anything else that opens links uses one up.
+
+  That page also asks which of the person's devices come in with them. What they
+  say is done before they join (`SixnetAccounts.Cli.Absences.before_joining/3`).
+  If it cannot be, or their devices are no longer those the page showed, they
+  have not joined, and the page is shown again with what they chose. A browser
+  holds one invitation, so the form names the organisation it is for, and what
+  was chosen for another is not sent.
   """
 
   use SixnetAccountsWeb, :controller
 
+  alias SixnetAccounts.Cli.Absences
   alias SixnetAccounts.Control
   alias SixnetAccounts.Orgs.Invites
   alias SixnetAccountsWeb.ClientAddress
+  alias SixnetAccountsWeb.InviteHTML
   alias SixnetAccountsWeb.SignedIn
 
   def link(conn, _params), do: render(conn, :link, title: "An invitation")
@@ -32,23 +41,47 @@ defmodule SixnetAccountsWeb.InviteController do
   def confirm(conn, _params) do
     with {:ok, token} <- held(conn),
          {:ok, preview} <- Invites.peek(token, ClientAddress.caller(conn)) do
-      render(conn, :confirm, title: "An invitation to #{preview.org.name}", preview: preview)
+      ask(conn, token, preview, 200, %{said: %{}, problem: nil})
     else
       {:error, reason} -> problem(conn, reason)
     end
   end
 
-  def accept(conn, _params) do
+  defp ask(conn, token, preview, status, assigns) do
     account = conn.assigns.session.account
 
+    # Whoever could not accept it is asked nothing about their devices.
+    joining =
+      case Invites.open_to(account, token, ClientAddress.caller(conn)) do
+        {:ok, :open, org} -> Absences.joining(account, org)
+        _not_to_join -> nil
+      end
+
+    conn
+    |> put_status(if(match?(%{devices: :unknown}, joining), do: 503, else: status))
+    |> render(
+      :confirm,
+      Map.merge(assigns, %{
+        title: "An invitation to #{preview.org.name}",
+        preview: preview,
+        joining: joining
+      })
+    )
+  end
+
+  def accept(conn, params) do
+    account = conn.assigns.session.account
+    said = said(params)
+
     with {:ok, token} <- held(conn),
+         :ok <- choose(conn, account, token, params["org"], said),
          {:ok, result, org} <- Invites.accept(account, token, ClientAddress.caller(conn)) do
       conn = SignedIn.drop_invite(conn)
 
       message =
         case result do
           :already_member ->
-            "You are a member of #{org.name}."
+            already_member(org, said)
 
           :joined ->
             case Control.deliver([org.id]) do
@@ -59,10 +92,64 @@ defmodule SixnetAccountsWeb.InviteController do
 
       conn |> put_flash(:info, message) |> redirect(to: ~p"/orgs/#{org.slug}")
     else
+      # What they chose was for the organisation that the page named.
+      {:not_joined, :another_org} -> ask_again(conn, %{}, :another_org)
+      {:not_joined, reason} -> ask_again(conn, said, reason)
       {:error, {:rate_limited, _seconds}} = error -> problem(conn, elem(error, 1))
       # Another account may hold the right address: the invitation stays.
       {:error, :wrong_account} -> problem(conn, :wrong_account)
       {:error, reason} -> conn |> SignedIn.drop_invite() |> problem(reason)
+    end
+  end
+
+  # What they chose is not sent for a member, so it is not to be taken as done.
+  defp already_member(org, said) do
+    if Enum.any?(said, fn {_node_id, device} -> Absences.sent?(device) end),
+      do:
+        "You are a member of #{org.name} already, so nothing was changed for your devices " <>
+          "just now. Each device's own page says whether you keep it out.",
+      else: "You are a member of #{org.name}."
+  end
+
+  # Nothing is sent about a device for an invitation the account cannot accept,
+  # nor for one to another organisation than the page was for. A page that was
+  # for none has nothing to say of devices.
+  defp choose(conn, account, token, shown_org, said) do
+    case Invites.open_to(account, token, ClientAddress.caller(conn)) do
+      {:ok, _standing, %{id: id}}
+      when shown_org != id and (shown_org != nil or said != %{}) ->
+        {:not_joined, :another_org}
+
+      {:ok, :open, org} ->
+        with {:error, reason} <- Absences.before_joining(account, org, said),
+             do: {:not_joined, reason}
+
+      {:ok, :already_member, _org} ->
+        :ok
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  # The devices as the page's form gives them back. One that it does not say
+  # was none to choose for is one that was.
+  defp said(%{"devices" => %{} = devices}) do
+    for {node_id, %{"claim" => claim} = device} <- devices, is_binary(claim), into: %{} do
+      kept_out = if device["shown"] != "no_choice", do: device["shown"] == "kept_out"
+      {node_id, %{claim: claim, kept_out: kept_out, comes_in: device["in"] == "1"}}
+    end
+  end
+
+  defp said(_none), do: %{}
+
+  defp ask_again(conn, said, reason) do
+    with {:ok, token} <- held(conn),
+         {:ok, preview} <- Invites.peek(token, ClientAddress.caller(conn)) do
+      {status, problem} = InviteHTML.not_joined(reason)
+      ask(conn, token, preview, status, %{said: said, problem: problem})
+    else
+      {:error, reason} -> problem(conn, reason)
     end
   end
 
