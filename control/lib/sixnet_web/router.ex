@@ -72,6 +72,7 @@ defmodule SixnetWeb.Router do
            :stop_asking_for_approval
 
     get "/networks/:network_id/waiting", RosterController, :list_waiting
+    get "/networks/:network_id/removed", RosterController, :list_removed
 
     put "/people/:person_id", RosterController, :put_person
     delete "/people/:person_id", RosterController, :remove_person

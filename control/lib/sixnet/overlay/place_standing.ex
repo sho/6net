@@ -86,19 +86,22 @@ defmodule Sixnet.Overlay.PlaceStanding do
   end
 
   @doc """
-  The standing of the claim `:claim` in the network `:network`, where it is this
-  one, for a query that has the two under those names.
+  The standing of the claim `:claim` in the network `:network`, for a query that
+  has the two under those names.
   """
-  @spec here(standing()) :: Ecto.Query.t()
-  def here(standing) do
+  @spec here() :: Ecto.Query.t()
+  def here do
     from(held in __MODULE__,
       as: :held,
       where: held.claim_id == parent_as(:claim).id,
       where: held.organization_id == parent_as(:network).id,
-      where: held.standing == ^standing,
       where: held.place_seq == subquery(last_of_the_place())
     )
   end
+
+  @doc "As `here/0`, where it is this one."
+  @spec here(standing()) :: Ecto.Query.t()
+  def here(standing), do: where(here(), [held], held.standing == ^standing)
 
   # Of the device of `:claim`, in the network of `:held`.
   defp last_of_the_place do

@@ -48,6 +48,7 @@ defmodule SixnetWeb.Api.ActorRoleTest do
     {:get, "/networks/:network_id/subjects/:subject_id/presence"} => "",
     {:get, "/networks/:network_id/nodes"} => "",
     {:get, "/networks/:network_id/waiting"} => "",
+    {:get, "/networks/:network_id/removed"} => "",
     {:get, "/networks/:network_id/nodes/:node_id"} => "",
     {:get, "/networks/:network_id/nodes/:node_id/world"} => "",
     {:get, "/networks/:network_id/services"} => "",

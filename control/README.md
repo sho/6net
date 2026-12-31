@@ -1583,6 +1583,7 @@ do everything the tenant may.
 | `PUT /api/v1/networks/:id/device-approval` | From now on a person's device has a place in the network only once it is let in: see [devices that wait for approval](#devices-that-wait-for-approval). Answers the network. Safe to send again |
 | `DELETE /api/v1/networks/:id/device-approval` | Stops that, and lets in the devices that wait. Answers the network. Safe to send again |
 | `GET /api/v1/networks/:id/waiting` | Lists the devices that wait |
+| `GET /api/v1/networks/:id/removed` | Lists the devices the network has [taken out](#a-device-in-one-network) |
 | `PUT /api/v1/people/:id` | Creates a person, or changes their `label` |
 | `DELETE /api/v1/people/:id` | Ends their memberships and removes them. No network that was closed meanwhile brings them back when it reopens |
 | `GET /api/v1/people/:id/absences` | Lists what the person [keeps out](#a-device-its-person-keeps-out), for that person alone |
@@ -1635,6 +1636,18 @@ A place that is ended:
   joining the device anew, once the tenant has let it go, but in a network that
   asks for approval, where it then waits.
 
+`GET /networks/:id/removed` answers `{"removed": [...]}`: every device of a
+member of the network that the network has taken out, and has not let in since,
+whether or not it asks for approval. Each has `node_id`, `name`,
+`owner`, `registered_at`, `enrollment_id`, `claim_expires_at` and
+`claim_lapsed`, which are what `GET /networks/:id/nodes` has for a device, and
+the one the tenant has had longest is first. `enrollment_id` is what the `PUT`
+takes. The list is answered whole, with no pages. It is empty in a closed
+network, which has no members, and has the device again when the network reopens
+or its person, having left, comes back. It says neither when a device was taken
+out nor by whom, and nothing of what its person has decided. For a network that
+is not the tenant's it is 404 `not_found`.
+
 A place that is given back has the address, the name and the tags it had, and
 the paths any device of its person's is given there: to the gateway, and to what
 the person's other devices serve to their own. No service and no other path of
@@ -1669,7 +1682,9 @@ decided](#who-decided-about-devices).
 Deploy this service, every instance of it, before a tenant's that calls these.
 An instance without them answers 404 to no route. It reads a place that was
 ended or given back here as it does any other, and does not bring back one
-that was ended.
+that was ended. The same goes for `GET /networks/:id/removed`, which is of a later
+release than the two calls: an instance without it has the devices that were
+taken out on `/waiting`, where the network asks for approval.
 
 ### Devices that wait for approval
 
@@ -1679,8 +1694,9 @@ person's device has a place of its own there only when `PUT
 reopening does. Who may let a device in is the client's to decide.
 
 `GET /networks/:id/waiting` answers `{"waiting": [...]}`: every device of a
-member of the network that has no active place of its own there, the one the
-tenant has had longest first. Each has `node_id`, `name`, `owner`,
+member of the network that has no active place of its own there and that the
+network has not [taken out](#a-device-in-one-network), the one the tenant has had
+longest first. Each has `node_id`, `name`, `owner`,
 `registered_at`, `enrollment_id`, `claim_expires_at` and `claim_lapsed`, which
 are what `GET /networks/:id/nodes` has for a device. `enrollment_id` is what the
 `PUT` takes. The list is empty in a network that does not ask, and in a closed
@@ -1690,16 +1706,17 @@ A device is on the list until it is let in, the tenant lets it go, its person
 leaves the network or [keeps the device out](#a-device-its-person-keeps-out), or
 the network closes or stops asking. There is no call that refuses one and takes
 it off: `DELETE /networks/:id/nodes/:node_id/place` is 404 `not_found` for a
-device that never had a place there, and one it takes out is on the list from
-then.
+device that never had a place there. One that call takes out does not wait. It is
+on `GET /networks/:id/removed` until it is let in, and at no moment on both lists.
+Two calls are two moments: read one after the other, both may have a device that
+was taken out or let go between them.
 
 - **While it waits**, a device has no address, name, service or path in that
   network and is not among its nodes. In its person's other networks it is as
   it was. One that waits in every network it could be in has no config.
 - **What is in stays in** when a network begins to ask. After that a device
-  waits whenever its own place there has ended: it was taken out, its person left
-  and came back, or the tenant let it go and it joined anew. Let in, it has the
-  address and the name it had. Its person's
+  waits when its person has left and come back, or when the tenant let it go and it
+  joined anew. Let in, it has the address and the name it had. Its person's
   [keeping it out](#a-device-its-person-keeps-out) is no such end: a device that
   was in is in again when that is over.
 - **A lapsed claim** ends no place, so a device whose claim is renewed does not
@@ -1740,6 +1757,10 @@ this service cannot tell that such an instance is running. So:
   they stay in when this one is back. One that was taken out with `DELETE
   /networks/:id/nodes/:node_id/place` stays out under either. Leave the
   migration where it is.
+
+What the device approval page of `accounts/` says of a device that was taken out
+is corrected together with the page that reads `GET /networks/:id/removed`, and
+that release of `accounts/` follows this one of `control/`.
 
 ### A device its person keeps out
 
@@ -1792,7 +1813,7 @@ device it is.
   |---|---|
   | it was in, or their membership would have it in | It is in |
   | the last call about it was a `PUT`, and they have not left since | It is in |
-  | the last call about it was a `DELETE`, before the absence or during it | It is out, and waits where the network asks for approval |
+  | the last call about it was a `DELETE`, before the absence or during it | It is out, on `GET /networks/:id/removed` |
   | the network asks for approval and has not let it in, or they have left since and come back | It waits |
 
   Where its person is no member and a link's export names it, it is there by the

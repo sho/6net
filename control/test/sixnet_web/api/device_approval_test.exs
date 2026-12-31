@@ -2,7 +2,8 @@ defmodule SixnetWeb.Api.DeviceApprovalTest do
   @moduledoc """
   `PUT` and `DELETE /networks/:network_id/device-approval`, and `GET
   /networks/:network_id/waiting`: a network in which a person's device has a
-  place of its own only once somebody has decided so.
+  place of its own only once somebody has decided so. And `GET
+  /networks/:network_id/removed`, the devices a network has taken out.
   """
 
   use SixnetWeb.ConnCase, async: true
@@ -18,11 +19,14 @@ defmodule SixnetWeb.Api.DeviceApprovalTest do
   alias Sixnet.Overlay.GrantWorker
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.OrgLinks
+  alias Sixnet.Overlay.PlaceStanding
   alias Sixnet.Overlay.Render.Store
+  alias Sixnet.Overlay.UserGrants
   alias Sixnet.Overlay.UserGrantWorker
   alias Sixnet.Repo
 
@@ -42,6 +46,14 @@ defmodule SixnetWeb.Api.DeviceApprovalTest do
 
   defp waiting_ids(cred, network),
     do: for(device <- waiting(cred, network), do: device["node_id"])
+
+  defp removed(cred, network) do
+    %{"removed" => devices} = call!(cred, :get, "/networks/#{network}/removed", 200)
+    devices
+  end
+
+  defp removed_ids(cred, network),
+    do: for(device <- removed(cred, network), do: device["node_id"])
 
   defp place(cred, verb, network, node, enrollment, status, person) do
     body = %{enrollment_id: enrollment}
@@ -220,16 +232,126 @@ defmodule SixnetWeb.Api.DeviceApprovalTest do
       assert %{"status" => "active"} = place(cred, :put, work, laptop, nil, 200, person)
     end
 
-    test "waits after it is taken out, and stays out when nothing asks any more", ctx do
+    test "does not wait once it is taken out, and stays out when nothing asks any more", ctx do
       %{cred: cred, work: work, laptop: laptop, person: person} = ctx
       place(cred, :put, work, laptop, ctx.enrollment, 200, person)
       place(cred, :delete, work, laptop, ctx.enrollment, 200, person)
-      assert waiting_ids(cred, work) == [laptop]
+      assert waiting(cred, work) == []
+      assert removed_ids(cred, work) == [laptop]
 
       stops!(cred, work)
       reconciled!([person], [{work, laptop}])
       refute in?(cred, work, laptop)
       assert waiting(cred, work) == []
+      assert removed_ids(cred, work) == [laptop]
+    end
+
+    test "is listed where it was taken out, as it was where it waited", ctx do
+      %{cred: cred, home: home, work: work, laptop: laptop, person: person} = ctx
+      assert [device] = waiting(cred, work)
+      assert removed(cred, work) == []
+
+      # From a network that asks for no approval as from one that does.
+      place(cred, :put, work, laptop, ctx.enrollment, 200, person)
+
+      for network <- [home, work] do
+        place(cred, :delete, network, laptop, ctx.enrollment, 200, person)
+        assert removed(cred, network) == [device]
+        assert waiting(cred, network) == []
+      end
+
+      # Its claim says there what it says on the other list.
+      at = DateTime.utc_now() |> DateTime.add(-60) |> DateTime.to_iso8601()
+      body = %{expires_at: at, shorten: true}
+      call!(cred, :put, "/nodes/#{laptop}/claim-expiry", 200, body)
+      assert [%{"claim_lapsed" => true}] = removed(cred, home)
+      call!(cred, :put, "/nodes/#{laptop}/claim-expiry", 200, %{expires_at: nil})
+
+      # One network lets it in, and the other has not.
+      place(cred, :put, home, laptop, ctx.enrollment, 200, person)
+      assert removed(cred, home) == []
+      assert removed(cred, work) == [device]
+    end
+
+    test "is on the list of those taken out for as long as its person is a member", ctx do
+      %{cred: cred, work: work, laptop: laptop, person: person} = ctx
+      place(cred, :put, work, laptop, ctx.enrollment, 200, person)
+      place(cred, :delete, work, laptop, ctx.enrollment, 200, person)
+
+      member(cred, :delete, work, person)
+      assert removed(cred, work) == []
+      member(cred, :put, work, person)
+      assert removed_ids(cred, work) == [laptop]
+      assert waiting(cred, work) == []
+
+      # Nobody is a member of a network that is closed.
+      call!(cred, :put, "/networks/#{work}/closure", 200)
+      assert removed(cred, work) == []
+      call!(cred, :delete, "/networks/#{work}/closure", 200)
+      assert removed_ids(cred, work) == [laptop]
+
+      # Let go and claimed again, it is as one that was never there.
+      call!(cred, :delete, "/nodes/#{laptop}", 200)
+      assert removed(cred, work) == []
+      {phone, _enrollment} = join!(cred, work, person)
+      assert removed(cred, work) == []
+      assert waiting_ids(cred, work) == [phone]
+    end
+
+    test "is behind one the tenant has had longer among those taken out", ctx do
+      %{cred: cred, home: home, person: person} = ctx
+      {phone, enrollment} = join!(cred, home, person)
+      reconciled!([person], [{home, phone}])
+      place(cred, :delete, home, phone, enrollment, 200, person)
+      place(cred, :delete, home, ctx.laptop, ctx.enrollment, 200, person)
+      assert removed_ids(cred, home) == [ctx.laptop, phone]
+    end
+
+    test "is on neither list where its person took it out and nothing else is kept", ctx do
+      %{cred: cred, work: work, laptop: laptop, person: person} = ctx
+      place(cred, :put, work, laptop, ctx.enrollment, 200, person)
+      absence = "/networks/#{work}/nodes/#{laptop}/absence"
+      body = %{enrollment_id: ctx.enrollment}
+      call!(cred, :put, absence, 200, body, acting(person))
+
+      # An instance that knows of no standings ends the place and writes none.
+      assert {1, _} = Repo.delete_all(from(s in PlaceStanding, where: s.organization_id == ^work))
+      assert {waiting(cred, work), removed(cred, work)} == {[], []}
+      stops!(cred, work)
+      assert removed(cred, work) == []
+    end
+
+    test "that was taken out is on neither list once the tenant lets it go, and waits anew",
+         ctx do
+      %{cred: cred, work: work, laptop: laptop, person: person} = ctx
+      place(cred, :put, work, laptop, ctx.enrollment, 200, person)
+      place(cred, :delete, work, laptop, ctx.enrollment, 200, person)
+
+      # Another tenant has it too, so it is live when this one lets it go.
+      other = credential!()
+      theirs = network!(other)
+      claimed!(laptop, theirs, member!(other, theirs))
+      assert removed(other, theirs) == []
+      call!(cred, :delete, "/nodes/#{laptop}", 200)
+      assert {waiting(cred, work), removed(cred, work)} == {[], []}
+
+      claimed!(laptop, work, person)
+      assert {waiting_ids(cred, work), removed(cred, work)} == {[laptop], []}
+    end
+
+    test "is behind one the tenant has had longer, on either list", ctx do
+      %{cred: cred, work: work, laptop: laptop, person: person} = ctx
+      {tablet, enrollment} = join!(cred, ctx.home, person)
+      earlier = DateTime.add(DateTime.utc_now(), -3600)
+      claims = from(c in NodeClaim, where: c.node_id == ^tablet)
+      assert {1, _} = Repo.update_all(claims, set: [claimed_at: earlier])
+      assert waiting_ids(cred, work) == [tablet, laptop]
+
+      for {node, id} <- [{laptop, ctx.enrollment}, {tablet, enrollment}],
+          verb <- [:put, :delete],
+          do: place(cred, verb, work, node, id, 200, person)
+
+      assert removed_ids(cred, work) == [tablet, laptop]
     end
 
     test "is let in when the network stops asking, by what that call queued", ctx do
@@ -369,7 +491,8 @@ defmodule SixnetWeb.Api.DeviceApprovalTest do
       for {verb, path} <- [
             put: "/device-approval",
             delete: "/device-approval",
-            get: "/waiting"
+            get: "/waiting",
+            get: "/removed"
           ] do
         assert %{"error" => "not_found"} = call!(stranger, verb, base <> path, 404)
       end
@@ -399,7 +522,7 @@ defmodule SixnetWeb.Api.DeviceApprovalTest do
 
   # What a call that gives no decision is answered for a device, and what the
   # list says of it, are one rule. Every way of having a place or none, at once.
-  test "a device is on the list exactly where nothing but a decision gives it a place" do
+  test "a device is on a list exactly where nothing but a decision gives it a place" do
     platform!()
     cred = credential!()
     network = network!(cred)
@@ -431,7 +554,8 @@ defmodule SixnetWeb.Api.DeviceApprovalTest do
     asks!(cred, network)
 
     listed = waiting_ids(cred, network)
-    assert Enum.sort(listed) == Enum.sort([taken_out, was_out, lapsed])
+    assert Enum.sort(listed) == Enum.sort([was_out, lapsed])
+    assert removed_ids(cred, network) == [taken_out]
 
     assert %{"claim_lapsed" => true} =
              Enum.find(waiting(cred, network), &(&1["node_id"] == lapsed))
@@ -441,20 +565,62 @@ defmodule SixnetWeb.Api.DeviceApprovalTest do
     for node <- [is_in, taken_out, was_out, lapsed, let_go, server, old_server] do
       asked = Grants.ensure(actor, Repo.get!(Node, node), organization)
 
-      if node in listed or node == let_go,
+      if node in listed or node in [taken_out, let_go],
         do: assert(asked == {:error, :obsolete}),
         else: assert({:ok, %NodeGrant{status: :active}} = asked)
     end
 
     assert waiting_ids(cred, network) == listed
+    assert removed_ids(cred, network) == [taken_out]
     refute left in listed
 
-    # And each that waits is one a decision lets in.
+    # And each is one a decision lets in.
     for {node, owner} <- [{taken_out, bob}, {was_out, cat}, {lapsed, dan}] do
       assert %{"status" => "active"} = place(cred, :put, network, node, nil, 200, owner)
     end
 
     assert waiting(cred, network) == []
+    assert removed_ids(cred, network) == []
+  end
+
+  # An end need not name the claim it was decided under, nor need there be a
+  # record of one. The list and `UserGrants.taken_out?/3` read each alike.
+  test "a device whose place has ended is listed by what its end says" do
+    platform!()
+    cred = credential!()
+    network = network!(cred)
+    place_gateway!(cred, network)
+    actor = Actor.system(:test, network_id: network)
+
+    ended = fn reason ->
+      node = node!(network, %{user_id: member!(cred, network)})
+      :ok = Grants.deactivate(actor, row(network, node), reason) |> elem(0)
+      node
+    end
+
+    claimed_since = fn node ->
+      later = DateTime.add(DateTime.utc_now(), 3600)
+      claims = from(c in NodeClaim, where: c.node_id == ^node)
+      assert {1, _} = Repo.update_all(claims, set: [claimed_at: later])
+      node
+    end
+
+    unrecorded = node!(network, %{user_id: member!(cred, network)})
+    places = from(g in NodeGrant, where: g.node_id == ^unrecorded)
+    assert {1, _} = Repo.update_all(places, set: [status: :inactive])
+
+    decided = ended.("an administrator's decision")
+    undone = ended.("an administrator's decision") |> claimed_since.()
+    left = ended.("membership ended")
+
+    for node <- [unrecorded, decided, undone, left] do
+      taken_out? = UserGrants.taken_out?(node, network, row(network, node))
+      assert taken_out? == node in [unrecorded, decided]
+      assert taken_out? == node in removed_ids(cred, network)
+    end
+
+    asks!(cred, network)
+    assert Enum.sort(waiting_ids(cred, network)) == Enum.sort([undone, left])
   end
 
   test "a machine's device has its place with nobody asked, and so has the gateway" do

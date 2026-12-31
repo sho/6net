@@ -120,6 +120,10 @@ defmodule SixnetWeb.Api.RosterController do
     answer(Nodes.waiting(conn.assigns.tenant, network_id), &%{waiting: &1})
   end
 
+  def list_removed(conn, %{"network_id" => network_id}) do
+    answer(Nodes.removed(conn.assigns.tenant, network_id), &%{removed: &1})
+  end
+
   def revoke_node(conn, %{"network_id" => network_id, "node_id" => id} = params) do
     %{tenant: tenant, actor: actor} = conn.assigns
     answer(Api.revoke_node(tenant, actor, network_id, id, params), &node_view/1)

@@ -505,6 +505,9 @@ defmodule Sixnet.Overlay do
   @doc "The devices that wait for approval in a network: `Sixnet.Overlay.DeviceApproval.list/1`."
   defdelegate waiting_devices(network), to: DeviceApproval, as: :list
 
+  @doc "The devices that a network has taken out: `Sixnet.Overlay.DeviceApproval.removed/1`."
+  defdelegate removed_devices(network), to: DeviceApproval, as: :removed
+
   @doc "What a person keeps out of a tenant's networks: `Sixnet.Overlay.PlaceAbsence.of_person/2`."
   defdelegate absences_of_person(tenant_id, person_id),
     to: Sixnet.Overlay.PlaceAbsence,

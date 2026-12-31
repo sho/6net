@@ -76,15 +76,21 @@ defmodule SixnetWeb.Api.IsolationTest do
 
     call!(owner, :put, "/service-kinds/printer", 200, %{reach: "open"})
 
-    # It asks for approval, with a person's device that waits: there is a
-    # setting to leave as it is, and a list to keep.
+    # It asks for approval, with a person's device that waits and one that was
+    # taken out: there is a setting to leave as it is, and two lists to keep.
     call!(owner, :put, "/networks/#{network}/device-approval", 200)
+    enrol = "/networks/#{network}/members/#{person}/enrollments"
+    %{"enrollment" => material} = call!(owner, :post, enrol, 201, %{label: "laptop"})
+    %{id: laptop} = register!(material)
     phone = node!(network, %{user_id: person})
     out = "/networks/#{network}/nodes/#{phone}/place"
     call!(owner, :delete, out, 200, %{enrollment_id: nil}, acting(person))
 
-    assert %{"waiting" => [%{"node_id" => ^phone}]} =
+    assert %{"waiting" => [%{"node_id" => ^laptop}]} =
              call!(owner, :get, "/networks/#{network}/waiting", 200)
+
+    assert %{"removed" => [%{"node_id" => ^phone}]} =
+             call!(owner, :get, "/networks/#{network}/removed", 200)
 
     stranger = credential!()
     own_network = network!(stranger)
@@ -131,7 +137,7 @@ defmodule SixnetWeb.Api.IsolationTest do
   # Everything the owner can read of its network, and what the feed holds.
   defp seen_by_owner(ctx) do
     reads =
-      for path <- ["" | ~w(/nodes /waiting /services /reach /exits /map)] do
+      for path <- ["" | ~w(/nodes /waiting /removed /services /reach /exits /map)] do
         call!(ctx.owner, :get, "/networks/#{ctx.ids["network_id"]}#{path}", 200)
       end
 
@@ -139,7 +145,7 @@ defmodule SixnetWeb.Api.IsolationTest do
   end
 
   test "the routes are all here" do
-    assert length(@routes) == 72
+    assert length(@routes) == 73
 
     assert Enum.all?(@routes, fn {_verb, path} ->
              path =~ ~r/\A\/(networks|people|nodes|enrollments|service-kinds)\/:/
