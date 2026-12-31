@@ -33,7 +33,10 @@ defmodule SixnetAccounts.Orgs.Approval do
   setting that is off. A `control/` without these routes is answered for in
   the same way.
 
-  Who turned the setting is written to the log, and nowhere else.
+  Who turned the setting, and who gave a device its place by letting it in, the
+  control API records: the organisation's activity tells it
+  (`SixnetAccounts.Orgs.Inspection`). Here the setting has a line in the log,
+  also where no answer says that it was turned.
   """
 
   import Ecto.Query
@@ -199,7 +202,7 @@ defmodule SixnetAccounts.Orgs.Approval do
     end
   end
 
-  # No record is kept of who turned it, here or by the control API.
+  # The control API records who turned it. This has the tries it did not answer too.
   defp logged(result, org, account, asks?) do
     what = "device approval of organisation #{org.id} turned #{if asks?, do: "on", else: "off"}"
 

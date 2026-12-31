@@ -1875,11 +1875,30 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     [_all, claim] =
       Regex.run(~r{/#{phone}/let-in".*?name="enrollment_id" value="([^"]+)"}s, waiting)
 
+    activity = fn ->
+      {:ok, _org, %{events: events}} = Inspection.activity(bob, den.slug)
+      {events, Regex.replace(~r/name="_csrf_token" value="[^"]*"/, owners.("/activity"), "")}
+    end
+
+    before = activity.()
     done = post(bob_browser, "#{path}/#{phone}/let-in", %{"enrollment_id" => claim})
     assert Phoenix.Flash.get(done.assigns.flash, :info) =~ "was let in"
     refute here?.(phone)
+    assert activity.() == before
+
+    # Nor has the organisation's activity anything of its being taken out.
+    place = "/networks/#{den.id}/nodes/#{phone}/place"
+    assert %{} = api!(native, :delete, place, 200, %{enrollment_id: claim})
+    assert activity.() == before
+
+    # Let in again and let back, it comes in by Bob.
+    post(bob_browser, "#{path}/#{phone}/let-in", %{"enrollment_id" => claim})
     press.(phone, "let-back")
     addressed!(native, den.id, phone)
+    {events, _page} = activity.()
+    given = Enum.find(events, &match?({"node_grant_events", _type}, &1.what))
+    assert %{what: {_ledger, "granted"}, by: by} = given
+    assert by == bob.label
 
     # The laptop was in before it was kept out, so it need not wait.
     press.(laptop, "let-back")

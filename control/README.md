@@ -1662,10 +1662,9 @@ A call that is refused changes nothing.
 | 503 | `retry` | The device was joining another network meanwhile. Nothing was written: send the same call again |
 
 The timeline has an ended place as `deactivated` and one given back as
-`reactivated`, or `granted` if it is the first, each by the acting person. What is
-decided about a device while its person keeps it out is in the timeline when a
-place comes of it: that has the time the place was made, and the person who
-decided.
+`reactivated`, or `granted` if it is the first, each by the acting person. It has the
+decision too, `taken_out` or `let_in`: see [who
+decided](#who-decided-about-devices).
 
 Deploy this service, every instance of it, before a tenant's that calls these.
 An instance without them answers 404 to no route. It reads a place that was
@@ -1720,8 +1719,10 @@ then.
 
 A change of the setting and a device's place there are made one after the other.
 A device that was given its place before the change is in, and one that asks for
-it after waits. Neither the setting nor a device's beginning to wait is an
-[event](#events) or in the timeline. Letting a device in is both.
+it after waits. The timeline tells [who changed the
+setting](#who-decided-about-devices) and who let a device in. A device's beginning
+to wait is not in it. Of these only the place a device is given is an
+[event](#events).
 
 These calls refuse with 404 `not_found` for a network that is not the tenant's,
 and a setting that is already so is answered as it is.
@@ -1827,8 +1828,8 @@ the network's nodes.
 | 503 | `retry` | The device was joining another network meanwhile. Nothing was written: send the same call again |
 
 An absence is itself no [event](#events) and not in the timeline, and nor is a
-decision of the network's while it lasts. The end of a place and its return are
-both.
+decision of the network's about that device while it lasts. The end of a place and
+its return are both.
 
 **Deploying.** Two migrations make a table each, empty until a person keeps a device
 out: `place_absences`, what people have chosen, and `place_standings`, what the
@@ -2019,6 +2020,35 @@ place may be told or not.
 
 [`GET /events`](#events) is not narrowed so. It tells the end of a device to every
 network the device was in when it ended.
+
+#### Who decided about devices
+
+Events whose `ledger` is `place_decisions` are what somebody decided about people's
+devices in the network, with whoever did as the `actor`:
+
+| `type` | Decided by | Its `subject` |
+|---|---|---|
+| `let_in` | `PUT /networks/:id/nodes/:node_id/place` | The device |
+| `taken_out` | `DELETE /networks/:id/nodes/:node_id/place` | The device |
+| `approval_on` | `PUT /networks/:id/device-approval` | The network, with a null `node_id` |
+| `approval_off` | `DELETE /networks/:id/device-approval` | The network, with a null `node_id` |
+
+- A decision about a device is told with the place it gives or ends, at that time, and
+  one about the setting where it changed that. The place is told as itself too,
+  `granted`, `reactivated` or `deactivated` of `node_grant_events`.
+- The devices that `approval_off` lets in have no `let_in` each. Their places are made
+  by a job, as this service's own.
+- With `node_id`, the timeline has the decisions about that device and not the two
+  about the network.
+
+They are in no [`GET /events`](#events).
+
+**Deploying.** A migration makes a table, `place_decisions`, empty until something is
+decided. What was decided before is not in it, and an instance of a release before
+this one writes nothing there: what is decided through one has no such event, and
+is otherwise the same. Before going back to such a release nothing need be done.
+Leave the migration where it is: taking it down is refused while the table has a
+row.
 
 ### Live traffic
 

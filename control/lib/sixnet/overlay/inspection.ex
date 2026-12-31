@@ -41,6 +41,7 @@ defmodule Sixnet.Overlay.Inspection do
   alias Sixnet.Overlay.OrgEgressEvent
   alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.PlaceAbsence
+  alias Sixnet.Overlay.PlaceDecision
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Policy.Validator
   alias Sixnet.Overlay.ReachGrant
@@ -835,19 +836,21 @@ defmodule Sixnet.Overlay.Inspection do
   @default_timeline_limit 50
 
   @doc """
-  The six S1 overlay ledgers merged into one feed, newest first (design §18).
+  The overlay ledgers and the network's decisions about places
+  (`Sixnet.Overlay.PlaceDecision`) merged into one feed, newest first (design §18).
 
   `opts[:node]` (a node id) narrows every ledger to that node's own aggregates;
   omitted, the whole organization is in view. `opts[:limit]` (default
   #{@default_timeline_limit}) bounds the feed and `opts[:before]` (a `DateTime`)
   pages backwards through it.
 
-  Ordering is by `occurred_at`, the one timestamp all six ledgers carry — a
+  Ordering is by `occurred_at`, the one timestamp they all carry — a
   merged feed spanning ledgers cannot use any single ledger's `org_seq`, and
   `node_events` has none anyway (it is the one overlay ledger with no
   organization column). Events of one instant in one ledger are told the
-  later written first, by `seq` and then by id, so that two reads of the same
-  events tell them in the same order; across ledgers they keep the order the
+  later written first, by `seq` and then by id, and decisions, which have no
+  `seq`, by id, so that two reads of the same events tell them in the same order;
+  across ledgers they keep the order the
   ledgers are listed in below. Payload bodies are **not** flattened: each entry names
   its ledger, its event id and its subject, and `net_world` / `net_reach` answer
   the detail.
@@ -859,8 +862,9 @@ defmodule Sixnet.Overlay.Inspection do
   labelled, and a machine's or runtime's as that is labelled now. The
   exit and the policy are the organization's: no `node_id`, and its name.
 
-  Under a node filter, `org_egress_events` is excluded: its subject is the
-  organization, not a node.
+  Under a node filter, what has the organization for its subject and not a node is
+  excluded: `org_egress_events`, `network_policy_events` and the two decisions
+  about its asking for approval.
 
   `opts[:platform_nodes]` set to false leaves out the platform's own nodes'
   ledger, which says what its operators did to them and not what happened here.
@@ -886,7 +890,8 @@ defmodule Sixnet.Overlay.Inspection do
       enrollment the claim was made by is this organization's and the device has
       had a place here.
 
-  What other ledgers say of the device is the organization's, and told whole.
+  What other ledgers say of the device is the organization's, and told whole. So
+  is what it decided about the device, where that gave or ended a place there.
 
   What a person's keeping their device out ended is told as the end of a
   membership is, and not by them (`Sixnet.Overlay.PlaceAbsence`, "What is told of
@@ -908,7 +913,8 @@ defmodule Sixnet.Overlay.Inspection do
       node_service_entries(org, q_opts),
       reach_grant_entries(org, q_opts),
       org_egress_entries(org, q_opts),
-      network_policy_entries(org, q_opts)
+      network_policy_entries(org, q_opts),
+      place_decision_entries(org, q_opts)
     ]
     |> Enum.concat()
     |> Enum.sort_by(& &1.at, {:desc, DateTime})
@@ -1117,6 +1123,23 @@ defmodule Sixnet.Overlay.Inspection do
       &entry(:network_policy_events, &1, %{kind: :organization, id: org.id, name: org.name})
     )
   end
+
+  defp place_decision_entries(org, %{node: node_id} = q_opts) do
+    base = where(PlaceDecision, [event], event.organization_id == ^org.id)
+    base = if node_id, do: where(base, [event], event.node_id == ^node_id), else: base
+
+    base
+    |> maybe_before(q_opts.before)
+    |> order_by([event], desc: event.occurred_at, desc: event.id)
+    |> limit(^q_opts.limit)
+    |> Repo.all()
+    |> Enum.map(&entry(:place_decisions, &1, decided_about(&1, org)))
+  end
+
+  defp decided_about(%PlaceDecision{node_id: nil}, org),
+    do: %{kind: :organization, id: org.id, name: org.name}
+
+  defp decided_about(%PlaceDecision{node_id: node_id}, _org), do: %{kind: :node, id: node_id}
 
   defp entry(ledger, event, subject) do
     %{

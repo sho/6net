@@ -129,6 +129,7 @@ defmodule Sixnet.Overlay.Grants do
   alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.OwnerReach
   alias Sixnet.Overlay.PlaceAbsence
+  alias Sixnet.Overlay.PlaceDecision
   alias Sixnet.Overlay.PlaceStanding
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.Policy.Validator
@@ -300,7 +301,7 @@ defmodule Sixnet.Overlay.Grants do
   what brings it back. A place that is made ends the device's standing. One that
   somebody decided while the device was absent is made here later, by a job: its
   `granted` or `reactivated` is by whoever decided, with the time in its payload as
-  `decided_at`.
+  `decided_at`, and the decision is told with it (`Sixnet.Overlay.PlaceDecision`).
 
   ## A place that is a link's
 
@@ -428,10 +429,12 @@ defmodule Sixnet.Overlay.Grants do
         {:ok, :absent}
 
       true ->
+        at = DateTime.utc_now()
         {actor, payload} = in_whose_name(actor, if(not approved?, do: standing))
         opts = opts |> Keyword.take([:causation_id]) |> Keyword.put(:payload, payload)
 
         with {:ok, own} <- own_place(actor, grant_id, node, org_id, place, opts) do
+          if payload != %{}, do: :ok = let_in_before(actor, node.id, org_id, at)
           :ok = PlaceStanding.drop(node.id, org_id)
           {:ok, own}
         end
@@ -445,6 +448,12 @@ defmodule Sixnet.Overlay.Grants do
       {decider, at} -> {decider, %{"decided_at" => DateTime.to_iso8601(at)}}
       nil -> {actor, %{}}
     end
+  end
+
+  # The decision is told with the place it gives, as that of any other device is.
+  defp let_in_before(decider, node_id, org_id, at) do
+    claim = NodeClaims.live_for(node_id, NodeClaims.tenant_of(org_id))
+    PlaceDecision.about_device(decider, :let_in, claim, org_id, at)
   end
 
   defp own_place(actor, grant_id, node, org_id, nil, opts),

@@ -73,6 +73,7 @@ defmodule SixnetAccountsWeb.InspectionHTML do
   defp sentence({"network_policy_events", "policy_cleared"}, _),
     do: "the access policy was cleared"
 
+  defp sentence({"place_decisions", type}, it), do: decision(type, it)
   defp sentence({"org_egress_events", _type}, _), do: "the network's exit was changed"
   defp sentence(_unknown, _it), do: "something else was changed"
 
@@ -104,6 +105,12 @@ defmodule SixnetAccountsWeb.InspectionHTML do
   defp place("relabeled", it), do: "#{it} was given another name here"
   defp place("tags_set", it), do: "the tags of #{it} were changed"
   defp place(_unknown, it), do: "something about the address of #{it} was changed"
+
+  defp decision("let_in", it), do: "#{it} was let in"
+  defp decision("taken_out", it), do: "#{it} was taken out"
+  defp decision("approval_on", _), do: "device approval was turned on"
+  defp decision("approval_off", _), do: "device approval was turned off"
+  defp decision(_unknown, _), do: "something was decided about devices"
 
   @doc "What to tell a person who was not answered."
   def problem(:forbidden), do: "Only an owner can see that."

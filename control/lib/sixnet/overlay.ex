@@ -492,8 +492,15 @@ defmodule Sixnet.Overlay do
   @doc "Reopens a closed network: `Sixnet.Overlay.Roster.reopen_network/1`."
   defdelegate reopen_network(network), to: Sixnet.Overlay.Roster
 
-  @doc "Has a network ask for approval of people's devices, or stop: `Sixnet.Overlay.DeviceApproval.put/2`."
-  defdelegate put_device_approval(network, asks?), to: DeviceApproval, as: :put
+  @doc """
+  Has a network ask for approval of people's devices, or stop, if the actor
+  manages it. See `Sixnet.Overlay.DeviceApproval.put/3`.
+  """
+  @spec put_device_approval(Actor.t(), Network.t(), boolean()) ::
+          {:ok, Network.t()} | {:error, term()}
+  def put_device_approval(actor, %Network{} = network, asks?) do
+    with :ok <- manages(actor, network), do: DeviceApproval.put(actor, network, asks?)
+  end
 
   @doc "The devices that wait for approval in a network: `Sixnet.Overlay.DeviceApproval.list/1`."
   defdelegate waiting_devices(network), to: DeviceApproval, as: :list

@@ -22,7 +22,7 @@ defmodule Sixnet.Overlay.UserGrantWorker do
   `enqueue_each/1` queues a run for each person whether or not one waits. It is
   for a decision that the run carries out, and that nothing would carry out if
   the run were lost: a network that stops asking for approval
-  (`Sixnet.Overlay.DeviceApproval.put/2`), and a person who lets a device back
+  (`Sixnet.Overlay.DeviceApproval.put/3`), and a person who lets a device back
   into one (`Sixnet.Overlay.UserGrants.end_absence/4`).
 
   ## How long a failed run is retried

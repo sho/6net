@@ -40,11 +40,13 @@ defmodule SixnetWeb.Api.RosterController do
   end
 
   def ask_for_approval(conn, %{"network_id" => id}) do
-    answer(Api.put_device_approval(conn.assigns.tenant, id, true), &network/1)
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Api.put_device_approval(tenant, actor, id, true), &network/1)
   end
 
   def stop_asking_for_approval(conn, %{"network_id" => id}) do
-    answer(Api.put_device_approval(conn.assigns.tenant, id, false), &network/1)
+    %{tenant: tenant, actor: actor} = conn.assigns
+    answer(Api.put_device_approval(tenant, actor, id, false), &network/1)
   end
 
   def put_person(conn, %{"person_id" => id} = params) do
