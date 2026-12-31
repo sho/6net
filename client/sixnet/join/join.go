@@ -69,8 +69,15 @@ func EnvFromNode(n state.Node, opts EnrollmentOptions) (Env, error) {
 // way to 6net over it. They are variables so that a test can run the whole of
 // a mode over an overlay and a gateway of its own; nothing else assigns them.
 var (
-	joinOverlay = enroll.Join
-	reach       = resolveIdentity
+	joinOverlay = func(ctx context.Context, env enroll.Env, logf, warnf func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+		return enroll.JoinWith(ctx, env, logf, warnf, nil)
+	}
+	reach = resolveIdentity
+	// untilIngressLost ends a session whose node is set to run only behind
+	// the overlay ingress filter when that filter is lost.
+	untilIngressLost = func(ctx context.Context, node *tsnode.Node, require bool) (context.Context, func()) {
+		return enroll.UntilIngressLost(ctx, node, require)
+	}
 )
 
 // forwarding is the forwarder Options.Forward asks for. It is a variable for the
@@ -101,7 +108,9 @@ type Options struct {
 	// Forward optionally carries a single server-declared forwardable service
 	// to a local Unix socket. Mutually exclusive with Env.Interface.
 	Forward forward.Spec
-	// Log receives lifecycle lines. Nil is silence.
+	// Log receives lifecycle lines. Nil is silence, except for what the
+	// overlay ingress filter has to say in interface mode on Linux, which
+	// then goes to the process's standard logger.
 	Log func(format string, args ...any)
 	// LibraryLog receives verbose overlay library logs. Nil is quiet.
 	LibraryLog func(format string, args ...any)
@@ -164,7 +173,8 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	store := &state.Store{Dir: env.StateDir}
-	node, addresses, err := joinOverlay(ctx, env, opts.LibraryLog)
+	env = enroll.WithLastMode(env, store)
+	node, addresses, err := joinOverlay(ctx, env, opts.LibraryLog, opts.Log)
 	if err != nil {
 		if errors.Is(err, tsnode.ErrNodeRevoked) {
 			enroll.MarkRevoked(store, say)
@@ -183,6 +193,10 @@ func Run(ctx context.Context, opts Options) error {
 	// node was revoked, so the head's own answer has to end the session too.
 	runCtx, cancel := node.UntilRevoked(ctx)
 	defer cancel()
+	// And a node that is set to run only behind the overlay ingress filter
+	// ends when the filter is lost, as the daemon's does.
+	runCtx, unwatch := untilIngressLost(runCtx, node, env.RequireIngressFilter)
+	defer unwatch()
 
 	stored, base, client, err := reach(runCtx, env, store, node, addresses)
 	if err != nil {
@@ -193,6 +207,9 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	defer client.CloseIdleConnections()
 	say("exchanged: node %s", stored.NodeID)
+	if err := enroll.RecordMode(store, stored, node, say); err != nil {
+		return err
+	}
 
 	var wg sync.WaitGroup
 	defer func() {
@@ -255,6 +272,9 @@ func Run(ctx context.Context, opts Options) error {
 		say("config rev %d applied", document.Revision)
 		return nil
 	})
+	if lost := enroll.LostIngress(runCtx); lost != nil {
+		return lost
+	}
 	if revoked := enroll.Revoked(runCtx, err); revoked != nil {
 		enroll.MarkRevoked(store, say)
 		return revoked

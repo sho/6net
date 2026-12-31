@@ -875,3 +875,146 @@ func TestLoadSaysWhereTheSignInHasExpired(t *testing.T) {
 		t.Fatalf("a device with no expiry was told of one:\n%s", Render(plain))
 	}
 }
+
+// The overlay ingress filter is one line: what it has dropped when it is
+// there, and in capitals when it is not.
+func TestRenderSaysWhetherTheIngressFilterIsInstalled(t *testing.T) {
+	s := live()
+	if got := Render(s); strings.Contains(got, "ingress filter") {
+		t.Fatalf("a snapshot with no filter rendered a line for one:\n%s", got)
+	}
+
+	// The label is wider than the column the others share, and still stands
+	// apart from what it labels.
+	s.Ingress = &state.IngressStatus{Installed: true, Tables: "both", DroppedToOverlay: 4, DroppedFromOverlay: 1, DroppedAboutOverlay: 3, DroppedLeaving: 2}
+	if got, want := Render(s), "\ningress filter installed, both tables; dropped 4 to the overlay, 1 from it and 3 ICMPv6 errors about it that arrived on another interface, and 2 for it that were leaving by one\n"; !strings.Contains(got, want) {
+		t.Fatalf("status does not say %q:\n%s", want, got)
+	}
+
+	s.Ingress.Restored = 2
+	if got, want := Render(s), "put back 2 time(s)"; !strings.Contains(got, want) {
+		t.Fatalf("status does not say %q:\n%s", want, got)
+	}
+
+	s.Ingress = &state.IngressStatus{Reason: "operation not permitted"}
+	got := Render(s)
+	for _, want := range []string{"ingress filter", "NOT INSTALLED", "accepted from every interface", "(operation not permitted)"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("status does not say %q:\n%s", want, got)
+		}
+	}
+}
+
+// `--json` carries the filter's state as the daemon wrote it.
+func TestSnapshotJSONCarriesTheIngressFilter(t *testing.T) {
+	s := live()
+	s.Ingress = &state.IngressStatus{Installed: true, DroppedToOverlay: 4, DroppedFromOverlay: 1, Restored: 1}
+	raw, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Snapshot
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.Ingress == nil || *back.Ingress != *s.Ingress {
+		t.Fatalf("ingress = %+v, want %+v (json %s)", back.Ingress, s.Ingress, raw)
+	}
+}
+
+// The filter has a file of its own, so status says whether it is installed in
+// every state a daemon can be running in: here an identity and no snapshot,
+// which is a daemon that has joined and applied no config document yet.
+func TestLoadReadsTheIngressFilterBeforeThereIsASnapshot(t *testing.T) {
+	store := &state.Store{Dir: t.TempDir()}
+	if err := store.SaveNode(state.Node{
+		NodeID: "node-1", NodeCredential: "cred", HeadURL: "https://head.example", Hostname: "relay-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	written := state.IngressStatus{WrittenAt: now().Add(-10 * time.Second), Reason: "its table is gone, and it could not be put back: operation not permitted"}
+	if err := store.SaveIngress(written); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := Load(store, now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != Joined || got.Ingress == nil || *got.Ingress != written || got.IngressStale {
+		t.Fatalf("Snapshot = %+v (ingress %+v), want joined, with the filter as written and fresh", got, got.Ingress)
+	}
+	for _, want := range []string{"ingress filter", "NOT INSTALLED", "its table is gone"} {
+		if !strings.Contains(Render(got), want) {
+			t.Fatalf("status does not say %q:\n%s", want, Render(got))
+		}
+	}
+
+	// One the daemon stopped confirming is said to be so.
+	got, err = Load(store, now().Add(StaleAfter))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.IngressStale || !strings.Contains(Render(got), "has not confirmed this lately") {
+		t.Fatalf("a filter status %s old is not said to be old:\n%s", StaleAfter, Render(got))
+	}
+
+	// And with no file there is no line.
+	if err := store.ClearIngress(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Load(store, now()); err != nil || got.Ingress != nil || strings.Contains(Render(got), "ingress filter") {
+		t.Fatalf("a filter status that was cleared is still shown: %+v, %v", got.Ingress, err)
+	}
+}
+
+// The line says which mode the filter is in: both tables, the second only,
+// the first only, which is all a kernel before 5.12 has, or none. And why a
+// table is not there, where the kernel has it to give.
+func TestTheIngressLineSaysWhichTablesAreInForce(t *testing.T) {
+	for _, c := range []struct {
+		in   state.IngressStatus
+		want []string
+		not  string
+	}{
+		{state.IngressStatus{Installed: true, Tables: "both"}, []string{"installed, both tables; dropped"}, "only"},
+		{state.IngressStatus{Installed: true, Tables: "owned", Lacking: "a table named overlay_ingress_6net0 already exists and is not this program's; it was left alone"},
+			[]string{"installed, second table only, the first is not there (a table named overlay_ingress_6net0 already exists",
+				"left alone); a daemon that is killed loses its interface before this table; dropped"}, "both"},
+		{state.IngressStatus{Installed: true, Tables: "first", Lacking: "a table named overlay_owned_6net0 belongs to another process that is running"},
+			[]string{"installed, first table only, the second is not there (a table named overlay_owned_6net0 belongs to another process", "; dropped"}, "5.12"},
+		{state.IngressStatus{Installed: true, Tables: "first"},
+			[]string{"installed, first table only: this kernel has no table owners (before Linux 5.12)", "this kernel has no table owners (before Linux 5.12); dropped", "; dropped"}, "is not there"},
+		{state.IngressStatus{Reason: "this kernel has no nf_tables", Tables: "both"},
+			[]string{"NOT INSTALLED", "accepted from every interface", "(this kernel has no nf_tables)"}, "both"},
+		{state.IngressStatus{Reason: "this kernel has no nf_tables"},
+			[]string{"NOT INSTALLED"}, "started without"},
+		{state.IngressStatus{Reason: "this kernel has no nf_tables", StartedWithout: "it was told to (--allow-unfiltered-interface), whatever is known of how it last ran"},
+			[]string{"NOT INSTALLED", "(this kernel has no nf_tables); the node was started without it because it was told to (--allow-unfiltered-interface)"}, "both"},
+		{state.IngressStatus{Reason: "operation not permitted", StartedWithout: "it last ran in interface mode and may be reachable no other way"},
+			[]string{"NOT INSTALLED", "(operation not permitted); the node was started without it because it last ran in interface mode"}, "told to"},
+		// Said only of a filter that is not in.
+		{state.IngressStatus{Installed: true, Tables: "both", StartedWithout: "it was told to"}, []string{"installed, both tables; dropped"}, "started without"},
+		// A status file from a daemon that did not say.
+		{state.IngressStatus{Installed: true}, []string{"installed, tables not said; dropped"}, "both"},
+	} {
+		line := IngressLine(c.in)
+		for _, want := range c.want {
+			if !strings.Contains(line, want) {
+				t.Errorf("%+v: the line does not say %q: %s", c.in, want, line)
+			}
+		}
+		if strings.Contains(line, c.not) {
+			t.Errorf("%+v: the line says %q: %s", c.in, c.not, line)
+		}
+	}
+}
+
+// The enrolled state, too: a first join in progress has the filter already.
+func TestRenderSaysTheIngressFilterWhileEnrolling(t *testing.T) {
+	s := Snapshot{State: Enrolled, EnrollmentID: "enr_1", HeadURL: "https://head.example"}
+	s.Ingress = &state.IngressStatus{Installed: true, Tables: "both"}
+	if got := Render(s); !strings.Contains(got, "ingress filter") || !strings.Contains(got, "installed, both tables; dropped 0") {
+		t.Fatalf("an enrolled machine's status does not say the filter:\n%s", got)
+	}
+}

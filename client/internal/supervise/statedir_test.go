@@ -126,6 +126,42 @@ func TestUnitStateDirReadsBackWhatTheRendererWrote(t *testing.T) {
 	}
 }
 
+// A unit with one of the overlay ingress filter's flags is read back like any
+// other, and is this program's: its directory is known and it is owned. With
+// words this program does not write there, it is refused.
+func TestAUnitWithAFilterFlagIsReadBack(t *testing.T) {
+	const dir = "/var/lib/6net"
+	for _, goos := range []string{"linux", "darwin"} {
+		for flag, o := range map[string]Options{
+			requireFilterFlag:   {RequireIngressFilter: true},
+			allowUnfilteredFlag: {AllowUnfilteredInterface: true},
+		} {
+			o.GOOS, o.Root, o.StateDir, o.Interface, o.BinaryPath = goos, t.TempDir(), dir, true, "/usr/local/bin/6net"
+			path := installUnit(t, o)
+			text, err := os.ReadFile(path)
+			if err != nil || strings.Count(string(text), flag) != 1 {
+				t.Fatalf("%s: the unit does not have %s once (%v):\n%s", goos, flag, err, text)
+			}
+			if got, err := UnitStateDir(asLoaded(o)); err != nil || got != dir {
+				t.Errorf("%s, %s: read back as %q, %v", goos, flag, got, err)
+			}
+			if ok, err := OwnsState(o); !ok || err != nil {
+				t.Errorf("%s, %s: OwnsState = %v, %v", goos, flag, ok, err)
+			}
+			for what, with := range map[string]string{
+				"an unknown flag": "--some-other-flag", "the same flag twice": flag + map[string]string{"linux": " " + flag, "darwin": "</string>\n    <string>" + flag}[goos],
+			} {
+				if err := os.WriteFile(path, []byte(strings.Replace(string(text), flag, with, 1)), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := UnitStateDir(asLoaded(o)); err == nil {
+					t.Errorf("%s: a unit with %s in place of %s is read as %q", goos, what, flag, got)
+				}
+			}
+		}
+	}
+}
+
 // A unit this program did not write is not guessed at. Each of these is a
 // refusal that names the unit file.
 func TestUnitStateDirRefusesAUnitItDidNotWrite(t *testing.T) {

@@ -36,7 +36,7 @@ import (
 //
 // The returned Node owns its tsnet server; Close shuts the whole node down.
 func Join(ctx context.Context, env Env, logf func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
-	return JoinOrWait(ctx, env, logf, nil)
+	return JoinWith(ctx, env, logf, nil, nil)
 }
 
 // up is tsnode.Up. A test puts an engine of its own here: one that comes up
@@ -54,7 +54,18 @@ var up = tsnode.Up
 func JoinOrWait(
 	ctx context.Context, env Env, logf func(string, ...any), noAddress func(context.Context) bool,
 ) (*tsnode.Node, []netip.Addr, error) {
-	node, err := up(ctx, options(env, logf, noAddress))
+	return JoinWith(ctx, env, logf, nil, noAddress)
+}
+
+// JoinWith is JoinOrWait with somewhere for the node to say what an operator
+// has to read (tsnode.Options.Warnf): logf is the library's chatter, which
+// callers drop, and warnf is not. Nil is the process's standard logger.
+func JoinWith(
+	ctx context.Context, env Env, logf, warnf func(string, ...any), noAddress func(context.Context) bool,
+) (*tsnode.Node, []netip.Addr, error) {
+	opts := options(env, logf, noAddress)
+	opts.Warnf = warnf
+	node, err := up(ctx, opts)
 	if err != nil {
 		return nil, nil, upRefusal(err)
 	}
@@ -110,6 +121,11 @@ func options(env Env, logf func(string, ...any), noAddress func(context.Context)
 		Logf:      logf,
 
 		LeaveWithdrawnOpen: env.LeaveWithdrawnOpen,
+
+		RanOnInterface:           env.RanOnInterface,
+		LastMode:                 env.LastMode,
+		RequireIngressFilter:     env.RequireIngressFilter,
+		AllowUnfilteredInterface: env.AllowUnfilteredInterface,
 	}
 }
 
@@ -118,7 +134,13 @@ func options(env Env, logf func(string, ...any), noAddress func(context.Context)
 //
 // Interface mode started without root is Usage: the command is wrong, not the
 // moment, and the units list Usage among the codes a supervisor must not
-// restart into. Left as Temporary it would be retried every two seconds.
+// restart into. Left as Temporary it would be retried every two seconds. A
+// first join in interface mode on a system that cannot install the overlay
+// ingress filter is the same: the mode is wrong for this machine.
+//
+// A node that has joined and is set to run only behind that filter is
+// Temporary where the filter cannot be installed: the supervisor goes on
+// starting it, and it is back once the filter can be.
 //
 // A head that no longer holds this node's identity is EnrollRefused, which is
 // the code a revoked node's exchange already gets, because it is the same fact
@@ -135,7 +157,10 @@ func options(env Env, logf func(string, ...any), noAddress func(context.Context)
 // because everything else — a head that is down, a network that is not up yet —
 // is fixed by starting again.
 func upRefusal(err error) error {
-	if errors.Is(err, tsnode.ErrNeedsRoot) {
+	if errors.Is(err, tsnode.ErrIngressFilterAwaited) {
+		return exitcodes.Wrap(exitcodes.Temporary, err)
+	}
+	if errors.Is(err, tsnode.ErrNeedsRoot) || errors.Is(err, tsnode.ErrNoIngressFilter) {
 		return exitcodes.Wrap(exitcodes.Usage, err)
 	}
 	if errors.Is(err, tsnode.ErrRejoinRefused) || errors.Is(err, tsnode.ErrNodeRevoked) {

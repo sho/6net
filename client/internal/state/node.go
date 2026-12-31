@@ -361,6 +361,14 @@ func (s *Store) ClearIdentity() error {
 	if err := s.PurgeAttach(); err != nil {
 		return err
 	}
+	if err := s.ClearIngress(); err != nil {
+		return err
+	}
+	// And so does the record of the mode it last came up in, which is what
+	// lets a node start without the overlay ingress filter.
+	if err := s.ClearMode(); err != nil {
+		return err
+	}
 	// Keep revocation credentials until all other cleanup succeeds.
 	return s.ClearNode()
 }

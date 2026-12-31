@@ -39,7 +39,7 @@ func TestAForwardEndsAtOnceUnlessTheNodeStops(t *testing.T) {
 
 	join, way, forwards := joinOverlay, reach, forwarding
 	t.Cleanup(func() { joinOverlay, reach, forwarding = join, way, forwards })
-	joinOverlay = func(context.Context, enroll.Env, func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+	joinOverlay = func(context.Context, enroll.Env, func(string, ...any), func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
 		return node, []netip.Addr{netip.MustParseAddr(forwardtest.Own)}, nil
 	}
 	reach = func(context.Context, enroll.Env, *state.Store, *tsnode.Node, []netip.Addr) (state.Node, string, *enroll.Hop, error) {

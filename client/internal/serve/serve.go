@@ -87,6 +87,37 @@ type Options struct {
 	// the same port on this machine (forward.Shares). Only a node in userspace
 	// does, and not one that forwards or runs a relay.
 	ForwardShares bool
+	// RequireIngressFilter makes a missing overlay ingress filter fatal in
+	// every case: a start in interface mode is refused where it cannot be
+	// installed, even for a node that last ran there, and a node whose filter
+	// is found missing and cannot be put back stops. Off, a node that last
+	// ran in interface mode starts without it and says so.
+	RequireIngressFilter bool
+	// AllowUnfilteredInterface starts a node that has joined in interface
+	// mode where the filter cannot be installed, whatever is written down of
+	// how it last ran (tsnode.Options). With RequireIngressFilter it is a
+	// usage error.
+	AllowUnfilteredInterface bool
+}
+
+// ErrIngressFilterLost is a node stopped because its overlay ingress filter
+// is out and not coming back by itself, where Options.RequireIngressFilter
+// says it must not run without one.
+var ErrIngressFilterLost = enroll.ErrIngressFilterLost
+
+// watchIngress has fn told the state of node's overlay ingress filter, now and
+// after each change in it. It is a variable so that a test can stand in a
+// filter.
+//
+// Watched first and then read, so that a change between the two is told.
+var watchIngress = func(node enroll.IngressWatched, fn func(tsnode.Ingress)) {
+	node.WatchIngress(fn)
+	fn(node.Ingress())
+}
+
+// ingressLost is why a node must stop for the filter's state, or nil.
+func ingressLost(require bool, in tsnode.Ingress) error {
+	return enroll.IngressLost(require, in)
 }
 
 // Session is a node that is up on the overlay: the tsnet node and the addresses
@@ -179,6 +210,11 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	env.Product = opts.Product
 	env.Interface = opts.Interface
 	env.LeaveWithdrawnOpen = opts.LeaveWithdrawnOpen
+	// Whether this node last came up in interface mode, from what the daemon
+	// wrote down then. Without an identity the answer is no.
+	env = enroll.WithLastMode(env, store)
+	env.RequireIngressFilter = opts.RequireIngressFilter
+	env.AllowUnfilteredInterface = opts.AllowUnfilteredInterface
 
 	waiting := &placeless{run: ctx, store: store, opts: opts, logf: logf, every: deps.NoPlaceLook}
 	// Only a device that has its identity waits. A first start has an
@@ -207,6 +243,29 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 		}
 		return err
 	}
+	// The overlay ingress filter's status, from now and at every change in
+	// it, whether or not a config document ever arrives; and gone once the
+	// node, and the filter with it, has closed. What the filter has to say
+	// in words, the node says itself (tsnode.Options.Warnf).
+	//
+	// told is the context this daemon was started on, which only a stop ends.
+	// What follows may also end for the filter, or for the head.
+	told := ctx
+	ctx, lost := context.WithCancelCause(ctx)
+	defer lost(nil)
+	publish := func(in tsnode.Ingress) {
+		if err := recordIngress(store, in, time.Now()); err != nil {
+			logf("could not write the overlay ingress filter's status: %v", err)
+		}
+		if err := ingressLost(opts.RequireIngressFilter, in); err != nil {
+			lost(err)
+		}
+	}
+	defer func() {
+		if err := store.ClearIngress(); err != nil {
+			logf("%v", err)
+		}
+	}()
 	defer session.close()
 	if waiting.said {
 		// The mark goes before anything else is done with the place: the next
@@ -217,16 +276,18 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 		logf("this device has a place again")
 	}
 	logf("joined as %s with %d address(es)", env.Hostname, len(session.Addresses))
+	watchIngress(session.Node, publish)
 
 	// The head takes the overlay away before the config channel can say the
 	// node was revoked, so the head's own answer has to end the session too.
-	// told is the context this daemon was started on, which only a stop ends.
-	told := ctx
 	ctx, stop := session.Node.UntilRevoked(ctx)
 	defer stop()
 
 	if spend {
 		if identity, err = deps.Exchange(ctx, env, store, session); err != nil {
+			if lost := enroll.LostIngress(ctx); lost != nil {
+				return lost
+			}
 			if revoked := enroll.Revoked(ctx, err); revoked != nil {
 				return revoked
 			}
@@ -250,9 +311,18 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 		}
 	}
 
+	// The node is up, and has its identity: how it came up is written down
+	// for the next start to read (state.Store.RanOnInterface).
+	if err := enroll.RecordMode(store, identity, session.Node, logf); err != nil {
+		return err
+	}
+
 	err = deps.Attend(ctx, opts, Attendance{
 		Env: env, Store: store, Identity: identity, Session: session,
 	})
+	if lost := enroll.LostIngress(ctx); lost != nil {
+		return lost
+	}
 	// Attend has drained its heartbeats, so none can write over the mark. The
 	// engine is still up: closing it can wait out a poll's backoff, and the
 	// mark must not depend on that finishing.

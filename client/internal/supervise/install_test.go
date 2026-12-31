@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
 )
 
@@ -2680,5 +2681,386 @@ func TestAUnitKnowsWhereTmpLeads(t *testing.T) {
 	opts.Found = func(place string) string { return place }
 	if u, err := opts.withDefaults().unit(); err != nil || len(u.TmpFound) != 0 {
 		t.Fatalf("TmpFound = %v, %v", u.TmpFound, err)
+	}
+}
+
+// Where the overlay ingress filter cannot be installed, an interface install
+// for a machine that has yet to join refuses before anything is written: the
+// daemon would be refused its first join and exit for good, after the install
+// had said it was supervised. The enrollment is left where it was, unspent,
+// and the refusal names the mode that works.
+func TestInstallRefusesAnInterfaceDaemonThatWouldBeRefusedItsFirstJoin(t *testing.T) {
+	opts := options(t, "linux")
+	opts.Interface = true
+	seedEnrollment(t, opts.SourceStateDir)
+	var asked []string
+	opts.CheckIngress = func(tun string) error {
+		asked = append(asked, tun)
+		return errors.New("the overlay ingress filter cannot be installed: listing nftables tables: invalid argument")
+	}
+	runner := &fakeRunner{}
+
+	err := Install(context.Background(), opts, runner)
+	if code, _ := exitcodes.Of(err); !errors.Is(err, ErrNoIngressFilter) || code != exitcodes.Usage {
+		t.Fatalf("Install = %v (exit %d), want ErrNoIngressFilter as a usage error", err, code)
+	}
+	for _, want := range []string{"invalid argument", "Nothing was installed", "unspent", "6net serve --userspace"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not say %q: %v", want, err)
+		}
+	}
+	if len(asked) != 1 || asked[0] != "6net0" {
+		t.Fatalf("the filter was asked about for %q, want 6net0", asked)
+	}
+	if _, err := os.Stat(filepath.Join(opts.Root, "etc", "systemd", "system", "6net-connector.service")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a refused install wrote a unit: %v", err)
+	}
+	if _, err := os.Stat(opts.StateDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a refused install made the daemon's state directory: %v", err)
+	}
+	if got := loadEnrollment(t, opts.SourceStateDir); got != enrollment() {
+		t.Fatalf("a refused install changed the staged enrollment: %+v", got)
+	}
+	runner.wants(t)
+}
+
+// A daemon that last ran in interface mode is not refused its start, so its
+// install is not refused either: it goes ahead and says the filter is
+// missing. What says it ran there is the mode the daemon wrote down, or, where
+// there is no mode file, its last status naming the interface.
+func TestInstallWarnsForAnInterfaceDaemonThatLastRanInInterfaceMode(t *testing.T) {
+	for what, ran := range map[string]func(*state.Store, state.Node){
+		"the mode it wrote down": func(store *state.Store, node state.Node) {
+			if err := store.SaveMode(state.Mode{Interface: "6net0", NodeID: node.NodeID, At: now}); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"no mode file, and its last status": func(store *state.Store, _ state.Node) {
+			if err := store.SaveStatus(state.Status{WrittenAt: now, Revision: 7, Interface: "6net0"}); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		opts := options(t, "linux")
+		ran(&state.Store{Dir: opts.StateDir}, exchanged(t, opts.StateDir))
+		opts.Interface = true
+		opts.CheckIngress = func(string) error { return errors.New("operation not permitted") }
+		var out strings.Builder
+		opts.Out = &out
+
+		if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+			t.Fatalf("%s: Install: %v", what, err)
+		}
+		for _, want := range []string{"WARNING", "operation not permitted", "last ran in interface mode", "6net0", "every interface", "is now supervised"} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("%s: the install does not say %q:\n%s", what, want, out.String())
+			}
+		}
+	}
+}
+
+// Having an identity is not having run in interface mode. A daemon that has
+// its identity and has been running in userspace mode is not installed onto a
+// kernel interface where the filter cannot be: it is refused before anything
+// is written, with the command that runs it as it has run until now.
+func TestInstallRefusesAnInterfaceDaemonThatRanInUserspaceMode(t *testing.T) {
+	type record struct {
+		write func(*state.Store, state.Node)
+		found string
+	}
+	for what, ran := range map[string]record{
+		"nothing but its identity and a status with no interface": {func(*state.Store, state.Node) {},
+			"no mode.json, and status.json names no interface"},
+		"the mode it wrote down, over an older status on an interface": {func(store *state.Store, node state.Node) {
+			if err := store.SaveStatus(state.Status{WrittenAt: now, Revision: 7, Interface: "6net0"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.SaveMode(state.Mode{NodeID: node.NodeID, At: now}); err != nil {
+				t.Fatal(err)
+			}
+		}, "it last came up in userspace mode, on "},
+		// A record that is there and cannot be read is not passed over for
+		// an older status that names the interface, and the refusal says
+		// that this is why.
+		"a mode it cannot read, over an older status on an interface": {func(store *state.Store, _ state.Node) {
+			if err := store.SaveStatus(state.Status{WrittenAt: now, Revision: 7, Interface: "6net0"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(store.Dir, "mode.json"), []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, "its last status has it on 6net0, which is not taken in place of a record that is there and unreadable"},
+	} {
+		opts := options(t, "linux")
+		node := exchanged(t, opts.StateDir)
+		ran.write(&state.Store{Dir: opts.StateDir}, node)
+		opts.Interface = true
+		opts.CheckIngress = func(string) error { return errors.New("operation not permitted") }
+		var out strings.Builder
+		opts.Out = &out
+		runner := &fakeRunner{}
+
+		err := Install(context.Background(), opts, runner)
+		if code, _ := exitcodes.Of(err); !errors.Is(err, ErrNoIngressFilter) || code != exitcodes.Usage {
+			t.Fatalf("%s: Install = %v (exit %d), want ErrNoIngressFilter as a usage error", what, err, code)
+		}
+		// What the check said, what was found, both remedies in their
+		// order, and last the switch that installs it regardless.
+		at := -1
+		for _, want := range []string{
+			"operation not permitted",
+			"nothing says io.6net.connector last ran in interface mode: ",
+			ran.found,
+			"Nothing was installed",
+			"If it has run in userspace mode, run it that way, with `6net serve --userspace`",
+			"If it did run in interface mode, mend what the check names and install again",
+			"`6net install --allow-unfiltered-interface` installs it to start in interface mode without the filter",
+		} {
+			next := strings.Index(err.Error(), want)
+			if next < 0 {
+				t.Errorf("%s: the refusal does not say %q: %v", what, want, err)
+			} else if next < at {
+				t.Errorf("%s: the refusal says %q out of its order: %v", what, want, err)
+			}
+			at = max(at, next)
+		}
+		if !strings.HasSuffix(err.Error(), "without the filter") {
+			t.Errorf("%s: the switch is not what the refusal names last: %v", what, err)
+		}
+		if strings.Contains(out.String(), "WARNING") {
+			t.Errorf("%s: a refused install warned as one that goes ahead:\n%s", what, out.String())
+		}
+		if _, err := os.Stat(filepath.Join(opts.Root, "etc", "systemd", "system", "6net-connector.service")); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s: a refused install wrote a unit: %v", what, err)
+		}
+		if got, err := (&state.Store{Dir: opts.StateDir}).LoadNode(); err != nil || got != node {
+			t.Fatalf("%s: a refused install disturbed the identity: %+v (%v)", what, got, err)
+		}
+		runner.wants(t)
+	}
+}
+
+// Where a missing filter is to be fatal, the install is refused where the
+// filter could not be installed even for a daemon that last ran in interface
+// mode; and where it could, the unit runs the daemon with the same switch.
+func TestInstallWithARequiredFilter(t *testing.T) {
+	opts := options(t, "linux")
+	node := exchanged(t, opts.StateDir)
+	if err := (&state.Store{Dir: opts.StateDir}).SaveMode(state.Mode{Interface: "6net0", NodeID: node.NodeID, At: now}); err != nil {
+		t.Fatal(err)
+	}
+	opts.Interface, opts.RequireIngressFilter = true, true
+	opts.CheckIngress = func(string) error { return errors.New("operation not permitted") }
+	err := Install(context.Background(), opts, &fakeRunner{})
+	if code, _ := exitcodes.Of(err); !errors.Is(err, ErrNoIngressFilter) || code != exitcodes.Usage || !strings.Contains(err.Error(), "--require-ingress-filter") {
+		t.Fatalf("Install = %v (exit %d), want it refused for the required filter", err, code)
+	}
+	unit := filepath.Join(opts.Root, "etc", "systemd", "system", "6net-connector.service")
+	if _, err := os.Stat(unit); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a refused install wrote a unit: %v", err)
+	}
+
+	opts.CheckIngress = func(string) error { return nil }
+	if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	text, err := os.ReadFile(unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(text), "--interface --require-ingress-filter\n") {
+		t.Fatalf("the unit does not run the daemon with the switch:\n%s", text)
+	}
+
+	// Without it, the unit is as it was.
+	plain := options(t, "linux")
+	exchanged(t, plain.StateDir)
+	plain.Interface = true
+	plain.CheckIngress = func(string) error { return nil }
+	if err := Install(context.Background(), plain, &fakeRunner{}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	text, err = os.ReadFile(filepath.Join(plain.Root, "etc", "systemd", "system", "6net-connector.service"))
+	if err != nil || strings.Contains(string(text), "require-ingress-filter") {
+		t.Fatalf("a unit installed without the switch has it (%v):\n%s", err, text)
+	}
+}
+
+// The switch that decides, whatever the record says: an install told to
+// starts a daemon that has joined in interface mode without the filter,
+// whatever is known of how it last ran. It warns, the unit carries the
+// switch, and the install says so. It installs nothing for a machine that has
+// yet to join, and is refused beside the switch that says the opposite.
+func TestInstallAllowedToStartWithoutTheFilter(t *testing.T) {
+	opts := options(t, "linux")
+	exchanged(t, opts.StateDir)
+	opts.Interface, opts.AllowUnfilteredInterface = true, true
+	opts.CheckIngress = func(string) error { return errors.New("operation not permitted") }
+	var out strings.Builder
+	opts.Out = &out
+	if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	unit := filepath.Join(opts.Root, "etc", "systemd", "system", "6net-connector.service")
+	text, err := os.ReadFile(unit)
+	if err != nil || !strings.Contains(string(text), "--interface --allow-unfiltered-interface\n") {
+		t.Fatalf("the unit does not run the daemon with the switch (%v):\n%s", err, text)
+	}
+	for _, want := range []string{
+		"WARNING: supervise: this system cannot keep overlay traffic to the overlay's own interface: operation not permitted",
+		"is installed to start whatever is known of how it last ran (--allow-unfiltered-interface)",
+		"WARNING: the unit starts the node in interface mode without the overlay ingress filter where it cannot be installed",
+		"the unit does not require the overlay ingress filter (--require-ingress-filter is off)",
+		"is now supervised",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the install does not say %q:\n%s", want, out.String())
+		}
+	}
+
+	// Installed again without it, the switch is gone from the unit, and the
+	// install says so.
+	opts.AllowUnfilteredInterface = false
+	opts.CheckIngress = func(string) error { return nil }
+	out.Reset()
+	if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if text, err := os.ReadFile(unit); err != nil || strings.Contains(string(text), "allow-unfiltered-interface") {
+		t.Fatalf("a unit installed without the switch has it (%v):\n%s", err, text)
+	}
+	if !strings.Contains(out.String(), "the unit this replaces had --allow-unfiltered-interface, and this one does not") {
+		t.Errorf("the install does not say the switch is gone:\n%s", out.String())
+	}
+
+	// A machine that has yet to join is not joined by it.
+	first := options(t, "linux")
+	first.Interface, first.AllowUnfilteredInterface = true, true
+	seedEnrollment(t, first.SourceStateDir)
+	first.CheckIngress = func(string) error { return errors.New("operation not permitted") }
+	err = Install(context.Background(), first, &fakeRunner{})
+	if code, _ := exitcodes.Of(err); !errors.Is(err, ErrNoIngressFilter) || code != exitcodes.Usage || !strings.Contains(err.Error(), "the enrollment is unspent") {
+		t.Fatalf("a first join told to start without the filter: Install = %v (exit %d), want it refused all the same", err, code)
+	}
+
+	// Both switches: refused whether or not the filter could be installed,
+	// before the kernel is asked and before anything is written.
+	both := options(t, "linux")
+	exchanged(t, both.StateDir)
+	both.Interface, both.AllowUnfilteredInterface, both.RequireIngressFilter = true, true, true
+	both.CheckIngress = func(string) error { t.Error("the kernel was asked"); return nil }
+	err = Install(context.Background(), both, &fakeRunner{})
+	if code, _ := exitcodes.Of(err); err == nil || code != exitcodes.Usage || !strings.Contains(err.Error(), "and not both") {
+		t.Fatalf("both switches: Install = %v (exit %d), want a usage error", err, code)
+	}
+	if _, err := os.Stat(filepath.Join(both.Root, "etc", "systemd", "system", "6net-connector.service")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a refused install wrote a unit: %v", err)
+	}
+}
+
+// An install says whether the unit it wrote runs the node only behind the
+// filter, and says so loudly when it has just replaced a unit that did with
+// one that does not: a unit is written whole from the command's flags.
+func TestInstallSaysWhetherTheStrictSwitchIsOn(t *testing.T) {
+	opts := options(t, "linux")
+	exchanged(t, opts.StateDir)
+	opts.Interface, opts.RequireIngressFilter = true, true
+	opts.CheckIngress = func(string) error { return nil }
+	var out strings.Builder
+	opts.Out = &out
+	if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if got := out.String(); !strings.Contains(got, "the unit runs the node only behind the overlay ingress filter (--require-ingress-filter)") || strings.Contains(got, "WARNING") {
+		t.Fatalf("an install with the switch says:\n%s", got)
+	}
+
+	// The same again: still on, and nothing to warn of.
+	out.Reset()
+	if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if got := out.String(); !strings.Contains(got, "the unit runs the node only behind the overlay ingress filter") || strings.Contains(got, "WARNING") {
+		t.Fatalf("a second install with the switch says:\n%s", got)
+	}
+
+	// Without the flag: the unit loses it, and the install warns.
+	opts.RequireIngressFilter = false
+	out.Reset()
+	if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	text, err := os.ReadFile(filepath.Join(opts.Root, "etc", "systemd", "system", "6net-connector.service"))
+	if err != nil || strings.Contains(string(text), "require-ingress-filter") {
+		t.Fatalf("a unit installed without the switch has it (%v):\n%s", err, text)
+	}
+	if got := out.String(); !strings.Contains(got, "WARNING: the unit this replaces ran the node only behind the overlay ingress filter (--require-ingress-filter), and this one does not") {
+		t.Fatalf("an install that turned the switch off says:\n%s", got)
+	}
+
+	// And again without it: off, said plainly, with nothing to warn of.
+	out.Reset()
+	if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if got := out.String(); !strings.Contains(got, "the unit does not require the overlay ingress filter (--require-ingress-filter is off)") || strings.Contains(got, "WARNING") {
+		t.Fatalf("an install without the switch says:\n%s", got)
+	}
+
+	// A userspace daemon, and one on a system with no such filter, have no
+	// switch to speak of.
+	for name, set := range map[string]func(*Options){
+		"linux, userspace":  func(o *Options) {},
+		"darwin, interface": func(o *Options) { o.GOOS, o.Interface = "darwin", true },
+	} {
+		other := options(t, "linux")
+		set(&other)
+		exchanged(t, other.StateDir)
+		var said strings.Builder
+		other.Out = &said
+		if err := Install(context.Background(), other, &fakeRunner{}); err != nil {
+			t.Fatalf("%s: Install: %v", name, err)
+		}
+		if strings.Contains(said.String(), "ingress filter") {
+			t.Errorf("%s: the install speaks of the filter:\n%s", name, said.String())
+		}
+	}
+}
+
+// Nothing is asked of the kernel for a daemon with no interface, or on a
+// system with no such filter.
+func TestInstallAsksAboutTheFilterOnlyForALinuxInterface(t *testing.T) {
+	for name, set := range map[string]func(*Options){
+		"linux, userspace":  func(o *Options) {},
+		"darwin, interface": func(o *Options) { o.GOOS, o.Interface = "darwin", true },
+	} {
+		opts := options(t, "linux")
+		set(&opts)
+		seedEnrollment(t, opts.SourceStateDir)
+		opts.CheckIngress = func(string) error { t.Errorf("%s: the filter was asked about", name); return nil }
+		if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
+			t.Fatalf("%s: Install: %v", name, err)
+		}
+	}
+}
+
+// An install that is to replace the identity joins the machine again, so it is
+// refused as a first join is, whatever mode the node it replaces last ran in.
+func TestInstallThatReplacesTheIdentityIsRefusedWithoutTheFilter(t *testing.T) {
+	opts := options(t, "linux")
+	node := exchanged(t, opts.StateDir)
+	store := &state.Store{Dir: opts.StateDir}
+	if err := store.SaveMode(state.Mode{Interface: "6net0", NodeID: node.NodeID, At: now}); err != nil {
+		t.Fatal(err)
+	}
+	seedEnrollment(t, opts.SourceStateDir)
+	opts.Interface, opts.ReplaceIdentity = true, true
+	opts.CheckIngress = func(string) error { return errors.New("operation not permitted") }
+	err := Install(context.Background(), opts, &fakeRunner{})
+	if code, _ := exitcodes.Of(err); !errors.Is(err, ErrNoIngressFilter) || code != exitcodes.Usage || !strings.Contains(err.Error(), "the enrollment is unspent") {
+		t.Fatalf("Install = %v (exit %d), want it refused", err, code)
+	}
+	if kept, err := store.LoadNode(); err != nil || kept.NodeID != node.NodeID {
+		t.Errorf("the identity after a refused install: %+v, %v", kept, err)
 	}
 }

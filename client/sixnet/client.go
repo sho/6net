@@ -18,6 +18,7 @@ import (
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/forward"
 	"github.com/sho/6net/client/internal/origin"
+	"github.com/sho/6net/client/internal/overlayingress"
 	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/serve"
 	"github.com/sho/6net/client/internal/socks"
@@ -176,6 +177,18 @@ type Client struct {
 	// overlay; with Interface, another program's connection on the
 	// interface is that program's, and is not closed either way.
 	LeaveWithdrawnOpen bool
+	// RequireIngressFilter makes a missing overlay ingress filter fatal for
+	// an interface-mode node in every case. Off, a node that last ran in
+	// interface mode starts without it where it cannot be installed, and
+	// says so; every other start there is refused either way.
+	RequireIngressFilter bool
+	// AllowUnfilteredInterface starts an interface-mode node that has joined
+	// where the overlay ingress filter cannot be installed, whatever is
+	// written down of how it last ran, with a warning at every start. Until
+	// the filter is in, traffic for the overlay's addresses is accepted from
+	// every interface. Nothing sets it but a person, and with
+	// RequireIngressFilter Run refuses.
+	AllowUnfilteredInterface bool
 	// EgressPort explicitly opts a userspace server into offering a relay.
 	EgressPort int
 	// Forward carries a single server-declared forwardable service to a local
@@ -222,6 +235,16 @@ func (c Client) store() *state.Store {
 // (state.Exclusive). The daemon's lasts until its engine is down (daemon).
 func (c Client) exclusive(fn func(*state.Store) error) error {
 	return state.Exclusive(c.store().Dir, fn)
+}
+
+// CheckIngress says whether a node could start behind the overlay ingress
+// filter on p's interface, without installing it or leaving anything behind:
+// nil where it could, and on a system that has no such filter. Only root can
+// ask. A first join in interface mode is refused where it could not (the
+// node says why); this is how a caller finds out before it has written an
+// enrollment for that join.
+func CheckIngress(p ProductConfig) error {
+	return overlayingress.Check(p.Resolve().TunName)
 }
 
 // Stage saves enrollment for a later Run. A fresh join must never replace a
@@ -464,6 +487,8 @@ func (c Client) held(ctx context.Context, store *state.Store, proxy socks.Spec, 
 		ForwardShares: c.ForwardShares,
 	}
 	opts.LeaveWithdrawnOpen = c.LeaveWithdrawnOpen
+	opts.RequireIngressFilter = c.RequireIngressFilter
+	opts.AllowUnfilteredInterface = c.AllowUnfilteredInterface
 	return serve.Run(ctx, opts, deps)
 }
 
@@ -476,6 +501,9 @@ func LoadStatus(dir string, now time.Time) (Status, error) {
 }
 
 func RenderStatus(s Status) string { return status.Render(s) }
+
+// IngressLine is the overlay ingress filter in one line, as status prints it.
+func IngressLine(in IngressStatus) string { return status.IngressLine(in) }
 
 // RenderStatusFor renders a status snapshot using the product's CLI name in
 // operator hints.
