@@ -1623,6 +1623,18 @@ curl --proxy socks5://127.0.0.1:1080 'http://[fd06:6e7:0:a::9]:8080/'
   system says otherwise: on a unix socket within seconds, and on a loopback port
   about a minute after it hung up, on Linux and macOS as they come. Then its
   connection is over and its place free.
+- A peer whose machine is gone without a word is given up in about five
+  minutes, and the program is reset: a connection on which nothing passes has
+  its peer asked after as an exit relay's tunnel has its client ("When access
+  to an open connection is withdrawn", below), with the same limits. That
+  holds for a program that has finished sending too: it has the ten minutes
+  above only with a peer that is there. A peer that is there and quiet is left
+  alone while neither side has finished.
+- While the client can open no more files it accepts nobody, and says so in
+  the log. It goes on listening. On Linux whoever is waiting is served when it
+  can be; macOS closes a connection there is no file for, so the program has
+  to connect again. The same rule holds for an exit's relay and its loopback
+  proxy, a forward, a share and a gateway's lease.
 - Access that ends also ends a connection that is open already ("When access
   to an open connection is withdrawn", below).
 - When the client stops, every connection open through the proxy ends: both

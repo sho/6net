@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/listening"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/undelivered"
 )
@@ -695,8 +696,9 @@ func (l *Lease) hold(ctx context.Context, held *carried, requester netip.Addr, e
 
 	var refusedCount int
 
+	arrivals := listening.Loop{Listener: listener, Log: l.logf, Name: fmt.Sprintf("gateway: a lease bound to %s ", requester)}
 	for {
-		conn, err := listener.Accept()
+		conn, err := arrivals.Accept()
 		if err != nil {
 			// The deadline, or the process on its way out. Either way this
 			// lease was never used, which is ordinary: a caller may give up.

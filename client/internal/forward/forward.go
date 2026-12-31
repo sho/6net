@@ -52,6 +52,7 @@ import (
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/gateway"
+	"github.com/sho/6net/client/internal/listening"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/version"
 )
@@ -339,7 +340,7 @@ func (f *Forwarder) Apply(ctx context.Context, document *config.Document) {
 		f.wait(fmt.Sprintf("could not bind [%s]:%d: %v", want.address, want.port, err))
 		return
 	}
-	f.current = serve(ctx, want, ln, f.carry)
+	f.current = serve(ctx, want, fmt.Sprintf("forward %s: ", f.Spec), ln, f.logf, f.carry)
 	f.reason = ""
 	f.logf("forward %s: serving [%s]:%d", f.Spec, want.address, want.port)
 }
@@ -570,8 +571,8 @@ type binding struct {
 }
 
 // serve accepts on ln until ctx ends or the binding is stopped, and hands each
-// connection to carries.
-func serve(ctx context.Context, t target, ln net.Listener, carries func(context.Context, *binding, net.Conn)) *binding {
+// connection to carries. name is what a line about its accepting begins with.
+func serve(ctx context.Context, t target, name string, ln net.Listener, logf func(string, ...any), carries func(context.Context, *binding, net.Conn)) *binding {
 	ctx, cancel := context.WithCancel(ctx)
 	b := &binding{target: t, cancel: cancel, ln: ln, conns: map[net.Conn]bool{}}
 
@@ -585,8 +586,9 @@ func serve(ctx context.Context, t target, ln net.Listener, carries func(context.
 	b.wg.Add(1)
 	go func() {
 		defer b.wg.Done()
+		arrivals := listening.Loop{Listener: ln, Done: ctx.Done(), Log: logf, Name: name}
 		for {
-			peer, err := ln.Accept()
+			peer, err := arrivals.Accept()
 			if err != nil {
 				return
 			}

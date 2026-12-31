@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/carry"
+	"github.com/sho/6net/client/internal/listening"
 	"github.com/sho/6net/client/internal/undelivered"
 )
 
@@ -40,9 +41,16 @@ type Preflight struct {
 	// already certain.
 	DialTimeout time.Duration
 
+	// Log is told why no program can be accepted, while none can. Nil is silence.
+	Log func(format string, args ...any)
+
+	// Done, where it is set, has Serve end without finishing a pause between two
+	// accepts that failed, once the listener is closed.
+	Done <-chan struct{}
+
 	// alive is how the relay is asked whether it is there; zero means
-	// tunnelAlive. A test's knob, as DialTimeout is.
-	alive asking
+	// carry.Alive. A test's knob, as DialTimeout is.
+	alive carry.Asking
 	// silence is how long the relay has to take what a program said before it
 	// went; zero means carry.Silence. A test's knob too.
 	silence time.Duration
@@ -203,8 +211,9 @@ func (p *Preflight) Drain(within time.Duration) {
 }
 
 func (p *Preflight) Serve(ln net.Listener) error {
+	arrivals := listening.Loop{Listener: ln, Done: p.Done, Log: p.Log, Name: "proxy: "}
 	for {
-		conn, err := ln.Accept()
+		conn, err := arrivals.Accept()
 		if err != nil {
 			return err
 		}
@@ -271,7 +280,7 @@ func (p *Preflight) handle(client net.Conn) {
 		return
 	}
 	defer upstream.Close()
-	p.alive.ask(upstream)
+	p.alive.Ask(upstream)
 
 	// Forwarded verbatim: the relay re-parses the request line itself, and
 	// rewriting it here would put a second opinion in the path.

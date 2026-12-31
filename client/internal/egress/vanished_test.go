@@ -9,24 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sho/6net/client/internal/carry"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 )
-
-// The figures the README gives, on a relay and a proxy nobody set others on.
-func TestAnEndThatIsGoneIsFoundInAboutFiveMinutes(t *testing.T) {
-	if want := (asking{idle: 40 * time.Second, spread: 20 * time.Second, interval: 20 * time.Second, count: 12}); tunnelAlive != want {
-		t.Errorf("an end is asked %+v, want %+v", tunnelAlive, want)
-	}
-	soonest := tunnelAlive.idle + time.Duration(tunnelAlive.count)*tunnelAlive.interval
-	if latest := soonest + tunnelAlive.spread; soonest != 280*time.Second || latest != 300*time.Second {
-		t.Errorf("an end that is gone is found in %s to %s, want 280 to 300 seconds", soonest, latest)
-	}
-	// From the first question to the last, all of which have to be missed.
-	if rides := time.Duration(tunnelAlive.count-1) * tunnelAlive.interval; rides <= 2*time.Minute {
-		t.Errorf("an end that is there is lost to a path that loses everything for %s, want more than two minutes", rides)
-	}
-}
 
 // The system takes the figures as they are, on a connection of its own too.
 func TestTheSystemTakesTheFigures(t *testing.T) {
@@ -41,7 +27,7 @@ func TestTheSystemTakesTheFigures(t *testing.T) {
 	}
 	defer conn.Close()
 	kernel := &refusing{TCPConn: conn.(*net.TCPConn)}
-	asking{}.ask(kernel)
+	carry.Asking{}.Ask(kernel)
 	if !kernel.asked || kernel.err != nil {
 		t.Errorf("it was told (%t), and answered %v", kernel.asked, kernel.err)
 	}
@@ -123,9 +109,9 @@ func inTheirOwnTime(t *testing.T, connect func(chan net.KeepAliveConfig)) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("a connection was told nothing")
 		}
-		if !config.Enable || config.Interval != tunnelAlive.interval || config.Count != tunnelAlive.count ||
-			config.Idle < tunnelAlive.idle || config.Idle > tunnelAlive.idle+tunnelAlive.spread {
-			t.Fatalf("a connection was told %+v, want what %+v says", config, tunnelAlive)
+		if !config.Enable || config.Interval != carry.Alive.Interval || config.Count != carry.Alive.Count ||
+			config.Idle < carry.Alive.Idle || config.Idle > carry.Alive.Idle+carry.Alive.Spread {
+			t.Fatalf("a connection was told %+v, want what %+v says", config, carry.Alive)
 		}
 		idles[config.Idle.Truncate(time.Second)] = true
 	}
@@ -134,8 +120,8 @@ func inTheirOwnTime(t *testing.T, connect func(chan net.KeepAliveConfig)) {
 	}
 }
 
-// soon is asking as tunnelAlive does, in seconds and not minutes.
-var soon = asking{idle: 400 * time.Millisecond, spread: 100 * time.Millisecond, interval: 400 * time.Millisecond, count: 5}
+// soon is asking as carry.Alive does, in seconds and not minutes.
+var soon = carry.Asking{Idle: 400 * time.Millisecond, Spread: 100 * time.Millisecond, Interval: 400 * time.Millisecond, Count: 5}
 
 // A tunnel that is quiet keeps its place for as long as its client is there,
 // and one whose client's machine goes without a word gives it back.
@@ -151,7 +137,7 @@ func TestATunnelKeepsItsPlaceWhileItsClientIsThereAndNoLonger(t *testing.T) {
 	}
 	defer ln.Close()
 
-	found := soon.idle + time.Duration(soon.count)*soon.interval
+	found := soon.Idle + time.Duration(soon.Count)*soon.Interval
 	e := newExit(t, 1, 1)
 	e.Relay.alive, e.Relay.Peers = soon, fakePeers{from}
 	go e.Serve(ln)
@@ -182,7 +168,7 @@ func TestATunnelKeepsItsPlaceWhileItsClientIsThereAndNoLonger(t *testing.T) {
 	vanish()
 	gone := time.Now()
 	eventually(t, "the place of a client that is gone", func() bool { all, _ := e.taken(); return all == 0 })
-	if took := time.Since(gone); took < soon.interval {
+	if took := time.Since(gone); took < soon.Interval {
 		t.Errorf("the place was given back in %s, before the client can have been found gone", took)
 	}
 	if _, err := heard(t, host); err == nil || err == io.EOF {
@@ -230,7 +216,7 @@ func TestAProgramThatOnlyReadsIsToldThatTheRelayIsNotHeard(t *testing.T) {
 	host := <-e.hosts
 
 	// Several times what it takes to give up a relay that is not heard.
-	time.Sleep(2 * (soon.idle + time.Duration(soon.count)*soon.interval))
+	time.Sleep(2 * (soon.Idle + time.Duration(soon.Count)*soon.Interval))
 	say(t, host, "still here")
 	takes(t, program, "still here")
 	// Until what was said last is acknowledged nothing is asked.
@@ -241,7 +227,7 @@ func TestAProgramThatOnlyReadsIsToldThatTheRelayIsNotHeard(t *testing.T) {
 	if got, err := heard(t, program); err == nil || err == io.EOF {
 		t.Errorf("the program read %q and then %v, want a reset", got, err)
 	}
-	if took := time.Since(gone); took < soon.interval {
+	if took := time.Since(gone); took < soon.Interval {
 		t.Errorf("the program was told in %s, before the relay can have been found silent", took)
 	}
 	if all, _ := e.taken(); all != 1 {
