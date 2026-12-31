@@ -66,13 +66,21 @@ defmodule SixnetAccounts.Cli.Absences do
     * `:kept_out` - they keep it out;
     * `{:in, address}` - it is in;
     * `:lapsed` - it has its place, and its sign-in has expired;
+    * `:taken_out` - an owner took it out, and it stays out until one lets it in;
     * `:waiting` - it waits for an owner to let it in;
-    * `:out` - none of these. It is on its way in, or the organisation has it out;
+    * `:out` - none of these. It is on its way in, for one;
     * `:not_ready` - the organisation's network is not made yet;
     * `:unknown` - the control API did not say.
   """
   @type standing ::
-          :kept_out | {:in, String.t()} | :lapsed | :waiting | :out | :not_ready | :unknown
+          :kept_out
+          | {:in, String.t()}
+          | :lapsed
+          | :taken_out
+          | :waiting
+          | :out
+          | :not_ready
+          | :unknown
 
   @typedoc """
   A device and its shared organisations. `claim` is what a form gives back.
@@ -201,8 +209,8 @@ defmodule SixnetAccounts.Cli.Absences do
   defp absence(_other), do: :unread
 
   defp standings(account, orgs, device, kept_out) do
-    # Each takes two calls at most.
-    limit = 2 * Direct.call_ms() + 1_000
+    # Each takes three calls at most.
+    limit = 3 * Direct.call_ms() + 1_000
 
     orgs
     |> Task.async_stream(&standing(account, &1, device, kept_out),
@@ -244,11 +252,7 @@ defmodule SixnetAccounts.Cli.Absences do
         {:in, address}
 
       :not_found ->
-        case Approval.waits?(account, org, node_id) do
-          true -> :waiting
-          false -> :out
-          :unknown -> :unknown
-        end
+        with :neither <- Approval.held(account, org, node_id), do: :out
 
       _not_said ->
         :unknown

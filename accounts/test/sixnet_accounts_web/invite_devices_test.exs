@@ -191,6 +191,12 @@ defmodule SixnetAccountsWeb.InviteDevicesTest do
       end
     end
 
+    test "says that an owner can take a device out", ctx do
+      page = page(ctx.conn)
+      assert page =~ "An owner of Acme can take a device of yours out of it."
+      assert page =~ "get an address in it, but for any that the organisation has taken out."
+    end
+
     test "says whether an owner lets devices in, and that it could not tell", ctx do
       lets_in = "lets each new device in"
       untold = "could not tell right now whether an owner"
@@ -223,7 +229,7 @@ defmodule SixnetAccountsWeb.InviteDevicesTest do
         control(%{path => answer})
         page = page(ctx.conn, 503)
         assert page =~ "could not show right now which devices you keep out"
-        assert page =~ "unless you keep it out"
+        assert page =~ "unless you keep it out or the organisation has taken it out."
         refute page =~ ~s(action="/invites/accept")
         refute page =~ "ada-laptop"
         assert page =~ ~s(action="/invites/decline")
@@ -250,7 +256,7 @@ defmodule SixnetAccountsWeb.InviteDevicesTest do
       assert Enum.sort(Map.keys(form)) == ids([ctx.laptop, unlisted, kept])
       assert ticked(form) == ids([ctx.laptop])
       for new <- [unlisted, kept], do: assert(form[new.node_id]["shown"] == "no_choice")
-      assert page =~ "comes in with you"
+      assert page =~ "comes in with you unless the organisation has taken it out."
       assert page =~ "You keep it out, and it stays out."
       refute page =~ "ada-phone"
 

@@ -1,0 +1,17 @@
+<div class="card-icon card-icon-bad"><%= icon(:alert) %></div>
+<h1>Take <span class="break"><%= @device.name || "this device" %></span> out of <%= @org.name %>?</h1>
+<p class="lede">It is a device of <strong class="break"><%= @device.owner %></strong>.</p>
+<ul class="checklist">
+  <li>It loses its address in <%= @org.name %>, and stays out until an owner lets it back in.</li>
+  <li>What it shares there is closed, and is not shared again when it is let back in.</li>
+  <li>Its person stays a member. Their other devices stay in, and this one stays in their other organisations.</li>
+  <li>If its person removes it from 6net and signs it in again, it comes in as a new device does. It waits for an owner only while <%= @org.name %> asks for approval.</li>
+</ul>
+<form method="post" action="<%= ~p"/orgs/#{@org.slug}/devices/#{@device.node_id}/take-out" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <input type="hidden" name="enrollment_id" value="<%= @device.enrollment_id %>">
+  <button type="submit" class="danger block">Take it out</button>
+</form>
+<div class="card-foot">
+  <a class="back" href="<%= ~p"/orgs/#{@org.slug}" %>"><%= icon(:back) %>Leave it in</a>
+</div>

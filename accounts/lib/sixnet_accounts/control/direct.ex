@@ -18,7 +18,8 @@ defmodule SixnetAccounts.Control.Direct do
 
   @typedoc """
   Why a change was not made, or `:unsure`: there was no answer that says, and it
-  may have been made.
+  may have been made. `:nothing_there` is the control API's own word that it has
+  nothing by that path.
   """
   @type refusal ::
           :not_ready
@@ -27,6 +28,8 @@ defmodule SixnetAccounts.Control.Direct do
           | :not_a_persons_device
           | :network_closed
           | :no_gateway
+          | :link_place
+          | :nothing_there
           | :refused
           | :unsure
 
@@ -35,7 +38,8 @@ defmodule SixnetAccounts.Control.Direct do
     "not_a_member" => :not_a_member,
     "not_a_persons_device" => :not_a_persons_device,
     "network_closed" => :network_closed,
-    "no_gateway" => :no_gateway
+    "no_gateway" => :no_gateway,
+    "link_place" => :link_place
   }
 
   @doc "The longest that one try of a call is waited for."
@@ -93,7 +97,7 @@ defmodule SixnetAccounts.Control.Direct do
       {:ok, %Answer{status: 503, error: "retry"}} -> {:error, :refused}
       {:ok, %Answer{error: "idempotency_key_in_use"}} -> {:error, :unsure}
       {:ok, %Answer{status: 409, error: why}} -> {:error, Map.get(@refusals, why, :refused)}
-      {:ok, %Answer{status: 404, error: "not_found"}} -> {:error, :refused}
+      {:ok, %Answer{status: 404, error: "not_found"}} -> {:error, :nothing_there}
       {:ok, %Answer{status: 422, error: "invalid"}} -> {:error, :refused}
       {:ok, %Answer{status: status}} when status in 400..499 -> {:error, unread(held_back)}
       {:error, {:paused, _reason}} -> {:error, held_back}

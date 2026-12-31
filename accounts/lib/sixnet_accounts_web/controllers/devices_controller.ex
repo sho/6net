@@ -5,8 +5,9 @@ defmodule SixnetAccountsWeb.DevicesController do
   and removing it.
 
   Only its person can do any of it, or see the page. An owner of an organisation
-  who wants a device removed removes the person. A removed device is revoked in
-  every network, and the CLI token bound to it ends.
+  takes a device out of that one alone (`SixnetAccountsWeb.ApprovalController`).
+  A removed device is revoked in every network, and the CLI token bound to it
+  ends.
   """
 
   use SixnetAccountsWeb, :controller

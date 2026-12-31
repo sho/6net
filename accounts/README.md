@@ -584,11 +584,12 @@ Nothing of either is kept here, so:
   it out, and nothing 6net shows states that a person does;
 - each press is one call, sent once more with the same key where there was no
   answer. It is no command in a lane, and nothing sends it again later;
-- a device that was taken out is on the list like any other that waits, and
-  the page says so. When approval is turned off, it stays out;
-- who turned the setting, and who let a device in, is in the organisation's
-  activity, which the control API keeps. Letting a device in is told where that
-  gave it its address, and the address has an entry of its own. Turning the
+- a device that an owner [took out](#a-device-an-owner-takes-out) does not wait.
+  It is on a list of its own;
+- who turned the setting, and who let a device in or took it out, is in the
+  organisation's activity, which the control API keeps. Letting a device in is
+  told where that gave it its address, taking it out where that ended the
+  address, and the address has an entry of its own. Turning the
   setting is also a line in this service's log, with the organisation's id and the
   account's.
 
@@ -604,14 +605,21 @@ still paused:
 - tell the owners of shared organisations that approval may be off again, and
   that devices may have come in. Once it is resumed they should look at the page
   and at the organisation's devices;
-- tell people that what they had kept out may be in again.
+- tell people that what they had kept out may be in again;
+- tell the owners as well that a device they took out since the backup may be in
+  again, and that one they let back in since then may be out.
 
 ### Deploying the approval page
 
 Deploy every instance of `control/` first, at a release that has
-`PUT /networks/:id/device-approval`, `GET /networks/:id/waiting` and
-`PUT /networks/:id/nodes/:node_id/place`. There is no migration here. Before an
-older `control/` the page says that it could not show this, and offers nothing.
+`PUT /networks/:id/device-approval`, `GET /networks/:id/waiting`,
+`GET /networks/:id/removed` and `PUT` and `DELETE
+/networks/:id/nodes/:node_id/place`. There is no migration here. Before a
+`control/` without the setting the page says that it could not show this, and
+offers nothing. Before one that has the setting and not `/removed`, it shows the
+setting, says that it could not show the devices taken out, nor those that wait
+if there are any, and answers 503. The page of a person's device then cannot tell how it stands
+where it is not in.
 
 **Before going back to a release of this service without the page**, turn
 approval off in every organisation that asks. Otherwise its new devices go on
@@ -623,15 +631,59 @@ credential does not reach: 404. Turning it off lets in the devices that wait
 there, so tell the owners first. Once the page is gone the same is done with
 this service's credential, `DELETE /api/v1/networks/<id>/device-approval`.
 
+Before going back to a release without the list of devices taken out, let back
+in the ones that are to come back. The older page does not show the others. They
+stay out until this service has the list again, or until each is let in with
+this service's credential, `PUT /api/v1/networks/<id>/nodes/<node id>/place`.
+
+## A device an owner takes out
+
+An owner can take a member's device out of one shared organisation, their own
+devices among them, whether or not it asks for approval. The organisation's page
+offers it beside each device, on a page that says first what ends:
+`/orgs/<slug>/devices/<node id>/take-out`. The device loses its address there,
+what it shares there is withdrawn, and it stays out until an owner lets it back
+in. Its person stays a member, and the device stays in their other
+organisations. A personal organisation offers none of this.
+
+The devices taken out are listed on `/orgs/<slug>/devices` under "Taken out", for
+an owner all of them, each with a button to let it back in, and for a member
+their own. The page of the device says the same to its person.
+
+The control API keeps the list
+([`control/README.md`](../control/README.md#a-device-in-one-network)) and nothing
+of it is kept here, so:
+
+- a page that could not be told which devices were taken out says so and answers
+  503. If any device waits, it then does not say which either: one that was taken
+  out would be among them for all it knows;
+- the two lists are read one after the other. A device that is on both was taken
+  out in between, and is shown under "Taken out" alone;
+- a device is taken out only where the control API lists it in the organisation
+  at that moment. For one that is not there, the owner is told that it is not in
+  at the moment, in the same words whatever the reason is, and nothing is sent;
+- each press is one call in the name of the owner who is signed in, sent once
+  more with the same key where there was no answer. Where no answer says whether
+  a device was taken out, the list is read once. If that does not say so either,
+  the page says that it is not known;
+- what the device shares there is withdrawn once it is out, and is not shared
+  again when it is let back in;
+- the answer to letting it back in is the one for any device that is let in.
+
+A person whose device was taken out can remove it from 6net and sign it in again.
+It is then a new device to the organisation: it comes in, or waits where the
+organisation asks for approval. Removing the person from the organisation keeps
+all of their devices out.
+
 ## A device its person keeps out
 
 A person can keep a device of theirs out of one shared organisation and stay a
 member of it. The page is the device's, `/devices/<node id>`, linked from the
 first page, and is for that person alone: anybody else is answered 404, an owner
 of the organisation too. It says how the device stands in each shared
-organisation of theirs: they keep it out, it is in, its sign-in has expired, it
-waits for an owner, or none of these. For each it offers to keep the device out
-or to let it back.
+organisation of theirs: they keep it out, it is in, its sign-in has expired, an
+owner took it out, it waits for an owner, or none of these. For each it offers
+to keep the device out or to let it back.
 
 The control API keeps the choice
 ([`control/README.md`](../control/README.md#a-device-its-person-keeps-out)) and
@@ -660,7 +712,8 @@ nothing of it is kept here, so:
 
 Somebody who opens an invitation they can accept is shown their devices, each
 with a box that is ticked unless they keep the device out of that organisation
-already. The page also says whether an owner lets each new device in.
+already. The page also says whether an owner lets each new device in, and that an
+owner can take a device out.
 
 - What they choose is sent before they are a member, so a device they leave out
   does not come in with them. Each choice is one call, as on the device's page:
@@ -674,6 +727,9 @@ already. The page also says whether an owner lets each new device in.
 - A device that is kept out stays so until its person lets it in on its own page,
   or ticks it on the page of another invitation to that organisation, or removes
   it from 6net and signs it in again.
+- A device that the organisation [has taken out](#a-device-an-owner-takes-out)
+  stays out when its person comes back, ticked or not, until an owner lets it back
+  in. The page says so of any device, and not which one it is.
 - If a device was added or signed in again since the page was opened, nothing is
   sent and the page is shown again. A device that its person has kept out
   meanwhile, on its own page, is then not ticked.
@@ -693,8 +749,8 @@ already. The page also says whether an owner lets each new device in.
   moment ago, is not listed. It comes in with its person, and can be kept out
   afterwards in the same way.
 
-`6net accept` asks nothing: every device comes in that its person does not keep
-out of the organisation already.
+`6net accept` asks nothing: every device comes in, but for one that its person
+keeps out of the organisation already or that the organisation has taken out.
 
 ### Deploying the device page
 

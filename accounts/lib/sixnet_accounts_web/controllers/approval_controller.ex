@@ -1,26 +1,29 @@
 defmodule SixnetAccountsWeb.ApprovalController do
   @moduledoc """
   An organisation's page for letting devices in: whether it asks for approval,
-  and the devices that wait. A member sees which of their own do. Who may see
-  and do what is `SixnetAccounts.Orgs.Approval`'s to say.
+  the devices that wait, and those an owner took out. A member sees which of
+  their own do or were. An owner takes a device out on a page of its own. Who may
+  see and do what is `SixnetAccounts.Orgs.Approval`'s to say.
   """
 
   use SixnetAccountsWeb, :controller
 
+  alias SixnetAccounts.Control
   alias SixnetAccounts.Orgs.Approval
   alias SixnetAccountsWeb.ApprovalHTML
 
   def show(conn, %{"slug" => slug}) do
     case Approval.read(account(conn), slug) do
-      {:ok, org, role, %{asks: asks, waiting: waiting}} ->
+      {:ok, org, role, %{asks: asks, waiting: waiting, removed: removed}} ->
         conn
-        |> put_status(if(:unknown in [asks, waiting], do: 503, else: 200))
+        |> put_status(if(:unknown in [asks, waiting, removed], do: 503, else: 200))
         |> render(:show,
           title: "Device approval · #{org.name}",
           org: org,
           role: role,
           asks: asks,
-          waiting: waiting
+          waiting: waiting,
+          removed: removed
         )
 
       {:error, reason} ->
@@ -47,6 +50,32 @@ defmodule SixnetAccountsWeb.ApprovalController do
     case Approval.let_in(account(conn), slug, node_id, params["enrollment_id"]) do
       {:ok, _org} -> conn |> put_flash(:info, ApprovalHTML.let_in()) |> back(slug)
       {:error, reason} -> refused(conn, slug, reason)
+    end
+  end
+
+  def confirm_take_out(conn, %{"slug" => slug, "node_id" => node_id}) do
+    case Approval.to_take_out(account(conn), slug, node_id) do
+      {:ok, org, device} ->
+        render(conn, :take_out,
+          title: "Take a device out · #{org.name}",
+          org: org,
+          device: device
+        )
+
+      {:error, reason} ->
+        refused(conn, slug, reason)
+    end
+  end
+
+  def take_out(conn, %{"slug" => slug, "node_id" => node_id} = params) do
+    case Approval.take_out(account(conn), slug, node_id, params["enrollment_id"]) do
+      {:ok, org, lanes} ->
+        # The device is out. This only closes in our books what closed with it.
+        if lanes != [], do: Control.deliver(lanes)
+        conn |> put_flash(:info, ApprovalHTML.taken_out(org)) |> back(slug)
+
+      {:error, reason} ->
+        refused(conn, slug, reason)
     end
   end
 

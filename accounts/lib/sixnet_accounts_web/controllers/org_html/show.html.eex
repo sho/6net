@@ -94,6 +94,11 @@
           <span class="dim small break"><%= device.owner %></span>
         </div>
         <div class="row-addr"><code class="addr"><%= device.address %></code><%= copy_button(device.address, "Copy #{device.address}") %></div>
+<%= if @role == :owner and not @org.personal and Enum.any?(@members, &(&1.account_id == device.account_id)) do %>
+        <div class="row-action">
+          <a class="btn secondary sm" href="<%= ~p"/orgs/#{@org.slug}/devices/#{device.node_id}/take-out" %>">Take out</a>
+        </div>
+<% end %>
       </li>
 <% end %>
     </ul>

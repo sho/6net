@@ -255,6 +255,19 @@ defmodule SixnetAccounts.Cli.Shares do
   end
 
   @doc """
+  Withdraws every live share of a device in an organisation that an owner,
+  `account`, just took it out of, as `withdraw_kept_out/3` does.
+  """
+  @spec withdraw_taken_out(Account.t(), Ecto.UUID.t(), Ecto.UUID.t()) :: [Ecto.UUID.t()]
+  def withdraw_taken_out(%Account{} = account, org_id, node_id) do
+    withdraw_live(
+      org_id,
+      from(s in live_in(org_id), where: s.node_id == ^node_id),
+      Commands.actor(account)
+    )
+  end
+
+  @doc """
   Withdraws every live share of a device that is not among `listed`, the nodes the
   control API listed in the organisation. A port is shared only where the device
   has a place, so it had one and lost it, whether or not that was ever read here.
