@@ -577,6 +577,12 @@ Sign in with a 6net account using OAuth device authorization (RFC 8628):
   access policy, the tags on its devices and its links to other organisations.
   The policy language is a subset of Tailscale's policy syntax:
   see [`docs/policy.md`](../docs/policy.md).
+  Where the service answers `503 retry`, `policy get`, `policy validate` and
+  `link list` have changed nothing and can be run again. A command that changes
+  something may have made its change when no answer came, or one that does not
+  say: it then tells you so, and how to find out or to be sure. An offered
+  link's token is shown once. If it was not shown, revoke the pending link and
+  offer it again.
 
 ## Join and reconnect
 
