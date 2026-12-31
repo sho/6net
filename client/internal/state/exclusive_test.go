@@ -473,3 +473,44 @@ func TestAStoreSaysWhenItsDirectoryWasReplaced(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A directory held past the end of what ran in it is in use to everything that
+// takes one, and in this same program each says so. It is let go once: a second
+// time takes nothing from whoever has it by then.
+func TestADirectoryHeldPastTheEndIsLetGoOnce(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ours := func(what string, err error) {
+		t.Helper()
+		if !errors.Is(err, ErrBusy) || !strings.Contains(err.Error(), "this same program") {
+			t.Errorf("%s = %v, want ErrBusy, saying that the holder is this program", what, err)
+		}
+	}
+	var letGo func()
+	if err := ExclusiveUntil(dir, func(*Store) (func(func()), error) {
+		return func(f func()) { letGo = f }, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ours("Exclusive", Exclusive(dir, func(*Store) error { return nil }))
+	_, err = Occupy(dir)
+	ours("Occupy", err)
+	store, err := Hold(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ours("Lock", store.Lock())
+
+	letGo()
+	release, err := Occupy(dir)
+	if err != nil {
+		t.Fatalf("it was not let go: %v", err)
+	}
+	defer release()
+	letGo()
+	_, err = Occupy(dir)
+	ours("Occupy, beside the next one", err)
+}

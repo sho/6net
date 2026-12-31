@@ -168,9 +168,13 @@ func (s *Store) Lock() error {
 	if s.taken != nil {
 		return nil
 	}
-	taken, err := take(s.held, unix.LOCK_EX)
+	which, err := occupantOf(s.held)
 	if err != nil {
 		return err
+	}
+	taken, err := take(s.held, unix.LOCK_EX)
+	if err != nil {
+		return which.holder(err)
 	}
 	s.taken = taken
 	return nil

@@ -1355,7 +1355,7 @@ on.
 
 A state directory holds one device, and one program at a time runs it or
 changes it. Each of these takes the directory's lock before its node comes
-up and keeps it until it returns: `6net serve` (`sixnet.Client.Run`),
+up and keeps it until its node is down: `6net serve` (`sixnet.Client.Run`),
 `join.Run`, `egress.RunRelay`, `egress.RunProxy`, `6net-gateway`, and
 `embedded.Join` and `embedded.Rejoin`, which keep it until the application
 calls `Close` on the node. Each command that changes
@@ -1368,8 +1368,8 @@ brought a second node up on the same key.
 The directory is let go once the node's engine is down. Where one of them
 returns before that, because the engine took longer to close than it is waited
 for, the directory stays held until the engine is down or the program ends.
-Whoever wants it meanwhile is told that it is in use, and where that is the same
-program, that it is the holder itself.
+Whoever wants it meanwhile is told that it is in use, and by most calls in that
+same program that the program itself is the holder.
 
 An embedded node that ends does not let the directory go by ending. A node
 that was revoked closes itself, and the directory is free after that. One
