@@ -24,8 +24,9 @@ const (
 	// finished and was reset later. Whoever saw that it was Finished remembers it.
 	Closed
 	// Broke: the connection is over, and the far side had not finished. A TCP
-	// connection whose two sides both finished can say it too: whoever has ended
-	// this end's stream does not ask.
+	// connection whose two sides both finished can say it too. So whoever asks
+	// once this end's stream has ended has looked before that as well, and
+	// remembers a far side that was Finished then.
 	//
 	// Linux says it once, to whoever meets it first: a look, a read or a write.
 	// After that a look answers There, a read says the end of the stream, and a
