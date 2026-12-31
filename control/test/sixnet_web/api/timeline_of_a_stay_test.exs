@@ -190,6 +190,19 @@ defmodule SixnetWeb.Api.TimelineOfAStayTest do
       assert told(ctx, ctx.work) == []
     end
 
+    test "its place begins and ends at once is told", ctx do
+      for kind <- ["granted", "deactivated"],
+          do: rewritten!(ctx, kind, ctx.work, set: [occurred_at: ctx.at])
+
+      assert told(ctx, ctx.work) == ["claim_expiry_set"]
+    end
+
+    test "its place ends is not told where the place had begun after that", ctx do
+      rewritten!(ctx, "granted", ctx.work, set: [occurred_at: ctx.just_after])
+      rewritten!(ctx, "deactivated", ctx.work, set: [occurred_at: ctx.at])
+      assert told(ctx, ctx.work) == []
+    end
+
     test "its place comes back is told, and what happens just before is not", ctx do
       member(ctx, :put, ctx.work)
       rewritten!(ctx, "deactivated", ctx.work, set: [occurred_at: ctx.just_before])
@@ -214,6 +227,15 @@ defmodule SixnetWeb.Api.TimelineOfAStayTest do
     just_before = DateTime.add(at, -1, :microsecond)
     rewritten!(ctx, "deactivated", ctx.work, set: [occurred_at: just_before])
     assert told(ctx, ctx.work) == []
+  end
+
+  test "a stay goes on when another device's ends", ctx do
+    colleague = member!(ctx.cred, ctx.work)
+    node!(ctx.work, %{user_id: colleague})
+    call!(ctx.cred, :delete, "/networks/#{ctx.work}/members/#{colleague}", 200)
+    assert {:ok, _done} = UserGrants.reconcile(colleague)
+    dated!(ctx)
+    assert told(ctx, ctx.work) == ["claim_expiry_set"]
   end
 
   describe "the end of a device" do
