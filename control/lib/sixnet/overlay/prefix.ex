@@ -91,7 +91,7 @@ defmodule Sixnet.Overlay.Prefix do
   alias Sixnet.Repo
 
   # The /64s the pinned library keeps, as the high half of the org indices in
-  # them. Read off genscale v1.101.0-pre.6net.8 net/tsaddr/tsaddr.go; generated
+  # them. Read off genscale v1.101.0-pre.6net.9 net/tsaddr/tsaddr.go; generated
   # into priv/connector/pinned/tsaddr_reserved.json and compared there by
   # Sixnet.Overlay.PrefixParityTest, which reads this attribute through
   # `reserved_blocks/0`.

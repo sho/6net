@@ -21,7 +21,8 @@ require (
 	// no tag with yet: "netstack: drain all packets from GRO buckets on Flush"
 	// (google/gvisor f5e3f6030c76), which 228ec6ab212d is the first published
 	// version to have. internal/tsnode/flush_test.go holds the pin to it. The
-	// two are one pair again at the next genscale tag.
+	// two are one pair again when genscale is rebased onto an upstream release
+	// whose gVisor has that fix.
 	gvisor.dev/gvisor v0.0.0-20260929020608-228ec6ab212d
 	tailscale.com v1.101.0-pre
 )
@@ -80,4 +81,4 @@ require (
 // The pinned pair. genscale carries 6net's range and names (its
 // GENSCALE.md lists every divergence); version.Genscale and the parity fixture
 // must name this tag.
-replace tailscale.com => github.com/gentility-ai/genscale v1.101.0-pre.6net.8
+replace tailscale.com => github.com/gentility-ai/genscale v1.101.0-pre.6net.9
