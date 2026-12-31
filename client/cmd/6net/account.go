@@ -807,8 +807,9 @@ func cmdDevices(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag 
 }
 
 // toAskAgain is whether err is the accounts service's answer that it could not
-// find out what it has to know first. It has changed nothing then, and the same
-// request can be made again.
+// find out what it had to know. A share, an unshare and whatever only reads have
+// changed nothing then, and the same request can be made again. A change that
+// the service passes on may have been made all the same: see mayBeDone.
 func toAskAgain(err error) bool {
 	var answered *accountscli.APIError
 	return errors.As(err, &answered) && answered.StatusCode == http.StatusServiceUnavailable && answered.Code == "retry"
@@ -930,7 +931,7 @@ func cmdPolicy(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		}
 		resp, err := client.GetPolicy(ctx, orgSlug)
 		if err != nil {
-			return err
+			return nothingChanged(err)
 		}
 		if asJSON {
 			enc := json.NewEncoder(out)
@@ -958,7 +959,7 @@ func cmdPolicy(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		}
 		resp, err := client.ValidatePolicy(ctx, orgSlug, raw)
 		if err != nil {
-			return err
+			return nothingChanged(err)
 		}
 		if asJSON {
 			enc := json.NewEncoder(out)
@@ -979,7 +980,7 @@ func cmdPolicy(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		}
 		resp, err := client.SetPolicy(ctx, orgSlug, raw, ifMatch)
 		if err != nil {
-			return maybeSaved(err, orgSlug)
+			return mayBeDone(err, "The policy may have been saved. Before you set it again, see what is there: `6net policy get --org %s`", orgSlug)
 		}
 		if asJSON {
 			enc := json.NewEncoder(out)
@@ -1000,7 +1001,7 @@ func cmdPolicy(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		}
 		resp, err := client.ClearPolicy(ctx, orgSlug, ifMatch)
 		if err != nil {
-			return err
+			return mayBeDone(err, "The policy may have been cleared. Before you clear it again, see what is there: `6net policy get --org %s`", orgSlug)
 		}
 		if asJSON {
 			enc := json.NewEncoder(out)
@@ -1015,11 +1016,20 @@ func cmdPolicy(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 	}
 }
 
-// maybeSaved adds to an error of a policy's save that the policy may be saved
-// all the same: no answer came, or one that does not say. A refusal says that
-// it is not, and so does a service that is not ready to be asked or was never
-// reached.
-func maybeSaved(err error, orgSlug string) error {
+// nothingChanged adds to an error of a command that only reads that the same
+// command can be run again, where the service's answer says to ask again.
+func nothingChanged(err error) error {
+	if !toAskAgain(err) {
+		return err
+	}
+	return fmt.Errorf("%w\nNothing was changed. Run the same command again in a moment", err)
+}
+
+// mayBeDone adds to an error of a change what the person should know and do if
+// the change was made all the same: no answer came, or one that does not say. A
+// refusal says that it was not made, and so does a service that is not ready to
+// be asked or was never reached.
+func mayBeDone(err error, format string, args ...any) error {
 	var answered *accountscli.APIError
 	if errors.As(err, &answered) && (answered.StatusCode < 500 || answered.Code == "not_ready") {
 		return err
@@ -1028,7 +1038,7 @@ func maybeSaved(err error, orgSlug string) error {
 	if errors.As(err, &reached) && reached.Op == "dial" {
 		return err
 	}
-	return fmt.Errorf("%w\nThe policy may have been saved. Before you set it again, see what is there: `6net policy get --org %s`", err, orgSlug)
+	return fmt.Errorf("%w\n%s", err, fmt.Sprintf(format, args...))
 }
 
 func printPolicyWarnings(stderr io.Writer, warnings []accountscli.PolicyWarning) {
@@ -1074,7 +1084,13 @@ func cmdTag(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag stri
 	}
 	resp, err := client.SetNodeTags(ctx, orgSlug, nodeID, tags)
 	if err != nil {
-		return err
+		// No command shows a node's tags. The list replaces the one before it,
+		// so the same command again is the way to be sure.
+		done, then := "set", "these tags and no others"
+		if len(tags) == 0 {
+			done, then = "cleared", "no tags"
+		}
+		return mayBeDone(err, "The tags on node %s may have been %s. It is safe to run the same command again: the node then has %s", terminal.Text(nodeID), done, then)
 	}
 	if asJSON {
 		enc := json.NewEncoder(out)
@@ -1116,7 +1132,7 @@ func cmdLink(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag str
 		}
 		resp, err := client.ListLinks(ctx, orgSlug)
 		if err != nil {
-			return err
+			return nothingChanged(err)
 		}
 		if asJSON {
 			enc := json.NewEncoder(out)
@@ -1148,7 +1164,11 @@ func cmdLink(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag str
 		}
 		resp, err := client.OfferLink(ctx, orgSlug, consumerSlug)
 		if err != nil {
-			return err
+			// The service keeps no token it could show again, and refuses a
+			// second offer while the first is open.
+			return mayBeDone(err, "The link may have been offered. Before you offer it again, see what is there: `6net link list --org %[1]s`\n"+
+				"If it shows an outgoing link to %[2]s that is pending and that no other owner offered, its token cannot be shown again: "+
+				"revoke it with `6net link revoke --org %[1]s <link-id>`, then offer the link again", orgSlug, consumerSlug)
 		}
 		if asJSON {
 			enc := json.NewEncoder(out)
@@ -1181,7 +1201,8 @@ func cmdLink(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag str
 		}
 		link, err := client.AcceptLink(ctx, orgSlug, token)
 		if err != nil {
-			return err
+			return mayBeDone(err, "The link may have been accepted, and a token is accepted only once. Before you try it again, see what is there: `6net link list --org %s`\n"+
+				"An incoming link that was accepted is active", orgSlug)
 		}
 		if asJSON {
 			enc := json.NewEncoder(out)
@@ -1206,7 +1227,8 @@ func cmdLink(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag str
 		}
 		link, err := client.RevokeLink(ctx, orgSlug, linkID)
 		if err != nil {
-			return err
+			return mayBeDone(err, "The link may have been revoked. Before you revoke it again, see what is there: `6net link list --org %s`\n"+
+				"A link that was revoked is not in the list", orgSlug)
 		}
 		if asJSON {
 			enc := json.NewEncoder(out)

@@ -209,6 +209,100 @@ func TestPolicySetSaysWhereItMayBeSaved(t *testing.T) {
 	}
 }
 
+// A command that only reads has changed nothing, and says that it can be run
+// again where the service says so. One that changes something says that it may
+// have, and what to do about it, wherever the answer does not tell.
+func TestPolicyTagAndLinkSayWhatAFailureLeaves(t *testing.T) {
+	const read = "\nNothing was changed. Run the same command again in a moment\n"
+	reads := [][]string{
+		{"policy", "get"},
+		{"policy", "validate", "-"},
+		{"link", "list"},
+	}
+	writes := []struct {
+		args []string
+		says string
+	}{
+		{[]string{"policy", "clear"},
+			"\nThe policy may have been cleared. Before you clear it again, see what is there: `6net policy get --org acme`\n"},
+		{[]string{"tag", "set", "node-1", "tag:db"},
+			"\nThe tags on node node-1 may have been set. It is safe to run the same command again: the node then has these tags and no others\n"},
+		{[]string{"tag", "clear", "node-1"},
+			"\nThe tags on node node-1 may have been cleared. It is safe to run the same command again: the node then has no tags\n"},
+		{[]string{"link", "offer", "partner"},
+			"\nThe link may have been offered. Before you offer it again, see what is there: `6net link list --org acme`\n" +
+				"If it shows an outgoing link to partner that is pending and that no other owner offered, its token cannot be shown again: " +
+				"revoke it with `6net link revoke --org acme <link-id>`, then offer the link again\n"},
+		{[]string{"link", "accept"},
+			"\nThe link may have been accepted, and a token is accepted only once. Before you try it again, see what is there: `6net link list --org acme`\n" +
+				"An incoming link that was accepted is active\n"},
+		{[]string{"link", "revoke", "link-2"},
+			"\nThe link may have been revoked. Before you revoke it again, see what is there: `6net link list --org acme`\n" +
+				"A link that was revoked is not in the list\n"},
+	}
+	// The status 0 is no answer at all.
+	for name, c := range map[string]struct {
+		status      int
+		body, first string
+		again       bool // a read says that it can be run again
+		maybe       bool // a change says that it may have been made
+	}{
+		"to ask again": {503, `{"error":"retry"}`, "503 retry", true, true},
+		"a 500":        {500, "", "500", false, true},
+		"no answer":    {0, "", "EOF", false, true},
+		"a refusal":    {403, `{"error":"forbidden"}`, "", false, false},
+		"not ready":    {503, `{"error":"not_ready"}`, "503 not_ready", false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if c.status == 0 {
+					panic(http.ErrAbortHandler)
+				}
+				w.WriteHeader(c.status)
+				_, _ = w.Write([]byte(c.body))
+			}))
+			defer srv.Close()
+			stateDir := t.TempDir()
+			store := &accountscli.AuthStore{Dir: stateDir}
+			if err := store.Save(accountscli.Credentials{Origin: srv.URL, Token: "6nc_testtoken", DeviceLabel: "laptop"}); err != nil {
+				t.Fatal(err)
+			}
+			// check runs a command and wants its error to be one line, and then
+			// exactly what is said of what it left.
+			check := func(args []string, left string) {
+				t.Helper()
+				var out, errBuf bytes.Buffer
+				args = append(args[:2:2], append([]string{"--org", "acme", "--state-dir", stateDir}, args[2:]...)...)
+				code := runWithDeps(t.Context(), args, strings.NewReader("6nl_token\n"), &out, &errBuf, nil, accountDeps{HTTPClient: srv.Client()})
+				if code != 1 || out.Len() != 0 {
+					t.Errorf("%v: code=%d out=%q err=%q", args[:2], code, out.String(), errBuf.String())
+				}
+				first, rest, _ := strings.Cut(errBuf.String(), "\n")
+				if !strings.Contains(first, c.first) {
+					t.Errorf("%v: does not say %q: %q", args[:2], c.first, first)
+				}
+				if want := strings.TrimPrefix(left, "\n"); rest != want {
+					t.Errorf("%v: says of what it left %q, want %q", args[:2], rest, want)
+				}
+			}
+			for _, args := range reads {
+				if c.again {
+					check(args, read)
+				} else {
+					check(args, "")
+				}
+			}
+			for _, w := range writes {
+				if c.maybe {
+					check(w.args, w.says)
+				} else {
+					check(w.args, "")
+				}
+			}
+		})
+	}
+}
+
 func TestPolicyWarningsAndTagsAndLinksCLI(t *testing.T) {
 	var acceptedToken string
 	var lastTags []string
