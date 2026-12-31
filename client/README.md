@@ -552,12 +552,12 @@ Sign in with a 6net account using OAuth device authorization (RFC 8628):
   [One device, more than one organization](#one-device-more-than-one-organization).
 - `6net accept` never takes an invite link or token as a CLI argument. Paste the
   link or token when prompted, or pipe it on stdin. All your devices come in
-  with you, except any you keep out of that organization, and the command says
-  so. It cannot leave one out, since a CLI login speaks for its own device
-  alone. To do that before you join, open the link in a browser: the page
-  has your devices, once the organization's network is ready. Afterwards a
-  device can be kept out on its own page. Where an organization's owners let
-  devices in themselves, each of yours waits for that.
+  with you, except any you keep out of that organization or that it has taken
+  out, and the command says so. It cannot leave one out, since a CLI login
+  speaks for its own device alone. To do that before you join, open the link in
+  a browser: the page has your devices, once the organization's network is
+  ready. Afterwards a device can be kept out on its own page. Where an
+  organization's owners let devices in themselves, each of yours waits for that.
 - `6net share` requires an explicit `--org` slug and `--kind` (`ssh`, `desk`,
   or `api`). `ssh` and `desk` open the port only to your other devices in that
   organization; `api` also allows 6net's gateway.

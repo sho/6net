@@ -513,10 +513,10 @@ func TestCLIAcceptRefusesCLIArgsAndReadsStdin(t *testing.T) {
 // paste the link, and once they have joined. A member already is told nothing of
 // it, since nothing changed.
 func TestAcceptSaysWhatBecomesOfThePersonsDevices(t *testing.T) {
-	const before = "All your devices join the organization with you, except any you keep out of it.\n" +
+	const before = "All your devices join the organization with you, except any you keep out of it or that it has taken out.\n" +
 		"To leave one out first, open the invite link in a browser instead.\n" +
 		"Paste invite link or token: "
-	const after = "All your devices come in with you, except any you keep out of Acme. If its owners let devices in themselves, each of yours waits for that.\n" +
+	const after = "All your devices come in with you, except any you keep out of Acme or that Acme has taken out. If its owners let devices in themselves, each of yours waits for that.\n" +
 		"You can keep a device out later, on the device's own page at "
 	for name, c := range map[string]struct {
 		result            string
