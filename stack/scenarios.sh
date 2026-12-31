@@ -48,7 +48,7 @@ title_aa="an owner lets a person's devices into an organisation, takes one out a
 
 # The scenarios that sign a person in. stack/run builds and starts the
 # accounts service only when one of them is to run.
-WITH_ACCOUNTS="g h i j p q r s u aa"
+WITH_ACCOUNTS="g h i j p q r s u aa ac"
 
 # A scenario is added by writing its scenario_<letter> and title_<letter> here
 # and putting the letter in ORDER. What one can use is here already: two
@@ -4410,10 +4410,14 @@ scenario_o() {
 # after that cannot enrol.
 ORDER="f a b c d e k l m n w g h i j p q r s u aa x y z t o v"
 
-run_scenarios() { # "a,c" or nothing for all
+# shellcheck source=restore.sh
+. "$HERE/restore.sh"
+
+run_scenarios() { # "a,c" or nothing for all but those in $ALONE
   local wanted=${1:-} id title known step said code failed=0 lines= prepared=
-  for id in $ORDER; do
+  for id in $ORDER $ALONE; do
     case ",$wanted," in ",," | *",$id,"*) ;; *) continue ;; esac
+    case " $ALONE :$wanted" in *" $id "*:) continue ;; esac
     if [ "$id" != f ] && [ -z "$prepared" ]; then
       (prepare_networks "$wanted") || die "the scenarios' organisations could not be made"
       prepared=1

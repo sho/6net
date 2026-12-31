@@ -130,7 +130,7 @@ kill -KILL "$stubborn" "$child" 2> /dev/null || true # if a case above failed
 mkdir "$RUN/elsewhere"
 "$HERE/run" --stop "$RUN/elsewhere" > "$RUN/said" 2>&1 || true
 holds "a directory that is not a run's is refused, and left" test -d "$RUN/elsewhere" -a -s "$RUN/said"
-by_pattern() { ! grep -nE '(^|[^[:alnum:]_])(pkill|killall|pgrep|kill -[A-Z]+)([^[:alnum:]_]|$)' "$HERE/run" "$HERE/scenarios.sh" "$HERE/processes.sh"; }
+by_pattern() { ! grep -nE '(^|[^[:alnum:]_])(pkill|killall|pgrep|kill -[A-Z]+)([^[:alnum:]_]|$)' "$HERE/run" "$HERE/scenarios.sh" "$HERE/restore.sh" "$HERE/processes.sh"; }
 holds "nothing is found by what its command line looks like, and nothing signalled but through processes.sh" by_pattern
 
 say
@@ -196,6 +196,13 @@ scenario_y() { shut; }
 try "a marked scenario that fails as expected does not hide another's failure" \
   1 "FAIL  x  a made-up scenario" -- "x y" \
   'known_y_step="the door is shut"' 'known_y="doors do not open, see the README"'
+
+scenario_x() { passes; }
+scenario_y() { shut; }
+ALONE=y
+try "a scenario that runs by itself is left out of a run that does not name it" \
+  0 "PASS  x  a made-up scenario" -- x
+ALONE=
 
 say
 say "devices that join at the same time"

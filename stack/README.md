@@ -356,6 +356,7 @@ DIR the unit `6net install` writes for `--state-dir`, and starts nothing.
     stack/run --accounts            # g to j, p to s, u and aa: the scenarios that sign a person in
     stack/run --keep                # leave the run's directory and processes
     stack/run --stop DIR            # stop a stack that was kept, and remove its directory
+    stack/run --only ac             # the restore drill, which runs only when it is named
 
 `--client-ref` is for a change to the client or its engine: a branch that
 moves the `replace` in `client/go.mod` is built with the engine it names, and
@@ -379,6 +380,38 @@ To move the head or the relay, change the file, run `stack/run`, and commit
 the change if it passes. To try a head before changing the file, use
 `--head-ref`. A relay tag that no longer points at the commit beside it is
 refused.
+
+## The restore drill
+
+Scenario ac follows [`docs/restore.md`](../docs/restore.md): it backs up the
+databases of the control plane and the accounts service, the head's and what is
+kept of the gateway, and puts them back. It is in
+[`restore.sh`](restore.sh), and runs only by name and by itself, because it
+stops every part but the relay and leaves the stack in a state no other
+scenario should meet. It needs `sqlite3`, and a cluster of the run's own, so it
+refuses `STACK_DATABASE_URL`. It has not been timed.
+
+Two sets of database backups are made. Between them a member is removed from an
+organisation, a path is revoked and two devices join.
+
+- **The control plane from the first set and the accounts service from the
+  second.** The scripted tenant withdraws its path again, the accounts service
+  is reconciled, and the head is started after both. Every device that was there
+  at the first backup holds its addresses and reaches its peer, on the daemon
+  that never stopped. The path and the removed member's way in are closed. A
+  device that joined since is not on record.
+- **The gateway's directory** is lost and made again from its two files. It is
+  the same node at the same address.
+- **Every part at once, the accounts service from the first set and the control
+  plane from the second.** The owner removes the member again before the accounts
+  service is reconciled. The same holds as the first time.
+
+Each time a new device then joins, a path to it opens and closes, and a lease
+opens through the gateway.
+
+[`.github/workflows/restore-drill.yml`](../.github/workflows/restore-drill.yml)
+runs it every night, by hand, and on a change to the drill, the document or the
+stream the head follows.
 
 ## What it leaves behind
 

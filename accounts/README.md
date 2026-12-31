@@ -887,6 +887,9 @@ credential is swapped for another tenant's, "not found" no longer means
 nothing by itself. It is then **paused**: people can sign in and make changes,
 and the changes wait.
 
+[`docs/restore.md`](../docs/restore.md) has the order in which every part of an
+installation is restored, and where this section comes in it.
+
 It cannot notice every restore. So **whenever either database is restored,
 pause this service before it and `control/` are running together again**:
 

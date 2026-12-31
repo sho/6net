@@ -24,7 +24,7 @@ no client product sign in to 6net directly, at <https://login.6net.io>.
 | [`accounts/`](accounts/) | The sign-in service, in Elixir: accounts, organisations, invitations and devices for people who use no client product. It is one tenant of the control API, as any client product is |
 | [`client/`](client/) | The client, in Go: the `6net` command and daemon, the `6net-gateway` that stands between nodes and the control plane, and a library for embedding the client in another program |
 | [`site/`](site/) | The home page at 6net.io: static files, with no build step |
-| [`docs/`](docs/) | [The access policy language](docs/policy.md), two runbooks, and the designs and plans the code was built from, under [`docs/superpowers/`](docs/superpowers/) |
+| [`docs/`](docs/) | [The access policy language](docs/policy.md), the runbooks, and the designs and plans the code was built from, under [`docs/superpowers/`](docs/superpowers/) |
 
 Three more parts are repositories of their own. None is a submodule.
 
