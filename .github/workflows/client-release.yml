@@ -107,6 +107,20 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: make release-binaries VERSION="$VERSION" COMMIT="$GITHUB_SHA"
 
+      # The engine has a web page for managing a node, in a module of its own.
+      # ts_omit_webclient, in client/Makefile, leaves it out.
+      - name: The engine's web page is not in them
+        run: |
+          for binary in client/dist/bin/*/6net; do
+            modules=$(go version -m "$binary")
+            grep -F 'tailscale.com' <<< "$modules" > /dev/null ||
+              { echo "::error::$binary does not list the engine among its modules"; exit 1; }
+            if grep -F 'web-client-prebuilt' <<< "$modules"; then
+              echo "::error::$binary holds the engine's web page: is ts_omit_webclient still in client/Makefile, and still what leaves it out?"
+              exit 1
+            fi
+          done
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: binaries

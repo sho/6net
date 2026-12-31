@@ -207,11 +207,20 @@ defmodule SixnetAccounts.Orgs do
   @doc """
   An open organisation the account is a member of, by its slug, with the
   account's role. Anything else is `:not_found`, so nobody learns of an
-  organisation they are not in.
+  organisation they are not in. A slug with a NUL byte is no organisation's,
+  and the database takes none in a text, so it is not asked for one.
   """
   @spec for_member(Account.t(), term()) ::
           {:ok, Org.t(), atom()} | {:error, :not_found}
-  def for_member(%Account{id: id}, slug) when is_binary(slug) do
+  def for_member(%Account{} = account, slug) when is_binary(slug) do
+    if String.contains?(slug, <<0>>),
+      do: {:error, :not_found},
+      else: membership_by_slug(account, slug)
+  end
+
+  def for_member(_account, _slug), do: {:error, :not_found}
+
+  defp membership_by_slug(%Account{id: id}, slug) do
     query =
       from(o in Org,
         join: m in Membership,
@@ -225,8 +234,6 @@ defmodule SixnetAccounts.Orgs do
       nil -> {:error, :not_found}
     end
   end
-
-  def for_member(_account, _slug), do: {:error, :not_found}
 
   @doc "Its live members, owners first, with the label of each."
   @spec members(Org.t()) :: [%{account_id: Ecto.UUID.t(), label: String.t(), role: atom()}]

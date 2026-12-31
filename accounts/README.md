@@ -67,8 +67,9 @@ the contract tests against it, and throws it all away:
     test/e2e/run
 
 It needs `psql`, `openssl`, `curl` and `python3`, and a Postgres server that
-`postgres`/`postgres` can use on `localhost` (or `PGHOST`, `PGUSER`,
-`PGPASSWORD`).
+`postgres`/`postgres` can use on `localhost`. `PGPORT` names its port, for the
+control plane's database and for this service's test database. `PGHOST`,
+`PGUSER` and `PGPASSWORD` are for the control plane's database only.
 
 ## Running a release
 
@@ -704,7 +705,8 @@ nothing of it is kept here, so:
   well for a device that is not listed in the organisation, for whatever
   reason;
 - a device is not kept out of its person's own organisation. That is where this
-  service reads that a device is there at all;
+  service reads that a device is there at all. Whoever calls the control API
+  with this service's credential keeps to that too;
 - 6net does not say that a person keeps a device out. An owner sees that the
   device is not there.
 

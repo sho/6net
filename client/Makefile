@@ -1,4 +1,4 @@
-TAGS := ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop
+TAGS := ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop,ts_omit_webclient
 
 # A release is stamped with its version (0.3.4, no leading v) and the commit it
 # was built from. An unstamped build says "unreleased".

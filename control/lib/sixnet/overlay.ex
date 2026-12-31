@@ -1198,11 +1198,17 @@ defmodule Sixnet.Overlay do
   @doc "An organization's declared services and its egress: `Sixnet.Overlay.Inspection.services/1`."
   defdelegate services(organization), to: Inspection
 
+  @doc "The services on one node. See `Sixnet.Overlay.Inspection.services_on/2`."
+  defdelegate services_on(organization, node_id), to: Inspection
+
   @doc "What one node reaches and what reaches it: `Sixnet.Overlay.Inspection.reach/2`."
   defdelegate reach(organization, node_id), to: Inspection
 
   @doc "Every path in the organization, ended ones included. See `Sixnet.Overlay.Inspection.paths/1`."
   defdelegate paths(organization), to: Inspection
+
+  @doc "The paths with one node at either end. See `Sixnet.Overlay.Inspection.paths_of/2`."
+  defdelegate paths_of(organization, node_id), to: Inspection
 
   @doc "Whether `src` may reach `dst` on `port`, by the rendered filters: `Sixnet.Overlay.Inspection.check/4`."
   defdelegate check(organization, src, dst, port, proto \\ 6), to: Inspection

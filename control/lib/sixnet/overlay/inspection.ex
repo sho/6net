@@ -364,28 +364,53 @@ defmodule Sixnet.Overlay.Inspection do
   """
   @spec services(Network.ref()) :: %{services: [map()], org_egress: map()}
   def services(%{id: _} = org) do
-    services =
-      NodeService
-      |> where([service], service.organization_id == ^org.id)
-      |> preload(:node)
-      |> Repo.all()
-      |> NodeClaims.with_nodes_seen(org.id)
-
+    services = NodeService |> where([service], service.organization_id == ^org.id) |> as_seen(org)
     org_egress = EgressSelection.get(org.id)
-    approved_at = approved_at_by_service(org.id)
-    exit_id = own_exit(org.id, org_egress.selected_service_id)
+    approvals = where(NodeServiceEvent, [event], event.organization_id == ^org.id)
 
     %{
-      services:
-        services
-        |> Enum.map(&service_row(&1, exit_id, approved_at))
-        |> Enum.sort_by(&{&1.node_name, &1.port, &1.id}),
+      services: service_rows(services, org, org_egress, approvals),
       refusals: EgressRefusals.recent(org.id),
       org_egress: %{
         selected_service_id: org_egress.selected_service_id,
         allowed_hosts: org_egress.allowed_hosts
       }
     }
+  end
+
+  @doc """
+  The services `services/1` lists for one node, in its order. What is read is
+  that node's and not the whole organization's.
+  """
+  @spec services_on(Network.ref(), Ecto.UUID.t()) :: [map()]
+  def services_on(%{id: _} = org, node_id) do
+    services =
+      NodeService
+      |> where([service], service.organization_id == ^org.id and service.node_id == ^node_id)
+      |> as_seen(org)
+
+    ids = Enum.map(services, & &1.id)
+
+    approvals =
+      where(
+        NodeServiceEvent,
+        [event],
+        event.organization_id == ^org.id and event.node_service_id in ^ids
+      )
+
+    service_rows(services, org, EgressSelection.get(org.id), approvals)
+  end
+
+  defp as_seen(services, org),
+    do: services |> preload(:node) |> Repo.all() |> NodeClaims.with_nodes_seen(org.id)
+
+  defp service_rows(services, org, org_egress, approvals) do
+    approved_at = approved_at_by_service(approvals)
+    exit_id = own_exit(org.id, org_egress.selected_service_id)
+
+    services
+    |> Enum.map(&service_row(&1, exit_id, approved_at))
+    |> Enum.sort_by(&{&1.node_name, &1.port, &1.id})
   end
 
   # The selected relay's id where it stands on a node that is in the
@@ -429,9 +454,9 @@ defmodule Sixnet.Overlay.Inspection do
   defp destination(%NodeService{kind: kind, destination: destination}),
     do: if(Kinds.forwards?(kind), do: destination)
 
-  defp approved_at_by_service(org_id) do
-    NodeServiceEvent
-    |> where([event], event.organization_id == ^org_id and event.kind == "approved")
+  defp approved_at_by_service(events) do
+    events
+    |> where([event], event.kind == "approved")
     |> group_by([event], event.node_service_id)
     |> select([event], {event.node_service_id, max(event.occurred_at)})
     |> Repo.all()
@@ -468,10 +493,32 @@ defmodule Sixnet.Overlay.Inspection do
   gives. Ended ones are included.
   """
   @spec paths(Network.ref()) :: [map()]
-  def paths(%{id: _} = org) do
+  def paths(%{id: _} = org),
+    do: path_rows(org, where(ReachGrant, [reach], reach.organization_id == ^org.id))
+
+  @doc "The paths `paths/1` lists with this node at either end, in its order."
+  @spec paths_of(Network.ref(), Ecto.UUID.t()) :: [map()]
+  def paths_of(%{id: _} = org, node_id) do
+    its_services =
+      Repo.all(
+        from(service in NodeService,
+          where: service.organization_id == ^org.id and service.node_id == ^node_id,
+          select: service.id
+        )
+      )
+
+    path_rows(
+      org,
+      from(reach in ReachGrant,
+        where: reach.organization_id == ^org.id,
+        where: reach.grantee_node_id == ^node_id or reach.service_id in ^its_services
+      )
+    )
+  end
+
+  defp path_rows(org, reach_grants) do
     reach_grants =
-      ReachGrant
-      |> where([reach], reach.organization_id == ^org.id)
+      reach_grants
       |> order_by([reach], asc: reach.inserted_at, asc: reach.id)
       |> preload(:service)
       |> Repo.all()
@@ -480,8 +527,9 @@ defmodule Sixnet.Overlay.Inspection do
   end
 
   defp row_builder(org, reach_grants) do
-    grants_by_node = grants_by_node(org.id)
-    nodes_by_id = reach_grants |> referenced_node_ids() |> NodeClaims.nodes_in(org.id)
+    node_ids = reach_grants |> referenced_node_ids() |> Enum.uniq()
+    grants_by_node = grants_by_node(org.id, node_ids)
+    nodes_by_id = NodeClaims.nodes_in(node_ids, org.id)
     causations = causations_by_grant(org.id, Enum.map(reach_grants, & &1.id))
     &reach_row(&1, grants_by_node, nodes_by_id, causations)
   end
@@ -534,9 +582,9 @@ defmodule Sixnet.Overlay.Inspection do
     end
   end
 
-  defp grants_by_node(org_id) do
+  defp grants_by_node(org_id, node_ids) do
     NodeGrant
-    |> where([grant], grant.organization_id == ^org_id)
+    |> where([grant], grant.organization_id == ^org_id and grant.node_id in ^node_ids)
     |> preload(:organization)
     |> Repo.all()
     |> Map.new(&{&1.node_id, &1})
