@@ -318,6 +318,29 @@ defmodule SixnetWeb.Overlay.HeadControllerTest do
                |> json_response(410)
     end
 
+    test "a cursor past the end is a 410 too, and the end is then followed", ctx do
+      {node, _grant} = user_node_fixture(ctx.scope)
+      last = change(node, 1)
+
+      ask = fn query ->
+        ctx.conn
+        |> authed()
+        |> bounded(deadline_ms: 0)
+        |> get("/overlay/head/changes" <> query)
+      end
+
+      assert %{"error" => "behind_horizon", "compaction_horizon" => last.seq} ==
+               json_response(ask.("?since=#{last.seq + 1}"), 410)
+
+      # What was refused is not a position the head has reached.
+      assert Cursor.get() == nil
+
+      assert response(ask.(""), 200) == ""
+      assert %Cursor{acked_seq: acked_seq} = Cursor.get()
+      assert acked_seq == last.seq
+      assert response(ask.("?since=#{last.seq}"), 200) == ""
+    end
+
     test "a quiet stream sends heartbeats rather than looking idle", ctx do
       body =
         ctx.conn
@@ -345,14 +368,14 @@ defmodule SixnetWeb.Overlay.HeadControllerTest do
       end
     end
 
-    # The ceiling itself is a cursor, not a refusal: the refusal starts one
-    # past what the column can hold.
+    # The ceiling itself is a cursor: it is compared with the stream, and is
+    # past its end. An empty stream has no horizon to report.
     test "the largest cursor the column can hold is still a cursor", ctx do
       assert ctx.conn
              |> authed()
              |> bounded(deadline_ms: 0)
              |> get(~p"/overlay/head/changes?since=9223372036854775807")
-             |> response(200) == ""
+             |> json_response(410) == %{"error" => "behind_horizon", "compaction_horizon" => nil}
     end
 
     # `paused_until` is written by the S9 live-fire and by nothing else. The

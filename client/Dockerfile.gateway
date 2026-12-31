@@ -1,8 +1,10 @@
 # 6net's platform gateway: cmd/6net-gateway in a container.
 #
-# Build from the repository root:
+# Build from the repository root (or `make gateway-image` in client/). The
+# context is the root, not client/, because the licence the image carries is
+# there:
 #
-#   docker build --platform linux/amd64 -f client/Dockerfile.gateway client/
+#   docker build --platform linux/amd64 -f client/Dockerfile.gateway .
 #
 # Runtime contract
 #
@@ -26,6 +28,9 @@
 #   Exit codes   2 is fatal and must not be restarted into (a missing variable,
 #                or the control plane refusing OVERLAY_INGRESS_SECRET at boot);
 #                75 is retryable. Use a bounded `on-failure` restart policy.
+#   Licences     /usr/share/doc/6net-gateway/LICENSE is 6net's, and
+#                THIRD-PARTY-NOTICES.txt beside it has those of everything
+#                compiled into the binary, genscale's first.
 
 # The Go version is client/go.mod's.
 ARG GO_VERSION=1.26.4
@@ -40,21 +45,26 @@ ARG TARGETARCH=amd64
 ARG VERSION=unreleased
 ARG COMMIT=
 
-WORKDIR /src
+WORKDIR /src/client
 
-COPY go.mod go.sum ./
+COPY client/go.mod client/go.sum ./
 RUN go mod download
 
-COPY . .
+COPY client/ ./
 
 # The distribution profile: CGO off and the restricted tags, so the gateway
-# opens no PeerAPI listener and carries no exit-node or Taildrop code.
+# opens no PeerAPI listener and carries no exit-node, Taildrop or web page code.
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build \
       -trimpath \
-      -tags ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop \
+      -tags ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop,ts_omit_webclient \
       -ldflags "-s -w -X github.com/sho/6net/client/internal/version.Connector=${VERSION} -X github.com/sho/6net/client/internal/version.Commit=${COMMIT}" \
       -o /out/6net-gateway \
       ./cmd/6net-gateway
+
+# The tags above are this file's own, so what they leave out is checked here.
+RUN release/without-web-page.sh /out/6net-gateway
+
+RUN release/notices.sh /out/6net-gateway /out/THIRD-PARTY-NOTICES.txt
 
 FROM debian:${DEBIAN_VERSION}
 
@@ -69,6 +79,8 @@ RUN mkdir -p /var/lib/6net-gateway \
   && chmod 0700 /var/lib/6net-gateway
 
 COPY --from=builder /out/6net-gateway /usr/local/bin/6net-gateway
+COPY LICENSE /usr/share/doc/6net-gateway/LICENSE
+COPY --from=builder /out/THIRD-PARTY-NOTICES.txt /usr/share/doc/6net-gateway/THIRD-PARTY-NOTICES.txt
 
 # Fails the build, not the deploy, if the binary cannot run here.
 RUN /usr/local/bin/6net-gateway --version

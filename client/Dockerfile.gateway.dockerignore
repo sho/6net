@@ -1,0 +1,8 @@
+# The context of client/Dockerfile.gateway is the repository root: only the
+# client's source and the licence go to the builder.
+*
+!LICENSE
+!client
+client/dist
+client/6net
+client/6net-gateway

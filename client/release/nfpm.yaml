@@ -16,10 +16,23 @@ priority: optional
 maintainer: The 6net authors
 vendor: 6net
 homepage: https://6net.io
-license: MIT
+# Every licence that something compiled into the binary is under. The .rpm
+# carries this field, and the Homebrew formula in package.sh says the same. A
+# .deb has no such field: its copyright file holds the texts.
+#
+# It is derived from the modules `go version -m` lists in the four release
+# binaries, each module's licence files at that version, as notices.sh reads
+# them, and Go's own licence. A module under several counts with each. Go's own
+# library counts by its licence file, and the notices inside single source files
+# of it are left out. Derive it again whenever the engine or a dependency
+# changes.
+license: Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND MIT
+# The first line is the package's summary.
 description: |-
-  Client for 6net, an IPv6-only overlay network.
-  One device joins once and gets an address in each of its organizations.
+  6net client: one device in many organizations, nothing open by default
+  A device joins once and holds a separate address in each organization it
+  belongs to. Another device reaches it only where a service is shared with it
+  or the organization's access policy allows it.
 
 rpm:
   # Not the machine that happened to build it.

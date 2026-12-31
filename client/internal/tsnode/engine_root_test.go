@@ -3,6 +3,7 @@
 package tsnode
 
 import (
+	"context"
 	"net"
 	"net/netip"
 	"os"
@@ -10,12 +11,14 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sho/6net/client/internal/product"
 
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tstun"
 	"tailscale.com/tsd"
+	"tailscale.com/types/logger"
 	"tailscale.com/wgengine/router"
 )
 
@@ -25,9 +28,9 @@ import (
 // routing is genscale's, not Tailscale's: table 66 behind rules 5110-5170,
 // never table 52, and its rules gone once it is closed.
 //
-// The full join — engine, backend, login, Running, kernel sockets on the
-// overlay — needs a control server, and is proved live (the slice's Gates),
-// not here.
+// The full join (engine, backend, login, Running) is the next test's, against a
+// control server of its own. Kernel sockets on the overlay need a head, and are
+// proved live (the slice's Gates), not here.
 //
 // Run as root: go test -tags interface_root ./internal/tsnode/
 func TestTheRouterPutsTheOverlayOnARealInterfaceAndTakesItOff(t *testing.T) {
@@ -134,6 +137,35 @@ func TestTheRouterPutsTheOverlayOnARealInterfaceAndTakesItOff(t *testing.T) {
 	if _, err := net.InterfaceByName(devName); err == nil {
 		t.Fatalf("%s is still there after the TUN was closed", devName)
 	}
+}
+
+// Interface mode's own start puts the rule of service_address.go in front of
+// the engine: a node brought up on a real TUN, and the kernel's own sockets
+// asking the service address what TestOnlyDNSIsLetThroughToTheServiceAddress
+// asks it.
+func TestInterfaceModeLetsOnlyDNSThroughToTheServiceAddress(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	if runtime.GOOS != "darwin" {
+		if _, err := net.InterfaceByName(tunName(runtime.GOOS, product.Default())); err == nil {
+			t.Skipf("%s already exists on this host", tunName(runtime.GOOS, product.Default()))
+		}
+	}
+	quietLibrary()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	control := serviceAddressControl(t)
+	node, err := Up(ctx, Options{ControlURL: control.HTTPTestServer.URL, AuthKey: "test", Hostname: "names",
+		Dir: t.TempDir(), Interface: true, Logf: logger.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	onlyDNSAnswers(t, ctx, func(ctx context.Context, network string, to netip.AddrPort) (net.Conn, error) {
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, network, to.String())
+	})
 }
 
 // The cleanup the engine runs at every start, and `cleanup --interface` after

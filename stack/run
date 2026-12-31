@@ -21,7 +21,7 @@ umask 077
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=$(cd "$HERE/.." && pwd -P)
 CACHE=${STACK_CACHE:-$HERE/.cache}
-TAGS=ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop
+TAGS=ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop,ts_omit_webclient
 
 # shellcheck source=stack.lock
 . "$HERE/stack.lock"
@@ -342,13 +342,7 @@ registry:
   url: $CONTROL
   cache_path: $RUN/head/registry-cache.json
 EOF
-  (
-    REGISTRY_BEARER=$(cat "$RUN/secrets/head-shared")
-    export REGISTRY_BEARER
-    exec "$HEAD_BIN" serve -c "$RUN/head/config.yaml"
-  ) > "$RUN/log/head.log" 2>&1 &
-  started head $!
-  disown
+  launch_head
   wait_until 30 "the head" http_ok "$HEAD/health"
 
   # What the control plane calls the head with: a user to mint keys for, and
@@ -357,6 +351,17 @@ EOF
   HEAD_USER_ID=$(head_cli users list -o json 2>/dev/null | jq -r '.[0].id')
   head_cli apikeys create --expiration 24h 2>/dev/null | tail -n 1 | tr -d '\n' > "$RUN/secrets/head-api-key"
   [ -s "$RUN/secrets/head-api-key" ] || die "the head minted no API key"
+}
+
+# launch_head: starts the head's process on the configuration written for it.
+launch_head() {
+  (
+    REGISTRY_BEARER=$(cat "$RUN/secrets/head-shared")
+    export REGISTRY_BEARER
+    exec "$HEAD_BIN" serve -c "$RUN/head/config.yaml"
+  ) >> "$RUN/log/head.log" 2>&1 &
+  started head $!
+  disown
 }
 
 # The control plane, as the release a deployment runs, with the settings
@@ -387,6 +392,7 @@ OVERLAY_DERP_STUN_PORT=$STUN_PORT
 OVERLAY_DERP_REGION_ID=900
 OVERLAY_DERP_REGION_CODE=stack
 OVERLAY_DERP_REGION_NAME=Stack
+SERVICE_KINDS=true
 DEPLOY_DESTINATION=staging
 RELEASE_DISTRIBUTION=none
 RELEASE_TMP=$RUN/control-tmp
@@ -541,15 +547,21 @@ EOF
       {:error, :already_up} -> :ok
     end'
   quietly accounts-migrate.log accounts_run bin/migrate
+  launch_accounts
+  wait_until 60 "the accounts service" http_ok "$ACCOUNTS/readyz"
+}
+
+# launch_accounts: starts the accounts service's process on the settings
+# written for it.
+launch_accounts() {
   (
     set -a
     # shellcheck disable=SC1091
     . "$RUN/secrets/accounts.env"
     exec "$ACCOUNTS_REL/bin/server"
-  ) > "$RUN/log/accounts.log" 2>&1 &
+  ) >> "$RUN/log/accounts.log" 2>&1 &
   started accounts $!
   disown
-  wait_until 60 "the accounts service" http_ok "$ACCOUNTS/readyz"
 }
 
 accounts_run() { # a command of the release, with the service's settings
@@ -591,6 +603,13 @@ ACCOUNTS_UP=
 for id in $WITH_ACCOUNTS; do
   case ",$ONLY," in ",," | *",$id,"*) ACCOUNTS_UP=1 ;; esac
 done
+
+# The restore drill makes databases, and copies the head's.
+case ",$ONLY," in *,ac,*)
+  [ -z "${STACK_DATABASE_URL:-}" ] || die "scenario ac needs a cluster of the run's own: unset STACK_DATABASE_URL"
+  command -v sqlite3 > /dev/null || die "sqlite3 is needed for scenario ac and is not on PATH"
+  ;;
+esac
 
 build_head
 build_relay

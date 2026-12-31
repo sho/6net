@@ -3,8 +3,8 @@
 # run. Each one asserts on an HTTP request sent over the overlay between two
 # devices.
 #
-# The control plane has three tenants here. Scenarios a to f, k to n, t and v
-# to z drive it as the first, a script with a credential, over /api/v1.
+# The control plane has three tenants here. Scenarios a to f, k to n, t, v to
+# z and ab drive it as the first, a script with a credential, over /api/v1.
 # Scenarios g to j and aa go through the second, the accounts service: a person
 # signs in there with the link in a mail, and each of their devices joins with
 # `6net login`. Scenarios p to s are about one device that both of those hold.
@@ -45,10 +45,11 @@ title_o="the gateway is moved to another node by the operator's commands, under 
 title_y="forty devices registered in one organisation: a device that joins costs the head few reads of the control plane, none is refused, and a path revoked while three join closes at once"
 title_z="a device exported to another organisation, as its person joins that one and leaves it: one address, its person's there while they are a member and the link's otherwise, and what was opened for it the one way is closed the other"
 title_aa="an owner lets a person's devices into an organisation, takes one out and lets it back, and its person keeps it out: each on its page, and the person's other device and own organisation go on"
+title_ab="kinds of service a tenant defined: who reaches a service of each is what its definition says, and retiring a kind leaves its services as they are"
 
 # The scenarios that sign a person in. stack/run builds and starts the
 # accounts service only when one of them is to run.
-WITH_ACCOUNTS="g h i j p q r s u aa"
+WITH_ACCOUNTS="g h i j p q r s u aa ac"
 
 # A scenario is added by writing its scenario_<letter> and title_<letter> here
 # and putting the letter in ORDER. What one can use is here already: two
@@ -147,7 +148,7 @@ place_gateway() { # NETWORK
 # then one a minute, and a device waits for it, so the later ones are named by
 # the time their scenario comes. Scenario f is about the first few, and runs
 # before this. Only those of the scenarios that are to run are made.
-NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme k-acme l-acme m-acme n-acme p-acme q-acme r-acme s-acme t-acme u-acme v-acme v-north v-south v-wait w-north x-north x-south y-acme z-north z-south o-acme o-north"
+NETWORKS="a-acme b-north b-south c-acme d-acme e-acme h-acme k-acme l-acme m-acme n-acme p-acme q-acme r-acme s-acme t-acme u-acme v-acme v-north v-south v-wait w-north x-north x-south y-acme z-north z-south ab-acme o-acme o-north"
 
 prepare_networks() { # "a,c" or nothing for all
   local slug id
@@ -1884,6 +1885,41 @@ lapses() {
   took=$((SECONDS - began))
 }
 
+# lapse_recorded NODE: when the control plane recorded the lapse of the one
+# claim on the device that has lapsed, in seconds since 1970. The API says that
+# a claim has lapsed from the instant of its time, recorded or not, and a
+# connection's limit is counted from the record, so it is read from the stack's
+# own control database, as rendered reads. Waited for a minute and a half: the
+# job that records what a claim's own job missed runs every minute.
+lapse_recorded() {
+  local at deadline=$((SECONDS + 90))
+  until
+    at=$(NODE=$1 control_eval '
+      {:ok, rows, _started} =
+        Ecto.Migrator.with_repo(Sixnet.Repo, fn repo ->
+          repo.query!(
+            "SELECT extract(epoch FROM lapsed_at)::text FROM node_claims WHERE node_id = $1 AND ended_at IS NULL AND lapsed_at IS NOT NULL",
+            [Ecto.UUID.dump!(System.fetch_env!("NODE"))]
+          ).rows
+        end)
+      IO.puts(["lapsed_at=" | List.flatten(rows)])' 2> /dev/null | sed -n 's/^lapsed_at=//p')
+    [ -n "$at" ]
+  do
+    [ "$SECONDS" -lt "$deadline" ] || fail "90 s on, the control plane has not recorded the lapse of a claim on the device"
+    sleep 1
+  done
+  printf '%s\n' "$at"
+}
+
+# held_until_withdrawn NAME: the stream flowed until $withdrawn: each end had
+# a line in the three seconds before it or since, and no error before it.
+held_until_withdrawn() {
+  jq -es --argjson w "$withdrawn" 'length == 2 and all(.[];
+      .last_rx_at > $w - 3 and ([(.read_err_at // empty), (.write_err_at // empty)] | all(. >= $w)))' \
+    "$RUN/streams/$1.dial.json" "$RUN/streams/$1.listen.json" > /dev/null 2>&1 ||
+    fail "the stream $1 did not flow until access to it was withdrawn: $(ends "$1")"
+}
+
 # unchanged WHAT BEFORE NOW: the two readings are the same, to the byte.
 unchanged() {
   cmp -s "$2" "$3" || fail "$1: $(jq -rn --slurpfile was "$2" --slurpfile is "$3" '
@@ -1892,7 +1928,7 @@ unchanged() {
 }
 
 scenario_u() {
-  local net anet ada bob a b c a2 slug node pid at late
+  local net anet ada bob a b c a2 slug node pid at late withdrawn
   net=$(net u-acme)
   ada=$(person u-ada "$net")
   bob=$(person u-bob "$net")
@@ -1923,7 +1959,16 @@ scenario_u() {
   # The tenant that enrolled the device lets its claim lapse. Its claim is the
   # older one, so the device's gateway is its: this is the lapse that moves
   # the most. The accounts tenant is asked what it is shown before and after.
+  # The device holds a stream open in each organisation all the while.
   reaches "and still reaches its peer in the organisation that enrolled it" u1 "$a" u2 "$b" 8080
+  mkdir -p "$RUN/streams"
+  accepts u2 "$b" 8081
+  share u2 "$net" 8081 u1 > /dev/null
+  accepts u3 "$c" 8081
+  account u3 share 8081 --org "$slug" --kind ssh > /dev/null || fail "6net share was refused"
+  stream u-held u1 "$a" "$b" 8081
+  stream u-other u1 "$a2" "$c" 8081
+  flows "the device holds a stream open in each organisation" u-held u-other
   TENANT=accounts shown "$anet" "$node" > "$RUN/u-accounts.before"
   at=$(jq -rn 'now + 20 | todate')
   api_ok PUT "/nodes/$node/claim-expiry" "$(jq -n --arg t "$at" '{expires_at: $t, shorten: true}')" > /dev/null
@@ -1931,6 +1976,12 @@ scenario_u() {
   late=$((took > 20 ? took - 20 : 0))
   closes "the scripted tenant's claim lapsed" u1 "$a" "$b" 8080
   ok "the scripted tenant's claim lapses: the control plane says so ${late}s after the time it was given, and ${took}s on the device is out of its organisation"
+  withdrawn=$(lapse_recorded "$node")
+  held_until_withdrawn u-held
+  severed "after the lapse was recorded, $(jq -n --arg t "$at" --argjson w "$withdrawn" '($w - ($t | fromdate)) * 10 | round / 10') s after the claim's time" u-held
+  told_why u-held
+  no_end u-held
+  flows "the stream it holds in the person's organisation flowed throughout" u-other
   reaches "in the person's organisation its traffic goes on" u1 "$a2" u3 "$c" 8080
   TENANT=accounts shown "$anet" "$node" > "$RUN/u-accounts.lapsed"
   unchanged "the scripted tenant's claim lapsed, and what the accounts tenant is shown of the device changed" \
@@ -1943,6 +1994,8 @@ scenario_u() {
   api_ok PUT "/nodes/$node/claim-expiry" '{"expires_at": null}' > /dev/null
   knows u1 2
   reaches "the scripted tenant renews: the device is back in its organisation" u1 "$a" u2 "$b" 8080
+  stream u-again u1 "$a" "$b" 8081
+  flows "a stream opens again on the path the claim's lapse closed, and the one in the person's organisation never stopped" u-again u-other
   reaches "its traffic in the person's organisation goes on" u1 "$a2" u3 "$c" 8080
   TENANT=accounts shown "$anet" "$node" > "$RUN/u-accounts.renewed"
   unchanged "the scripted tenant's claim was renewed, and what the accounts tenant is shown of the device changed" \
@@ -3460,9 +3513,10 @@ scenario_v() {
 # tenant holds, and says so when asked. What keeps the door there is that
 # nothing of it listens.
 
-# behind SOCKET: a program on this machine that is no device and knows nothing
-# of 6net accepts streams on that socket, as the program behind a door does.
-behind() {
+# stands_behind SOCKET: a program on this machine that is no device and knows
+# nothing of 6net accepts streams on that socket, as the program behind a door
+# does.
+stands_behind() {
   "$RUN/bin/stackprobe" --door "$1" --streams "$RUN/streams" >> "$RUN/log/door.log" 2>&1 &
   started dev-door $!
   local deadline=$((SECONDS + 15))
@@ -3484,9 +3538,9 @@ machine_joined() {
 # runner NAME NETWORK SOCKET: a machine of the tenant's own joins the network
 # and carries its runner's door to that socket, as a runner's host does: the
 # daemon with `--forward vmrunner=SOCKET`. Waits for it to have joined, as
-# device does.
+# device does. With no SOCKET it is a machine that has no runner.
 runner() {
-  local name=$1 net=$2 socket=$3 machine deadline=$((SECONDS + 150))
+  local name=$1 net=$2 socket=${3:-} machine deadline=$((SECONDS + 150))
   machine=$(uuid)
   mkdir -m 700 "$RUN/dev/$name"
   api_ok PUT "/networks/$net/subjects/$machine" "$(jq -n --arg l "$name" '{kind: "machine", label: $l}')" > /dev/null
@@ -3494,7 +3548,7 @@ runner() {
   (
     export TS_DEBUG_USE_DERP_HTTP=1
     exec "$RUN/bin/stackprobe" --state-dir "$RUN/dev/$name" --control "$RUN/dev/$name.sock" \
-      --origin "$CONTROL" --file "$RUN/dev/$name.enrollment" --hostname "$name" --forward "vmrunner=$socket"
+      --origin "$CONTROL" --file "$RUN/dev/$name.enrollment" --hostname "$name" ${socket:+--forward "vmrunner=$socket"}
   ) >> "$RUN/log/dev-$name.log" 2>&1 &
   started "dev-$name" $!
   until machine_joined "$name" "$net" > /dev/null 2>&1; do
@@ -3679,7 +3733,7 @@ scenario_w() {
   # A machine of the scripted tenant's own that runs computers, and the
   # program its runner is. Its heartbeat says it has a runner, which declares
   # the door and no more.
-  behind "$socket"
+  stands_behind "$socket"
   runner w1 "$north" "$socket"
   a_n=$(address w1 "$north")
   door_of "$north" w1
@@ -4350,18 +4404,104 @@ scenario_o() {
   reaches "and a device reaches its peer" o1 "$a" o2 "$b" 8080
 }
 
+# of_kind KIND PORT: puts a service of that kind on the port of scenario ab's
+# machine, approved, and prints its id.
+of_kind() {
+  api_ok PUT "/networks/$net/nodes/$(node ab2)/services/$2" "$(jq -n --arg k "$1" '{kind: $k, approve: true}')" |
+    jq -er --arg k "$1" 'select(.kind == $k and .state == "approved") | .id' ||
+    fail "a service of the kind $1 was put on port $2 and is not answered as an approved one of that kind"
+}
+
+# opened SERVICE: asks for a path from scenario ab's device to the service. The
+# answer is the API's.
+opened() {
+  api POST "/networks/$net/reach" \
+    "$(jq -n --arg n "$(node ab1)" --arg s "$1" --arg e "$(later)" '{node_id: $n, service_id: $s, expires_at: $e}')"
+}
+
+# answered WHAT STATUS ERROR: how the API answered last, in $RUN/ab.answer.
+answered() {
+  [ "$(cat "$RUN/api.status")" = "$2" ] && [ "$(jq -r .error "$RUN/ab.answer")" = "$3" ] ||
+    fail "$1: answered $(cat "$RUN/api.status") $(head -c 200 "$RUN/ab.answer"), and not $2 $3"
+  ok "$1: $2 $3"
+}
+
+scenario_ab() {
+  local net pat a b printer console agent
+  net=$(net ab-acme)
+  pat=$(person ab-pat "$net")
+  device ab1 "$net" "$pat"
+  runner ab2 "$net"
+  a=$(address ab1 "$net")
+  b=$(address ab2 "$net")
+  mkdir -p "$RUN/streams"
+
+  # One kind for each answer to who reaches it.
+  api_ok PUT /service-kinds/printer '{"reach": "open"}' > /dev/null
+  api_ok PUT /service-kinds/console '{"reach": "owner"}' > /dev/null
+  api_ok PUT /service-kinds/agent '{"reach": "gateway"}' > /dev/null
+  TENANT=other api_ok GET /service-kinds > "$RUN/ab.answer"
+  jq -e '[.kinds[].name] | any(. == "printer" or . == "console" or . == "agent") | not' "$RUN/ab.answer" > /dev/null ||
+    fail "another tenant is shown the kinds this one defined"
+  ok "a tenant defines three kinds of its own, and another tenant is shown none of them"
+
+  # Open: whoever is given a path, and the gateway.
+  listen ab2 "$b" 9401
+  accepts ab2 "$b" 9402
+  printer=$(of_kind printer 9401)
+  blocked "a service of an open kind is closed until a path is opened to it" ab1 "$a" "$b" 9401
+  opened "$printer" > "$RUN/ab.answer"
+  reaches "and then the device the path is from reaches it" ab1 "$a" ab2 "$b" 9401
+  printer=$(of_kind printer 9402)
+  leased ab-printer "$net" "$printer"
+  ok "the organisation's gateway reaches one too: a stream through a lease flows"
+
+  # Owner: whoever is given a path, and not the gateway.
+  listen ab2 "$b" 9403
+  console=$(of_kind console 9403)
+  opened "$console" > "$RUN/ab.answer"
+  reaches "a service of an owner's kind is reached by the device a path was opened from" ab1 "$a" ab2 "$b" 9403
+  api GET "/networks/$net/services/$console/lease-request" > "$RUN/ab.answer"
+  answered "no lease is given to it" 409 not_leasable
+
+  # Gateway: the gateway, and nobody by a path or by a policy.
+  listen ab2 "$b" 9404
+  accepts ab2 "$b" 9405
+  listen ab2 "$b" 9406
+  agent=$(of_kind agent 9404)
+  opened "$agent" > "$RUN/ab.answer"
+  answered "no path is opened to a service of a gateway's kind" 409 gateway_only
+  agent=$(of_kind agent 9405)
+  leased ab-agent "$net" "$agent"
+  ok "the organisation's gateway reaches one: a stream through a lease flows"
+  api_ok PUT "/networks/$net/policy" \
+    "$(jq -n '{policy: ({acls: [{action: "accept", src: ["*"], dst: ["*:*"]}]} | tojson)}')" > /dev/null
+  reaches "under a policy that opens every port of every device, the device reaches a port with no service" ab1 "$a" ab2 "$b" 9406
+  blocked "and not the port of the gateway's kind" ab1 "$a" "$b" 9404
+
+  api_ok DELETE /service-kinds/printer > /dev/null
+  api PUT "/networks/$net/nodes/$(node ab2)/services/9407" '{"kind": "printer", "approve": true}' > "$RUN/ab.answer"
+  answered "a kind that is retired takes no new service" 409 kind_retired
+  reaches "a service of it that stands is reached as before" ab1 "$a" ab2 "$b" 9401
+  flows "and the streams through the leases never stopped" ab-printer ab-agent
+}
+
 # Scenario f runs first: it is about a gateway that has not been asked for a
 # certificate lately, and the other scenarios' organisations ask for several.
 # Scenario o runs after the others but v: it moves the gateway to another node
 # and stops the one the others restart and read the log of. Scenario v runs
 # last: it leaves an organisation without its gateway, and a device that joins
 # after that cannot enrol.
-ORDER="f a b c d e k l m n w g h i j p q r s u aa x y z t o v"
+ORDER="f a b c d e k l m n w g h i j p q r s u aa x y z ab t o v"
 
-run_scenarios() { # "a,c" or nothing for all
+# shellcheck source=restore.sh
+. "$HERE/restore.sh"
+
+run_scenarios() { # "a,c" or nothing for all but those in $ALONE
   local wanted=${1:-} id title known step said code failed=0 lines= prepared=
-  for id in $ORDER; do
+  for id in $ORDER $ALONE; do
     case ",$wanted," in ",," | *",$id,"*) ;; *) continue ;; esac
+    case " $ALONE :$wanted" in *" $id "*:) continue ;; esac
     if [ "$id" != f ] && [ -z "$prepared" ]; then
       (prepare_networks "$wanted") || die "the scenarios' organisations could not be made"
       prepared=1

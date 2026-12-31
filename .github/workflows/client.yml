@@ -2,9 +2,9 @@ name: client
 
 on:
   push:
-    paths: ['client/**', '.github/workflows/client.yml']
+    paths: ['client/**', 'LICENSE', '.github/workflows/client.yml']
   pull_request:
-    paths: ['client/**', '.github/workflows/client.yml']
+    paths: ['client/**', 'LICENSE', '.github/workflows/client.yml']
 
 permissions:
   contents: read
@@ -17,7 +17,7 @@ jobs:
         working-directory: client
     env:
       CGO_ENABLED: '0'
-      TAGS: ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop
+      TAGS: ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop,ts_omit_webclient
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -32,11 +32,21 @@ jobs:
       - run: go test -race -timeout 10m ./internal/tsnode
         env:
           CGO_ENABLED: '1'
+      # Interface mode's own start needs a TUN, and so root. A test that skips
+      # itself passes, so what is asked for is the line that says it ran.
+      - name: Interface mode lets only DNS through to the engine's service address
+        run: |
+          set -o pipefail
+          go test -tags interface_root -exec sudo -count=1 -v \
+            -run '^TestInterfaceModeLetsOnlyDNSThroughToTheServiceAddress$' ./internal/tsnode | tee "$RUNNER_TEMP/interface.log"
+          grep -F -e '--- PASS: TestInterfaceModeLetsOnlyDNSThroughToTheServiceAddress' "$RUNNER_TEMP/interface.log"
       - run: go build ./cmd/6net
       - run: go build ./cmd/6net-gateway
       - run: go test -tags "$TAGS" ./...
       - run: go build -tags "$TAGS" ./cmd/6net
       - run: go build -tags "$TAGS" ./cmd/6net-gateway
+      - name: The engine's web page is not in the gateway
+        run: release/without-web-page.sh 6net-gateway
       - run: GOOS=linux GOARCH=amd64 go build -tags "$TAGS" -o /dev/null ./cmd/6net-gateway
 
   # The platform gateway's image, built without publishing it.
@@ -49,7 +59,7 @@ jobs:
 
       - uses: docker/build-push-action@v6
         with:
-          context: client
+          context: .
           file: client/Dockerfile.gateway
           platforms: linux/amd64
           push: false

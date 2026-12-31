@@ -67,8 +67,9 @@ the contract tests against it, and throws it all away:
     test/e2e/run
 
 It needs `psql`, `openssl`, `curl` and `python3`, and a Postgres server that
-`postgres`/`postgres` can use on `localhost` (or `PGHOST`, `PGUSER`,
-`PGPASSWORD`).
+`postgres`/`postgres` can use on `localhost`. `PGPORT` names its port, for the
+control plane's database and for this service's test database. `PGHOST`,
+`PGUSER` and `PGPASSWORD` are for the control plane's database only.
 
 ## Running a release
 
@@ -704,7 +705,8 @@ nothing of it is kept here, so:
   well for a device that is not listed in the organisation, for whatever
   reason;
 - a device is not kept out of its person's own organisation. That is where this
-  service reads that a device is there at all;
+  service reads that a device is there at all. Whoever calls the control API
+  with this service's credential keeps to that too;
 - 6net does not say that a person keeps a device out. An owner sees that the
   device is not there.
 
@@ -886,6 +888,9 @@ credential is swapped for another tenant's, "not found" no longer means
 "already removed". The service stops sending when it notices, and repairs
 nothing by itself. It is then **paused**: people can sign in and make changes,
 and the changes wait.
+
+[`docs/restore.md`](../docs/restore.md) has the order in which every part of an
+installation is restored, and where this section comes in it.
 
 It cannot notice every restore. So **whenever either database is restored,
 pause this service before it and `control/` are running together again**:

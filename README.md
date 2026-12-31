@@ -24,7 +24,7 @@ no client product sign in to 6net directly, at <https://login.6net.io>.
 | [`accounts/`](accounts/) | The sign-in service, in Elixir: accounts, organisations, invitations and devices for people who use no client product. It is one tenant of the control API, as any client product is |
 | [`client/`](client/) | The client, in Go: the `6net` command and daemon, the `6net-gateway` that stands between nodes and the control plane, and a library for embedding the client in another program |
 | [`site/`](site/) | The home page at 6net.io: static files, with no build step |
-| [`docs/`](docs/) | [The access policy language](docs/policy.md), two runbooks, and the designs and plans the code was built from, under [`docs/superpowers/`](docs/superpowers/) |
+| [`docs/`](docs/) | [The access policy language](docs/policy.md), the runbooks, and the designs and plans the code was built from, under [`docs/superpowers/`](docs/superpowers/) |
 
 Three more parts are repositories of their own. None is a submodule.
 
@@ -80,11 +80,11 @@ As of 28 December 2026:
 - genscale and headscale are forks and keep their upstream licence,
   BSD-3-Clause.
 - **A built client is not MIT alone.** The `6net` and `6net-gateway` binaries
-  compile genscale in, so each carries 6net's code under MIT and the fork's
-  under BSD-3-Clause, and its other Go dependencies under their own licences.
-  BSD-3-Clause asks that a copy in binary form come with the fork's copyright
-  notice and licence text: see
-  [genscale's `LICENSE`](https://github.com/gentility-ai/genscale/blob/main/LICENSE).
+  compile in genscale, Go's own library and other Go modules, and each part
+  keeps its licence. What `6net` holds is under Apache-2.0, BSD-2-Clause,
+  BSD-3-Clause, ISC and MIT. The copyright notices and licence texts are in
+  `THIRD-PARTY-NOTICES.txt`, which comes with every release artifact: see
+  [the client's README](client/README.md#licence).
 
 ## History
 

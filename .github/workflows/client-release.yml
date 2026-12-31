@@ -107,6 +107,16 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: make release-binaries VERSION="$VERSION" COMMIT="$GITHUB_SHA"
 
+      # All four of them: a platform with no binary is a failure too.
+      - name: The engine's web page is not in them
+        run: |
+          binaries=(client/dist/bin/*/6net)
+          if [ "${#binaries[@]}" -ne 4 ]; then
+            echo "::error::Not the four binaries of a release: ${binaries[*]}"
+            exit 1
+          fi
+          client/release/without-web-page.sh "${binaries[@]}"
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: binaries
@@ -195,7 +205,9 @@ jobs:
 
       - name: Check a client reads the manifest
         working-directory: client
-        run: go run ./release/sign check dist/manifest.json
+        run: |
+          make signer OUT="$RUNNER_TEMP/sign"
+          "$RUNNER_TEMP/sign" check dist/manifest.json
 
       - name: Check the checksums and the manifest
         working-directory: client/dist
@@ -409,7 +421,7 @@ jobs:
 
       - name: Build the signer
         working-directory: client
-        run: go build -o "$RUNNER_TEMP/sign" ./release/sign
+        run: make signer OUT="$RUNNER_TEMP/sign"
 
       # The key is in the environment of this one step and of one program.
       # It refuses a key the client at this commit does not trust.

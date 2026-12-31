@@ -1,4 +1,4 @@
-TAGS := ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop
+TAGS := ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop,ts_omit_webclient
 
 # A release is stamped with its version (0.3.4, no leading v) and the commit it
 # was built from. An unstamped build says "unreleased".
@@ -12,15 +12,21 @@ RELEASE_LDFLAGS := -s -w -X $(VERSION_PKG).Connector=$(VERSION) -X $(VERSION_PKG
 # go.mod's Go version, exactly: a newer local toolchain would build different bytes.
 RELEASE_GO := go$(shell sed -n 's/^go //p' go.mod)
 
-.PHONY: build gateway gateway-image test release release-binary release-binaries release-packages image
+.PHONY: build gateway gateway-image signer test release release-binary release-binaries release-packages image
 build:
 	CGO_ENABLED=0 go build -tags $(TAGS) ./cmd/6net
 
 gateway:
 	CGO_ENABLED=0 go build -tags $(TAGS) ./cmd/6net-gateway
 
+# Its context is the repository root, where the licence is.
 gateway-image:
-	docker build --platform linux/amd64 -f Dockerfile.gateway -t 6net-gateway .
+	docker build --platform linux/amd64 -f Dockerfile.gateway -t 6net-gateway ..
+
+# The program that signs a release's manifest.json, at OUT. It is handed the
+# release key, and it links the engine, so it has the restricted profile too.
+signer:
+	CGO_ENABLED=0 go build -tags $(TAGS) -o $(OUT) ./release/sign
 
 test:
 	go test ./...

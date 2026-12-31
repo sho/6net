@@ -78,21 +78,28 @@ future ACME DNS-01 certs.
 1. Build/push the `control/` `linux/amd64` release image from `sho/6net` `main`
    (`control/Dockerfile`) and deploy it to the staging host.
    - Keep `DEPLOY_DESTINATION=staging`.
-   - **Leave `LOGIN_ORIGIN` unchanged.** `LOGIN_ORIGIN` is installation-wide
-     until PR 6 and is written into every node's config; changing it on a
-     shared staging control plane would send Gentility staging nodes to
-     `accounts/` to sign in. The standalone `6net` CLI does not read it.
+   - **Leave `LOGIN_ORIGIN` unchanged.** It is written into the config of every
+     node whose tenant has no `login_origin` of its own, and a device refuses a
+     config that names another origin than the one it holds. The `native`
+     tenant gets a `login_origin` below, so its devices are given that one. See
+     `control/README.md`, "The origin a device holds".
    - Keep `OVERLAY_BASE_DOMAIN` matched to the staging head (`staging.6net.io`
      or `staging.6node.net`).
    - Run database migrations before starting the new version:
      ```sh
      bin/migrate
      ```
-2. Create the native identity tenant once (save the printed bearer credential
-   into the staging secret store as `CONTROL_CREDENTIAL` for `accounts/` — it
-   is printed only once):
+2. Create the native identity tenant once, with the address of `accounts/` as
+   its `login_origin` (save the printed bearer credential into the staging
+   secret store as `CONTROL_CREDENTIAL` for `accounts/` — it is printed only
+   once):
    ```sh
-   bin/sixnet eval 'Sixnet.Release.create_tenant("native", max_networks: 20_000)'
+   bin/sixnet eval 'Sixnet.Release.create_tenant("native", max_networks: 20_000, login_origin: "https://login-staging.6net.io")'
+   ```
+   If the tenant is there already, set it before its first device joins, and do
+   not change it after:
+   ```sh
+   bin/sixnet eval 'Sixnet.Release.set_login_origin("<tenant id>", "https://login-staging.6net.io")'
    ```
 3. If the staging platform gateway is not placed yet, bootstrap it (idempotent;
    does nothing if already placed; see `control/README.md` under "The gateway"
@@ -137,7 +144,7 @@ Required environment variables (from `accounts/config/runtime.exs`):
 | `DATABASE_URL` | `ecto://sixnet_accounts:<PASS>@<HOST>/sixnet_accounts` |
 | `SECRET_KEY_BASE` | 64+ byte random secret (`mix phx.gen.secret`) |
 | `CONTROL_URL` | Private URL to staging `control/` main listener — e.g. the container service address on the shared Docker network (`http://sixnet-control:4000`), or `http://127.0.0.1:4000` only if using host networking |
-| `CONTROL_CREDENTIAL` | Bearer token printed by `Sixnet.Release.create_tenant("native", max_networks: 20_000)` |
+| `CONTROL_CREDENTIAL` | Bearer token that `Sixnet.Release.create_tenant` printed for `native` |
 | `SMTP_URL` | `smtp://USER:PASS@HOST:587` (mandatory STARTTLS) or `smtps://USER:PASS@HOST:465` (implicit TLS); strict CA verification enforced |
 | `MAIL_FROM` | `6net Staging <login@6net.io>` |
 | `TRUSTED_PROXY` | Comma-separated IP/CIDR that `accounts/` sees as `conn.remote_ip` (e.g. reverse proxy IP/CIDR, or the Docker bridge gateway behind Docker's userland proxy; plus Cloudflare CIDRs if orange-clouded) |
@@ -181,7 +188,7 @@ e.g. `GOOS=linux GOARCH=amd64`):
 
 ```sh
 cd client
-CGO_ENABLED=0 go build -tags ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop -o 6net ./cmd/6net
+CGO_ENABLED=0 go build -tags ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop,ts_omit_webclient -o 6net ./cmd/6net
 ```
 
 Setup prefix order: Bob signs up first at `https://login-staging.6net.io` and
@@ -211,7 +218,7 @@ device, so Ada's personal org gets the highest prefix.
    Run this on both Device 1 and Device 2 (approving each login in the browser)
    and on Bob's device. On Ada's devices, verify `sudo ./6net orgs` and
    `sudo ./6net devices` show both devices with **one node ID, one key, and two
-   IPv6 `/64` addresses** (personal + Acme).
+   IPv6 addresses**, one in each organisation's `/80` (personal + Acme).
 2. **Baseline connection stays open:** On Device 1, run
    `sudo ./6net share 22 --org <personal-slug> --kind ssh` (or another test TCP
    port). Open a persistent connection from Device 2 to Device 1's **personal**
