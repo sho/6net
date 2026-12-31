@@ -38,6 +38,7 @@ defmodule Sixnet.Application do
       SixnetWeb.ApiRateLimiter,
       SixnetWeb.NodeRevokeRateLimiter,
       SixnetWeb.OverlayHeadRateLimiter,
+      SixnetWeb.OverlayHeadRefusalRateLimiter,
       SixnetWeb.OverlayDerpRateLimiter,
       SixnetWeb.OverlayDerpRefusalRateLimiter,
       SixnetWeb.OverlayRefusalsRateLimiter,

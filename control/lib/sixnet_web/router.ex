@@ -12,10 +12,10 @@ defmodule SixnetWeb.Router do
   # The head is not a browser, holds no session and belongs to no network.
   pipeline :overlay_head do
     plug :accepts, ["json", "event-stream"]
-    # Before the secret comparison, so an unauthenticated flood cannot make
-    # the app do the expensive half as fast as it can send.
-    plug SixnetWeb.Plugs.OverlayHeadRateLimit
+    # The bearer check comes first, with its own bucket for refusals. The
+    # head's bucket is spent by calls that pass it.
     plug SixnetWeb.Plugs.OverlayHeadAuth
+    plug SixnetWeb.Plugs.OverlayHeadRateLimit
   end
 
   # The relay's admission calls. The bearer check comes first, with its own

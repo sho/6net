@@ -1,10 +1,13 @@
 defmodule SixnetWeb.OverlayHeadRateLimiter do
   @moduledoc """
-  The head channel's bucket. `SixnetWeb.RateLimiter` under this name.
+  The bucket the head spends on `/overlay/head/*`, after its bearer has shown
+  that it is the head. `SixnetWeb.RateLimiter` under this name.
 
-  Its own process rather than a key in the email webhook's: the two endpoints
-  admit wildly different volumes, and a capacity is a statement about one
-  endpoint's traffic.
+  One bucket under one key, for every head on the shared secret and whatever
+  address each calls from. Only a call that presented the secret spends it
+  (`SixnetWeb.Plugs.OverlayHeadRateLimit`).
+
+  Its capacity has to stay above what a head may ask by its own settings.
   """
 
   alias SixnetWeb.RateLimiter
@@ -12,9 +15,8 @@ defmodule SixnetWeb.OverlayHeadRateLimiter do
   @doc false
   def child_spec(_opts), do: RateLimiter.child_spec(name: __MODULE__)
 
-  @spec allow?(term()) :: :allow | :deny
-  def allow?(address),
-    do: RateLimiter.allow?(__MODULE__, SixnetWeb.AddressRateLimit.key(address))
+  @spec allow?() :: :allow | :deny
+  def allow?, do: RateLimiter.allow?(__MODULE__, :head)
 
   @doc false
   def reset, do: RateLimiter.reset(__MODULE__)
