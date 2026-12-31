@@ -7,6 +7,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -568,6 +569,112 @@ func TestAcceptSaysWhatBecomesOfThePersonsDevices(t *testing.T) {
 			}
 			if out.String() != want {
 				t.Errorf("the person was told %q, want %q", out.String(), want)
+			}
+		})
+	}
+}
+
+// Whoever joins is told how each of their devices stands, where the accounts
+// service says it: one line each, in its order. Where it does not say, the
+// person is told what holds for all of them.
+func TestAcceptSaysHowEachDeviceStands(t *testing.T) {
+	type object = map[string]any
+	const (
+		list = "Your devices, as they stand now. One that joined 6net only a moment ago may not be listed.\n"
+		all  = "All your devices come in with you, except any you keep out of Acme or that Acme has taken out. If its owners let devices in themselves, each of yours waits for that.\n"
+	)
+	one := func(state any) []object {
+		return []object{{"node_id": "n1", "name": "laptop", "this_device": false, "state": state}}
+	}
+	for name, c := range map[string]struct {
+		answer object
+		want   string
+	}{
+		"kept out":  {object{"devices": one("kept_out")}, list + "  laptop: you keep it out of Acme.\n"},
+		"expired":   {object{"devices": one("expired")}, list + "  laptop: its sign-in has expired. Sign in on it again.\n"},
+		"in":        {object{"devices": one("in")}, list + "  laptop: it is in Acme.\n"},
+		"taken out": {object{"devices": one("taken_out")}, list + "  laptop: an owner of Acme took it out. It stays out until an owner lets it in.\n"},
+		"waiting":   {object{"devices": one("waiting")}, list + "  laptop: it waits for an owner of Acme to let it in.\n"},
+		"not yet": {object{"devices": one("not_yet")},
+			list + "  laptop: it is not in Acme yet. It has not finished joining 6net, or its place there is still being made.\n"},
+		"unknown":                   {object{"devices": one("unknown")}, list + "  laptop: 6net could not tell how it stands in Acme.\n"},
+		"a word of a later service": {object{"devices": one("resting")}, list + "  laptop: 6net could not tell how it stands in Acme.\n"},
+		"no word":                   {object{"devices": []object{{"node_id": "n1", "name": "laptop"}}}, list + "  laptop: 6net could not tell how it stands in Acme.\n"},
+		"several, one of them this one, one with no name, and one that would write to the terminal": {
+			object{"devices": []object{
+				{"node_id": "n9", "name": "phone", "this_device": false, "state": "waiting"},
+				{"node_id": "n2", "name": nil, "this_device": false, "state": "in"},
+				{"node_id": "n1", "name": "laptop", "this_device": true, "state": "in"},
+				{"node_id": "n3", "name": "a\x1b[2Jb\nc", "this_device": false, "state": "kept_out"},
+			}},
+			list + "  phone: it waits for an owner of Acme to let it in.\n" +
+				"  n2: it is in Acme.\n" +
+				"  laptop (this device): it is in Acme.\n" +
+				"  a\uFFFD[2Jb\uFFFDc: you keep it out of Acme.\n",
+		},
+		"two with one name, and a third with another": {
+			object{"devices": []object{
+				{"node_id": "n1", "name": "laptop", "this_device": true, "state": "in"},
+				{"node_id": "n2", "name": "phone", "this_device": false, "state": "in"},
+				{"node_id": "n3\x1b", "name": "laptop", "this_device": false, "state": "waiting"},
+			}},
+			list + "  laptop (id n1, this device): it is in Acme.\n" +
+				"  phone: it is in Acme.\n" +
+				"  laptop (id n3\uFFFD): it waits for an owner of Acme to let it in.\n",
+		},
+		"two with no name": {
+			object{"devices": []object{
+				{"node_id": "n1", "name": nil, "this_device": true, "state": "in"},
+				{"node_id": "n2", "name": nil, "this_device": false, "state": "in"},
+			}},
+			list + "  n1 (this device): it is in Acme.\n  n2: it is in Acme.\n",
+		},
+		"not in force yet": {
+			object{"in_force": false, "devices": []object{
+				{"node_id": "n1", "name": "laptop", "this_device": true, "state": "unknown"},
+				{"node_id": "n2", "name": "phone", "this_device": false, "state": "kept_out"},
+			}},
+			list + "  laptop (this device): 6net could not tell how it stands in Acme.\n  phone: you keep it out of Acme.\n",
+		},
+		"no devices":                 {object{"devices": []object{}}, "6net knows of no devices of yours.\n"},
+		"an older service":           {object{}, all},
+		"no list":                    {object{"devices": nil}, all},
+		"a list that cannot be read": {object{"devices": one(7)}, all},
+		"something else":             {object{"devices": "none"}, all},
+		"a member already":           {object{"result": "already_member", "devices": one("in")}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			answer := object{"result": "joined", "in_force": true, "org": object{"id": "o2", "slug": "acme-k7q2x", "name": "Acme"}}
+			maps.Copy(answer, c.answer)
+			var asked object
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewDecoder(r.Body).Decode(&asked)
+				_ = json.NewEncoder(w).Encode(answer)
+			}))
+			defer srv.Close()
+			stateDir := t.TempDir()
+			if err := (&accountscli.AuthStore{Dir: stateDir}).Save(accountscli.Credentials{Origin: srv.URL, Token: "6nc_auth"}); err != nil {
+				t.Fatal(err)
+			}
+			want := "Joined Acme (acme-k7q2x).\n"
+			switch {
+			case answer["result"] == "already_member":
+				want = "Already a member of Acme (acme-k7q2x).\n"
+			case answer["in_force"] == false:
+				want = "Joined Acme (acme-k7q2x) (taking effect).\n"
+			}
+			if want += c.want; c.want != "" {
+				want += "You can keep a device out later, on the device's own page at " + srv.URL + "\n"
+			}
+			var out, stderr bytes.Buffer
+			if code := runWithDeps(t.Context(), []string{"accept", "--state-dir", stateDir}, strings.NewReader("6ni_invite\n"), &out, &stderr, sixnet.Service.CheckOwner, accountDeps{}); code != 0 {
+				t.Fatalf("exit %d: %s", code, stderr.String())
+			}
+			if out.String() != want || stderr.String() != "" {
+				t.Errorf("the person was told %q, and %q as an error, want %q", out.String(), stderr.String(), want)
+			}
+			if len(asked) != 2 || asked["token"] != "6ni_invite" || asked["with_devices"] != true {
+				t.Errorf("the service was asked %v, want the token and with_devices", asked)
 			}
 		})
 	}

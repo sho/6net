@@ -21,7 +21,7 @@ umask 077
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=$(cd "$HERE/.." && pwd -P)
 CACHE=${STACK_CACHE:-$HERE/.cache}
-TAGS=ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop
+TAGS=ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop,ts_omit_webclient
 
 # shellcheck source=stack.lock
 . "$HERE/stack.lock"

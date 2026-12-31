@@ -188,7 +188,7 @@ e.g. `GOOS=linux GOARCH=amd64`):
 
 ```sh
 cd client
-CGO_ENABLED=0 go build -tags ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop -o 6net ./cmd/6net
+CGO_ENABLED=0 go build -tags ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop,ts_omit_webclient -o 6net ./cmd/6net
 ```
 
 Setup prefix order: Bob signs up first at `https://login-staging.6net.io` and
