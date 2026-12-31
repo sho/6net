@@ -94,6 +94,13 @@ type Node struct {
 	// revoked.go.
 	revoked <-chan struct{}
 
+	// ingress is the overlay ingress filter interface mode starts with, and
+	// nil in userspace mode and where there is none. See ingress.go.
+	ingress *ingressGuard
+
+	// closeErr, under mu, is what Close could not undo.
+	closeErr error
+
 	mu        sync.Mutex
 	grants    []Grant
 	listeners map[netip.Addr]net.Listener
@@ -651,7 +658,11 @@ const closeLimit = 5 * time.Second
 // must not be given to another node before it has gone.
 //
 // In interface mode it returns once the machine's routes and resolver are back,
-// however long that takes (closeInterface).
+// however long that takes (closeInterface), and the overlay ingress filter is
+// removed after them; a second call waits for the first. The filter is there for
+// as long as the interface may have the node's addresses, so an engine that does
+// not finish closing keeps it, and so does a process that is stopped while it
+// waits. `cleanup --interface` removes what is then left.
 func (n *Node) Close() {
 	n.mu.Lock()
 	for a, ln := range n.listeners {
@@ -661,18 +672,32 @@ func (n *Node) Close() {
 	closeEngine := n.close
 	n.close = nil
 	if closeEngine == nil {
+		down, within := n.down, n.closeWithin
 		n.mu.Unlock()
+		if down != nil && within == 0 {
+			<-down
+		}
 		return
 	}
 	n.dialsLocked()
 	n.endDials()
 	down := make(chan struct{})
 	n.down = down
+	ingress := n.ingress
 	n.mu.Unlock()
 
 	go func() {
 		defer close(down)
 		closeEngine()
+		// Once the engine has taken the node's addresses off, and not
+		// before. The interface goes first in here, where the filter holds
+		// it (ingressGuard.hold). down is closed after it: what waits for
+		// the engine (AfterClose) is another node, which needs the filter's
+		// lock as well.
+		err := ingress.close()
+		n.mu.Lock()
+		n.closeErr = err
+		n.mu.Unlock()
 	}()
 	var late <-chan time.Time
 	if n.closeWithin > 0 {
@@ -683,6 +708,15 @@ func (n *Node) Close() {
 	case <-late:
 		n.tell("tsnode: the overlay engine had not closed after %s, and is not waited for any longer", n.closeWithin)
 	}
+}
+
+// CloseErr is what Close could not undo: the overlay ingress filter left in
+// place, which is also said to Options.Warnf. Nil until Close has returned, and
+// after one that removed everything.
+func (n *Node) CloseErr() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.closeErr
 }
 
 // tell says something of a close, where SayClosed has it said.
@@ -697,7 +731,8 @@ func (n *Node) tell(format string, args ...any) {
 
 // AfterClose runs f once the engine that Close closes is down: before it returns
 // where the engine is down already or was never closed, and otherwise when it
-// is, which may be never.
+// is, which may be never. In interface mode the overlay ingress filter is
+// removed by then too.
 func (n *Node) AfterClose(f func()) {
 	n.mu.Lock()
 	down := n.down
