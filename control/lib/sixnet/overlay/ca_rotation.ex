@@ -226,8 +226,10 @@ defmodule Sixnet.Overlay.CARotation do
       among them; `rendered_revision` carries it.
     * `:not_confirmed` — it names the root, but not of a document that
       carries it. `spoken_revision` is the revision it says its roots are
-      from: `nil` when it named none this service held for it, and otherwise
-      one that does not carry the root, or that has one since that does not.
+      from: `nil` when it named none this service held for it, or has not
+      polled since the database was restored
+      (`Sixnet.Overlay.TrustReport.ask_again/1`), and otherwise one that does
+      not carry the root, or that has one since that does not.
     * `:not_kept` — it names the root, of `spoken_revision`, and that
       document or one since is no longer kept, so what it was handed cannot
       be read.
@@ -274,7 +276,8 @@ defmodule Sixnet.Overlay.CARotation do
     * `:not_reported` — it does not say what it trusts. `version` is the
       client it last said it runs.
     * `:no_document_named` — it says what it trusts, without the root, but
-      not of a document this service holds for it.
+      not of a document this service holds for it, or it has not polled since
+      the database was restored.
     * `:handed_since` — it says so of `spoken_revision`, and that document
       or one rendered for it since carries the root.
     * `:not_kept` — it says so of `spoken_revision`, and that document or
@@ -676,6 +679,8 @@ defmodule Sixnet.Overlay.CARotation do
         spoken_revision: report.revision,
         # Revisions of a node count up by one, so this many rows is every
         # document from the one it named to its newest, the named one too.
+        # They skip once where `Sixnet.Overlay.ConfigFloor` was raised, and a
+        # node is then waited for until it names a document from after that.
         whole:
           fragment(
             "coalesce(? = ? - ? + 1, false)",

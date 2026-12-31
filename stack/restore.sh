@@ -105,6 +105,8 @@ both_restored() {
   accounts_run bin/sixnet_accounts eval 'SixnetAccounts.Release.pause_control("the restore drill")' \
     > "$RUN/log/pause.log" 2>&1 ||
     fail "the accounts service was not paused: $(tail -n 2 "$RUN/log/pause.log" | cut -c1-260)"
+  control_eval 'Sixnet.Release.restored()' > "$RUN/log/restored.log" 2>&1 ||
+    fail "the configuration numbers were not raised: $(tail -n 2 "$RUN/log/restored.log" | cut -c1-260)"
   launch_control
   up_again control "$CONTROL/healthz"
   launch_accounts
@@ -193,8 +195,22 @@ as_before() {
   ok "and their device is not in it"
 }
 
+# numbered_past NUMBER DEVICE...: the newest configuration of each is numbered
+# past that.
+numbered_past() {
+  local past=$1 name number
+  shift
+  for name in "$@"; do
+    number=$(api_ok GET "/networks/$net/nodes/$(node "$name")/world" | jq -er .config.revision) ||
+      fail "$name has no numbered configuration"
+    [ "$number" -gt "$past" ] || fail "$name's configuration is numbered $number, and not past $past"
+  done
+  ok "each configuration made since is numbered past any given out before the restore"
+}
+
 # goes_on NEW-DEVICE PORT LEASE: the restored stack takes new things: a device
-# joins, a path to it opens and closes, and a lease opens.
+# joins, a path to it opens and closes, and a lease opens. $halted is when the
+# control plane was stopped, in the seconds its configurations are numbered by.
 goes_on() {
   local path
   device "$1" "$net" "$ada"
@@ -205,6 +221,7 @@ goes_on() {
   api_ok DELETE "/networks/$net/reach/$path" > /dev/null
   closes "the path was revoked" "$1" "$(address "$1" "$net")" "$b" "$2"
   ok "and closes when it is revoked (${took}s)"
+  numbered_past "$halted" "$1" ac2
   leased "$3" "$net" "$service"
   ok "a lease opens through the gateway"
 }
@@ -239,7 +256,7 @@ same_gateway() {
 # Ada and Bob are the scripted tenant's people: ac1 and ac2. Pat and Sue sign
 # in: ac3 and ac4 are Pat's, ac5 is Sue's, and Harbor is Pat's organisation.
 scenario_ac() {
-  local net ada bob a b c d e x3 x4 x5 org slug sue path service gateway at served
+  local net ada bob a b c d e x3 x4 x5 org slug sue path service gateway at served halted
   mkdir -p "$RUN/streams" "$RUN/lost"
   net=$(network ac-acme)
   place_gateway "$net"
@@ -305,6 +322,7 @@ scenario_ac() {
   # The control plane from the first backup, and the accounts service from the
   # second. The head and the gateway keep what they had, and are started again.
   halt accounts head control
+  halted=$(($(date +%s) - 1767225600))
   both_restored first second
   [ "$(in_networks ac5)" = 2 ] ||
     fail "the control plane was restored to before the member was removed, and does not have their device in the organisation"
@@ -338,6 +356,7 @@ scenario_ac() {
   # first backup and the control plane from the second.
   served=$(grep -c 'gateway: serving' "$RUN/log/gateway.log")
   halt accounts head control gateway
+  halted=$(($(date +%s) - 1767225600))
   mv "$RUN"/head/db.sqlite* "$RUN/head/noise_private.key" "$RUN/lost/"
   cp "$RUN/backup/head/db.sqlite" "$RUN/backup/head/noise_private.key" "$RUN/head/"
   empty_gateway
