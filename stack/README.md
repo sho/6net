@@ -289,8 +289,8 @@ the config channel, presence and what a revocation does are the client's own
 code.
 
 Scenario w starts one with `--forward vmrunner=SOCKET`, which is the daemon's
-own option (`serve.Options.Forward`) as a product built on the client sets it
-for a runner's host: the `6net` command has no such flag. The program behind
+own option (`serve.Options.Forward`), as `6net serve --userspace --forward` and
+a product built on the client set it for a runner's host. The program behind
 the socket is the probe again with `--door SOCKET`, which is no device and
 accepts streams on a unix socket.
 

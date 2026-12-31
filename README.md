@@ -80,11 +80,11 @@ As of 28 December 2026:
 - genscale and headscale are forks and keep their upstream licence,
   BSD-3-Clause.
 - **A built client is not MIT alone.** The `6net` and `6net-gateway` binaries
-  compile genscale in, so each carries 6net's code under MIT and the fork's
-  under BSD-3-Clause, and its other Go dependencies under their own licences.
-  BSD-3-Clause asks that a copy in binary form come with the fork's copyright
-  notice and licence text: see
-  [genscale's `LICENSE`](https://github.com/gentility-ai/genscale/blob/main/LICENSE).
+  compile in genscale, Go's own library and other Go modules, and each part
+  keeps its licence. What `6net` holds is under Apache-2.0, BSD-2-Clause,
+  BSD-3-Clause, ISC and MIT. The copyright notices and licence texts are in
+  `THIRD-PARTY-NOTICES.txt`, which comes with every release artifact: see
+  [the client's README](client/README.md#licence).
 
 ## History
 

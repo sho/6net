@@ -136,9 +136,9 @@ COPY --from=ghcr.io/sho/6net:<version> /usr/share/doc/6net /usr/share/doc/6net
 
 Every artifact carries 6net's `LICENSE` and `THIRD-PARTY-NOTICES.txt`. The
 notices hold the copyright notice and licence text of everything compiled into
-that binary: genscale first, then Go itself, then each other module. They are
-read from the Go module cache at the versions `go.mod` pins, so they follow it
-([Licence](#licence)).
+that binary: genscale first, then Go itself, then each other module, with a
+module's `NOTICE` file where it has one. They are read from the Go module cache
+at the versions `go.mod` pins, so they follow it ([Licence](#licence)).
 
 | Artifact | Where they are |
 |---|---|
@@ -2026,10 +2026,12 @@ The one given (https://control.example) is not used.`
 
 What the tests here prove is the command, the daemon and the state directory,
 against a control plane that is a test double, and the control plane's own
-tests prove its half. Not yet proved with real parts together: that a device a
-second tenant attaches this way holds an address in each and reaches a peer in
-each. [The stack](../stack/README.md) runs two tenants and puts no device in
-both yet, and that claim waits for it to.
+tests prove its half. [The stack](../stack/README.md#what-it-proves) proves it
+with real parts together, in scenario p: a device that a second tenant adds, in
+either order and while its daemon runs, holds an address in each organization
+and reaches a peer in each, and when one tenant lets go it stays in the other's
+on the address it had. Two things are proved by the tests here alone: `6net
+logout`, and adding a device whose daemon is stopped.
 
 ### The origin must match
 
@@ -3633,10 +3635,15 @@ The source in this directory is MIT: see [`LICENSE`](../LICENSE). A binary
 built from it is not MIT alone. `go.mod` replaces `tailscale.com` with
 genscale, a fork of Tailscale that keeps its BSD-3-Clause licence, and that
 code is compiled into `6net`, into `6net-gateway` and into any program that
-embeds the library. So a built binary carries both licences, and a copy of it
-must come with the fork's copyright notice and licence text
-([genscale's `LICENSE`](https://github.com/gentility-ai/genscale/blob/main/LICENSE)).
-The other Go dependencies keep their own licences.
+embeds the library, with Go's own library and the other modules `go.mod` pins.
+Each part keeps its licence, and a copy of a binary must come with their
+copyright notices and licence texts.
 
-Every release artifact carries all of them:
-[Licences in each artifact](#licences-in-each-artifact) says where.
+What is compiled into `6net` is under five licences: Apache-2.0, BSD-2-Clause,
+BSD-3-Clause, ISC and MIT. The `.rpm` and the Homebrew formula name all five
+in their licence field; a `.deb` has no such field, and its `copyright` file
+holds the texts. `THIRD-PARTY-NOTICES.txt` says which part is under which, and
+every release artifact carries it:
+[Licences in each artifact](#licences-in-each-artifact) says where. The five
+are derived again whenever the engine or a dependency changes, as the comment
+in [`release/nfpm.yaml`](release/nfpm.yaml) says.
