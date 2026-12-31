@@ -216,6 +216,7 @@ func TestTheStrictSwitchIsRefusedInUserspaceMode(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"serve", "--require-ingress-filter"},
+		{"daemon", "--require-ingress-filter"},
 		{"join", "--require-ingress-filter", "--origin", "https://control.example", "--file", "-"},
 	} {
 		err := try(args...)

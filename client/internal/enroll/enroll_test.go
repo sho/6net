@@ -1056,3 +1056,12 @@ func TestAJoinedNodeThatAwaitsItsFilterIsTemporary(t *testing.T) {
 		t.Fatalf("a joined node without its required filter: %v, exit %d, want ErrNoIngressFilter and %d", refused, code, exitcodes.Temporary)
 	}
 }
+
+// A required filter that is lost names no exit code, so the daemon ends with 1,
+// and no unit keeps a supervisor from starting it again after that.
+func TestARequiredFilterThatIsLostIsStartedAgainAfter(t *testing.T) {
+	lost := IngressLost(true, tsnode.Ingress{Applies: true, Lost: true, Reason: "its table is gone"})
+	if code, fatal := exitcodes.Of(lost); fatal || !errors.Is(lost, ErrIngressFilterLost) {
+		t.Fatalf("a lost filter: %v, exit (%d, %v), want ErrIngressFilterLost and no code of its own", lost, code, fatal)
+	}
+}

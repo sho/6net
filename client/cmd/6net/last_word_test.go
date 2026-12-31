@@ -46,7 +46,7 @@ func TestStatusSaysTheDaemonStoppedAndWhy(t *testing.T) {
 		"failed": {
 			state.Stopped{Reason: state.StoppedFailed, ExitCode: 75},
 			"state      stopped 3m0s ago, failed with exit code 75\n",
-			"the daemon is not running: it ended with an error, which its log gives.",
+			"the service starts it again by itself.",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

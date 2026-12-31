@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
 )
 
@@ -1016,5 +1017,17 @@ func TestRenderSaysTheIngressFilterWhileEnrolling(t *testing.T) {
 	s.Ingress = &state.IngressStatus{Installed: true, Tables: "both"}
 	if got := Render(s); !strings.Contains(got, "ingress filter") || !strings.Contains(got, "installed, both tables; dropped 0") {
 		t.Fatalf("an enrolled machine's status does not say the filter:\n%s", got)
+	}
+}
+
+// A daemon that ended with an error that can pass is started again by the
+// service that ran it, so its status gives no command to start one by: that
+// command names none of the flags the daemon had.
+func TestAnErrorThatCanPassIsLeftToTheService(t *testing.T) {
+	for code, command := range map[int]bool{exitcodes.Temporary: false, exitcodes.Failure: true} {
+		got := Render(Snapshot{State: Stopped, Stopped: &state.Stopped{Reason: state.StoppedFailed, ExitCode: code}})
+		if strings.Contains(got, "6net serve") != command || strings.Contains(got, "the service starts it again by itself") == command {
+			t.Errorf("exit code %d: a command to start it by, want %v:\n%s", code, command, got)
+		}
 	}
 }

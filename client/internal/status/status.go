@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/advert"
+	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/terminal"
@@ -512,7 +513,16 @@ with a new enrollment:
 		if len(snapshot.SignInExpired) > 0 {
 			section(&b, "sign-in expired", signIns(snapshot), "")
 		}
-		if failed, _ := stopReason(snapshot); failed {
+		if failed, code := stopReason(snapshot); failed && code == exitcodes.Temporary {
+			// No command to start it by: one without the flags the daemon had
+			// would start it as something else.
+			b.WriteString(`
+the daemon is not running: it ended with an error that can pass, which its log
+gives. Nothing was removed from this device. If an installed service started
+it, the service starts it again by itself. If not, start it with the flags it
+had.
+`)
+		} else if failed {
 			fmt.Fprintf(&b, `
 the daemon is not running: it ended with an error, which its log gives.
 Nothing was removed from this device. On a server, start it:
