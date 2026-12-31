@@ -97,6 +97,10 @@ type Node struct {
 	mu        sync.Mutex
 	grants    []Grant
 	listeners map[netip.Addr]net.Listener
+	// dials is over once Close closes the engine, and endDials ends it. Both are
+	// nil until one of the two is first wanted (dialsLocked).
+	dials    context.Context
+	endDials context.CancelFunc
 }
 
 // New wraps a started tsnet.Server, asserting the netstack escape hatch is
@@ -396,12 +400,48 @@ func (n *Node) dialBound(ctx context.Context, src netip.Addr, dst netip.AddrPort
 		return nil, err
 	}
 
-	conn, err := n.dial(ctx, src, dst)
+	n.mu.Lock()
+	dials := n.dialsLocked()
+	n.mu.Unlock()
+	if dials.Err() != nil {
+		return nil, fmt.Errorf("tsnode: dial %s from %s: %w", dst, src, errNodeClosed)
+	}
+	dialing, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(dials, cancel)()
+
+	conn, err := n.dial(dialing, src, dst)
 	if err != nil {
-		return nil, fmt.Errorf("tsnode: dial %s from %s: %w", dst, src, err)
+		return nil, fmt.Errorf("tsnode: dial %s from %s: %w", dst, src, n.whyNoDial(ctx, err))
 	}
 
 	return conn, nil
+}
+
+// errNodeClosed is what a dial of a closed node reads.
+var errNodeClosed = fmt.Errorf("the node is closed: %w", net.ErrClosed)
+
+// dialsLocked is what every dial of the node is under besides its caller's
+// context. n.mu is held.
+func (n *Node) dialsLocked() context.Context {
+	if n.dials == nil {
+		n.dials, n.endDials = context.WithCancel(context.Background())
+	}
+	return n.dials
+}
+
+// whyNoDial is what the caller of a dial that failed with err reads: err, or
+// that the node is closed where it is and the caller's own context is not over.
+// A dial that Close ended does not read context.Canceled, which a session takes
+// for having been told to stop.
+func (n *Node) whyNoDial(ctx context.Context, err error) error {
+	n.mu.Lock()
+	closed := n.dialsLocked().Err() != nil
+	n.mu.Unlock()
+	if closed && ctx.Err() == nil {
+		return errNodeClosed
+	}
+	return err
 }
 
 // granted checks src against this node's grants. DialBound is not a way around
@@ -495,7 +535,7 @@ var ErrOwnAddress = errors.New("it is one of this node's own addresses")
 func (n *Node) DialPeer(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
 	own, err := n.Holds(ctx, dst.Addr())
 	if err != nil {
-		return nil, fmt.Errorf("tsnode: dial %s: whether it is one of this node's own addresses is not known: %w", dst, err)
+		return nil, fmt.Errorf("tsnode: dial %s: whether it is one of this node's own addresses is not known: %w", dst, n.whyNoDial(ctx, err))
 	}
 	if own {
 		return nil, fmt.Errorf("tsnode: dial %s: %w", dst, ErrOwnAddress)
@@ -600,6 +640,10 @@ const closeLimit = 5 * time.Second
 // built it. It is safe to call twice: the second call finds nothing left to
 // close. A server the caller passed to New stays the caller's.
 //
+// Where it closes the engine it ends the node's dials first, those under way and
+// those still to come, and each says net.ErrClosed: the engine's close waits for
+// a connection that is being opened.
+//
 // In userspace mode it returns after closeLimit whether the engine is down or
 // not, and says so. What is left then is the engine as far as it came, with its
 // goroutines, its sockets and its session with the head. It goes with the
@@ -620,6 +664,8 @@ func (n *Node) Close() {
 		n.mu.Unlock()
 		return
 	}
+	n.dialsLocked()
+	n.endDials()
 	down := make(chan struct{})
 	n.down = down
 	n.mu.Unlock()
