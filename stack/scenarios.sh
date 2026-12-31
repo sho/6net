@@ -1884,6 +1884,41 @@ lapses() {
   took=$((SECONDS - began))
 }
 
+# lapse_recorded NODE: when the control plane recorded the lapse of the one
+# claim on the device that has lapsed, in seconds since 1970. The API says that
+# a claim has lapsed from the instant of its time, recorded or not, and a
+# connection's limit is counted from the record, so it is read from the stack's
+# own control database, as rendered reads. Waited for a minute and a half: the
+# job that records what a claim's own job missed runs every minute.
+lapse_recorded() {
+  local at deadline=$((SECONDS + 90))
+  until
+    at=$(NODE=$1 control_eval '
+      {:ok, rows, _started} =
+        Ecto.Migrator.with_repo(Sixnet.Repo, fn repo ->
+          repo.query!(
+            "SELECT extract(epoch FROM lapsed_at)::text FROM node_claims WHERE node_id = $1 AND ended_at IS NULL AND lapsed_at IS NOT NULL",
+            [Ecto.UUID.dump!(System.fetch_env!("NODE"))]
+          ).rows
+        end)
+      IO.puts(["lapsed_at=" | List.flatten(rows)])' 2> /dev/null | sed -n 's/^lapsed_at=//p')
+    [ -n "$at" ]
+  do
+    [ "$SECONDS" -lt "$deadline" ] || fail "90 s on, the control plane has not recorded the lapse of a claim on the device"
+    sleep 1
+  done
+  printf '%s\n' "$at"
+}
+
+# held_until_withdrawn NAME: the stream flowed until $withdrawn: each end had
+# a line in the three seconds before it or since, and no error before it.
+held_until_withdrawn() {
+  jq -es --argjson w "$withdrawn" 'length == 2 and all(.[];
+      .last_rx_at > $w - 3 and ([(.read_err_at // empty), (.write_err_at // empty)] | all(. >= $w)))' \
+    "$RUN/streams/$1.dial.json" "$RUN/streams/$1.listen.json" > /dev/null 2>&1 ||
+    fail "the stream $1 did not flow until access to it was withdrawn: $(ends "$1")"
+}
+
 # unchanged WHAT BEFORE NOW: the two readings are the same, to the byte.
 unchanged() {
   cmp -s "$2" "$3" || fail "$1: $(jq -rn --slurpfile was "$2" --slurpfile is "$3" '
@@ -1892,7 +1927,7 @@ unchanged() {
 }
 
 scenario_u() {
-  local net anet ada bob a b c a2 slug node pid at late
+  local net anet ada bob a b c a2 slug node pid at late withdrawn
   net=$(net u-acme)
   ada=$(person u-ada "$net")
   bob=$(person u-bob "$net")
@@ -1923,7 +1958,16 @@ scenario_u() {
   # The tenant that enrolled the device lets its claim lapse. Its claim is the
   # older one, so the device's gateway is its: this is the lapse that moves
   # the most. The accounts tenant is asked what it is shown before and after.
+  # The device holds a stream open in each organisation all the while.
   reaches "and still reaches its peer in the organisation that enrolled it" u1 "$a" u2 "$b" 8080
+  mkdir -p "$RUN/streams"
+  accepts u2 "$b" 8081
+  share u2 "$net" 8081 u1 > /dev/null
+  accepts u3 "$c" 8081
+  account u3 share 8081 --org "$slug" --kind ssh > /dev/null || fail "6net share was refused"
+  stream u-held u1 "$a" "$b" 8081
+  stream u-other u1 "$a2" "$c" 8081
+  flows "the device holds a stream open in each organisation" u-held u-other
   TENANT=accounts shown "$anet" "$node" > "$RUN/u-accounts.before"
   at=$(jq -rn 'now + 20 | todate')
   api_ok PUT "/nodes/$node/claim-expiry" "$(jq -n --arg t "$at" '{expires_at: $t, shorten: true}')" > /dev/null
@@ -1931,6 +1975,12 @@ scenario_u() {
   late=$((took > 20 ? took - 20 : 0))
   closes "the scripted tenant's claim lapsed" u1 "$a" "$b" 8080
   ok "the scripted tenant's claim lapses: the control plane says so ${late}s after the time it was given, and ${took}s on the device is out of its organisation"
+  withdrawn=$(lapse_recorded "$node")
+  held_until_withdrawn u-held
+  severed "after the lapse was recorded, $(jq -n --arg t "$at" --argjson w "$withdrawn" '($w - ($t | fromdate)) * 10 | round / 10') s after the claim's time" u-held
+  told_why u-held
+  no_end u-held
+  flows "the stream it holds in the person's organisation flowed throughout" u-other
   reaches "in the person's organisation its traffic goes on" u1 "$a2" u3 "$c" 8080
   TENANT=accounts shown "$anet" "$node" > "$RUN/u-accounts.lapsed"
   unchanged "the scripted tenant's claim lapsed, and what the accounts tenant is shown of the device changed" \
@@ -1943,6 +1993,8 @@ scenario_u() {
   api_ok PUT "/nodes/$node/claim-expiry" '{"expires_at": null}' > /dev/null
   knows u1 2
   reaches "the scripted tenant renews: the device is back in its organisation" u1 "$a" u2 "$b" 8080
+  stream u-again u1 "$a" "$b" 8081
+  flows "a stream opens again on the path the claim's lapse closed, and the one in the person's organisation never stopped" u-again u-other
   reaches "its traffic in the person's organisation goes on" u1 "$a2" u3 "$c" 8080
   TENANT=accounts shown "$anet" "$node" > "$RUN/u-accounts.renewed"
   unchanged "the scripted tenant's claim was renewed, and what the accounts tenant is shown of the device changed" \
