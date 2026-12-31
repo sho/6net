@@ -111,8 +111,14 @@ defmodule SixnetAccounts.ControlStub do
       {"GET", ["networks", _id, "waiting"]} ->
         {200, %{waiting: []}}
 
+      {"GET", ["networks", _id, "removed"]} ->
+        {200, %{removed: []}}
+
       {"PUT", ["networks", id, "nodes", node, "place"]} ->
         {200, %{network_id: id, node_id: node, status: "active"}}
+
+      {"DELETE", ["networks", id, "nodes", node, "place"]} ->
+        {200, %{network_id: id, node_id: node, status: "removed"}}
 
       {"GET", ["people", _id, "absences"]} ->
         {200, %{absences: []}}

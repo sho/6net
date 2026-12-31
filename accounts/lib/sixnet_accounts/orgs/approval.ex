@@ -1,22 +1,25 @@
 defmodule SixnetAccounts.Orgs.Approval do
   @moduledoc """
-  An organisation that asks for approval: a member's new device waits until an
-  owner lets it in. This reads and turns the setting, lists the devices that
-  wait, and lets one in.
+  Which devices an organisation has in. In one that asks for approval, a member's
+  new device waits until an owner lets it in. In any, an owner can take a device
+  out, and it stays out until an owner lets it back in. This reads and turns the
+  setting, lists the devices that wait and those taken out, lets one in and takes
+  one out.
 
   The control API keeps all of it (`control/README.md`, "Devices that wait for
-  approval"), and nothing is copied here. So each change is one call made while
+  approval" and "A device in one network"), and nothing is copied here. So each change is one call made while
   the owner waits (`SixnetAccounts.Control.Direct`), and not a command in the
   organisation's lane.
 
   ## Who may do what
 
-  An owner reads the whole list, turns the setting and lets devices in, their
-  own among them. A member reads whether the organisation asks, and which of
-  their own devices wait. That is decided here, from this service's own rows,
-  before anything is asked, and a member's list is cut to their devices by
-  those rows, whatever was answered. Only a device of a live member's is let
-  in. Any other id is `:no_such_device`, and nothing is sent about it.
+  An owner reads both lists whole, turns the setting, and lets devices in and
+  takes them out, their own among them. A member reads whether the organisation
+  asks, and which of their own devices wait or were taken out. That is decided
+  here, from this service's own rows, before anything is asked, and a member's
+  lists are cut to their devices by those rows, whatever was answered. Only a
+  device of a live member's is let in or taken out. Any other id is
+  `:no_such_device`, and nothing is sent about it.
 
   A personal organisation does not ask: it is where its person's devices are
   read from (`SixnetAccounts.Cli.Devices`).
@@ -29,12 +32,20 @@ defmodule SixnetAccounts.Orgs.Approval do
   are `:ok` here, and which it was does not leave this module: nothing here says
   that a person keeps a device of theirs out.
 
+  For the same reason a device is taken out only where the control API lists it
+  in the organisation at that moment. One that is not there is `:not_in`,
+  whatever the reason, and nothing is sent to take it out.
+
+  The two lists are not of one moment. A device on both was taken out since the
+  first was read, and is told of as that and not as waiting. So where the
+  devices taken out are not known, neither are those that wait.
+
   An answer that cannot be read is `:unknown`, and never an empty list or a
   setting that is off. A `control/` without these routes is answered for in
   the same way.
 
-  Who turned the setting, and who gave a device its place by letting it in, the
-  control API records: the organisation's activity tells it
+  Who turned the setting, who gave a device its place by letting it in, and who
+  ended it by taking it out, the control API records: the organisation's activity tells it
   (`SixnetAccounts.Orgs.Inspection`). Here the setting has a line in the log,
   also where no answer says that it was turned.
   """
@@ -44,14 +55,18 @@ defmodule SixnetAccounts.Orgs.Approval do
   require Logger
 
   alias SixnetAccounts.Accounts.Account
+  alias SixnetAccounts.Cli.Shares
   alias SixnetAccounts.Control.Direct
   alias SixnetAccounts.Orgs
   alias SixnetAccounts.Orgs.Device
   alias SixnetAccounts.Orgs.Org
   alias SixnetAccounts.Repo
 
-  @typedoc "A device that waits. `owner` is its person's label here."
-  @type waiting :: %{
+  @typedoc """
+  A device that waits, that was taken out, or that may be. `owner` is its
+  person's label here.
+  """
+  @type listed :: %{
           node_id: Ecto.UUID.t(),
           name: String.t() | nil,
           owner: String.t(),
@@ -60,18 +75,22 @@ defmodule SixnetAccounts.Orgs.Approval do
 
   @type error :: :not_found | :forbidden | :personal | :org_not_ready
 
-  @type refusal :: :no_such_device | Direct.refusal()
+  @type refusal :: :no_such_device | :not_in | :unread | Direct.refusal()
 
   ## Reading
 
   @doc """
-  Whether the organisation asks for approval, and the devices that wait: all of
-  them for an owner, and their own for a member. Each is `:unknown` where the
-  control API did not say.
+  Whether the organisation asks for approval, the devices that wait, and those
+  that were taken out: all of them for an owner, and their own for a member. Each
+  is `:unknown` where the control API did not say.
   """
   @spec read(Account.t(), String.t()) ::
           {:ok, Org.t(), :owner | :member,
-           %{asks: boolean() | :unknown, waiting: [waiting()] | :unknown}}
+           %{
+             asks: boolean() | :unknown,
+             waiting: [listed()] | :unknown,
+             removed: [listed()] | :unknown
+           }}
           | {:error, error()}
   def read(%Account{} = account, slug) do
     with {:ok, org, role} <- shared(account, slug) do
@@ -81,39 +100,70 @@ defmodule SixnetAccounts.Orgs.Approval do
 
   defp standing(account, org, role) do
     case Direct.read(account, "/networks/#{org.id}") do
-      {:ok, %{"device_approval" => true}} ->
-        %{asks: true, waiting: waiting(account, org, role)}
+      {:ok, %{"device_approval" => asks?}} when is_boolean(asks?) ->
+        # Nothing waits where nothing is asked. What waits is read first.
+        waiting = if asks?, do: everybodys(account, org, "waiting"), else: []
+        removed = everybodys(account, org, "removed")
 
-      # Nothing waits where nothing is asked.
-      {:ok, %{"device_approval" => false}} ->
-        %{asks: false, waiting: []}
+        %{
+          asks: asks?,
+          waiting: waiting |> but_for(removed) |> theirs(account, org, role),
+          removed: theirs(removed, account, org, role)
+        }
 
       _not_said ->
-        %{asks: :unknown, waiting: :unknown}
+        %{asks: :unknown, waiting: :unknown, removed: :unknown}
     end
   end
 
-  defp waiting(account, org, role) do
-    with rows when is_list(rows) <- everybodys(account, org) do
-      labels = Map.new(Orgs.members(org), &{&1.account_id, &1.label})
-      shown(role, account, Enum.filter(rows, &is_map_key(labels, &1.owner)), labels)
-    end
+  defp but_for([], _removed), do: []
+
+  defp but_for(waiting, removed) when is_list(waiting) and is_list(removed) do
+    out = MapSet.new(removed, & &1.node_id)
+    Enum.reject(waiting, &(&1.node_id in out))
+  end
+
+  defp but_for(_waiting, _removed), do: :unknown
+
+  defp theirs(:unknown, _account, _org, _role), do: :unknown
+
+  defp theirs(rows, account, org, role) do
+    labels = Map.new(Orgs.members(org), &{&1.account_id, &1.label})
+    shown(role, account, Enum.filter(rows, &is_map_key(labels, &1.owner)), labels)
   end
 
   @doc """
-  Whether a device of the account's waits in the organisation, which the caller
-  knows them to be a member of. No other device is told of.
+  Whether a device of the account's was taken out of the organisation or waits in
+  it, or neither. The caller knows them to be a member of it. No other device is
+  told of.
   """
-  @spec waits?(Account.t(), Org.t(), Ecto.UUID.t()) :: boolean() | :unknown
-  def waits?(%Account{id: id} = account, %Org{} = org, node_id) do
-    with rows when is_list(rows) <- everybodys(account, org),
+  @spec held(Account.t(), Org.t(), Ecto.UUID.t()) :: :taken_out | :waiting | :neither | :unknown
+  def held(%Account{} = account, %Org{} = org, node_id) do
+    case on?("removed", account, org, node_id) do
+      true ->
+        :taken_out
+
+      :unknown ->
+        :unknown
+
+      false ->
+        case on?("waiting", account, org, node_id) do
+          true -> :waiting
+          false -> :neither
+          :unknown -> :unknown
+        end
+    end
+  end
+
+  defp on?(list, %Account{id: id} = account, org, node_id) do
+    with rows when is_list(rows) <- everybodys(account, org, list),
          do: Enum.any?(rows, &(&1.node_id == node_id and &1.owner == id))
   end
 
-  # The whole list, `owner` still an account's id.
-  defp everybodys(account, org) do
-    with {:ok, %{"waiting" => rows}} when is_list(rows) <-
-           Direct.read(account, "/networks/#{org.id}/waiting"),
+  # A whole list, "waiting" or "removed", `owner` still an account's id.
+  defp everybodys(account, org, list) do
+    with {:ok, %{^list => rows}} when is_list(rows) <-
+           Direct.read(account, "/networks/#{org.id}/#{list}"),
          {:ok, rows} <- readable(rows) do
       rows
     else
@@ -150,7 +200,7 @@ defmodule SixnetAccounts.Orgs.Approval do
     whose = Enum.map(said, &theirs?(held[&1.node_id], &1, id))
 
     # One that no row here knows yet has just joined, and is not theirs to be
-    # shown until one does. Nor is it to be told as not waiting.
+    # shown until one does. Nor is it to be told as not on the list.
     if :unknown in whose,
       do: :unknown,
       else: labelled(for({row, true} <- Enum.zip(said, whose), do: row), labels)
@@ -229,7 +279,7 @@ defmodule SixnetAccounts.Orgs.Approval do
           {:ok, Org.t()} | {:error, error() | refusal()}
   def let_in(%Account{} = account, slug, node_id, claim) do
     with {:ok, org} <- owned(account, slug),
-         {:ok, node_id} <- members_device(org, node_id),
+         {:ok, %Device{node_id: node_id}} <- members_device(org, node_id),
          {:ok, claim} <- said_claim(claim),
          {:ok, body} <-
            Direct.change(account, "plc", %{
@@ -241,17 +291,108 @@ defmodule SixnetAccounts.Orgs.Approval do
     end
   end
 
+  @doc """
+  A member's device that is in the organisation, for the page that asks whether to
+  take it out. Owners only.
+  """
+  @spec to_take_out(Account.t(), String.t(), term()) ::
+          {:ok, Org.t(), listed()} | {:error, error() | refusal()}
+  def to_take_out(%Account{} = account, slug, node_id) do
+    with {:ok, org} <- owned(account, slug),
+         {:ok, device} <- members_device(org, node_id),
+         {:ok, node, claim} <- there(account, org, device) do
+      %Account{label: label} = Repo.get!(Account, device.account_id)
+
+      {:ok, org,
+       %{
+         node_id: device.node_id,
+         name: device.name || name(node["name"]),
+         owner: label,
+         enrollment_id: claim
+       }}
+    end
+  end
+
+  @doc """
+  Takes a member's device out, and withdraws what it shares there. Owners only.
+  `claim` is as for `let_in/4`. Where no answer says whether it was done, the
+  devices taken out are read once.
+
+  Returns the organisation, and the lanes that closing its shares was written
+  to, to be delivered.
+  """
+  @spec take_out(Account.t(), String.t(), term(), term()) ::
+          {:ok, Org.t(), [Ecto.UUID.t()]} | {:error, error() | refusal()}
+  def take_out(%Account{} = account, slug, node_id, claim) do
+    with {:ok, org} <- owned(account, slug),
+         {:ok, %Device{node_id: node_id} = device} <- members_device(org, node_id),
+         {:ok, claim} <- said_claim(claim),
+         {:ok, _node, _claim} <- there(account, org, device),
+         :ok <- end_place(account, org, node_id, claim) do
+      {:ok, org, Shares.withdraw_taken_out(account, org.id, node_id)}
+    end
+  end
+
+  # The device as the organisation has it now, and its claim.
+  defp there(account, org, %Device{node_id: node_id, account_id: owner}) do
+    case Direct.read(account, "/networks/#{org.id}/nodes/#{node_id}") do
+      {:ok,
+       %{
+         "node_id" => ^node_id,
+         "owner" => %{"kind" => "user", "id" => ^owner},
+         "enrollment_id" => claim
+       } = node} ->
+        case claim(claim) do
+          {:ok, claim} -> {:ok, node, claim}
+          :error -> {:error, :unread}
+        end
+
+      :not_found ->
+        {:error, :not_in}
+
+      _not_said ->
+        {:error, :unread}
+    end
+  end
+
+  defp end_place(account, org, node_id, claim) do
+    call = %{
+      method: :delete,
+      path: "/networks/#{org.id}/nodes/#{node_id}/place",
+      body: %{"enrollment_id" => claim}
+    }
+
+    case Direct.change(account, "plc", call) do
+      {:ok, %{"status" => "removed"}} -> :ok
+      # It has gone since it was read.
+      {:error, :nothing_there} -> {:error, :not_in}
+      {:error, why} when why != :unsure -> {:error, why}
+      _not_known -> read_back(account, org, node_id, claim)
+    end
+  end
+
+  # No answer said whether it is out. If the list of those taken out has it, by
+  # the same claim, it is.
+  defp read_back(account, org, node_id, claim) do
+    with rows when is_list(rows) <- everybodys(account, org, "removed"),
+         true <- Enum.any?(rows, &(&1.node_id == node_id and &1.enrollment_id == claim)) do
+      :ok
+    else
+      _not_told -> {:error, :unsure}
+    end
+  end
+
   defp members_device(org, node_id) do
     with {:ok, id} <- Ecto.UUID.cast(node_id),
-         true <-
-           Repo.exists?(
+         %Device{} = device <-
+           Repo.one(
              from(d in Device,
                join: m in subquery(Orgs.live()),
                on: m.account_id == d.account_id and m.org_id == ^org.id,
                where: d.node_id == ^id and is_nil(d.removed_at)
              )
            ) do
-      {:ok, id}
+      {:ok, device}
     else
       _none -> {:error, :no_such_device}
     end

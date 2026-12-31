@@ -46,10 +46,14 @@ defmodule SixnetAccountsWeb.InviteHTML do
         "From then on you can keep a device out, on the device's own page."
 
   def becomes(%{devices: [_one | _more]}, _org),
-    do: "The devices you leave ticked get an address in it."
+    do:
+      "The devices you leave ticked get an address in it, but for any that the organisation " <>
+        "has taken out."
 
   def becomes(_none_or_not_said, _org),
-    do: "Each of your devices gets an address in it, unless you keep it out."
+    do:
+      "Each of your devices gets an address in it, unless you keep it out or the organisation " <>
+        "has taken it out."
 
   @doc "What to say of whether an owner lets devices in."
   def asks(%{asks: true}, org),

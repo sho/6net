@@ -10,6 +10,7 @@ defmodule SixnetAccountsWeb.DevicesHTML do
   def standing(:lapsed),
     do: "Its sign-in has expired. Run 6net login on the device to bring it back"
 
+  def standing(:taken_out), do: "An owner took it out. An owner can let it back in"
   def standing(:waiting), do: "Waiting for an owner to let it in"
 
   def standing(:out),

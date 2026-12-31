@@ -10,6 +10,7 @@
 <%= if asks = asks(@joining, @preview.org) do %>
   <li><%= asks %></li>
 <% end %>
+  <li>An owner of <%= @preview.org.name %> can take a device of yours out of it.</li>
   <li>You can leave whenever you like.</li>
 </ul>
 <p class="dim small">The invitation works until <%= day(@preview.expires_at) %>.</p>

@@ -107,7 +107,10 @@ defmodule SixnetAccountsWeb.AbsenceWebTest do
   defp node_path(org, device), do: "/networks/#{org.id}/nodes/#{device.node_id}"
   defp absence_path(org, device), do: node_path(org, device) <> "/absence"
 
-  defp waiting(org, device, owner) do
+  defp waiting(org, device, owner), do: list("waiting", org, device, owner)
+  defp removed(org, device, owner), do: list("removed", org, device, owner)
+
+  defp list(name, org, device, owner) do
     row = %{
       node_id: device.node_id,
       name: device.name,
@@ -115,7 +118,7 @@ defmodule SixnetAccountsWeb.AbsenceWebTest do
       enrollment_id: device.enrollment_id
     }
 
-    %{"/networks/#{org.id}/waiting" => {200, %{waiting: [row]}}}
+    %{"/networks/#{org.id}/#{name}" => {200, %{name => [row]}}}
   end
 
   defp page(conn, device, status \\ 200),
@@ -144,7 +147,11 @@ defmodule SixnetAccountsWeb.AbsenceWebTest do
       reads =
         [{"GET", "/people/#{ada.id}/absences"}] ++
           for org <- [acme, beta],
-              path <- [node_path(org, laptop), "/networks/#{org.id}/waiting"],
+              path <- [
+                node_path(org, laptop),
+                "/networks/#{org.id}/removed",
+                "/networks/#{org.id}/waiting"
+              ],
               do: {"GET", path}
 
       unnamed = joined!(ada, "old", enrollment_id: nil)
@@ -353,6 +360,10 @@ defmodule SixnetAccountsWeb.AbsenceWebTest do
             {absences(ctx, [absent(acme.id, laptop)]), "You keep it out", "let-back"},
             {%{node_path(acme, laptop) => {200, node}}, "In, at fd06::a", "keep-out"},
             {waiting(acme, laptop, ada), "Waiting for an owner to let it in", "keep-out"},
+            {removed(acme, laptop, ada), "An owner took it out. An owner can let it back in",
+             "keep-out"},
+            {Map.merge(removed(acme, laptop, ada), waiting(acme, laptop, ada)),
+             "An owner took it out", "keep-out"},
             {%{}, "Not in at the moment, and not because of you", "keep-out"}
           ] do
         control(answers)
@@ -371,18 +382,20 @@ defmodule SixnetAccountsWeb.AbsenceWebTest do
       |> absences([absent(ctx.acme.id, ctx.laptop)])
       |> Map.merge(%{node_path(ctx.acme, ctx.laptop) => {200, node}})
       |> Map.merge(waiting(ctx.acme, ctx.laptop, ctx.ada))
+      |> Map.merge(removed(ctx.acme, ctx.laptop, ctx.ada))
       |> control()
 
       assert row(page(ctx.ada_conn, ctx.laptop), "Acme") =~ "You keep it out"
       refute Enum.any?(ControlStub.calls(), &(elem(&1, 1) =~ ctx.acme.id))
     end
 
-    test "is about this device, and not about another that they keep out or that waits", ctx do
+    test "is about this device, and not about another of theirs", ctx do
       other = joined!(ctx.ada, "ada-phone")
 
       ctx
       |> absences([absent(ctx.acme.id, other)])
       |> Map.merge(waiting(ctx.acme, other, ctx.ada))
+      |> Map.merge(removed(ctx.acme, other, ctx.ada))
       |> control()
 
       page = page(ctx.ada_conn, ctx.laptop)
@@ -436,7 +449,12 @@ defmodule SixnetAccountsWeb.AbsenceWebTest do
           answer <- @unreadable ++ [{200, not_theirs}],
           answer != {404, %{error: "not_found"}},
           do: %{node_path(ctx.acme, ctx.laptop) => answer}
-        ) ++ for answer <- @unreadable, do: %{"/networks/#{ctx.acme.id}/waiting" => answer}
+        ) ++
+          for(
+            list <- ["waiting", "removed"],
+            answer <- @unreadable,
+            do: %{"/networks/#{ctx.acme.id}/#{list}" => answer}
+          )
 
       for answer <- answers do
         control(answer)
@@ -446,10 +464,12 @@ defmodule SixnetAccountsWeb.AbsenceWebTest do
       end
     end
 
-    test "tells of no other device that waits", ctx do
-      control(waiting(ctx.acme, %{ctx.laptop | name: "bob-laptop"}, ctx.bob))
+    test "tells of no other person's device that waits or was taken out", ctx do
+      bobs = %{ctx.laptop | name: "bob-laptop"}
+      control(Map.merge(waiting(ctx.acme, bobs, ctx.bob), removed(ctx.acme, bobs, ctx.bob)))
       page = page(ctx.ada_conn, ctx.laptop)
       refute page =~ "Waiting for an owner"
+      refute page =~ "An owner took it out"
       refute page =~ "bob-laptop"
     end
 

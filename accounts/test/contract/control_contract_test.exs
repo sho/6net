@@ -127,17 +127,27 @@ defmodule SixnetAccounts.ControlContractTest do
     assert Lanes.deliver(org.id) == :done
     slug = Repo.reload!(org).slug
 
-    assert {:ok, _org, :owner, %{asks: false, waiting: []}} = Approval.read(bob, slug)
+    assert {:ok, _org, :owner, %{asks: false, waiting: [], removed: []}} =
+             Approval.read(bob, slug)
 
     # Asked for twice, it is as it was.
     for asks? <- [true, true, false, false] do
       assert {:ok, _org} = Approval.put(bob, slug, asks?)
-      assert {:ok, _org, :owner, %{asks: ^asks?, waiting: []}} = Approval.read(bob, slug)
+
+      assert {:ok, _org, :owner, %{asks: ^asks?, waiting: [], removed: []}} =
+               Approval.read(bob, slug)
     end
 
     # A device that the control API has never had.
     unknown = device!(bob).node_id
-    assert Approval.let_in(bob, slug, unknown, "") == {:error, :refused}
+    assert Approval.let_in(bob, slug, unknown, "") == {:error, :nothing_there}
+    assert Approval.to_take_out(bob, slug, unknown) == {:error, :not_in}
+    assert Approval.take_out(bob, slug, unknown, "") == {:error, :not_in}
+
+    # Nor is it there to be taken out where that is asked for all the same.
+    place = "/networks/#{org.id}/nodes/#{unknown}/place"
+    call = %{method: :delete, path: place, body: %{"enrollment_id" => nil}}
+    assert Direct.change(bob, "plc", call) == {:error, :nothing_there}
     refute State.paused?()
   end
 
@@ -157,7 +167,10 @@ defmodule SixnetAccounts.ControlContractTest do
     slug = Repo.reload!(org).slug
 
     for change <- [&Absences.keep_out/4, &Absences.let_back/4],
-        do: assert(change.(ada, device.node_id, slug, device.enrollment_id) == {:error, :refused})
+        do:
+          assert(
+            change.(ada, device.node_id, slug, device.enrollment_id) == {:error, :nothing_there}
+          )
 
     assert {:ok, %{orgs: [%{standing: :out}], elsewhere: 0}} = Absences.read(ada, device.node_id)
     refute State.paused?()

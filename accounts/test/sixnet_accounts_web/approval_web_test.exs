@@ -133,12 +133,11 @@ defmodule SixnetAccountsWeb.ApprovalWebTest do
     test "each call is made, and as one who reads or who may change", ctx do
       org = ctx.org.id
       ada_node = ctx.devices.ada
+      reads = for path <- ["", "/waiting", "/removed"], do: {"GET", "/networks/#{org}" <> path}
 
       steps = [
-        {ctx.bob, "read", fn -> page(ctx.bob_conn) end,
-         [{"GET", "/networks/#{org}"}, {"GET", "/networks/#{org}/waiting"}]},
-        {ctx.ada, "read", fn -> page(ctx.ada_conn) end,
-         [{"GET", "/networks/#{org}"}, {"GET", "/networks/#{org}/waiting"}]},
+        {ctx.bob, "read", fn -> page(ctx.bob_conn) end, reads},
+        {ctx.ada, "read", fn -> page(ctx.ada_conn) end, reads},
         {ctx.bob, "manage", fn -> set(ctx.bob_conn, "on") end,
          [{"PUT", "/networks/#{org}/device-approval"}]},
         {ctx.bob, "manage", fn -> set(ctx.bob_conn, "off") end,
@@ -203,8 +202,9 @@ defmodule SixnetAccountsWeb.ApprovalWebTest do
       rows = Enum.map([:bob, :ada, :cy], &row(ctx, &1))
 
       for {answer, status, said} <- [
-            {{200, %{waiting: rows}}, 200, "the 3 devices that are waiting come in"},
-            {{200, %{waiting: Enum.take(rows, 1)}}, 200, "the 1 device that is waiting comes in"},
+            {{200, %{waiting: rows}}, 200, "the 3 devices that are waiting come in."},
+            {{200, %{waiting: Enum.take(rows, 1)}}, 200,
+             "the 1 device that is waiting comes in."},
             {{200, %{waiting: []}}, 200, "None is waiting now."},
             {:no_answer, 503, "6net could not count them right now."}
           ] do
@@ -214,7 +214,7 @@ defmodule SixnetAccountsWeb.ApprovalWebTest do
       end
     end
 
-    test "says to an owner what letting in does and what the list does not tell", ctx do
+    test "says to an owner what letting in does", ctx do
       for {answer, status} <- [
             {{200, %{waiting: [row(ctx, :ada)]}}, 200},
             {{200, %{waiting: []}}, 200},
@@ -224,7 +224,6 @@ defmodule SixnetAccountsWeb.ApprovalWebTest do
         page = page(ctx.bob_conn, status)
         assert page =~ "A device that is let in may be in this organisation from then on."
         assert page =~ "person can keep it out of a network"
-        assert page =~ "taken out of this organisation is listed as waiting like any other"
         refute page(ctx.ada_conn, status) =~ "keep it out"
       end
     end
@@ -351,6 +350,7 @@ defmodule SixnetAccountsWeb.ApprovalWebTest do
         assert page =~ "6net could not show this right now", inspect(answer)
         refute page =~ "Turn approval", inspect(answer)
         refute page =~ "waiting", inspect(answer)
+        refute page =~ "taken out", inspect(answer)
         assert ControlStub.calls() == [{"GET", "/networks/#{ctx.org.id}"}]
       end
     end
@@ -362,7 +362,8 @@ defmodule SixnetAccountsWeb.ApprovalWebTest do
       assert page =~ "Turn approval on"
       assert page =~ "puts no device out"
       refute page =~ "waiting-title"
-      assert ControlStub.calls() == [{"GET", "/networks/#{ctx.org.id}"}]
+      network = "/networks/#{ctx.org.id}"
+      assert ControlStub.calls() == [{"GET", network}, {"GET", network <> "/removed"}]
 
       page = page(ctx.ada_conn)
       assert page =~ "comes in by itself"

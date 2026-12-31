@@ -1732,6 +1732,101 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     refute State.paused?()
   end
 
+  # Everything an owner does here is a form on a page too, and the first answer
+  # to each is lost.
+  test "an owner takes a device out of an organisation, and lets it back in", ctx do
+    native = ctx.native
+    {ada_browser, ada} = signed_up(unique_email())
+    {bob_browser, bob} = signed_up(unique_email())
+    {:ok, fold} = Orgs.create(bob, "Fold")
+    deliver_all()
+    {:ok, _invite, invite} = Invites.create(bob, fold.id, nil)
+    assert {:ok, :joined, _org} = Invites.accept(ada, invite, unique_caller())
+    deliver_all()
+    fold = Repo.reload!(fold)
+    list = "/orgs/#{fold.slug}/devices"
+    page = fn browser, path -> browser |> get(path) |> html_response(200) end
+
+    token = cli_login!(ctx, ada_browser, "laptop")
+    material = enrol!(ctx, token, "laptop")["enrollment"]
+    laptop = addressed!(native, Repo.reload!(Orgs.personal(ada)).id, register!(material))
+    assert {200, _bound} = cli(ctx, token, :put, "/device", json: %{node_id: laptop})
+    addressed!(native, fold.id, laptop)
+    listed? = fn -> Enum.any?(Orgs.devices(fold), &(&1.node_id == laptop)) end
+    read_events_until(listed?)
+    share!(ctx, token, fold, 22, "ssh")
+    assert [%{"port" => 22}] = shares_of(ctx, token, laptop)
+    node = "/networks/#{fold.id}/nodes/#{laptop}"
+    %{"address" => address} = api!(native, :get, node, 200)
+
+    # What the list has under each of its headings.
+    halves = fn browser ->
+      [before, taken_out] = String.split(page.(browser, list), ~s(id="removed-title"), parts: 2)
+      %{waiting: before =~ laptop, taken_out: taken_out =~ laptop}
+    end
+
+    ask = "#{list}/#{laptop}/take-out"
+    assert page.(bob_browser, "/orgs/#{fold.slug}") =~ ask
+    refute page.(ada_browser, "/orgs/#{fold.slug}") =~ ask
+    refused = ada_browser |> get(ask)
+    assert Phoenix.Flash.get(refused.assigns.flash, :error) == "Only an owner can do that."
+    asked = page.(bob_browser, ask)
+    [_all, claim] = Regex.run(~r{name="enrollment_id" value="([^"]+)"}, asked)
+    take_out = fn claim -> post(bob_browser, ask, %{"enrollment_id" => claim}) end
+
+    # On the word of another claim it stays in.
+    refused = take_out.(UUIDv7.generate())
+    assert Phoenix.Flash.get(refused.assigns.flash, :error) =~ "signed in again"
+    assert %{"address" => ^address} = api!(native, :get, node, 200)
+
+    # Out, it has no address there, and what it shared is closed.
+    done = take_out.(claim)
+    assert Phoenix.Flash.get(done.assigns.flash, :info) =~ "was taken out"
+    assert {404, _none} = api(native, :get, node)
+    deliver_all()
+    refute State.paused?()
+    assert [%{removed_at: %DateTime{}}] = Repo.all(from(s in Share, where: s.org_id == ^fold.id))
+    read_events_until(fn -> not listed?.() end)
+    assert %Device{removed_at: nil} = Repo.get!(Device, laptop)
+    assert lists?(ctx, token, laptop)
+    assert halves.(bob_browser) == %{waiting: false, taken_out: true}
+    assert page.(ada_browser, "/devices/#{laptop}") =~ "An owner took it out"
+    hers = page.(ada_browser, list)
+    assert hers =~ "An owner took it out" and not (hers =~ "let-in")
+
+    # Taken out again, and asked about again, it is not there.
+    for conn <- [take_out.(claim), get(bob_browser, ask)],
+        do: assert(Phoenix.Flash.get(conn.assigns.flash, :error) =~ "not in this organisation")
+
+    # It is not among those that wait, and stays out when none does any more.
+    for said <- ["on", "off"] do
+      post(bob_browser, list <> "/approval", %{"approval" => said})
+      assert halves.(bob_browser) == %{waiting: false, taken_out: true}
+      assert {404, _none} = api(native, :get, node)
+    end
+
+    # Let back in, it has the address it had, and shares nothing until it is asked.
+    [_all, claim] =
+      Regex.run(
+        ~r{/#{laptop}/let-in".*?name="enrollment_id" value="([^"]+)"}s,
+        page.(bob_browser, list)
+      )
+
+    done = post(bob_browser, "#{list}/#{laptop}/let-in", %{"enrollment_id" => claim})
+    assert Phoenix.Flash.get(done.assigns.flash, :info) =~ "was let in"
+    addressed!(native, fold.id, laptop)
+    assert %{"address" => ^address} = api!(native, :get, node, 200)
+    assert halves.(bob_browser) == %{waiting: false, taken_out: false}
+    assert page.(ada_browser, "/devices/#{laptop}") =~ "In, at #{address}"
+    assert shares_of(ctx, token, laptop) == []
+    read_events_until(listed?)
+    share!(ctx, token, fold, 22, "ssh")
+    assert [%{"port" => 22}] = shares_of(ctx, token, laptop)
+
+    assert {"DELETE", "/api/v1#{node}/place"} in Lossy.lost()
+    refute State.paused?()
+  end
+
   # Everything a person does here is a form on a page as well.
   test "a person keeps a device of theirs out of an organisation, and lets it back", ctx do
     native = ctx.native
@@ -1890,6 +1985,10 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
     place = "/networks/#{den.id}/nodes/#{phone}/place"
     assert %{} = api!(native, :delete, place, 200, %{enrollment_id: claim})
     assert activity.() == before
+
+    # The owner's list has it, as any other that was taken out.
+    [_before, taken_out] = String.split(owners.("/devices"), ~s(id="removed-title"), parts: 2)
+    assert taken_out =~ "#{path}/#{phone}/let-in"
 
     # Let in again and let back, it comes in by Bob.
     post(bob_browser, "#{path}/#{phone}/let-in", %{"enrollment_id" => claim})

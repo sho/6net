@@ -166,6 +166,8 @@ defmodule SixnetAccountsWeb.Router do
     get "/orgs/:slug/devices", ApprovalController, :show
     post "/orgs/:slug/devices/approval", ApprovalController, :set
     post "/orgs/:slug/devices/:node_id/let-in", ApprovalController, :let_in
+    get "/orgs/:slug/devices/:node_id/take-out", ApprovalController, :confirm_take_out
+    post "/orgs/:slug/devices/:node_id/take-out", ApprovalController, :take_out
     get "/orgs/:slug/policy", PolicyController, :show
     post "/orgs/:slug/policy", PolicyController, :save
     post "/orgs/:slug/policy/validate", PolicyController, :validate
