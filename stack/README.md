@@ -60,7 +60,7 @@ The control plane has three tenants, each made with
   set to.
 - **The accounts tenant** is the accounts service, which is given the second
   credential as its `CONTROL_CREDENTIAL`. The tenant's `login_origin` is the
-  accounts service's address. Scenarios g to j and p to r never use that
+  accounts service's address. Scenarios g to j, p to r and aa never use that
   credential to change anything: a person signs in, and their devices join
   with `6net login`. Scenario s uses it once, [to move a sign-in's
   time](#a-sign-in-that-runs-out).
@@ -74,7 +74,7 @@ that joined through either and was then added by the other. Scenario w is
 about a machine that the scripted tenant and the other tenant hold.
 
 The accounts service and the mail server are built and started only when a
-scenario that signs a person in is to run: g to j, p to s and u.
+scenario that signs a person in is to run: g to j, p to s, u and aa.
 
 ## Signing in
 
@@ -98,7 +98,8 @@ listens on this machine only (`BIND_IP`).
 
 One thing is not as a person would do it: **no page's JavaScript runs.** The
 page a sign-in link opens reads the token from the link with a script and puts
-it in its form. The harness does that one step itself, and sends the form.
+it in its form, and so does the page an invitation link opens. The harness does
+that one step itself, and sends the form.
 
 ## What it proves
 
@@ -136,6 +137,7 @@ and holds open, and not on requests.
 | x | A connection that is open already when access to it is withdrawn. Two devices are each in two organisations, and two more are started as a node is that was told to leave such connections open. Six streams are opened and held, with a line each way every second: two between the first two devices in the first organisation, each on a path of its own, one between them in the second, one from a program on this machine through a gateway lease into each organisation, and one between the two devices told to leave theirs open. First what must close nothing. The tenant gives its claim on the dialling device twenty seconds and renews it after ten; the control plane is stopped where it stands for thirty seconds, and then the head; and after the control plane's job that finds a claim due has had its minute, all six streams still flow and none has gone five seconds without a line. Then what must close a connection, within ten seconds and at both ends, with an error at each, and at one end at least an error that says access to it was withdrawn (the lease's stream apart, which is last here); neither end reads the end of the stream, which nobody ended, and nor does the device's end of a lease. A path is revoked while the other still joins the two devices: its stream is closed and no new connection is let in on the port, while every other stream goes on. The path is given back: a new connection opens on it, and the closed one stays closed and delivers nothing that was written to it since. A path between the two devices told to leave theirs open is revoked: no new connection is let in, and eleven seconds later neither end of the open one has been told anything. The dialling device's person leaves the first organisation: the remaining stream there is closed, the same device's stream in the second organisation goes on, and its daemon keeps running. A service a lease is open to is removed: that lease's stream is closed, and the lease into the other organisation goes on. Three things close such a lease, the device's node, the gateway's node, and the gateway itself when the service leaves its directory, and whichever is first somebody must have said why: either an end is told that access to it was withdrawn or, when the gateway closes it before the device does and neither end is told why, the gateway's log says so, of that lease by its two addresses, its port and its node service, or of that connection by its two addresses and its port; a stream that ended with none of these fails. Then the head is stopped where it stands, so that no node is given other rules, and the service the other lease is open to is removed: that lease is closed all the same, by the gateway, which holds a lease to its own directory, and there only the gateway's line about the lease will do; the stream between the two devices in that organisation goes on. Last the service is declared again, a lease is opened to it, and the gateway is stopped and started as a deploy of it does, with nothing withdrawn: the lease is closed at both ends within the bound, the device's end was told by the gateway that stopped (it read the end of the stream, or its reading ended before that gateway was gone: a gateway that stops and tells nobody leaves the device's end to read a reset from the one started next, seconds later and still inside the bound), and the gateway says it closed at least as many leases as this scenario had open, which is one. It says a number and names no lease, and it can hold a lease of an earlier scenario's for minutes after that lease's device and program were ended, so more than one is no failure. If the scenario fails, at whatever step, it prints every lease asked for in the run, with the scenario that asked, its node service and what its ends saw, and every line of the gateway's log about leases, with whose lease it is where the line names a node service. Every device here has no interface, so every connection is one the client itself holds |
 | y | Forty nodes registered in one organisation, and what a device joining and a path revoked cost the head. The head holds a World for every node registered with it, whether or not the node's device runs, and the control plane answers the head 600 times a minute. Two devices run, and one reaches a port the other shares. Thirty-three more join, three at a time, and each is switched off once it has joined: it stays registered. The head's reads of Worlds are counted from the control plane's log, and a join may cost twenty; the count for each is printed. Three more join at once, and the path is revoked three seconds into their joining: nothing passes on it within ten seconds. One of those three then shares a port and is reached on it. The control plane has refused the head no read while the organisation filled |
 | z | A device that one organisation exports to another over a [link](../docs/policy.md#links-between-organisations), as its person joins the second and leaves it. By the link, a device of the second reaches it on the exported port. Its person joins the second organisation: the device is there under its own name, at the address it had, and the rule for the link lets nothing through to it. It shares another port there and is reached on it. Its person leaves: the device is there by the link again under the link's name, it is reached on the exported port, and the port it shared is closed. Its person joins again: neither port is open. The device holds the one address there throughout, and its daemon never stops |
+| aa | An organisation that two people are in, and an owner and a person who each decide about the person's device, on the pages of the accounts service. One person makes the organisation, has it ask for approval, saves an access policy that lets its devices reach each other, and makes an invitation link. The other joins by it with two devices. Both wait: each is given a document made after that, in which a port newly shared in their person's own organisation is open, and neither holds an address in the organisation they wait for. The owner lets one in: it and the owner's device reach each other, and the other still holds no address there. Then the owner lets the other in. The owner takes the first out: nothing passes between it and the owner's device either way, and it holds no address there. The owner lets it back in: it holds the address it had, and the two reach each other again. The owner takes it out once more, its person keeps it out on its own page, and the owner lets it back in: it stays out until its person lets it back, on the same address. Each time it is out, the person's other device still reaches the owner's, and in the person's own organisation the two still reach each other |
 
 Scenario p runs `6net leave` itself, once, where it must refuse. The harness
 runs that command nowhere else, because it begins with the machine's installed
@@ -156,18 +158,26 @@ devices stay, so a stack kept with `--keep` has them still.
 
 ### A sign-in that runs out
 
-A sign-in lasts a whole number of days (`DEVICE_SIGN_IN_DAYS`), and no run
-can wait one out. So scenario s moves the time, and that is one of the
-places the harness writes what a service keeps (the others are
-[below](#a-gateway-that-is-not-there)). It sets the time in the accounts
-service's row for the device, marked as not sent yet, and takes the expiry
-off the control plane's claim with the accounts service's credential. That
-is a device from before there was any expiry, and accounts' own end-to-end
-test makes one the same way.
+A sign-in lasts a whole number of days (`DEVICE_SIGN_IN_DAYS`), and no run can
+wait one out. So scenario s moves the time, and that is one of the places the
+harness writes what a service keeps (the others are below:
+[one](#twenty-logins-an-hour) and [another](#a-gateway-that-is-not-there)). It
+sets the time in the accounts service's row for the device, marked as not sent
+yet, and takes the expiry off the control plane's claim with the accounts
+service's credential. That is a device from before there was any expiry, and
+accounts' own end-to-end test makes one the same way.
 
 Everything after that is the services' own doing. The accounts service sends
 the time, the control plane lapses the claim when it passes, and `6net login`
 renews both.
+
+### Twenty logins an hour
+
+The accounts service lets one caller start twenty logins in an hour. Every
+device here calls from this machine, so a whole run of the scenarios that sign
+a person in is one caller, and together they start more. So scenario aa begins
+by moving the logins counted so far back an hour, in the accounts service's
+own database. The limit is as it was, and counts the scenario's own logins.
 
 ### A gateway that is not there
 
@@ -221,8 +231,11 @@ ten without.
   plane's calls for a relay (`authorize`, revocations, metrics) are not made.
 - **Little of the accounts service.** One way of signing in, a person's own
   organisation, `6net login`, `share`, `unshare`, `devices`, `orgs`, and
-  removing a device. Not GitHub or passkeys, invitations, shared
-  organisations, `6net policy`, `tag` or `link`, or closing an account.
+  removing a device; and of a shared organisation, making it, an invitation by
+  link, saving a policy on its page, device approval, taking a device out and
+  its person keeping it out. Not GitHub or passkeys, invitations by mail,
+  changing or ending a membership, `6net policy`, `tag` or `link`, or closing
+  an account.
 - **No `6net leave` or `6net logout` command that removes anything, and no
   service installed.**
   Both commands begin with the machine's installed 6net service, and the
@@ -339,7 +352,7 @@ DIR the unit `6net install` writes for `--state-dir`, and starts nothing.
     stack/run --head-repo DIR       # a head from a local clone, with --head-ref
     stack/run --only a,d            # some scenarios
     stack/run --no-accounts         # a to f, k to o, t and v to z: no accounts service is built or started
-    stack/run --accounts            # g to j, p to s and u: the scenarios that sign a person in
+    stack/run --accounts            # g to j, p to s, u and aa: the scenarios that sign a person in
     stack/run --keep                # leave the run's directory and processes
     stack/run --stop DIR            # stop a stack that was kept, and remove its directory
 

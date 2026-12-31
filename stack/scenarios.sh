@@ -5,9 +5,9 @@
 #
 # The control plane has three tenants here. Scenarios a to f, k to n, t and v
 # to z drive it as the first, a script with a credential, over /api/v1.
-# Scenarios g to j go through the second, the accounts service: a person signs
-# in there with the link in a mail, and each of their devices joins with `6net
-# login`. Scenarios p to s are about one device that both of those hold.
+# Scenarios g to j and aa go through the second, the accounts service: a person
+# signs in there with the link in a mail, and each of their devices joins with
+# `6net login`. Scenarios p to s are about one device that both of those hold.
 # Scenario w has the third, a script with a credential of its own
 # (`TENANT=other`), so that a device two tenants hold needs no accounts
 # service.
@@ -44,10 +44,11 @@ title_x="a connection that is open when access to it is withdrawn is closed at b
 title_o="the gateway is moved to another node by the operator's commands, under devices that run and devices that join"
 title_y="forty devices registered in one organisation: a device that joins costs the head few reads of the control plane, none is refused, and a path revoked while three join closes at once"
 title_z="a device exported to another organisation, as its person joins that one and leaves it: one address, its person's there while they are a member and the link's otherwise, and what was opened for it the one way is closed the other"
+title_aa="an owner lets a person's devices into an organisation, takes one out and lets it back, and its person keeps it out: each on its page, and the person's other device and own organisation go on"
 
 # The scenarios that sign a person in. stack/run builds and starts the
 # accounts service only when one of them is to run.
-WITH_ACCOUNTS="g h i j p q r s u"
+WITH_ACCOUNTS="g h i j p q r s u aa"
 
 # A scenario is added by writing its scenario_<letter> and title_<letter> here
 # and putting the letter in ORDER. What one can use is here already: two
@@ -1974,6 +1975,248 @@ scenario_u() {
   holds u1 "$a" "$a2"
   kill -0 "$pid" 2> /dev/null || fail "the device's daemon stopped"
   ok "and the scripted tenant is still shown what it was shown before; the device holds both addresses, on the daemon that never stopped"
+}
+
+# ---------------------------------------------------------------------------
+# An organisation several people are in, on the accounts service's pages.
+
+# an_hour_on: the logins started so far were started an hour ago. The accounts
+# service lets one caller start twenty in an hour (SixnetAccounts.RateLimit),
+# and every device here calls from this machine (README.md, "Twenty logins an
+# hour").
+an_hour_on() {
+  accounts_run bin/sixnet_accounts eval '
+    Application.load(:sixnet_accounts)
+    {:ok, _moved, _started} =
+      Ecto.Migrator.with_repo(SixnetAccounts.Repo, fn repo ->
+        repo.query!(
+          ~s|UPDATE rate_hits SET "at" = "at" - make_interval(hours => 1) WHERE "limit" = $1|,
+          ["cli_login_by_caller"]
+        ).num_rows
+      end)' > "$RUN/log/an-hour-on.log" 2>&1 ||
+    fail "the logins started so far could not be moved: $(tail -n 1 "$RUN/log/an-hour-on.log" | cut -c1-260)"
+}
+
+# offers WHO PAGE ACTION...: the person's PAGE has a form that goes to each
+# ACTION. Waited for, a minute at most: the accounts service learns of a device
+# and of an organisation's network a moment after they are made.
+offers() {
+  local who=$1 at=$2 action got missing deadline=$((SECONDS + 60))
+  shift 2
+  while :; do
+    got=$(page "$who" "$at") missing=
+    for action in "$@"; do
+      grep -q "<form[^>]* action=\"$action\"" "$RUN/web/$who.page" || missing=$action
+    done
+    [ "$got" != 200 ] || [ -n "$missing" ] || break
+    [ "$SECONDS" -lt "$deadline" ] || fail "a minute on, $at answers $who $got, with ${missing:+no }form that goes to ${missing:-$*}"
+    sleep 1
+  done
+}
+
+# press WHO PAGE ACTION [NAME=VALUE | NAME@FILE]...: the person opens PAGE and
+# presses the button of its form that goes to ACTION. The form is sent with
+# what the page has hidden in it, and with what is given here. $status is then
+# the answer's.
+press() {
+  local who=$1 at=$2 action=$3 form=$RUN/web/$1.form name
+  shift 3
+  offers "$who" "$at" "$action"
+  sed -n "\|<form[^>]* action=\"$action\"|,\|</form>|p" "$RUN/web/$who.page" > "$form"
+  # shellcheck disable=SC2013 # each is one word
+  for name in $(sed -n 's/.*type="hidden" name="\([a-z_]*\)" value=.*/\1/p' "$form"); do
+    [ "$name" != _csrf_token ] || continue
+    sed -n "s/.*name=\"$name\" value=\"\([^\"]*\)\".*/\1/p" "$form" | tr -d '\n' > "$form.$name"
+    set -- "$@" "$name@$form.$name"
+  done
+  status=$(submit "$who" "$action" "$@")
+}
+
+# reads WHO PAGE WORDS: the button they pressed sent them on to PAGE, and it
+# says WORDS.
+reads() {
+  local got
+  [ "$status" = 302 ] || fail "the button $1 pressed answered $status, and not with the way to $2"
+  got=$(page "$1" "$2")
+  [ "$got" = 200 ] || fail "after the button $1 pressed, $2 answered $got"
+  grep -qF "$3" "$RUN/web/$1.page" ||
+    fail "$2 does not say \"$3\" to $1, but: $(sed -n '/class="flash/,/<\/div>/s/<[^>]*>/ /gp' "$RUN/web/$1.page" | tr -s ' \n' ' ' | cut -c1-260)"
+}
+
+# invites OWNER ORG-PAGE: the owner makes an invitation link on the
+# organisation's page. Its token is left in $RUN/web/OWNER.invite.
+invites() {
+  press "$1" "$2" "$2/invites"
+  [ "$status" = 200 ] || fail "making an invitation link answered $status"
+  sed -n "s|.*<code id=\"invite-link\">$ACCOUNTS/invites#t=\([^<]*\)</code>.*|\1|p" "$RUN/web/$1.page" | tr -d '\n' \
+    > "$RUN/web/$1.invite"
+  [ -s "$RUN/web/$1.invite" ] || fail "the page shows no invitation link to $ACCOUNTS/invites"
+}
+
+# comes_in WHO TOKEN-FILE ORG-PAGE DEVICE...: the person opens the invitation
+# link and joins, with each of the devices ticked on the page that asks. The
+# link's page takes the token from the link with a script, which is done for it
+# here as signs_in does.
+comes_in() {
+  local who=$1 token=$2 org=$3 name n what file deadline=$((SECONDS + 60))
+  shift 3
+  press "$who" /invites /invites "token@$token"
+  [ "$status" = 302 ] || fail "opening the invitation answered $status"
+  # A device can be chosen for once the accounts service has read that it
+  # joined.
+  for name in "$@"; do
+    until
+      offers "$who" /invites/confirm /invites/accept
+      grep -q "name=\"devices\[$(node "$name")\]\[in\]\" value=\"1\" checked" "$RUN/web/$who.page"
+    do
+      [ "$SECONDS" -lt "$deadline" ] || fail "the page that asks $who to join does not have $name ticked"
+      sleep 1
+    done
+  done
+  for name in "$@"; do
+    n=$(node "$name")
+    shift
+    for what in claim shown; do
+      file=$RUN/web/$who.$name.$what
+      sed -n "s/.*name=\"devices\[$n\]\[$what\]\" value=\"\([^\"]*\)\".*/\1/p" "$RUN/web/$who.page" | tr -d '\n' > "$file"
+      set -- "$@" "devices[$n][$what]@$file"
+    done
+    set -- "$@" "devices[$n][in]=1"
+  done
+  press "$who" /invites/confirm /invites/accept "$@"
+  reads "$who" "$org" "You joined "
+}
+
+# second DEVICE ADDRESS: waits for the device to hold one address besides
+# ADDRESS, two and a half minutes at most, and prints it. An organisation is
+# given its gateway within a minute, and a device in it is told nothing new
+# until then.
+second() {
+  local got deadline=$((SECONDS + 150))
+  until
+    got=$(probe "$1" http://probe/addresses 2> /dev/null |
+      jq -er --arg a "$2" 'select(length == 2 and any(.[]; . == $a)) | .[] | select(. != $a)' 2> /dev/null)
+  do
+    [ "$SECONDS" -lt "$deadline" ] || fail "150 s on, $1 holds no address besides $2"
+    sleep 0.5
+  done
+  printf '%s\n' "$got"
+}
+
+# opens WHAT DEVICE ADDRESS PORT FROM FROM-ADDRESS: the person shares one more
+# port of the device in their own organisation, and their other device reaches
+# it. The rule that lets it in is in a document the device was given after
+# whatever was done before this. So what the device then does not hold, or does
+# not answer, is not something it has yet to be told of.
+opens() {
+  listen "$2" "$3" "$4"
+  account "$2" share "$4" --org "$(personal "$2")" --kind ssh > /dev/null || fail "$1: 6net share was refused"
+  reaches "$1" "$5" "$6" "$2" "$3" "$4"
+}
+
+# Bob owns Acme and Ada is a member. aa1 is Bob's device, and aa2 and aa3 are
+# Ada's. Everything is done with `6net login`, `6net share` and the buttons on
+# the pages.
+scenario_aa() {
+  local status slug acme b a2 a3 x1 x2 x3 letin takeout own
+  an_hour_on
+  signs_in aa-bob
+  signs_in aa-ada
+  logs_in aa1 aa-bob
+  logs_in aa2 aa-ada
+  logs_in aa3 aa-ada
+  b=$(held aa1)
+  a2=$(held aa2)
+  a3=$(held aa3)
+
+  press aa-bob / /orgs name=Acme
+  reads aa-bob / "Saved"
+  slug=$(account aa1 orgs --json | jq -er '.orgs[] | select(.personal | not) | .slug') ||
+    fail "6net orgs on the owner's device does not list the organisation they made"
+  acme=/orgs/$slug
+  letin=$acme/devices/$(node aa2)/let-in
+  takeout=$acme/devices/$(node aa2)/take-out
+  own=/devices/$(node aa2)
+  x1=$(second aa1 "$b")
+  listen aa1 "$x1" 8080
+  press aa-bob "$acme/devices" "$acme/devices/approval"
+  reads aa-bob "$acme/devices" "New devices now wait here until an owner lets them in."
+  press aa-bob "$acme/policy" "$acme/policy" 'policy={"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]}'
+  reads aa-bob "$acme/policy" "Policy saved"
+  ok "a person makes an organisation, their device is in it, and it asks for approval and lets its devices reach each other"
+
+  # Waiting. That they wait is on the owner's page before either is asked what
+  # it holds.
+  invites aa-bob "$acme"
+  comes_in aa-ada "$RUN/web/aa-bob.invite" "$acme" aa2 aa3
+  offers aa-bob "$acme/devices" "$letin" "$acme/devices/$(node aa3)/let-in"
+  ok "another person joins it by an invitation link, with both their devices ticked, and the owner's page has the two waiting"
+  opens "in their own organisation one of the two reaches the other" aa2 "$a2" 8090 aa3 "$a3"
+  opens "and is reached by it" aa3 "$a3" 8091 aa2 "$a2"
+  holds aa2 "$a2"
+  holds aa3 "$a3"
+  ok "neither holds an address in the organisation it waits for"
+
+  press aa-bob "$acme/devices" "$letin"
+  reads aa-bob "$acme/devices" "The device was let in."
+  x2=$(second aa2 "$a2")
+  knows aa2 2 30
+  listen aa2 "$x2" 8080
+  reaches "the owner lets one in: it reaches the owner's device" aa2 "$x2" aa1 "$x1" 8080
+  reaches "and is reached by it" aa1 "$x1" aa2 "$x2" 8080
+  opens "the other is told of a port its person shares after that" aa3 "$a3" 8092 aa2 "$a2"
+  holds aa3 "$a3"
+  ok "and still holds no address in the organisation"
+  press aa-bob "$acme/devices" "$acme/devices/$(node aa3)/let-in"
+  reads aa-bob "$acme/devices" "The device was let in."
+  x3=$(second aa3 "$a3")
+  knows aa3 2 30
+  reaches "the owner lets the other in, and it reaches the owner's device" aa3 "$x3" aa1 "$x1" 8080
+
+  # Taken out.
+  press aa-bob "$takeout" "$takeout"
+  reads aa-bob "$acme/devices" "The device was taken out of Acme."
+  aa_out "the owner takes the first out" 8093
+
+  # Let back in.
+  press aa-bob "$acme/devices" "$letin"
+  reads aa-bob "$acme/devices" "The device was let in."
+  aa_back "the owner lets it back in"
+
+  # Kept out by its person, through the owner's letting it in.
+  press aa-bob "$takeout" "$takeout"
+  reads aa-bob "$acme/devices" "The device was taken out of Acme."
+  press aa-ada "$own" "$own/orgs/$slug/keep-out"
+  reads aa-ada "$own" "This device is out of Acme"
+  aa_out "the owner takes it out again and its person keeps it out" 8094
+  press aa-bob "$acme/devices" "$letin"
+  reads aa-bob "$acme/devices" "The device was let in."
+  ok "the owner lets it back in, and is told what they were told before"
+  aa_out "its person still keeps it out" 8095
+  press aa-ada "$own" "$own/orgs/$slug/let-back"
+  reads aa-ada "$own" "You no longer keep this device out of Acme."
+  aa_back "its person lets it back"
+}
+
+# aa_out WHAT PORT: scenario aa's first device of Ada's is out of Acme, and
+# nothing else has changed for her. PORT is one it does not share yet.
+aa_out() {
+  opens "$1: in its person's own organisation their other device reaches it" aa2 "$a2" "$2" aa3 "$a3"
+  reaches "and it reaches that one" aa2 "$a2" aa3 "$a3" 8091
+  blocked "it does not reach the owner's device" aa2 "$x2" "$x1" 8080
+  blocked "nor does the owner's device reach it" aa1 "$x1" "$x2" 8080
+  holds aa2 "$a2"
+  ok "and it holds no address in the organisation"
+  reaches "its person's other device still reaches the owner's" aa3 "$x3" aa1 "$x1" 8080
+}
+
+# aa_back WHAT: the same device is in Acme again, as it was.
+aa_back() {
+  holds aa2 "$a2" "$x2"
+  knows aa2 2 30
+  ok "$1: it holds the address it had there"
+  reaches "it reaches the owner's device again" aa2 "$x2" aa1 "$x1" 8080
+  reaches "and is reached by it" aa1 "$x1" aa2 "$x2" 8080
 }
 
 # ---------------------------------------------------------------------------
@@ -4113,7 +4356,7 @@ scenario_o() {
 # and stops the one the others restart and read the log of. Scenario v runs
 # last: it leaves an organisation without its gateway, and a device that joins
 # after that cannot enrol.
-ORDER="f a b c d e k l m n w g h i j p q r s u x y z t o v"
+ORDER="f a b c d e k l m n w g h i j p q r s u aa x y z t o v"
 
 run_scenarios() { # "a,c" or nothing for all
   local wanted=${1:-} id title known step said code failed=0 lines= prepared=
