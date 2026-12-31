@@ -396,10 +396,10 @@ organisation, a path is revoked and two devices join.
 
 - **The control plane from the first set and the accounts service from the
   second.** The scripted tenant withdraws its path again, the accounts service
-  is reconciled, and the head is started after both. Every device that was there
-  at the first backup holds its addresses and reaches its peer, on the daemon
-  that never stopped. The path and the removed member's way in are closed. A
-  device that joined since is not on record.
+  is reconciled, the head is started after both, and the gateway is restarted.
+  Every device that was there at the first backup holds its addresses and
+  reaches its peer, on the daemon that never stopped. The path and the removed
+  member's way in are closed. A device that joined since is not on record.
 - **The gateway's directory** is lost and made again from its two files. It is
   the same node at the same address.
 - **Every part at once, the accounts service from the first set and the control

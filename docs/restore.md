@@ -89,6 +89,9 @@ settings it had and no key. It is the same node at the same address. If they
 are lost as well, no copy brings that node back: stand another gateway up, and
 [move to it](gateway-move.md).
 
+If the control plane was restored and the gateway was not, restart the gateway
+now. A device takes its configuration again when its daemon restarts.
+
 **9. Look.** A device reaches its peer, a new device joins, a path that is
 opened lets it through and closes when it is revoked, and a lease opens.
 

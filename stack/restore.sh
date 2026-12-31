@@ -292,7 +292,7 @@ scenario_ac() {
   ok "two devices join, and the second backup is made of the databases"
 
   # The control plane from the first backup, and the accounts service from the
-  # second. The head and the gateway are as they were.
+  # second. The head and the gateway keep what they had, and are started again.
   halt accounts head control
   both_restored first second
   [ "$(in_networks ac5)" = 2 ] ||
@@ -301,7 +301,12 @@ scenario_ac() {
   reconciles
   ok "the control plane is restored from the first backup and the accounts service from the second; the tenant withdraws the path again, and the accounts service is reconciled"
   head_back
-  as_before "with the head started after that"
+  served=$(grep -c 'gateway: serving' "$RUN/log/gateway.log")
+  halt gateway
+  launch_gateway
+  gateway_serves_again "$served"
+  ok "the head is started after that, and the gateway again"
+  as_before "with both started"
   api GET "/nodes/$(node ac6)" > /dev/null
   [ "$(cat "$RUN/api.status")" = 404 ] ||
     fail "a device that joined after the backup is answered $(cat "$RUN/api.status") by the restored control plane, and not 404"
