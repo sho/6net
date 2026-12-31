@@ -415,6 +415,41 @@ the font and scripts it carries. 6net has no use for the page. The tag stays
 when the engine is brought to a newer upstream release: the release workflow
 fails if a built `6net` holds the page's module.
 
+Two sets of tests need root, Linux and iproute2, and are left out of
+`make test`. Both build network namespaces of their own. The first is the
+overlay ingress filter on a real kernel, with links, a bridge, a macvlan and a
+tunnel around the node, for which the kernel needs `bridge`, `macvlan` and one
+of `ip6_tunnel`, `ip6_gre` or `sit`. A bridge with `br_netfilter`, and a VRF,
+are tried where the kernel has them. The second joins a node in interface mode
+to a local head and checks what the machine holds and accepts. It writes the
+machine's DNS configuration, so run it only in a container or VM that is thrown
+away afterwards. CI runs both in a privileged container.
+
+```sh
+go test -c -tags interface_root -o /tmp/ingress.test ./internal/overlayingress
+go test -c -tags interface_root,ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop,ts_omit_webclient \
+  -o /tmp/tsnode.test ./internal/tsnode
+sudo /tmp/ingress.test -test.v
+sudo OVERLAY_INGRESS_PLAIN=1 /tmp/ingress.test
+sudo /tmp/tsnode.test -test.v -test.run Listener
+sudo OVERLAY_INGRESS_JOIN=1 /tmp/tsnode.test -test.v -test.run 'Joined|AFailedStart'
+```
+
+The node's tests are built with the release profile so that the listeners the
+joined node has are a released binary's. Built without it, the same test
+reports the engine's peer listener and does not fail for it.
+
+`OVERLAY_INGRESS_PLAIN=1` runs the first set as a kernel before 5.12 has it,
+with one table. The tests that send an echo need `ping`, and skip without it.
+
+Two more are for a kernel without nf_tables, which CI does not have. Unload
+the module and keep it from loading again, in a VM, then:
+
+```sh
+sudo OVERLAY_INGRESS_NO_NFTABLES=1 /tmp/ingress.test -test.v -test.run NFTables
+sudo OVERLAY_INGRESS_NO_NFTABLES=1 OVERLAY_INGRESS_JOIN=1 /tmp/tsnode.test -test.v -test.run WithoutTheFilter
+```
+
 ## Release
 
 `.github/workflows/client-release.yml` builds a release, with the build itself
@@ -622,6 +657,156 @@ copy. For unprivileged userspace operation, set `SIXNET_STATE_DIR` to an
 absolute, dedicated directory and pass `--userspace` to join and serve.
 This mode does not configure routes for other applications; see
 [Userspace mode](#userspace-mode) for how they use the device then.
+
+The system interface needs root, on both systems. It holds the overlay and
+nothing else: the device's addresses in `fd06:6e7::/48`, routes inside that
+range, and the overlay's resolver at `fd06:6e7::53`. 6net is IPv6 only, and
+the interface has no IPv4 address, no IPv4 route and no IPv4 resolver,
+whatever a head says. Only IPv6 packets between two addresses in that range
+cross it, in either direction. A machine whose own network uses
+`100.64.0.0/10` (carrier-grade NAT), or that runs Tailscale, is not affected:
+nothing here names that range.
+
+On Linux the interface comes with a filter of its own: an nftables table
+`ip6 overlay_ingress_6net0`, which drops packets to or from the overlay's
+range that arrive on any interface but the overlay's and loopback, ICMPv6
+errors about such packets, and packets whose destination address is in the
+range that are leaving by any other interface.
+
+- **The overlay's range is accepted from the overlay interface only.**
+  `fd06:6e7::/48` is accepted from `6net0` and from the machine itself. A
+  packet to or from that range that arrives on any other interface is dropped:
+  a link, a bridge, a macvlan, or a tunnel that ends on this machine, in
+  fragments or behind extension headers. That includes a container, a VM or
+  another VPN that routes the range to this host: a container or VM reaches the
+  overlay by running a node of its own.
+- An ICMPv6 error that arrives on another interface is dropped if the packet
+  it quotes is to or from the overlay's range, and also if the error arrives
+  in fragments. So is a first fragment that ends before it can be told what
+  the packet is, which RFC 8200 says to discard. Errors about this machine's
+  other traffic, path MTU among them, pass, and so do datagrams and echoes in
+  fragments.
+- **A packet whose destination address is in the range leaves by the overlay
+  interface only.** One that this machine is sending or forwarding out by
+  another interface is dropped, whatever the routing table says, and the sender
+  gets "operation not permitted". Where a route for part of the range points
+  somewhere else, those addresses are unreachable until the route is gone.
+- The filter knows the overlay interface by its name, and covers what passes
+  IPv6 prerouting and postrouting. Do not redirect packets with tc or XDP, or
+  turn on segment routing or RPL source routes, on a machine that runs the
+  interface. Keep `6net0` out of a VRF: in one, its packets are dropped and the
+  overlay does not work.
+- The table is written before the interface exists, put back if another
+  program removes or changes it, and removed when the client stops, once the
+  interface no longer has the node's addresses. A client that is killed, or
+  whose engine does not finish closing, leaves the table in place: the next
+  start replaces it, and `6net cleanup` removes it.
+- On Linux 5.12 and later there is a second table with the same rules,
+  `ip6 overlay_owned_6net0`, which the kernel ties to the daemon (`flags
+  owner`). No other program can change or delete it, `nft flush ruleset`
+  passes it by, and it goes when the daemon's process ends. It is in force
+  while the first table is being put back.
+- The second table needs neither the lock nor the first table's name. Where
+  the first cannot be written (somebody else's table of its name, a lock
+  another process holds, a `/run` that cannot be written) the node is filtered
+  by the second alone, says so in its log and in `6net status`, and tries for
+  the first every second. A daemon that is killed in that state loses its
+  interface before the table goes. Where the second cannot be written, because
+  a table of its name is somebody else's or another daemon's, the node has its
+  first table only, and says that.
+- **Before Linux 5.12 there is one table, the first.** Keep other programs from
+  flushing the ruleset there. The client asks the kernel rather than reading
+  its version. `6net status` names the mode on every node: both tables, the
+  second only, the first only, or none.
+- **Leave the two `overlay_` tables out of a saved ruleset.** A file that holds
+  the second does not load while the client runs.
+- The table carries a mark, a chain named `owner`, and the daemon records in
+  its lock file that it wrote a table of that name in this network namespace
+  since the machine started. A table with the mark or with that record is the
+  client's: the running daemon and the next start replace it, and `6net
+  cleanup` removes it. One with neither is somebody else's: the client never
+  changes or deletes it, and treats the first table as missing. The record
+  names the namespace by the kernel's identifier and, on Linux 5.14 and later,
+  by the namespace's cookie as well.
+- One daemon keeps the filter for an interface, under a lock in `/run`. The
+  lock is per mount namespace and the table per network namespace: do not run
+  `6net cleanup` on a host for a daemon in a container on the host's network,
+  which does not see the daemon's lock. The daemon puts its table back.
+- `6net status` and `6net net check` say whether the filter is in place, with
+  which of its tables, and what it has dropped, from the moment the daemon is
+  up, and say so when the daemon has not confirmed it lately. The daemon's log
+  says each time it is found missing or changed, and whether it was put back.
+- Where the filter cannot be installed (a kernel without nf_tables, no
+  permission), a first join in this mode is refused, and both it and `6net
+  install` refuse before they write anything, with the enrollment unspent.
+  Until what stops the filter is mended, such a machine runs the node in
+  userspace mode: join with `--userspace`, and start it with `6net serve
+  --userspace` every time after. The check takes the filter's lock in `/run`
+  and writes, reads back and removes a table like the filter's. It is stricter
+  than the daemon's own start: it also refuses for somebody else's table of
+  the first's name and for a `/run` it cannot write its lock in, where a
+  daemon would start behind its second table.
+- **A node starts without the filter in one case only: it last ran in
+  interface mode**, and may be a machine that is reachable no other way. It
+  says that the filter is missing, and why it was started without it, in its
+  log at every start and in `6net status` and `6net net check` for as long as
+  it is so. Before it starts that way it waits up to ten seconds, with no
+  interface, for a refusal that may pass, and after that it tries again every
+  second. A node that has its identity and last ran in userspace mode is
+  refused, as a first join is. The daemon writes down the mode it came up in
+  each time, in `mode.json` in the state directory; where there is no such
+  file, the interface named in the last `status.json` stands in. A
+  `mode.json` that cannot be read counts as no record. A node that comes up in
+  userspace mode and cannot replace a `mode.json` that says interface mode
+  stops.
+- A node refused for want of a record is told what was looked for and what
+  was found, by the daemon and by `6net install` alike, and what to do. If it
+  has run in userspace mode, start it that way. If it did run in interface
+  mode, mend what stops the filter, which the refusal names, and start it
+  again. Failing both there is the switch below.
+- **`--allow-unfiltered-interface`**, on `6net serve` and `6net install`, or
+  `SIXNET_ALLOW_UNFILTERED_INTERFACE` in the environment, starts a node that
+  has joined in interface mode where the filter cannot be installed, whatever
+  is written down of how it last ran. Until the filter is in, traffic for the
+  overlay's addresses is accepted from every interface, and only the node's
+  own listeners are kept to the overlay's. The node says so in its log at
+  every start and in `6net status` for as long as it is so, with the reason
+  it was started so, and goes on trying for the filter every second. A first
+  join is refused with the switch as without it. It is off by default, `6net
+  install` given the flag says that it has set it, and it is refused as a
+  usage error together with `--require-ingress-filter`.
+- **`--require-ingress-filter`**, on `6net join`, `6net serve` and `6net
+  install`, or `SIXNET_REQUIRE_INGRESS_FILTER` in the environment, makes a
+  missing filter fatal in every case. A node set so never starts without the
+  filter, whatever mode it last ran in, and stops when the filter is lost
+  while it runs: no table of it in force and none could be put back, or the
+  kernel not saying what is there for three checks running. It goes on while
+  a table is being put back and while one of its two tables is in force. A
+  node that has joined ends with an exit code that its service manager starts
+  it again after: 1 when the filter is lost, and 75 when a start is refused
+  for want of it. So it is off the overlay for as long as the filter cannot be
+  installed, and comes back by itself once it can. A first join that is
+  refused exits 2, and is not started again. A service is written whole from
+  the command's flags, and every install says whether the service it wrote has
+  this one: installing again without the flag takes it off, and the install
+  warns that it has. `6net join --stage` runs no node, and a node with
+  `--userspace` has no filter: both refuse the flag, and the variable does
+  nothing there. Give the flag to the `install` or `serve` that finishes a
+  staged join. It is off by default.
+- Either variable takes `1`, `true`, `yes` or `on` for yes and `0`, `false`,
+  `no` or `off` for no, in any case. Anything else is a usage error.
+- The node's own listeners on its overlay addresses are bound to `6net0` as
+  well as to the address, with the filter or without it. This machine's own
+  programs reach them from the source address the kernel gives them; one that
+  binds another of the machine's addresses first gets no answer. Listeners
+  that other programs open on an overlay address are theirs to bind, and have
+  the filter. A released binary is built without the engine's peer API server
+  (`ts_omit_peerapiserver`), so it has no other listener on an overlay
+  address. A program built from the library without that tag has the engine's
+  peer listener there too, which has the filter and the engine's own check
+  that the caller is a peer, and is not bound to the interface. The binding
+  needs `CAP_NET_RAW` on a kernel before 5.7, which root has; a node without
+  it there fails to listen.
 
 For a persistent service, stage before starting the daemon. Use a trusted
 root-owned binary and directories, or specify where install should copy it.
@@ -2180,8 +2365,9 @@ daemon that has all of them. An engine that has not closed by then is not waited
 for: the daemon says so in its log and ends, and what was left of the engine
 goes with it. In interface mode the five seconds are for the part of the engine
 that answers names. What puts the machine's routes and resolver back comes after
-it, and is waited for for as long as it takes. Whatever stops the daemon has to
-allow it that long before it kills it. The ten seconds that Docker allows can be
+it, and is waited for for as long as it takes; on Linux the overlay ingress
+filter is removed after that. Whatever stops the daemon has to allow it that
+long before it kills it. The ten seconds that Docker allows can be
 too few for a device that is an exit. They are too few for one that shares ports
 as well, and for one with `--socks5` beside `--forward-shares` or `--forward`,
 which may take eleven. Start such a container with `--stop-timeout 20`.
@@ -3099,7 +3285,29 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   preflight proxy (`RunProxy` with optional `SiteRuntime` forward and
   product-specific `SiteRuntimeSocket`, `ProxyListenAddr`). Both end with
   `sixnet.ErrNodeRevoked` on a revocation, as `Client.Run` does.
-- `sixnet/embedded` — userspace embedded node for in-process / `gomobile`
+- In interface mode on Linux, `sixnet`, `sixnet/join` and `sixnet/egress`
+  start behind the overlay ingress filter (see
+  [Join and reconnect](#join-and-reconnect)). A start that is refused for
+  want of it fails with `sixnet.ErrNoIngressFilter`: a first join, a node
+  that did not last run in interface mode, and any start where
+  `Client.RequireIngressFilter` is set. `Service.RequireIngressFilter`
+  installs a daemon set so. A node set so that loses its filter while it
+  runs ends with `sixnet.ErrIngressFilterLost`, from `Client.Run`,
+  `join.Run`, `egress.RunRelay` and `egress.RunProxy` alike. A start of a node
+  that has joined, refused because it is set so, is one to try again:
+  `exitcodes.Of` gives 75, and 2 for every other refusal here.
+  `Client.AllowUnfilteredInterface`, `Service.AllowUnfilteredInterface` and
+  `Env.AllowUnfilteredInterface` are the switch that starts a joined node
+  without the filter whatever its record; nothing reads them from the
+  environment but the `6net` command. `sixnet/join` and `sixnet/egress`
+  decide from their state directory as the daemon does, and write the mode
+  down there; a program that knows its node last ran in interface mode where
+  no record says so sets `Env.RanOnInterface`, which counts where the node has
+  its identity, whether or not it presents its key at every start. What the
+  filter has to say afterwards goes to `Log`, or to the standard logger when
+  `Log` is nil.
+- `sixnet/embedded` — userspace only, so it has no such filter and is never
+  refused for want of one: an embedded node for in-process / `gomobile`
   consumers such as iOS `phonenode` (`DecodeEnrollment`, `Join`, `Rejoin`,
   `Node.DialInOrg`, `Node.Status`, `Node.Grants`, `Node.Ended`, `Node.Close`,
   `HintDefaultRoute`, `OverlayRange`), without leaking `internal/` or
@@ -3127,10 +3335,11 @@ Platform gateways should run the standalone `6net-gateway` binary / image
 Of what a machine sends to the engine's service address (`100.100.100.100` and
 `fd06:6e7::53`), a node lets only DNS through, because 6net uses that address
 for names and for nothing else. Anything else sent there is dropped without an
-answer, so a program that tries sees a timeout. A program that starts its node
-through `client/sixnet` has this whatever tags it is built with. One that sets
-the engine up itself has to put the same rule in front of the engine's netstack,
-as `onlyNames` in `internal/tsnode/service_address.go` does.
+answer, so a program that tries sees a timeout. In interface mode a machine has
+a route to the second only. A program that starts its node through
+`client/sixnet` has this whatever tags it is built with. One that sets the
+engine up itself has to put the same rule in front of the engine's netstack, as
+`onlyNames` in `internal/tsnode/service_address.go` does.
 
 ### An install that stages an enrollment
 
