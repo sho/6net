@@ -2013,10 +2013,12 @@ The one given (https://control.example) is not used.`
 
 What the tests here prove is the command, the daemon and the state directory,
 against a control plane that is a test double, and the control plane's own
-tests prove its half. Not yet proved with real parts together: that a device a
-second tenant attaches this way holds an address in each and reaches a peer in
-each. [The stack](../stack/README.md) runs two tenants and puts no device in
-both yet, and that claim waits for it to.
+tests prove its half. [The stack](../stack/README.md#what-it-proves) proves it
+with real parts together, in scenario p: a device that a second tenant adds, in
+either order and while its daemon runs, holds an address in each organization
+and reaches a peer in each, and when one tenant lets go it stays in the other's
+on the address it had. Two things are proved by the tests here alone: `6net
+logout`, and adding a device whose daemon is stopped.
 
 ### The origin must match
 
