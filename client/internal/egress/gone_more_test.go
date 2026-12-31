@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -108,16 +109,16 @@ func TestARelayThatTakesNothingHasTheWholeLimit(t *testing.T) {
 // A tunnel that is ended while the relay is waited for is not waited for any
 // longer, and is not reset after it was closed.
 func TestATunnelThatIsEndedIsWaitedForNoLonger(t *testing.T) {
-	waits := func() bool { return running("(*carriage).watch(") && running("undelivered.WaitEnd(") }
+	watches, waits := fromNow("(*carriage).watch("), fromNow("undelivered.WaitEnd(")
 	proxy, conn, program := ahead(t, 0)
 	_ = program.CloseWrite()
 	<-conn.ended
 	breaks(t, program)
-	eventually(t, "the relay to be waited for", waits)
+	eventually(t, "the relay to be waited for", func() bool { return watches() && waits() })
 	for _, c := range proxy.left(1) {
 		c.cut()
 	}
-	eventually(t, "nobody to wait", func() bool { return !running("(*carriage).watch(") })
+	eventually(t, "nobody to wait", func() bool { return !watches() })
 	select {
 	case <-conn.reset:
 		t.Error("the relay was reset, though its stream had ended and the tunnel was closed")
@@ -218,15 +219,40 @@ func TestAFarSideThatTakesALittleHasTenMinutesToo(t *testing.T) {
 	})
 }
 
-// running is whether a function of this name is on any goroutine's stack.
-func running(name string) bool {
+// running is the goroutines that have a function of this name on their stacks, by
+// the numbers they have for as long as the process lives.
+func running(name string) map[string]bool {
 	all := make([]byte, 1<<20)
-	return bytes.Contains(all[:runtime.Stack(all, true)], []byte(name))
+	n := runtime.Stack(all, true)
+	for ; n == len(all); n = runtime.Stack(all, true) {
+		all = make([]byte, 2*len(all)) // it was cut short
+	}
+	those := map[string]bool{}
+	for _, one := range strings.Split(string(all[:n]), "\n\n") {
+		if strings.Contains(one, name) {
+			those[strings.Fields(one)[1]] = true
+		}
+	}
+	return those
+}
+
+// fromNow is whether a goroutine that does not run a function of this name yet
+// does so when it is asked. What another test left running is not counted.
+func fromNow(name string) func() bool {
+	before := running(name)
+	return func() bool {
+		for one := range running(name) {
+			if !before[one] {
+				return true
+			}
+		}
+		return false
+	}
 }
 
 // Nobody looks after a tunnel that is over, at the proxy or at the relay.
 func TestNobodyLooksAfterATunnelThatIsOver(t *testing.T) {
-	looking := func() bool { return running("undelivered.UntilGone(") }
+	looking := fromNow("undelivered.UntilGone(")
 	_, program, host := through(t)
 	finishes(t, program, host)
 	eventually(t, "a program that has finished to be looked after", looking)
