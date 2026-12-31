@@ -42,7 +42,7 @@ title_v="a place two devices shared ends, by a membership, a link or a path: not
 title_w="a runner's door on a machine two tenants hold: its own organisation's gateway reaches it, nothing of it listens at the machine's address in the other's, and where each tenant has a door there, each one's lease reaches the program whatever the other's door is"
 title_x="a connection that is open when access to it is withdrawn is closed at both ends, and the same device's other connections go on"
 title_o="the gateway is moved to another node by the operator's commands, under devices that run and devices that join"
-title_y="forty devices registered in one organisation: a device that joins costs the head few reads of the control plane, none is refused, and a path revoked while three join closes at once"
+title_y="forty devices registered in one organisation: a device that joins costs the head few reads of the control plane, none is refused, a path revoked while three join closes at once, and calls without the secret are not counted as the head's"
 title_z="a device exported to another organisation, as its person joins that one and leaves it: one address, its person's there while they are a member and the link's otherwise, and what was opened for it the one way is closed the other"
 title_aa="an owner lets a person's devices into an organisation, takes one out and lets it back, and its person keeps it out: each on its page, and the person's other device and own organisation go on"
 title_ab="kinds of service a tenant defined: who reaches a service of each is what its definition says, and retiring a kind leaves its services as they are"
@@ -3918,6 +3918,7 @@ scenario_w() {
 # Counted from the control plane's log, as head_calls counts.
 head_asked() {
   LC_ALL=C awk '
+    / GET \/overlay\/head\/world\/stranger/ { next }
     / GET \/overlay\/head\/world\// { asked[$2] = 1; reads++ }
     / Sent 429 / && ($2 in asked) { refused++ }
     END { printf "%d %d\n", reads, refused }' "$RUN/log/control.log"
@@ -3954,7 +3955,7 @@ switched_off() {
 # devices running, and what is measured is what one more join costs the head,
 # and whether a path revoked while devices join still closes at once.
 scenario_y() {
-  local net crowd a b c path i before now reads refused each
+  local net crowd a b c path i before now reads refused each stranger asked slowed given
   net=$(net y-acme)
   device y1 "$net" "$(person y-ada "$net")"
   device y2 "$net" "$(person y-bob "$net")"
@@ -4006,6 +4007,43 @@ scenario_y() {
   [ "$refused" -eq 0 ] ||
     fail "the control plane refused the head $refused of the $reads reads it made while the organisation filled"
   ok "the head read the control plane $reads times while the organisation filled to forty nodes, and none was refused"
+
+  # A program on this machine with no credential asks one of the head's routes
+  # on the control plane until it is told to slow down, and goes on asking. It
+  # asks for a node called `stranger`, so that its calls can be told from the
+  # head's in the log. It is refused and nothing else, a port is shared and
+  # reached meanwhile, and none of the head's calls is refused.
+  before=$(head_asked)
+  "$RUN/bin/stackprobe" --ask "$CONTROL/overlay/head/world/stranger" --every 20ms \
+    > "$RUN/log/y-stranger.log" 2>&1 &
+  stranger=$!
+  started beside-y-stranger "$stranger"
+  i=0
+  until grep -q '^refused$' "$RUN/log/y-stranger.log"; do
+    i=$((i + 1))
+    [ "$i" -le 60 ] || fail "a caller with no credential asked for thirty seconds and was never told to slow down"
+    sleep 0.5
+  done
+  listen y2 "$b" 8082
+  share y2 "$net" 8082 y1 > /dev/null
+  reaches "a port shared while a caller with no credential asks answers" y1 "$a" y2 "$b" 8082
+  signal TERM "$stranger"
+  wait "$stranger" 2> /dev/null || true
+  rm -f "$RUN/pids/beside-y-stranger"
+  asked=$(awk '$1 == "answered" && $2 != "none" { n += $3 } END { print n + 0 }' "$RUN/log/y-stranger.log")
+  slowed=$(awk '$1 == "answered" && $2 == 429 { print $3 }' "$RUN/log/y-stranger.log")
+  # Refused (401) or told to slow down (429), and nothing else. An ask that got
+  # no answer at all is not counted.
+  given=$(awk '$1 == "answered" && $2 != 401 && $2 != 429 && $2 != "none" { n += $3 } END { print n + 0 }' "$RUN/log/y-stranger.log")
+  [ "$given" -eq 0 ] ||
+    fail "a caller with no credential was given $given answers that were not refusals: $(awk '$1 == "answered" && $3 > 0 { printf "%s x %s, ", $2, $3 }' "$RUN/log/y-stranger.log")"
+  now=$(head_asked)
+  reads=$((${now% *} - ${before% *}))
+  refused=$((${now#* } - ${before#* }))
+  [ "$reads" -gt 0 ] || fail "the head read nothing while a caller with no credential asked"
+  [ "$refused" -eq 0 ] ||
+    fail "the control plane refused the head $refused of the $reads reads it made while a caller with no credential asked"
+  ok "a caller with no credential was refused $asked times, ${slowed:-0} of them told to slow down, and none of the head's $reads reads was"
 }
 
 # ---------------------------------------------------------------------------
@@ -4092,7 +4130,10 @@ scenario_z() {
 
 stop_devices() {
   local f
-  for f in "$RUN"/pids/dev-*; do
+  # A scenario's devices, and any program it started beside them
+  # (pids/beside-*): one a failed step left running must not go on into the
+  # next scenario.
+  for f in "$RUN"/pids/dev-* "$RUN"/pids/beside-*; do
     [ -e "$f" ] || continue
     signal TERM "$(cat "$f")"
     rm -f "$f"
@@ -4134,7 +4175,7 @@ remove_devices() {
 # head_calls: how often the head asked the control plane in this run, how
 # often in its busiest minute, and how often it was refused. It is said at the
 # end of every run, and a run in which the head was refused at all fails. The
-# control plane answers the head 600 times a minute (control/config/config.exs)
+# control plane limits how often the head may ask (control/config/config.exs)
 # and refuses it after that. A head that is refused learns late what it asked
 # after, and the scenario that then fails is whichever was waiting, not the
 # one that made the head ask (README.md, "What it found"). The figures are
@@ -4142,11 +4183,12 @@ remove_devices() {
 head_calls() {
   [ -s "$RUN/log/control.log" ] || return 0
   LC_ALL=C awk '
+    / GET \/overlay\/head\/world\/stranger/ { next }
     / GET \/overlay\/head\// { asked[$2] = 1; minute[substr($1, 1, 5)]++; total++ }
     / Sent 429 / && ($2 in asked) { refused++ }
     END {
       for (m in minute) if (minute[m] > most) most = minute[m]
-      printf "HEAD  asked the control plane %d times: %d in its busiest minute, of the 600 a minute it is answered, and %d refused\n", total, most, refused
+      printf "HEAD  asked the control plane %d times: %d in its busiest minute, of the 6000 a minute it is answered, and %d refused\n", total, most, refused
       if (refused) {
         printf "FAIL  the control plane refused the head %d times: it asked more often than it is answered\n", refused
         exit 1

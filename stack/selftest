@@ -279,7 +279,7 @@ cat > "$RUN/log/control.log" << 'LOG'
 LOG
 scenario_x() { passes; }
 try "a run ends with what the head asked: its busiest minute, and how often it was refused, and nobody else's refusals" \
-  1 "HEAD  asked the control plane 3 times: 2 in its busiest minute, of the 600 a minute it is answered, and 1 refused" -- x
+  1 "HEAD  asked the control plane 3 times: 2 in its busiest minute, of the 6000 a minute it is answered, and 1 refused" -- x
 try "a run in which the head was refused fails, though every scenario passed" \
   1 "FAIL  the control plane refused the head 1 times: it asked more often than it is answered" -- x
 
@@ -290,7 +290,64 @@ cat > "$RUN/log/control.log" << 'LOG'
 09:01:03.001 request_id=D [info] Sent 429 in 1ms
 LOG
 try "a run in which only somebody else was refused does not" \
-  0 "HEAD  asked the control plane 1 times: 1 in its busiest minute, of the 600 a minute it is answered, and 0 refused" -- x
+  0 "HEAD  asked the control plane 1 times: 1 in its busiest minute, of the 6000 a minute it is answered, and 0 refused" -- x
+
+# A caller that is not the head asks one of the head's routes for a node
+# called `stranger` (scenario y). Its calls and what it is refused are not the
+# head's: neither count has them.
+cat > "$RUN/log/control.log" << 'LOG'
+09:00:01.000 request_id=A [info] GET /overlay/head/world/1
+09:00:01.001 request_id=A [info] Sent 200 in 1ms
+09:00:02.000 request_id=S1 [info] GET /overlay/head/world/stranger
+09:00:02.001 request_id=S1 [info] Sent 401 in 1ms
+09:00:03.000 request_id=S2 [info] GET /overlay/head/world/stranger
+09:00:03.001 request_id=S2 [info] Sent 429 in 1ms
+09:00:04.000 request_id=B [info] GET /overlay/head/world/2
+09:00:04.001 request_id=B [info] Sent 200 in 1ms
+LOG
+try "a caller asking for the node called stranger is not counted as the head, and what it is refused is not the head's" \
+  0 "HEAD  asked the control plane 2 times: 2 in its busiest minute, of the 6000 a minute it is answered, and 0 refused" -- x
+if [ "$(head_asked)" = "2 0" ]; then
+  printf '   ok  %s\n' "and a scenario's own count of the head's reads leaves it out too"
+else
+  failures=$((failures + 1))
+  printf '   NO  %s: it counted "%s"\n' "and a scenario's own count of the head's reads leaves it out too" "$(head_asked)"
+fi
+
+cat > "$RUN/log/control.log" << 'LOG'
+09:00:02.000 request_id=S1 [info] GET /overlay/head/world/stranger
+09:00:02.001 request_id=S1 [info] Sent 429 in 1ms
+09:00:04.000 request_id=B [info] GET /overlay/head/world/2
+09:00:04.001 request_id=B [info] Sent 429 in 1ms
+LOG
+try "and the head refused beside it still fails the run" \
+  1 "FAIL  the control plane refused the head 1 times: it asked more often than it is answered" -- x
+if [ "$(head_asked)" = "1 1" ]; then
+  printf '   ok  %s\n' "and a scenario's own count has that refusal"
+else
+  failures=$((failures + 1))
+  printf '   NO  %s: it counted "%s"\n' "and a scenario's own count has that refusal" "$(head_asked)"
+fi
+# That log has the head refused in it, and would fail every run made up below.
+rm -f "$RUN/log/control.log"
+
+# A program a scenario starts beside its devices is stopped with them, so one
+# that a failed step left running does not go on into the next scenario.
+sleep 60 &
+beside=$!
+started beside-x "$beside"
+scenario_x() { other; }
+try "a scenario that fails leaves nothing it started beside its devices running" \
+  1 "FAIL  x  a made-up scenario" -- x
+ended=0
+wait "$beside" 2> /dev/null || ended=$?
+if [ ! -e "$RUN/pids/beside-x" ] && [ "$ended" = 143 ]; then
+  printf '   ok  %s\n' "and it has no name in the run any more"
+else
+  failures=$((failures + 1))
+  printf '   NO  %s\n' "and it has no name in the run any more"
+  rm -f "$RUN/pids/beside-x"
+fi
 
 say
 say "why a stream through a gateway lease ended"
