@@ -3064,6 +3064,14 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
 Platform gateways should run the standalone `6net-gateway` binary / image
 (`cmd/6net-gateway`) rather than embedding a gateway subcommand.
 
+Of what a machine sends to the engine's service address (`100.100.100.100` and
+`fd06:6e7::53`), a node lets only DNS through, because 6net uses that address
+for names and for nothing else. Anything else sent there is dropped without an
+answer, so a program that tries sees a timeout. A program that starts its node
+through `client/sixnet` has this whatever tags it is built with. One that sets
+the engine up itself has to put the same rule in front of the engine's netstack,
+as `onlyNames` in `internal/tsnode/service_address.go` does.
+
 ### An install that stages an enrollment
 
 `6net install` puts nothing in the state directory: it starts the daemon on
