@@ -167,7 +167,7 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 	if err != nil {
 		return err
 	}
-	defer release()
+	defer func() { release() }()
 
 	// Said before the node comes up, and once: a program that inherited the
 	// variable would otherwise run with closing off and no trace of it.
@@ -184,6 +184,10 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 		return err
 	}
 	node.SayClosed(say)
+	// The engine may still be closing when Close returns, and the directory is
+	// its own until it is down.
+	free := release
+	release = func() { node.AfterClose(free) }
 	defer node.Close()
 	say("joined as %s with %d address(es)", env.Hostname, len(addresses))
 
@@ -366,7 +370,7 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 	if err != nil {
 		return err
 	}
-	defer release()
+	defer func() { release() }()
 
 	// Said before the node comes up, and once: a program that inherited the
 	// variable would otherwise run with closing off and no trace of it.
@@ -383,6 +387,10 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 		return err
 	}
 	node.SayClosed(say)
+	// The engine may still be closing when Close returns, and the directory is
+	// its own until it is down.
+	free := release
+	release = func() { node.AfterClose(free) }
 	defer node.Close()
 	say("joined as %s with %d address(es)", env.Hostname, len(addresses))
 

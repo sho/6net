@@ -262,6 +262,17 @@ func SameDir(d *os.File, dir string) bool {
 // which is also what makes a file found in it this account's word. What it
 // refuses a directory for, OpenFit refuses it for.
 func Exclusive(dir string, fn func(*Store) error) error {
+	return ExclusiveUntil(dir, func(store *Store) (func(func()), error) { return nil, fn(store) })
+}
+
+// ExclusiveUntil is Exclusive for a daemon, whose engine may still be running
+// in the directory when fn returns. What fn answers beside its error is given
+// what lets the directory go, to call once the engine is down
+// (tsnode.Node.AfterClose). With nil the directory is let go as fn returns.
+//
+// Whoever wants the directory after fn has returned and before that finds it
+// held, and in this same program is told so, as by Occupy.
+func ExclusiveUntil(dir string, fn func(*Store) (after func(letGo func()), err error)) error {
 	// Before anything is made: a path that is not plain may lead somewhere
 	// other than where the store's files would go.
 	if err := plain(dir); err != nil {
@@ -274,15 +285,32 @@ func Exclusive(dir string, fn func(*Store) error) error {
 	if err != nil {
 		return err
 	}
-	defer d.Close()
-	taken, err := take(d, unix.LOCK_EX)
+	which, err := occupantOf(d)
 	if err != nil {
+		d.Close()
 		return err
 	}
-	defer taken.release()
+	taken, err := take(d, unix.LOCK_EX)
+	if err != nil {
+		d.Close()
+		return which.holder(err)
+	}
+	letGo := func() {
+		taken.release()
+		d.Close()
+	}
+	var after func(func())
+	defer func() {
+		if after == nil {
+			letGo()
+			return
+		}
+		after(which.occupy(letGo))
+	}()
 	// The store is told what it holds, so that a lock asked of it (Lock)
 	// is the one it has and not a second try for the same file.
-	return fn(&Store{Dir: dir, held: d, taken: taken})
+	after, err = fn(&Store{Dir: dir, held: d, taken: taken})
+	return err
 }
 
 // ErrReplaced is a state directory whose path has come to name another
@@ -370,39 +398,20 @@ func occupy(dir string, flags int) (held *os.File, release func(), err error) {
 		}
 		return nil, nil, err
 	}
-	var stat unix.Stat_t
-	if err := unix.Fstat(int(d.Fd()), &stat); err != nil {
+	which, err := occupantOf(d)
+	if err != nil {
 		d.Close()
 		return nil, nil, err
 	}
-	which := occupant{dev: uint64(stat.Dev), ino: uint64(stat.Ino)}
 	taken, err := take(d, unix.LOCK_EX)
 	if err != nil {
 		d.Close()
-		occupied.Lock()
-		ours := occupied.dirs[which]
-		occupied.Unlock()
-		if ours && errors.Is(err, ErrBusy) {
-			return nil, nil, fmt.Errorf("%w. The holder is this same program: a node it brought up on this directory has not been closed, or its engine has not finished closing. Close that node before bringing one up again. If it is closed already and this lasts, start the program again", err)
-		}
-		return nil, nil, err
+		return nil, nil, which.holder(err)
 	}
-	occupied.Lock()
-	occupied.dirs[which] = true
-	occupied.Unlock()
-	var once sync.Once
-	return d, func() {
-		once.Do(func() {
-			// Forgotten before the lock is let go, so that nothing is told
-			// this program holds a directory that something else has taken
-			// since.
-			occupied.Lock()
-			delete(occupied.dirs, which)
-			occupied.Unlock()
-			taken.release()
-			d.Close()
-		})
-	}, nil
+	return d, which.occupy(func() {
+		taken.release()
+		d.Close()
+	}), nil
 }
 
 // Unoccupied reports whether nothing holds the lock on a state directory, and
@@ -444,7 +453,44 @@ func Unoccupied(dir string) (bool, error) {
 // occupant is a directory as the system knows it.
 type occupant struct{ dev, ino uint64 }
 
-// occupied is the directories this program holds through Occupy.
+func occupantOf(d *os.File) (occupant, error) {
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(d.Fd()), &stat); err != nil {
+		return occupant{}, err
+	}
+	return occupant{dev: uint64(stat.Dev), ino: uint64(stat.Ino)}, nil
+}
+
+// occupy says that this program holds the directory, whose lock letGo lets go.
+// It answers what does so once.
+func (o occupant) occupy(letGo func()) (release func()) {
+	occupied.Lock()
+	occupied.dirs[o] = true
+	occupied.Unlock()
+	return sync.OnceFunc(func() {
+		// Forgotten before the lock is let go, so that nothing is told this
+		// program holds a directory that something else has taken since.
+		occupied.Lock()
+		delete(occupied.dirs, o)
+		occupied.Unlock()
+		letGo()
+	})
+}
+
+// holder is the error of a lock that was not to be had, with who holds it where
+// that is this same program.
+func (o occupant) holder(err error) error {
+	occupied.Lock()
+	ours := occupied.dirs[o]
+	occupied.Unlock()
+	if ours && errors.Is(err, ErrBusy) {
+		return fmt.Errorf("%w. The holder is this same program: a node it brought up on this directory has not been closed, or its engine has not finished closing. Close that node before bringing one up again. If it is closed already and this lasts, start the program again", err)
+	}
+	return err
+}
+
+// occupied is the directories this program holds through Occupy, or has held
+// past the end of ExclusiveUntil's fn.
 var occupied = struct {
 	sync.Mutex
 	dirs map[occupant]bool

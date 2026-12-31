@@ -11,6 +11,7 @@ import (
 	"github.com/sho/6net/client/internal/enroll"
 	internal "github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 	"github.com/sho/6net/client/sixnet/exitcodes"
 	"github.com/sho/6net/client/sixnet/state"
 )
@@ -141,4 +142,27 @@ func TestRunStartsInADirectoryACommandWouldRefuse(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Run keeps its state directory until its node's engine is down, also when it
+// returns before that.
+func TestRunHoldsItsStateDirectoryUntilItsEngineIsDown(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	join, toControl := joinOverlay, reach
+	t.Cleanup(func() { joinOverlay, reach = join, toControl })
+	tsnodetest.HeldWhileClosing(t, dir, func(node *tsnode.Node) {
+		unreached := errors.New("6net was not reached")
+		joinOverlay = func(context.Context, enroll.Env, func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+			return node, nil, nil
+		}
+		reach = func(context.Context, enroll.Env, *internal.Store, *tsnode.Node, []netip.Addr) (internal.Node, string, *enroll.Hop, error) {
+			return internal.Node{}, "", nil, unreached
+		}
+		if err := Run(t.Context(), Options{Env: Env{StateDir: dir, Hostname: "box"}}); !errors.Is(err, unreached) {
+			t.Fatalf("Run = %v", err)
+		}
+	})
 }

@@ -2,14 +2,20 @@ package embedded
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
+	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/sho/6net/client/internal/enroll"
 	internal "github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 	"github.com/sho/6net/client/sixnet/exitcodes"
 	"github.com/sho/6net/client/sixnet/state"
 )
@@ -141,6 +147,80 @@ func TestAJoinThatFailsLetsTheStateDirectoryGo(t *testing.T) {
 				t.Fatalf("after two that failed the directory is not free: %v", err)
 			}
 			release()
+		})
+	}
+}
+
+// A Join or Rejoin that fails with its node up holds the directory until that
+// node's engine is down, as Close does: the next one, in the same program, is
+// not to start a second engine beside it.
+func TestAJoinThatFailsWithItsNodeUpHoldsTheStateDirectoryUntilTheEngineIsDown(t *testing.T) {
+	real := join
+	defer func() { join = real }()
+	certified := httptest.NewTLSServer(nil)
+	ca := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certified.Certificate().Raw}))
+	certified.Close()
+
+	enrollment := func(ca string) internal.Enrollment {
+		return internal.Enrollment{
+			Origin: "https://control.example", EnrollmentID: "7a2d3e4f-5b6c-4d7e-9f8a-b2c3d4e5f6a7", PreauthKey: "key", Nonce: "nonce",
+			HeadURL: "https://head.example", ExpiresAt: "2999-01-01T00:00:00Z",
+			GatewayAddr: "fd06:6e7:0:2::1", GatewayPort: 443, GatewayCA: ca,
+		}
+	}
+	for name, c := range map[string]struct {
+		bring func(dir string) (*Node, error)
+		want  string
+	}{
+		"Rejoin, on a gateway certificate it cannot read": {func(dir string) (*Node, error) {
+			identityIn(t, dir)
+			node, _, err := Rejoin(t.Context(), Options{StateDir: dir})
+			return node, err
+		}, "mothership hop"},
+		"Rejoin, given no config document": {func(dir string) (*Node, error) {
+			identityIn(t, dir)
+			store := &internal.Store{Dir: dir}
+			identity, err := store.LoadNode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			identity.CAPEM = ca
+			if err := store.SaveNode(identity); err != nil {
+				t.Fatal(err)
+			}
+			node, _, err := Rejoin(t.Context(), Options{StateDir: dir, ReadyTimeout: time.Millisecond})
+			return node, err
+		}, "no config document within"},
+		"Join, on a gateway certificate it cannot read": {func(dir string) (*Node, error) {
+			node, _, err := Join(t.Context(), enrollment("ca"), Options{StateDir: dir, Hostname: "device"})
+			return node, err
+		}, "mothership hop"},
+		"Join, whose exchange fails": {func(dir string) (*Node, error) {
+			// The node reaches nobody, and an exchange is tried until its
+			// context ends.
+			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+			defer cancel()
+			node, _, err := Join(ctx, enrollment(ca), Options{StateDir: dir, Hostname: "device"})
+			return node, err
+		}, "exchange"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			tsnodetest.HeldWhileClosing(t, dir, func(node *tsnode.Node) {
+				join = func(context.Context, enroll.Env, func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+					return node, []netip.Addr{netip.MustParseAddr("fd06:6e7:0:1::a")}, nil
+				}
+				up, err := c.bring(dir)
+				if up != nil {
+					up.Close()
+				}
+				if err == nil || !strings.Contains(err.Error(), c.want) {
+					t.Errorf("it ended with %v, want one that says %q", err, c.want)
+				}
+			})
 		})
 	}
 }

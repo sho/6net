@@ -17,7 +17,9 @@ import (
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/overlayhttp"
+	"github.com/sho/6net/client/internal/serve"
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 	"github.com/sho/6net/client/sixnet/embedded"
 )
@@ -194,4 +196,36 @@ func TestWhateverRunsANodeHoldsItsStateDirectory(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The daemon keeps its state directory until its node's engine is down, also
+// when it ends before that, and has written its last word by then.
+func TestTheDaemonHoldsItsStateDirectoryUntilItsEngineIsDown(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &state.Store{Dir: dir}
+	if err := store.SaveNode(state.Node{
+		NodeID: "6f1c2d3e-4a5b-4c6d-8e7f-a1b2c3d4e5f6", NodeCredential: "secret", HeadURL: "https://head.example", Hostname: "device",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := Client{Dir: dir}
+	deps := attending(t, func(context.Context, *state.Store) error { return nil })
+	tsnodetest.HeldWhileClosing(t, dir, func(node *tsnode.Node) {
+		deps.Join = func(context.Context, enroll.Env, func(context.Context) bool) (serve.Session, error) {
+			return serve.Session{Node: node, Close: node.Close}, nil
+		}
+		if err := c.run(t.Context(), deps); err != nil {
+			t.Fatalf("the daemon ended with %v", err)
+		}
+		if status, err := store.LoadStatus(); err != nil || status.Stopped == nil {
+			t.Errorf("the daemon left no last word: %+v, %v", status, err)
+		}
+		err := c.run(t.Context(), deps)
+		if !errors.Is(err, state.ErrBusy) || !strings.Contains(err.Error(), "its engine has not finished closing") {
+			t.Errorf("run again beside its own engine it ended with %v, want state.ErrBusy, saying whose the engine is", err)
+		}
+	})
 }

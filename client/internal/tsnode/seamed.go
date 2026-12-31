@@ -2,11 +2,14 @@ package tsnode
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/netmap"
 	"tailscale.com/wgengine/filter"
@@ -23,6 +26,22 @@ func Seamed(
 ) *Node {
 	n := &Node{dial: dial, listen: listen, listeners: map[netip.Addr]net.Listener{}}
 	n.holdToRules(opts)
+	return n
+}
+
+// SeamedClosing is a Seamed node whose engine takes closeEngine to close, and
+// whose Close waits no longer than within for that. It reaches nobody, and does
+// not know its status.
+func SeamedClosing(closeEngine func(), within time.Duration) *Node {
+	nowhere := errors.New("tsnode: a node with no engine")
+	n := &Node{
+		dial:      func(context.Context, netip.Addr, netip.AddrPort) (net.Conn, error) { return nil, nowhere },
+		listen:    func(string, string) (net.Listener, error) { return nil, nowhere },
+		status:    func(context.Context) (*ipnstate.Status, error) { return nil, nowhere },
+		listeners: map[netip.Addr]net.Listener{},
+		close:     closeEngine, closeWithin: within,
+	}
+	n.holdToRules(Options{})
 	return n
 }
 
