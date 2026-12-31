@@ -351,6 +351,10 @@ scenario_ac() {
   head_back
   launch_gateway
   gateway_serves_again "$served"
+  # The first key the restored head makes, asked for once.
+  api_ok POST "/networks/$net/members/$ada/enrollments" '{"label": "ac-first"}' > "$RUN/dev/ac-first.enrollment"
+  api_ok DELETE "/enrollments/$(jq -er .enrollment.enrollment_id "$RUN/dev/ac-first.enrollment")" > /dev/null
+  ok "every part is up, and the first enrolment asked for is made"
   as_before "with everything restored"
   same_gateway "with everything restored"
 

@@ -84,7 +84,9 @@ and in the head's, with the first number for N and the second for K:
     UPDATE sqlite_sequence SET seq = max(seq, K) WHERE name = 'pre_auth_keys';
 
 **7. Start the head, without its registry cache.** Delete the file its
-`registry.cache_path` names first, whether or not the head was restored.
+`registry.cache_path` names first, whether or not the head was restored. If the
+API key the control plane calls the head with was made since the head's backup,
+make another and give it to the control plane.
 
 **8. Restore the gateway**, if its state directory is lost: an empty directory
 that only its user can read, with the two files in it, and start it with the
