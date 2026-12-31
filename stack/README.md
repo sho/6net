@@ -390,7 +390,7 @@ kept of the gateway, and puts them back. It is in
 [`restore.sh`](restore.sh), and runs only by name and by itself, because it
 stops every part but the relay and leaves the stack in a state no other
 scenario should meet. It needs `sqlite3`, and a cluster of the run's own, so it
-refuses `STACK_DATABASE_URL`. It has not been timed.
+refuses `STACK_DATABASE_URL`. It takes about four minutes.
 
 Two sets of database backups are made. Between them a member is removed from an
 organisation, a path is revoked and two devices join.
@@ -408,7 +408,8 @@ organisation, a path is revoked and two devices join.
   service is reconciled. The same holds as the first time.
 
 Each time a new device then joins, a path to it opens and closes, and a lease
-opens through the gateway.
+opens through the gateway. The configurations made for them are numbered past
+any given out before the restore.
 
 [`.github/workflows/restore-drill.yml`](../.github/workflows/restore-drill.yml)
 runs it every night, by hand, and on a change to the drill, the document or the
