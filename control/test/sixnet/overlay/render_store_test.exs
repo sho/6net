@@ -131,10 +131,35 @@ defmodule Sixnet.Overlay.Render.StoreTest do
       assert {:ok, [%Change{seq: 1}, %Change{seq: 2}]} = Store.changes_since(0, limit: 2)
     end
 
-    test "an empty stream is never behind the horizon" do
+    test "an empty stream is followed from 0 and from nowhere else" do
       assert Store.horizon() == nil
+      assert Store.tail() == 0
       assert {:ok, []} = Store.changes_since(0)
-      assert {:ok, []} = Store.changes_since(99)
+      assert Store.changes_since(1) == {:error, {:behind_horizon, nil}}
+    end
+
+    test "a cursor past the newest change is refused, with the horizon", ctx do
+      for value <- 1..3, do: {:ok, _} = Store.put_world(Repo, ctx.laptop.id, 1, %{"v" => value})
+
+      assert {:ok, []} = Store.changes_since(3)
+      assert Store.changes_since(4) == {:error, {:behind_horizon, 1}}
+    end
+
+    test "the end of the stream is on it, whatever has been compacted", ctx do
+      for node <- [ctx.laptop, ctx.server, ctx.laptop] do
+        {:ok, _} = Store.put_world(Repo, node.id, 1, %{"v" => Store.tail()})
+
+        age(Change, 40)
+        {:ok, _deleted} = Store.compact_changes(Repo, days_ago(30))
+
+        assert {:ok, []} = Store.changes_since(Store.tail())
+      end
+
+      assert Store.tail() == 3
+
+      # With no row left at all, the end is 0 and is on the stream too.
+      Repo.delete_all(Change)
+      assert {:ok, []} = Store.changes_since(Store.tail())
     end
 
     test "a cursor below the compaction horizon is refused", ctx do

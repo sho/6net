@@ -147,6 +147,7 @@ at the versions `go.mod` pins, so they follow it ([Licence](#licence)).
 | `.rpm` | `/usr/share/licenses/6net/LICENSE` and `THIRD-PARTY-NOTICES.txt`. |
 | Homebrew | `$(brew --prefix sixnet)/LICENSE` and `THIRD-PARTY-NOTICES.txt`. |
 | Image | `/usr/share/doc/6net/LICENSE` and `THIRD-PARTY-NOTICES.txt`. |
+| [Gateway image](#platform-gateway) | `/usr/share/doc/6net-gateway/LICENSE` and `THIRD-PARTY-NOTICES.txt`. |
 
 ### Update manifest
 
@@ -476,7 +477,8 @@ the variable that lets the job run.
 
    ```sh
    openssl genpkey -algorithm ed25519 -out release-key.pem
-   CLIENT_MANIFEST_SIGNING_KEY="$(cat release-key.pem)" go run ./release/sign public
+   make signer OUT=dist/sign
+   CLIENT_MANIFEST_SIGNING_KEY="$(cat release-key.pem)" dist/sign public
    ```
 
 2. Add the line that prints to `releaseKeys` in `internal/selfupdate/keys.go`
@@ -2850,7 +2852,7 @@ Build and check the image without pushing it:
 
 ```sh
 make gateway                 # the binary, restricted tags, CGO off
-make gateway-image           # docker build --platform linux/amd64 -f Dockerfile.gateway .
+make gateway-image           # docker build --platform linux/amd64 -f Dockerfile.gateway ..
 ```
 
 It takes no flags beyond `--verbose`, `--version` and `--help`. Everything
