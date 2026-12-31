@@ -7,7 +7,8 @@
 // side broke instead (its connection was reset, it stopped answering, or access
 // to it was withdrawn), or where the carrying was stopped, what an end has is a
 // part, and it is reset: it reads an error. An end that had been told of the end
-// before then has a whole stream, and is closed the ordinary way.
+// before then is closed the ordinary way, and is still given what its system
+// holds for it. What a node of ours holds is lost if the node is closed first.
 //
 // **What a side said is delivered first.** A reset drops what the system still
 // holds for the far side, so an end whose other side broke is reset once its

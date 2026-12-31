@@ -27,7 +27,8 @@ import (
 )
 
 // A proxy that is stopped resets each connection it carried, at both ends.
-// Before that it says where it can accept nobody.
+// Before that it says where it can accept nobody. It does not wait for a program
+// that is still sending its request, and that one gets no tunnel.
 func TestAProxyThatIsStoppedHasResetWhatItCarried(t *testing.T) {
 	const own, gateway, tunnels = "fd06:6e7:0:1::a", "fd06:6e7:0:1::1", 20
 	ctx, stop := context.WithTimeout(t.Context(), 60*time.Second)
@@ -119,15 +120,26 @@ func TestAProxyThatIsStoppedHasResetWhatItCarried(t *testing.T) {
 	undeliveredtest.OnePath(t, address)
 	listeningtest.Later(t, address, said.Load).Close()
 
+	const request = "CONNECT h.test:443 HTTP/1.1\r\nHost: h.test:443\r\n\r\n"
+	var unfinished net.Conn
 	ends := map[net.Conn]string{}
-	for range tunnels {
+	for n := range tunnels {
+		if n == tunnels-1 {
+			// The tunnel after it says that it has been accepted.
+			var err error
+			if unfinished, err = net.Dial("tcp", address); err != nil {
+				t.Fatal(err)
+			}
+			defer unfinished.Close()
+			_, _ = io.WriteString(unfinished, request[:len("CONNECT ")])
+		}
 		program, err := net.Dial("tcp", address)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer program.Close()
 		_ = program.SetDeadline(time.Now().Add(20 * time.Second))
-		_, _ = io.WriteString(program, "CONNECT h.test:443 HTTP/1.1\r\nHost: h.test:443\r\n\r\n")
+		_, _ = io.WriteString(program, request)
 		// Read to the end of the head and no further.
 		answer := make([]byte, len("HTTP/1.1 200 OK\r\n\r\n"))
 		if _, err := io.ReadFull(program, answer); err != nil {
@@ -153,5 +165,11 @@ func TestAProxyThatIsStoppedHasResetWhatItCarried(t *testing.T) {
 		if err == nil || errors.Is(err, io.EOF) || errors.Is(err, os.ErrDeadlineExceeded) {
 			t.Errorf("once the proxy had ended, a %s's connection read %v, want a reset", who, err)
 		}
+	}
+	// The proxy did not wait for it: it is open still, and finishes its request.
+	_ = unfinished.SetDeadline(time.Now().Add(20 * time.Second))
+	_, _ = io.WriteString(unfinished, request[len("CONNECT "):])
+	if got, err := io.ReadAll(unfinished); err != nil || !strings.Contains(string(got), " 502 ") || !strings.Contains(string(got), "this node is stopping") {
+		t.Errorf("a program that finished its request once the proxy had ended was answered %q, %v, want 502 and that the node is stopping", got, err)
 	}
 }
