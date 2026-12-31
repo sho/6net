@@ -12,7 +12,9 @@ defmodule SixnetAccountsWeb.InviteController do
   That page also asks which of the person's devices come in with them. What they
   say is done before they join (`SixnetAccounts.Cli.Absences.before_joining/3`).
   If it cannot be, or their devices are no longer those the page showed, they
-  have not joined, and the page is shown again with what they chose.
+  have not joined, and the page is shown again with what they chose. A browser
+  holds one invitation, so the form names the organisation it is for, and what
+  was chosen for another is not sent.
   """
 
   use SixnetAccountsWeb, :controller
@@ -72,14 +74,14 @@ defmodule SixnetAccountsWeb.InviteController do
     said = said(params)
 
     with {:ok, token} <- held(conn),
-         :ok <- choose(conn, account, token, said),
+         :ok <- choose(conn, account, token, params["org"], said),
          {:ok, result, org} <- Invites.accept(account, token, ClientAddress.caller(conn)) do
       conn = SignedIn.drop_invite(conn)
 
       message =
         case result do
           :already_member ->
-            "You are a member of #{org.name}."
+            already_member(org, said)
 
           :joined ->
             case Control.deliver([org.id]) do
@@ -90,6 +92,8 @@ defmodule SixnetAccountsWeb.InviteController do
 
       conn |> put_flash(:info, message) |> redirect(to: ~p"/orgs/#{org.slug}")
     else
+      # What they chose was for the organisation that the page named.
+      {:not_joined, :another_org} -> ask_again(conn, %{}, :another_org)
       {:not_joined, reason} -> ask_again(conn, said, reason)
       {:error, {:rate_limited, _seconds}} = error -> problem(conn, elem(error, 1))
       # Another account may hold the right address: the invitation stays.
@@ -98,9 +102,24 @@ defmodule SixnetAccountsWeb.InviteController do
     end
   end
 
-  # Nothing is sent about a device for an invitation the account cannot accept.
-  defp choose(conn, account, token, said) do
+  # What they chose is not sent for a member, so it is not to be taken as done.
+  defp already_member(org, said) do
+    if Enum.any?(said, fn {_node_id, device} -> Absences.sent?(device) end),
+      do:
+        "You are a member of #{org.name} already, so nothing was changed for your devices " <>
+          "just now. Each device's own page says whether you keep it out.",
+      else: "You are a member of #{org.name}."
+  end
+
+  # Nothing is sent about a device for an invitation the account cannot accept,
+  # nor for one to another organisation than the page was for. A page that was
+  # for none has nothing to say of devices.
+  defp choose(conn, account, token, shown_org, said) do
     case Invites.open_to(account, token, ClientAddress.caller(conn)) do
+      {:ok, _standing, %{id: id}}
+      when shown_org != id and (shown_org != nil or said != %{}) ->
+        {:not_joined, :another_org}
+
       {:ok, :open, org} ->
         with {:error, reason} <- Absences.before_joining(account, org, said),
              do: {:not_joined, reason}

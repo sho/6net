@@ -122,7 +122,7 @@ defmodule SixnetAccountsWeb.InviteDevicesTest do
             ~r/<input [^>]*name="devices\[([^\]]+)\]\[(\w+)\]" value="([^"]*)"[^>]*>/,
             page
           ),
-        field != "in" or input =~ " checked>",
+        field != "in" or input =~ " checked>" or (input =~ ~s(type="hidden") and value == "1"),
         reduce: %{},
         do: (form -> Map.update(form, id, %{field => value}, &Map.put(&1, field, value)))
   end
@@ -132,7 +132,9 @@ defmodule SixnetAccountsWeb.InviteDevicesTest do
   defp ticked(form), do: for({id, %{"in" => "1"}} <- form, do: id) |> Enum.sort()
   defp ids(devices), do: devices |> Enum.map(& &1.node_id) |> Enum.sort()
 
-  defp join(conn, form), do: post(conn, "/invites/accept", %{"devices" => form})
+  defp join(conn, form, org \\ Repo.get_by!(Org, name: "Acme")),
+    do: post(conn, "/invites/accept", %{"org" => org.id, "devices" => form})
+
   defp member?(ctx), do: Enum.any?(Orgs.members(ctx.acme), &(&1.account_id == ctx.ada.id))
   defp unused?, do: match?([%{accepted_at: nil}], Repo.all(Invite))
 
@@ -461,7 +463,9 @@ defmodule SixnetAccountsWeb.InviteDevicesTest do
             %{"devices" => %{node => "x"}},
             %{"devices" => %{node => %{"claim" => ["x"]}}},
             %{"devices" => %{node => %{"in" => "1"}}}
-          ] do
+          ],
+          org <- [%{}, %{"org" => ctx.acme.id}] do
+        params = Map.merge(params, org)
         assert ctx.conn |> post("/invites/accept", params) |> html_response(409)
         assert changes() == []
         refute member?(ctx)
@@ -501,9 +505,10 @@ defmodule SixnetAccountsWeb.InviteDevicesTest do
       device = joined!(eve, "eve-laptop")
       eve_conn = hold(eve_conn, ctx.token)
       form = %{device.node_id => %{"claim" => device.enrollment_id, "shown" => "in"}}
-      assert eve_conn |> join(form) |> html_response(403) =~ "for another address"
+      refused = join(eve_conn, form)
+      assert html_response(refused, 403) =~ "for another address"
       # It stays held for the right one.
-      assert page(eve_conn) =~ "Join Acme?"
+      assert refused |> recycle() |> page() =~ "Join Acme?"
 
       form = ctx.conn |> page() |> form() |> untick(ctx.laptop)
       ControlStub.calls()
@@ -518,8 +523,98 @@ defmodule SixnetAccountsWeb.InviteDevicesTest do
       ControlStub.calls()
       again = join(ctx.conn, form)
       assert redirected_to(again) == "/orgs/#{ctx.acme.slug}"
-      assert Phoenix.Flash.get(again.assigns.flash, :info) == "You are a member of Acme."
+      said = Phoenix.Flash.get(again.assigns.flash, :info)
+      assert said =~ "You are a member of Acme already, so nothing was changed for your devices"
       assert ControlStub.calls() == []
+    end
+
+    test "tells a member who chose nothing only that they are one", ctx do
+      unlisted!(ctx.ada, "ada-new")
+      form = form(page(ctx.conn))
+      membership!(ctx.acme, ctx.ada)
+      again = join(ctx.conn, form)
+      assert Phoenix.Flash.get(again.assigns.flash, :info) == "You are a member of Acme."
+    end
+
+    test "asks again where another invitation was opened since", ctx do
+      {:ok, zoo} = Orgs.create(ctx.bob, "Zoo")
+      :in_force = Control.deliver([zoo.id])
+      {:ok, _invite, token} = Invites.create(ctx.bob, zoo.id, nil)
+      control(absences(ctx, [ctx.phone]))
+      shown = page(ctx.conn)
+      assert [_all, org] = Regex.run(~r/name="org" value="([^"]+)"/, shown)
+      assert org == ctx.acme.id
+      form = shown |> form() |> tick(ctx.phone) |> untick(ctx.laptop)
+
+      # She keeps the phone out of the other one too.
+      control(absences(ctx, [ctx.phone], zoo))
+      conn = hold(ctx.conn, token)
+
+      # So it is where the form does not say which it is for.
+      for org <- [%{"org" => org}, %{}, %{"org" => ""}, %{"org" => %{"id" => zoo.id}}] do
+        page =
+          conn |> post("/invites/accept", Map.put(org, "devices", form)) |> html_response(409)
+
+        assert page =~ "You have opened another invitation since"
+        assert page =~ "Join Zoo?"
+        assert ticked(form(page)) == ids([ctx.laptop])
+        assert changes() == []
+        refute member?(ctx)
+        refute Enum.any?(Orgs.members(zoo), &(&1.account_id == ctx.ada.id))
+      end
+    end
+
+    test "keeps what they chose where it could not be told what they keep out", ctx do
+      form = ctx.conn |> page() |> form() |> untick(ctx.phone)
+      list = "/people/#{ctx.ada.id}/absences"
+      put = {"PUT", absence_path(ctx, ctx.phone)}
+      control(%{put => :no_answer, list => :no_answer})
+      again = ctx.conn |> join(form) |> html_response(503)
+      assert again =~ "could not show right now which devices you keep out"
+      assert [_all, org] = Regex.run(~r/name="org" value="([^"]+)"/, again)
+      assert org == ctx.acme.id
+      again = form(again)
+      assert again[ctx.phone.node_id]["in"] != "1"
+      assert again[ctx.laptop.node_id]["in"] == "1"
+
+      # What is sent from there keeps the device out, and then they join.
+      control(%{})
+      assert ctx.conn |> join(again) |> redirected_to() == "/orgs/#{ctx.acme.slug}"
+      assert changes() == [put, {"PUT", member_path(ctx)}]
+    end
+
+    test "leaves out what they kept out on its own page since, when it asks again", ctx do
+      form = form(page(ctx.conn))
+      new = joined!(ctx.ada, "ada-new")
+      control(absences(ctx, [ctx.phone]))
+      again = ctx.conn |> join(form) |> html_response(409) |> form()
+      assert ticked(again) == ids([ctx.laptop, new])
+      ControlStub.calls()
+      join(ctx.conn, again)
+      refute {"DELETE", absence_path(ctx, ctx.phone)} in changes()
+    end
+
+    test "asks again where a device that comes in was signed in again since", ctx do
+      form = ctx.conn |> page() |> form() |> untick(ctx.laptop)
+      ControlStub.calls()
+
+      Repo.update_all(from(d in Device, where: d.node_id == ^ctx.phone.node_id),
+        set: [enrollment_id: UUIDv7.generate()]
+      )
+
+      assert ctx.conn |> join(form) |> html_response(409) =~ problem(:devices_changed)
+      assert changes() == []
+      refute member?(ctx)
+    end
+
+    test "has a device ticked that there was nothing to choose for before", ctx do
+      new = unlisted!(ctx.ada, "ada-new")
+      form = form(page(ctx.conn))
+      assert form[new.node_id]["shown"] == "no_choice"
+      listed!(new, ctx.ada)
+      another = joined!(ctx.ada, "ada-newer")
+      again = ctx.conn |> join(form) |> html_response(409) |> form()
+      assert ticked(again) == ids([ctx.laptop, ctx.phone, new, another])
     end
 
     test "never names a device by no claim", ctx do

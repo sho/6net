@@ -1941,7 +1941,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
         end
 
       assert Enum.sort(Map.keys(form)) == Enum.sort([laptop, phone])
-      joined = post(browser, "/invites/accept", %{"devices" => form})
+      joined = post(browser, "/invites/accept", %{"org" => nook.id, "devices" => form})
       assert redirected_to(joined) == "/orgs/#{nook.slug}"
       deliver_all()
       for {node, %{"shown" => "in"}} <- form, do: node

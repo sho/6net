@@ -667,13 +667,20 @@ already. The page also says whether an owner lets each new device in.
 - They join only if all of it was done. Otherwise the page is shown again with
   what they chose, and says that they have not joined. Nothing that was done is
   taken back, then or when the joining itself is refused: a device stays out,
-  and its box is not ticked when the page is opened again.
+  and its box is not ticked when the page is opened again, and one that was let
+  back is no longer kept out.
+- A device that is kept out stays so until its person lets it in on its own page,
+  or removes it from 6net and signs it in again.
 - If a device was added or signed in again since the page was opened, nothing is
-  sent and the page is shown again.
+  sent and the page is shown again. A device that its person has kept out
+  meanwhile, on its own page, is then not ticked.
+- The page is for one organisation, which its form names. If another invitation
+  was opened since, nothing is sent and the page of that one is shown.
 - Nothing is sent for somebody who cannot accept the invitation, or who is a
-  member already.
+  member already. A member who chose something is told that it was not done.
 - A page that could not be told what they keep out says so, answers 503 and has
-  no button to join. One that could not be told whether an owner lets devices in
+  no button to join. Where they had chosen already, it offers to send the same
+  choices again. One that could not be told whether an owner lets devices in
   says that, and they can still join.
 - A device that has not finished joining 6net is listed with no box. Where the
   organisation's network is not made yet there are no boxes at all. Both can be

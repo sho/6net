@@ -16,6 +16,8 @@ defmodule SixnetAccountsWeb.InviteHTML do
   @doc "Whether a device's box is ticked: as its person left it, if they did."
   def ticked?(device, said) do
     case said[device.node_id] do
+      # A tick that was there already does not outlast their keeping it out since.
+      %{comes_in: true, kept_out: false} -> not device.kept_out
       %{comes_in: comes_in?, kept_out: shown} when shown != nil -> comes_in?
       _not_said -> not device.kept_out
     end
@@ -25,6 +27,17 @@ defmodule SixnetAccountsWeb.InviteHTML do
   def shown(%{choice: false}), do: "no_choice"
   def shown(%{kept_out: true}), do: "kept_out"
   def shown(_device), do: "in"
+
+  @doc "What the page's form gave back, for it to be sent again as it was."
+  def as_said(said) do
+    for {node_id, %{claim: claim, kept_out: kept_out, comes_in: comes_in?}} <- said,
+        {field, value} <- [
+          {"claim", claim},
+          {"shown", shown(%{choice: kept_out != nil, kept_out: kept_out})},
+          {"in", if(comes_in?, do: "1", else: "0")}
+        ],
+        do: {"devices[#{node_id}][#{field}]", value}
+  end
 
   @doc "What becomes of somebody's devices when they join."
   def becomes(%{devices: :not_ready}, org),
@@ -64,6 +77,12 @@ defmodule SixnetAccountsWeb.InviteHTML do
         {409,
          "You have not joined yet. Your devices have changed since you opened this page. " <>
            "Look at them again, and then join."}
+
+  def not_joined(:another_org),
+    do:
+      {409,
+       "You have not joined yet. You have opened another invitation since, and this is the " <>
+         "page of that one."}
 
   def not_joined(_refused),
     do:

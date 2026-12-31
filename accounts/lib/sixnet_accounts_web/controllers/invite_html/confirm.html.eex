@@ -15,14 +15,26 @@
 <p class="dim small">The invitation works until <%= day(@preview.expires_at) %>.</p>
 <%= if untold?(@joining) do %>
 <p class="callout callout-error" role="alert">6net could not show right now which devices you keep out of <%= @preview.org.name %>, so you cannot join here at the moment.</p>
+<%= if @said == %{} do %>
 <p><a class="btn block" href="<%= ~p"/invites/confirm" %>">Try again</a></p>
 <% else %>
 <form method="post" action="<%= ~p"/invites/accept" %>">
   <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <input type="hidden" name="org" value="<%= @preview.org.id %>">
+<%= for {name, value} <- as_said(@said) do %>
+  <input type="hidden" name="<%= name %>" value="<%= value %>">
+<% end %>
+  <button type="submit" class="block">Try again with what you chose</button>
+</form>
+<% end %>
+<% else %>
+<form method="post" action="<%= ~p"/invites/accept" %>">
+  <input type="hidden" name="_csrf_token" value="<%= get_csrf_token() %>">
+  <input type="hidden" name="org" value="<%= @preview.org.id %>">
 <%= if listed?(@joining) do %>
   <fieldset class="choices">
     <legend>Your devices</legend>
-    <p class="dim small">A device you untick stays out of <%= @preview.org.name %> until you let it in on its own page. 6net does not tell the organisation that you keep it out.</p>
+    <p class="dim small">A device you untick stays out of <%= @preview.org.name %> until you let it in on its own page, or remove it from 6net and sign it in again. 6net does not tell the organisation that you keep it out.</p>
     <ul class="box rows">
 <%= for device <- @joining.devices do %>
       <li>

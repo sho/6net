@@ -342,11 +342,18 @@ defmodule SixnetAccounts.Cli.Absences do
     end
   end
 
-  defp choose(_account, _org, _device, %{kept_out: nil}), do: :ok
-  defp choose(_account, _org, _device, %{comes_in: true, kept_out: false}), do: :ok
+  defp choose(account, org, device, %{comes_in: comes_in?, claim: claim} = chosen) do
+    if sent?(chosen), do: put_there(account, device, org, claim, not comes_in?), else: :ok
+  end
 
-  defp choose(account, org, device, %{comes_in: comes_in?, claim: claim}),
-    do: put_there(account, device, org, claim, not comes_in?)
+  @doc """
+  Whether anything is to be sent for what somebody chose for a device: nothing
+  is where there was no choice, or where it comes in as it was shown.
+  """
+  @spec sent?(map()) :: boolean()
+  def sent?(%{kept_out: nil}), do: false
+  def sent?(%{comes_in: true, kept_out: false}), do: false
+  def sent?(_chosen), do: true
 
   ## Changing
 
