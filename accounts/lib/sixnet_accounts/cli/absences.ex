@@ -40,10 +40,10 @@ defmodule SixnetAccounts.Cli.Absences do
   ## Before joining
 
   Somebody who is invited says which of their devices come in with them. What
-  they say is sent before they are a member, so a device they leave out is never
-  in. Where it cannot all be done they do not join, and what was done is not
-  taken back, nor is it when the joining itself fails: it keeps a device out,
-  and the page shows it when it is opened again.
+  they say is sent before they are a member, so a device they leave out does not
+  come in with them. Where it cannot all be done they do not join, and what was
+  done is not taken back, nor is it when the joining itself fails: it keeps a
+  device out, and the page shows it when it is opened again.
   """
 
   import Ecto.Query

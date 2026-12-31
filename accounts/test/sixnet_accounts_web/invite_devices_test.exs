@@ -564,6 +564,33 @@ defmodule SixnetAccountsWeb.InviteDevicesTest do
       end
     end
 
+    test "asks somebody with no device again too, where another invitation was opened", ctx do
+      {eve_conn, eve} = signed_in("eve@example.com")
+      {:ok, zoo} = Orgs.create(ctx.bob, "Zoo")
+      {:ok, _invite, token} = Invites.create(ctx.bob, zoo.id, nil)
+      eve_conn = hold(eve_conn, token)
+
+      again = post(eve_conn, "/invites/accept", %{"org" => ctx.acme.id})
+      assert html_response(again, 409) =~ "You have opened another invitation since"
+      refute Enum.any?(Orgs.members(zoo), &(&1.account_id == eve.id))
+
+      # A form that names none, and says nothing of devices, is taken as it was.
+      assert eve_conn |> post("/invites/accept", %{}) |> redirected_to() == "/orgs/#{zoo.slug}"
+    end
+
+    test "sends the same from there for one let back, and nothing for one with no box", ctx do
+      new = unlisted!(ctx.ada, "ada-new")
+      control(absences(ctx, [ctx.phone, new]))
+      form = ctx.conn |> page() |> form() |> tick(ctx.phone)
+      delete = {"DELETE", absence_path(ctx, ctx.phone)}
+      control(%{delete => :no_answer, "/people/#{ctx.ada.id}/absences" => :no_answer})
+      again = ctx.conn |> join(form) |> html_response(503) |> form()
+
+      control(%{})
+      assert ctx.conn |> join(again) |> redirected_to() == "/orgs/#{ctx.acme.slug}"
+      assert changes() == [delete, {"PUT", member_path(ctx)}]
+    end
+
     test "keeps what they chose where it could not be told what they keep out", ctx do
       form = ctx.conn |> page() |> form() |> untick(ctx.phone)
       list = "/people/#{ctx.ada.id}/absences"

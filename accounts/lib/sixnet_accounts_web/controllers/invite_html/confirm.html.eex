@@ -34,7 +34,7 @@
 <%= if listed?(@joining) do %>
   <fieldset class="choices">
     <legend>Your devices</legend>
-    <p class="dim small">A device you untick stays out of <%= @preview.org.name %> until you let it in on its own page, or remove it from 6net and sign it in again. 6net does not tell the organisation that you keep it out.</p>
+    <p class="dim small">A device you untick stays out of <%= @preview.org.name %> until you let it in, on its own page or another invitation's, or remove it from 6net and sign it in again. 6net does not tell the organisation that you keep it out.</p>
     <ul class="box rows">
 <%= for device <- @joining.devices do %>
       <li>
