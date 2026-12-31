@@ -705,29 +705,32 @@ release's rules, and the node's stored World is the later release's.
 
     bin/sixnet eval 'Sixnet.Release.restored()'
 
-Run it when the restore and any migration are done, and before the service
-starts. Configuration numbers then continue past any given out before. It
-stores one number, the seconds since the start of 2026 by the database
-server's clock, and prints it. Every config stored from then on is numbered
-past it. The number is only ever raised, so running it twice does no harm.
-Where the stored number is at or past the clock it is kept, and the command says
-so: unless it was just run, the clock is behind. Where the clock gives a number
-no config could be numbered after, it stores nothing and fails.
+It must be run before the service starts, when the restore and any migration
+are done: a configuration that is stored before it is run is not covered by it.
+Configuration numbers then continue past any given out before. It stores one
+number, the seconds since the start of 2026 by the database server's clock, and
+prints it. Every config stored from then on is numbered past it. The number is
+only ever raised, so running it twice does no harm.
+
+It fails, with nothing changed, where the clock cannot be right: it is behind
+the number that is stored, it and the clock of the host the command runs on are
+more than five minutes apart, or no config could be numbered after what it
+gives. Put the clock right and run the command again before the service starts.
 
 A config's number goes up by one with each config, and by more at the first one
 stored for a device after this. A device that two tenants have is numbered for
-each of them by that tenant's own count, which goes on by one. Its rows are
-filled again at that first config ([the tenant revision
-tables](#the-tenant-revision-tables-at-the-deploy-that-first-has-them)): where a
-device has more than 5,000 stored configs, run `fill_tenant_revisions()` once
-the log names it. While the root of the certificate authority is being
-replaced, a device counts as holding a root once it has taken a config stored
-after this.
+each of them by that tenant's own count, which goes on by one.
+
+The command also has every device asked again which roots it trusts. While the
+root of the certificate authority is being
+[replaced](#replacing-the-certificate-authoritys-root), a device counts as
+holding a root, or as having dropped one, once it has polled again and said so.
 
 The number is in a table of its own, `overlay_config_floor`, which migration
 `20261231000100` makes. It takes no lock on another table, and the release before
 this one neither reads nor writes it. It is empty until the command is run.
-Going down is refused once it holds a number.
+Once it has been run, do not roll back to a release from before this one, which
+does not number past it. Going down is refused once the table holds a number.
 
 The whole procedure for a restore is [`docs/restore.md`](../docs/restore.md).
 

@@ -15,6 +15,7 @@ defmodule SixnetWeb.Api.RestoredNumbersTest do
 
   import Ecto.Query
   import ExUnit.CaptureIO
+  import ExUnit.CaptureLog
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Overlay.ConfigFloor
@@ -22,6 +23,7 @@ defmodule SixnetWeb.Api.RestoredNumbersTest do
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.Overlay.TenantRevision
   alias Sixnet.Overlay.TenantRevisionMark
+  alias Sixnet.Overlay.TenantRevisions
   alias Sixnet.Release
   alias Sixnet.Repo
   alias Sixnet.Tenants
@@ -131,6 +133,9 @@ defmodule SixnetWeb.Api.RestoredNumbersTest do
     :ok
   end
 
+  # The floor raised to another time than it is, by both clocks.
+  defp raised_at(at), do: ConfigFloor.raise_to_clock(Repo, database: at, host: at)
+
   defp in_seconds(seconds), do: DateTime.add(DateTime.utc_now(), seconds, :second)
 
   describe "after a restore, and the command" do
@@ -176,7 +181,7 @@ defmodule SixnetWeb.Api.RestoredNumbersTest do
 
       restored!("first")
       assert ConfigFloor.number(Repo) == 0
-      assert {:ok, {:raised, _number}} = ConfigFloor.raise_to_clock(Repo, in_seconds(600))
+      assert {:ok, {:raised, _number}} = raised_at(in_seconds(600))
       assert changes!(ctx.one, ctx.laptop, 60) > Enum.max(given)
     end
 
@@ -203,6 +208,106 @@ defmodule SixnetWeb.Api.RestoredNumbersTest do
 
       assert Enum.map(rows -- held, &elem(&1, 2)) == newest
     end
+
+    for mine <- [:first, :second] do
+      test "what the #{mine} tenant of a device two have is shown of it is its own, as it was",
+           ctx do
+        %{one: one, laptop: laptop} = ctx
+        two = tenant!()
+        attach!(two, laptop, one.network)
+        changes!(one, laptop, 20)
+        changes!(two, laptop, 20)
+        {mine, other} = if unquote(mine) == :first, do: {one, two}, else: {two, one}
+        backed_up!("first")
+        before = %{mine: shown(mine, laptop), other: shown(other, laptop)}
+        changes!(other, laptop, 25)
+
+        restored!("first")
+        capture_io(fn -> Release.restored() end)
+        assert shown(mine, laptop) == before.mine
+        assert shown(other, laptop) == before.other
+
+        # The other's changes are no change to what this one is shown, and its
+        # own is its next number.
+        for days <- [30, 40], do: changes!(other, laptop, days)
+        assert shown(mine, laptop) == before.mine
+        refute Jason.encode!(before.mine) =~ other.network
+        assert number(shown(other, laptop)) == number(before.other) + 2
+
+        changes!(mine, laptop, 50)
+        assert number(shown(mine, laptop)) == number(before.mine) + 1
+      end
+    end
+
+    test "a device two tenants have is numbered on, however many configs it has", ctx do
+      two = tenant!()
+      attach!(two, ctx.laptop, ctx.one.network)
+      changes!(two, ctx.laptop, 20)
+      stored_again!(ctx.laptop, TenantRevisions.fill_limit() + 1)
+      held = kept(ctx.laptop)
+      capture_io(fn -> Release.restored() end)
+
+      log =
+        capture_log(fn -> send(self(), {:stored, changes!(two, ctx.laptop, 30)}) end)
+
+      assert_received {:stored, stored}
+      refute log =~ "tenant revisions not filled"
+      assert through(ctx.laptop) == stored
+      assert [{tenant, number, ^stored}] = kept(ctx.laptop) -- held
+      assert number == newest(held, tenant) + 1
+    end
+
+    test "a tenant's numbers that are higher than its cut gives go on by one", ctx do
+      two = tenant!()
+      attach!(two, ctx.laptop, ctx.one.network)
+      changes!(two, ctx.laptop, 20)
+
+      # As a release that counted more kept them.
+      Repo.update_all(from(row in TenantRevision, where: row.node_id == ^ctx.laptop.id),
+        inc: [number: 40]
+      )
+
+      held = kept(ctx.laptop)
+      capture_io(fn -> Release.restored() end)
+      stored = changes!(two, ctx.laptop, 30)
+
+      assert held -- kept(ctx.laptop) == []
+      assert [{tenant, number, ^stored}] = kept(ctx.laptop) -- held
+      assert number == newest(held, tenant) + 1
+    end
+  end
+
+  # What the tenant is shown of the device.
+  defp shown(tenant, laptop),
+    do:
+      call!(tenant.credential, :get, "/networks/#{tenant.network}/nodes/#{laptop.id}/world", 200)
+
+  defp number(%{"config" => %{"revision" => number}}), do: number
+
+  defp newest(rows, tenant), do: Enum.max(for {^tenant, number, _stored} <- rows, do: number)
+
+  # `count` more configs, each the device's newest again, numbered for nobody
+  # because they change no tenant's cut.
+  defp stored_again!(laptop, count) do
+    Repo.query!(
+      """
+      INSERT INTO node_config_revisions (node_id, revision, renderer_version, rendered)
+      SELECT newest.node_id, newest.revision + n, newest.renderer_version,
+             jsonb_set(newest.rendered, '{revision}', to_jsonb(newest.revision + n))
+      FROM (SELECT * FROM node_config_revisions WHERE node_id = $1
+            ORDER BY revision DESC LIMIT 1) AS newest,
+           generate_series(1, $2::int) AS n
+      """,
+      [Ecto.UUID.dump!(laptop.id), count]
+    )
+
+    {1, _marks} =
+      Repo.update_all(
+        from(mark in TenantRevisionMark,
+          where: mark.node_id == ^laptop.id and mark.document == :config
+        ),
+        set: [through: Store.latest_config(laptop.id).revision]
+      )
   end
 
   # The rows of each tenant's numbers for the device's config, and the stored
@@ -227,32 +332,52 @@ defmodule SixnetWeb.Api.RestoredNumbersTest do
   end
 
   describe "the command" do
-    test "only ever raises the number, and says which it kept" do
-      assert {:ok, {:raised, number}} = ConfigFloor.raise_to_clock(Repo, in_seconds(600))
-      assert capture_io(fn -> Release.restored() end) =~ "numbered past #{number}, as they were"
-      assert ConfigFloor.number(Repo) == number
+    test "only ever raises the number, and fails where the clock is behind it" do
+      at = in_seconds(600)
+      assert {:ok, {:raised, number}} = raised_at(at)
+      assert {:ok, {:kept, ^number}} = raised_at(at)
 
-      assert {:ok, {:kept, ^number, clock}} =
-               ConfigFloor.raise_to_clock(Repo, ~U[2020-01-01 00:00:00Z])
+      assert_raise RuntimeError, ~r/numbered past #{number}, and .* is less/, fn ->
+        Release.restored()
+      end
 
+      assert {:error, {:behind, ^number, clock}} = raised_at(~U[2020-01-01 00:00:00Z])
       assert clock < 0
       assert ConfigFloor.number(Repo) == number
 
-      assert {:ok, {:raised, more}} = ConfigFloor.raise_to_clock(Repo, in_seconds(1200))
+      assert {:ok, {:raised, more}} = raised_at(in_seconds(1200))
       assert more > number
       assert ConfigFloor.number(Repo) == more
     end
 
     test "stores nothing where the number would not fit, or is none" do
       for at <- [~U[2094-01-19 03:14:07Z], ~U[2300-01-01 00:00:00Z], ~U[2025-12-31 00:00:00Z]] do
-        assert {:error, {:out_of_range, _clock}} = ConfigFloor.raise_to_clock(Repo, at)
+        assert {:error, {:out_of_range, _clock}} = raised_at(at)
         assert ConfigFloor.number(Repo) == 0
       end
     end
 
+    test "stores nothing where the database's clock and this host's are apart" do
+      host = in_seconds(0)
+
+      for apart <- [-301, 301, 100_000_000] do
+        database = DateTime.add(host, apart, :second)
+
+        assert {:error, {:clocks_apart, ^database, ^host}} =
+                 ConfigFloor.raise_to_clock(Repo, database: database, host: host)
+
+        assert ConfigFloor.number(Repo) == 0
+      end
+
+      database = DateTime.add(host, 300, :second)
+
+      assert {:ok, {:raised, _number}} =
+               ConfigFloor.raise_to_clock(Repo, database: database, host: host)
+    end
+
     test "at the last number that fits, a config is still stored after it", ctx do
       at = DateTime.add(~U[2026-01-01 00:00:00.000000Z], 2_147_483_646, :second)
-      assert {:ok, {:raised, 2_147_483_646}} = ConfigFloor.raise_to_clock(Repo, at)
+      assert {:ok, {:raised, 2_147_483_646}} = raised_at(at)
       assert changes!(ctx.one, ctx.laptop, 30) == 2_147_483_647
     end
   end

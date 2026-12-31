@@ -43,6 +43,14 @@ defmodule Sixnet.Overlay.TrustReport do
   before clients sent it, and any client between starting and its first
   document, which verifies with the roots it was started with.
 
+  ## After a restore, every node is asked again
+
+  `ask_again/1` takes the document away from every report, and leaves the
+  roots each names. `Sixnet.Release.restored/0` calls it when the database was
+  put back from a backup. No node then counts as holding a root, or as having
+  dropped one, until it has said so again, and a node that named a retired
+  root is still listed as trusting it.
+
   **Not a ledger, and not presence.** One row per node, overwritten in place,
   and a row lost costs one poll.
 
@@ -204,6 +212,22 @@ defmodule Sixnet.Overlay.TrustReport do
           end)
         end
     end
+  end
+
+  @doc """
+  Takes away the document that each report is about, so that nothing but the
+  roots it names is known of a node until its next poll says more.
+
+  In the caller's transaction, which holds `overlay:ca:fleet` shared, as
+  `record/3` does while it writes.
+  """
+  @spec ask_again(Ecto.Repo.t()) :: :ok
+  def ask_again(repo) do
+    repo.update_all(from(report in __MODULE__, where: not is_nil(report.revision)),
+      set: [revision: nil]
+    )
+
+    :ok
   end
 
   defp held?(_node_id, nil), do: false

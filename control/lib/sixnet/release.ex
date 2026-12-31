@@ -554,34 +554,45 @@ defmodule Sixnet.Release do
 
   @doc """
   Has configuration numbers continue past any given out before, after the
-  database was restored from a backup (`Sixnet.Overlay.ConfigFloor`). Run it
-  when the restore is done and before the service starts:
+  database was restored from a backup (`Sixnet.Overlay.ConfigFloor`). It has to
+  be run before the service starts: a configuration that is stored before it
+  is run is not covered by it. Run it when the restore is done:
 
       bin/sixnet eval 'Sixnet.Release.restored()'
 
   It stores the time, as whole seconds since the start of 2026 by the
   database's clock, and every config stored from then on is numbered past it.
-  It prints the number it stored. The number is only ever raised: where the
-  one that is stored is at or past the clock, that one is kept and the command
-  says so. That is right when it has just been run. Otherwise the clock is
-  behind: put it right, and run the command again.
+  It prints the number it stored. Every device is also asked again which roots
+  it trusts, and counts as holding one, or as having dropped one, once it has
+  said so (`Sixnet.Overlay.TrustReport`).
 
-  Fails, with nothing stored, where the clock gives a number that no config
-  could be numbered after.
+  The number is only ever raised. Run again in the same second, it is kept and
+  the command says so.
+
+  Fails, with nothing changed, where the clock cannot be right: it is behind
+  the number that is stored, it and this host's clock are more than five
+  minutes apart, or it gives a number no config could be numbered after. Put
+  the clock right and run the command again before the service starts.
   """
   def restored do
     case with_repo(fn -> ConfigFloor.raise_to_clock(Repo) end) do
       {:ok, {:raised, number}} ->
         IO.puts("configurations are numbered past #{number} from now on")
 
-      {:ok, {:kept, number, clock}} ->
-        IO.puts(
-          "configurations are numbered past #{number}, as they were: the clock says #{clock}, " <>
-            "which is not more. Unless this command has just been run, the clock is behind"
-        )
+      {:ok, {:kept, number}} ->
+        IO.puts("configurations are numbered past #{number}, as they were")
+
+      {:error, {:behind, number, clock}} ->
+        raise "nothing was changed: configurations are numbered past #{number}, and the " <>
+                "database's clock gives #{clock}, which is less. Put it right and run this " <>
+                "again before the service starts"
+
+      {:error, {:clocks_apart, database, host}} ->
+        raise "nothing was changed: the database's clock says #{database} and this host's " <>
+                "says #{host}. Put them right and run this again before the service starts"
 
       {:error, {:out_of_range, clock}} ->
-        raise "nothing was stored: the database's clock gives #{clock}, " <>
+        raise "nothing was changed: the database's clock gives #{clock}, " <>
                 "which no configuration can be numbered after"
     end
   end

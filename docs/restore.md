@@ -46,18 +46,18 @@ again.
 **2. Restore the databases** ([with PostgreSQL's own
 tools](#the-tool-postgresqls-own)), and give each service the address of its
 new one. If the release to be started is newer than the backup, run its
-`bin/migrate`. Then, if the control plane's database was restored, and before
-the control plane is started:
+`bin/migrate`. Then, if the control plane's database was restored, this must be
+run before the control plane is started:
 
     bin/sixnet eval 'Sixnet.Release.restored()'
 
-Configuration numbers then continue past any given out before. It goes by the
-database server's clock, which has to be right, and prints the number it
-stored. If it says that it kept the number there was, and it was not just run,
-the clock is behind: put it right and run it again. A device that more than one
-tenant has and that has more than 5,000 stored configurations needs
-`bin/sixnet eval 'Sixnet.Release.fill_tenant_revisions()'` after its next one is
-stored; the log names it (`tenant revisions not filled in a render`).
+Configuration numbers then continue past any given out before. A configuration
+that is stored before it is run is not covered by it. It goes by the database
+server's clock, which has to be right, and prints the number it stored. It
+fails, with nothing changed, where that clock is behind the number that is
+stored already, or more than five minutes from the clock of the host it runs
+on: put the clock right and run it again, and do not start the control plane
+until it has succeeded.
 
 **3. Pause the accounts service** before it runs. This writes to its database
 and needs nothing else:
