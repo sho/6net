@@ -67,16 +67,6 @@ defmodule SixnetWeb.Api.LongNamesTest do
   defp membership!(ctx, method),
     do: call!(ctx.cred, method, "/networks/#{ctx.acme}/members/#{ctx.ops_id}", 200)
 
-  test "a hundred devices of one long name", ctx do
-    labels = for _ <- 1..101, do: device!(ctx.acme, ctx.ada_id, @long <> "tail").dns_label
-
-    assert Enum.take(labels, 3) == [@long, @long <> "-2", @long <> "-3"]
-    assert Enum.at(labels, 98) == @long <> "-99"
-    # One character makes room for the third digit.
-    assert Enum.drop(labels, 99) == for(n <- 100..101, do: String.duplicate("a", 59) <> "-#{n}")
-    assert Enum.uniq(labels) == labels
-  end
-
   test "a place that is given a new name more than once", ctx do
     first = device!(ctx.acme, ctx.ada_id, @long)
     second = renamed!(ctx, first)
@@ -191,5 +181,43 @@ defmodule SixnetWeb.Api.LongNamesTest do
 
     assert capture_io(fn -> Release.misnamed_places() end) =~ "0 places have another name"
     assert renamed!(ctx, place).dns_label == String.duplicate("a", 63)
+  end
+end
+
+defmodule SixnetWeb.Api.ManyLongNamesTest do
+  @moduledoc """
+  The number that a long name is given makes room for itself, digit by digit.
+
+  Not `async`: it makes a hundred devices, in a transaction that holds the
+  prefix's lock to its end, and every other test that makes a network would wait
+  for it.
+  """
+
+  use SixnetWeb.ConnCase, async: false
+
+  import Sixnet.OrgLinkFixtures
+  import Sixnet.OverlayFixtures
+
+  alias Sixnet.Actor
+
+  # As long as a device's name is cut to before it has a number.
+  @long String.duplicate("a", 60)
+
+  test "a hundred devices of one long name" do
+    ctx = linked!()
+    scope = Actor.system(:test, network_id: ctx.acme)
+
+    labels =
+      for _ <- 1..101 do
+        name = @long <> "tail"
+        {_node, place} = granted_node_fixture(scope, %{user_id: ctx.ada_id}, name: name)
+        place.dns_label
+      end
+
+    assert Enum.take(labels, 3) == [@long, @long <> "-2", @long <> "-3"]
+    assert Enum.at(labels, 98) == @long <> "-99"
+    # One character makes room for the third digit.
+    assert Enum.drop(labels, 99) == for(n <- 100..101, do: String.duplicate("a", 59) <> "-#{n}")
+    assert Enum.uniq(labels) == labels
   end
 end

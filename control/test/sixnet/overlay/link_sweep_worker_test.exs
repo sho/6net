@@ -23,14 +23,10 @@ defmodule Sixnet.Overlay.LinkSweepWorkerTest do
   alias Sixnet.Overlay.LinkSweepWorker
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
-  alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.OrgLinks
   alias Sixnet.Overlay.Policies
-  alias Sixnet.Overlay.UserGrantWorker
   alias Sixnet.Repo
-  alias Sixnet.Subjects.Membership
-  alias Sixnet.Subjects.Subject
 
   @sweep [:sixnet, :overlay, :link_sweep]
   @refused [:sixnet, :overlay, :link_guest, :refused]
@@ -387,6 +383,78 @@ defmodule Sixnet.Overlay.LinkSweepWorkerTest do
     end
   end
 
+  # As the queue does once the job has answered `:ok`.
+  defp completed!(%Oban.Job{id: id}) do
+    Repo.update_all(from(job in Oban.Job, where: job.id == ^id),
+      set: [state: "completed", completed_at: DateTime.utc_now()]
+    )
+  end
+
+  describe "the guests under links that are not active" do
+    test "are ended a batch at a time, lowest id first, and the rest by the next pass" do
+      ctx = linked!(hosts: 3)
+      for guest <- ctx.guests, do: spoil!(guest)
+      capture_log(fn -> {:ok, _} = OrgLinks.revoke(actor(), ctx.partner_org, ctx.link_id) end)
+      for guest <- ctx.guests, do: mend!(guest)
+      assert Enum.map(ctx.guests, &status/1) == [:active, :active, :active]
+
+      assert %{ended: 2, refused: 0} = sweep(strays: 2)
+
+      [left] = Enum.filter(ctx.guests, &(status(&1) == :active))
+      assert left.id == ctx.guests |> Enum.map(& &1.id) |> Enum.max()
+
+      assert %{ended: 1} = sweep(strays: 2)
+      assert %{ended: 0} = sweep(strays: 2)
+    end
+  end
+
+  test "a second job asked for within the minute joins the first" do
+    assert {:ok, %Oban.Job{conflict?: false, id: id}} = Oban.insert(LinkSweepWorker.new(%{}))
+    assert {:ok, %Oban.Job{conflict?: true, id: ^id}} = Oban.insert(LinkSweepWorker.new(%{}))
+
+    assert [_only] = all_enqueued(worker: LinkSweepWorker)
+  end
+
+  test "the crontab runs it every minute" do
+    {Oban.Plugins.Cron, cron} =
+      :sixnet
+      |> Application.fetch_env!(Oban)
+      |> Keyword.fetch!(:plugins)
+      |> Enum.find(&match?({Oban.Plugins.Cron, _}, &1))
+
+    assert {"* * * * *", LinkSweepWorker} in Keyword.fetch!(cron, :crontab)
+  end
+end
+
+defmodule Sixnet.Overlay.LinkSweepWorkerOwnersTest do
+  @moduledoc """
+  Whom a pass of the sweep queues a reconcile for, so that their device's place
+  becomes their own, and that everybody has their turn.
+
+  Not `async`: one of the tests writes and reads thousands of rows, in a
+  transaction that holds the prefix's lock to its end, and every other test that
+  makes a network would wait for it.
+  """
+
+  use SixnetWeb.ConnCase, async: false
+  use Oban.Testing, repo: Sixnet.Repo
+
+  import Ecto.Query
+  import Sixnet.OrgLinkFixtures
+
+  alias Sixnet.Actor
+  alias Sixnet.Overlay.LinkSweepWorker
+  alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeGrant
+  alias Sixnet.Overlay.OrgLinks
+  alias Sixnet.Overlay.UserGrantWorker
+  alias Sixnet.Repo
+  alias Sixnet.Subjects.Membership
+  alias Sixnet.Subjects.Subject
+
+  defp sweep(opts), do: OrgLinks.sweep(Actor.system(:link_sweep), opts)
+
   describe "the people whose device's place is to become their own" do
     # 500 whose reconcile is discarded each time, and one after them in the
     # order they are taken.
@@ -459,8 +527,7 @@ defmodule Sixnet.Overlay.LinkSweepWorkerTest do
       end
 
       # The planner has no statistics of rows this transaction wrote, and a
-      # nested loop over them takes seconds, for which every other test that
-      # places a gateway would wait.
+      # nested loop over them takes seconds.
       Repo.query!("SET LOCAL enable_nestloop = off")
 
       insert.(Subject, fn {person, _node, _index} ->
@@ -499,41 +566,6 @@ defmodule Sixnet.Overlay.LinkSweepWorkerTest do
     Repo.update_all(from(job in Oban.Job, where: job.id == ^id),
       set: [state: "completed", completed_at: DateTime.utc_now()]
     )
-  end
-
-  describe "the guests under links that are not active" do
-    test "are ended a batch at a time, lowest id first, and the rest by the next pass" do
-      ctx = linked!(hosts: 3)
-      for guest <- ctx.guests, do: spoil!(guest)
-      capture_log(fn -> {:ok, _} = OrgLinks.revoke(actor(), ctx.partner_org, ctx.link_id) end)
-      for guest <- ctx.guests, do: mend!(guest)
-      assert Enum.map(ctx.guests, &status/1) == [:active, :active, :active]
-
-      assert %{ended: 2, refused: 0} = sweep(strays: 2)
-
-      [left] = Enum.filter(ctx.guests, &(status(&1) == :active))
-      assert left.id == ctx.guests |> Enum.map(& &1.id) |> Enum.max()
-
-      assert %{ended: 1} = sweep(strays: 2)
-      assert %{ended: 0} = sweep(strays: 2)
-    end
-  end
-
-  test "a second job asked for within the minute joins the first" do
-    assert {:ok, %Oban.Job{conflict?: false, id: id}} = Oban.insert(LinkSweepWorker.new(%{}))
-    assert {:ok, %Oban.Job{conflict?: true, id: ^id}} = Oban.insert(LinkSweepWorker.new(%{}))
-
-    assert [_only] = all_enqueued(worker: LinkSweepWorker)
-  end
-
-  test "the crontab runs it every minute" do
-    {Oban.Plugins.Cron, cron} =
-      :sixnet
-      |> Application.fetch_env!(Oban)
-      |> Keyword.fetch!(:plugins)
-      |> Enum.find(&match?({Oban.Plugins.Cron, _}, &1))
-
-    assert {"* * * * *", LinkSweepWorker} in Keyword.fetch!(cron, :crontab)
   end
 end
 
