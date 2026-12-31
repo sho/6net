@@ -6,7 +6,10 @@ defmodule SixnetWeb.Api.PlaceDecisionsTest do
   once.
   """
 
-  use SixnetWeb.ConnCase, async: true
+  # Not beside other tests: two here read the timeline some fifty times, each in
+  # a transaction that holds the prefix's lock to its end, and a test that makes
+  # a network waits for that lock.
+  use SixnetWeb.ConnCase, async: false
 
   import Ecto.Query
   import Sixnet.OrgLinkFixtures, only: [linked!: 0, tag!: 2, export!: 1]
@@ -351,10 +354,13 @@ defmodule SixnetWeb.Api.PlaceDecisionsTest do
     of_theirs = &(&1["ledger"] == "place_decisions")
     assert ["taken_out", "let_in", "taken_out"] = for(e <- whole, of_theirs.(e), do: e["type"])
 
-    for filter <- ["", "&node_id=#{ctx.laptop}"], size <- 1..length(whole) do
-      path = "/networks/#{ctx.work}/timeline?limit=#{size}" <> filter
-      page = call!(ctx.cred, :get, path, 200)["events"]
-      assert page == Enum.take(timeline(ctx, ctx.work, filter), size)
+    for filter <- ["", "&node_id=#{ctx.laptop}"] do
+      all = timeline(ctx, ctx.work, filter)
+
+      for size <- 1..length(whole) do
+        path = "/networks/#{ctx.work}/timeline?limit=#{size}" <> filter
+        assert call!(ctx.cred, :get, path, 200)["events"] == Enum.take(all, size)
+      end
     end
 
     # The two are told in the order they were written in, whatever their clock.
