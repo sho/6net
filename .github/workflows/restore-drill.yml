@@ -1,0 +1,62 @@
+name: restore-drill
+
+# Scenario ac of the stack: every part is restored from backups made at
+# different moments, by docs/restore.md. It runs every night, by hand, and on a
+# change to the drill, the document or the stream the head follows, and not on
+# every pull request.
+
+on:
+  schedule:
+    - cron: '20 18 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'stack/restore.sh'
+      - 'docs/restore.md'
+      - 'control/lib/sixnet/overlay/render/store.ex'
+      - 'control/lib/sixnet/overlay/change_stream.ex'
+      - 'control/lib/sixnet_web/controllers/overlay/head_controller.ex'
+      - '.github/workflows/restore-drill.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: restore-drill-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '29'
+          elixir-version: '1.20.5'
+
+      # The newest Go, as in stack.yml: the head and the client each name a
+      # version of their own.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache-dependency-path: client/go.sum
+
+      - uses: actions/cache@v4
+        with:
+          path: stack/.cache
+          key: stack-${{ runner.os }}-accounts-${{ hashFiles('stack/stack.lock', 'control/mix.lock', 'accounts/mix.lock') }}
+          restore-keys: |
+            stack-${{ runner.os }}-accounts-
+            stack-${{ runner.os }}-
+
+      # A cluster of the run's own, and the tools that back it up and restore
+      # it, of the version the services want.
+      - run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-18 sqlite3
+          echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
+
+      - run: stack/run --only ac
