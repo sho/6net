@@ -44,6 +44,7 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -53,6 +54,7 @@ import (
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/gateway"
 	"github.com/sho/6net/client/internal/listening"
+	"github.com/sho/6net/client/internal/parting"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/version"
 )
@@ -279,6 +281,14 @@ type Forwarder struct {
 	// Dial reaches the socket. A unix dial bounded by DialTimeout when nil.
 	Dial func(ctx context.Context, socket string) (net.Conn, error)
 
+	// Ask is whether a peer's node answers: tsnode.Node.Ask, outside the tests.
+	// Without it nobody is waited for when the forwarder is stopped.
+	Ask parting.Ask
+
+	// StopWithin is the longest that Stop takes over having the peers hear of it:
+	// parting.Limit, when zero.
+	StopWithin time.Duration
+
 	// Log is where the forwarder says what it is doing. Nil is silence.
 	Log func(format string, args ...any)
 
@@ -354,8 +364,29 @@ func (f *Forwarder) wait(reason string) {
 	f.logf("forward %s: nothing bound, %s", f.Spec, reason)
 }
 
-// Stop unbinds and closes every open connection.
+// Stop unbinds and resets every open connection, a few at a time, so that the
+// peers hear of it before the node is closed (parting.End). It is what ends a
+// binding of a node that stops: the end of Apply's context does not. A node that
+// goes on running drops it instead (Drop).
 func (f *Forwarder) Stop() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.current != nil {
+		within := f.StopWithin
+		if within == 0 {
+			within = parting.Limit
+		}
+		parting.End(f.current.leave(), f.Ask, within)
+		f.current.stop()
+		f.current = nil
+	}
+}
+
+// Drop unbinds and resets every open connection at once, and asks nobody. It is
+// for a node that goes on running without a document it can use: what the last
+// one let in is not held open, and the resets have a node to leave by. Apply
+// binds again.
+func (f *Forwarder) Drop() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.current != nil {
@@ -561,20 +592,48 @@ type binding struct {
 	target target
 	cancel context.CancelFunc
 	ln     net.Listener
+	// accepting ends when no more are to be accepted, and unlisten ends it and
+	// closes the listener.
+	accepting context.Context
+	unlisten  func()
 
-	mu     sync.Mutex
-	closed bool
+	mu sync.Mutex
+	// leaving is that no more are taken, and closed that none are carried.
+	leaving, closed bool
+	// lives is every peer that is open, the oldest first.
+	lives []*life
 	// conns is every connection that is open, and whether it is carried: what
 	// carries it ends it when the binding does.
 	conns map[net.Conn]bool
 	wg    sync.WaitGroup
 }
 
-// serve accepts on ln until ctx ends or the binding is stopped, and hands each
-// connection to carries. name is what a line about its accepting begins with.
+// life is one peer's connection, from when it is accepted until it is over. ctx
+// is what it is carried by, and ends before the binding's where the connection
+// is ended alone: that resets both of its sides, or the peer where it has no
+// other yet (both, done).
+type life struct {
+	peer   net.Conn
+	ctx    context.Context
+	cancel context.CancelFunc
+	over   chan struct{}
+}
+
+// serve accepts on ln until the binding is stopped, and hands each connection to
+// carries. name is what a line about its accepting begins with.
+//
+// The end of ctx closes the listener and ends no connection, so whoever serves
+// has to stop the binding: ctx is the daemon's, and ends as the daemon is told to
+// stop, when the peers are still to be told of it a few at a time (Stop).
 func serve(ctx context.Context, t target, name string, ln net.Listener, logf func(string, ...any), carries func(context.Context, *binding, net.Conn)) *binding {
-	ctx, cancel := context.WithCancel(ctx)
-	b := &binding{target: t, cancel: cancel, ln: ln, conns: map[net.Conn]bool{}}
+	accepting, accepted := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	b := &binding{target: t, cancel: cancel, ln: ln, accepting: accepting, conns: map[net.Conn]bool{}}
+	b.unlisten = sync.OnceFunc(func() {
+		accepted()
+		_ = ln.Close()
+	})
+	context.AfterFunc(accepting, b.unlisten)
 
 	b.wg.Add(1)
 	go func() {
@@ -586,20 +645,22 @@ func serve(ctx context.Context, t target, name string, ln net.Listener, logf fun
 	b.wg.Add(1)
 	go func() {
 		defer b.wg.Done()
-		arrivals := listening.Loop{Listener: ln, Done: ctx.Done(), Log: logf, Name: name}
+		arrivals := listening.Loop{Listener: ln, Done: accepting.Done(), Log: logf, Name: name}
 		for {
 			peer, err := arrivals.Accept()
 			if err != nil {
 				return
 			}
-			if !b.track(peer) {
+			l := b.begin(ctx, peer)
+			if l == nil {
 				carry.Reset(peer)
 				return
 			}
 			b.wg.Add(1)
 			go func() {
 				defer b.wg.Done()
-				carries(ctx, b, peer)
+				defer b.end(l)
+				carries(l.ctx, b, peer)
 			}()
 		}
 	}()
@@ -639,12 +700,12 @@ func lingerOr(d time.Duration) time.Duration {
 }
 
 // both carries between a program on this machine and its peer until it is over,
-// or ctx, which is the binding's, ends (carry.Both), which closes both. A
-// binding that is over by now carries nothing: the program is reset here, and
-// the peer by what closes the binding.
+// or ctx, which is the peer's own (life), ends (carry.Both), which closes both.
+// Where it has ended by now nothing is carried: the program is reset here, and
+// the peer as one that was never carried is (done).
 func (b *binding) both(ctx context.Context, local, peer net.Conn, linger time.Duration) {
 	b.mu.Lock()
-	if b.closed {
+	if b.closed || ctx.Err() != nil {
 		b.mu.Unlock()
 		carry.Reset(local)
 		return
@@ -680,14 +741,50 @@ func (f *Forwarder) admit(ctx context.Context, gateway netip.Addr, peer net.Conn
 	return nil
 }
 
-func (b *binding) track(conn net.Conn) bool {
+// begin has a peer that was accepted counted, or answers nil where no more are
+// taken.
+func (b *binding) begin(ctx context.Context, peer net.Conn) *life {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed {
-		return false
+	if b.closed || b.leaving {
+		return nil
 	}
-	b.conns[conn] = false
-	return true
+	l := &life{peer: peer, over: make(chan struct{})}
+	l.ctx, l.cancel = context.WithCancel(ctx)
+	b.conns[peer] = false
+	b.lives = append(b.lives, l)
+	return l
+}
+
+// end says that a peer's connection is over, and has been closed.
+func (b *binding) end(l *life) {
+	l.cancel()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if at := slices.Index(b.lives, l); at >= 0 {
+		b.lives = slices.Delete(b.lives, at, at+1)
+	}
+	close(l.over)
+}
+
+// leave closes the listener and takes no more, and is every connection there is,
+// for whoever ends them (parting.End). They are carried until then.
+func (b *binding) leave() []parting.Conn {
+	b.unlisten()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.leaving = true
+	open := make([]parting.Conn, 0, len(b.lives))
+	for _, l := range b.lives {
+		// One with no address of 6net's is with nobody who can be asked.
+		local, _ := tsnode.AddrPort(l.peer.LocalAddr())
+		far, _ := tsnode.AddrPort(l.peer.RemoteAddr())
+		open = append(open, parting.Conn{
+			Local: local.Addr(), Far: far.Addr(),
+			Cut: l.cancel, Over: l.over,
+		})
+	}
+	return open
 }
 
 func (b *binding) untrack(conn net.Conn) {
@@ -716,7 +813,7 @@ func (b *binding) closeAll() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.closed = true
-	_ = b.ln.Close()
+	b.unlisten()
 	for conn, carried := range b.conns {
 		if !carried {
 			carry.Reset(conn)
@@ -724,7 +821,7 @@ func (b *binding) closeAll() {
 	}
 }
 
-// stop closes the listener, ends every connection, and waits for them.
+// stop closes the listener, ends every connection at once, and waits for them.
 func (b *binding) stop() {
 	b.cancel()
 	b.wg.Wait()

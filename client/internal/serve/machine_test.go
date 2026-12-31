@@ -47,6 +47,8 @@ func (n *carrying) Holds(_ context.Context, addr netip.Addr) (bool, error) {
 	return n.own, nil
 }
 
+func (n *carrying) Ask(context.Context, netip.Addr, netip.Addr) bool { return true }
+
 func (n *carrying) DialPeer(_ context.Context, dst netip.AddrPort) (net.Conn, error) {
 	n.mu.Lock()
 	n.dialled = append(n.dialled, dst)

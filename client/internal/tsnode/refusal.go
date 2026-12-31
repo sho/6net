@@ -103,13 +103,17 @@ func isConnect(p *packet.Parsed) bool {
 
 // rejectedLogger chains in front of whatever already filters inbound
 // packets before the rules (the engine's own connection tracker), and hands
-// a peer's TSMP "rejected" notice to the Reporter to log. The notice is then
+// a peer's TSMP "rejected" notice to the Reporter to log, and an answer to a
+// question of this client's to whoever asked it (Node.Ask). Either is then
 // passed on unchanged.
 func rejectedLogger(prev tstun.FilterFunc) tstun.FilterFunc {
 	return func(p *packet.Parsed, w *tstun.Wrapper) filter.Response {
 		if p.IPProto == ipproto.TSMP {
 			if h, ok := p.AsTailscaleRejectedHeader(); ok && !h.MaybeBroken && h.Proto == ipproto.TCP {
 				refusal.Offer(refusal.Attempt{Side: refusal.Rejected, Src: h.Src.Addr(), Dst: h.Dst.Addr(), Port: h.Dst.Port()})
+			}
+			if answer, ok := p.AsTSMPPong(); ok {
+				questions.answered(p.Src.Addr(), answer.Data)
 			}
 		}
 		if prev != nil {

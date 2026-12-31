@@ -87,6 +87,20 @@ var (
 	exitsOn     = internal.NewRelays
 )
 
+// siteForwarding is the forwarder ProxyOptions.SiteRuntime asks for. It is a
+// variable for the same reason, and for no other.
+var siteForwarding = func(spec forward.Spec, node *tsnode.Node, say func(string, ...any)) *forward.Forwarder {
+	return &forward.Forwarder{
+		Spec:              spec,
+		SiteRuntimeSocket: spec.Socket,
+		Listen:            node.Listen,
+		Attribute:         gateway.Attributor(node.WhoIs),
+		Ask:               node.Ask,
+		StopWithin:        drainWait,
+		Log:               say,
+	}
+}
+
 // RelayOptions configures a standalone egress relay session.
 type RelayOptions struct {
 	// Env is the join environment. When zero, RunRelay reads OVERLAY_*
@@ -282,7 +296,8 @@ type ProxyOptions struct {
 // end the tunnels through it and for the relay to hear that they are over
 // (Preflight.Drain). It takes a round trip to the relay for every few tunnels
 // and one more, and all of this only where those do not fit, or the relay does
-// not answer.
+// not answer. A site_runtime forward that is stopped with it has as long again,
+// before it, for the gateway's connections (forward.Forwarder.StopWithin).
 const drainWait = time.Second
 
 // RunProxy brings the node up on the overlay and serves the loopback CONNECT
@@ -423,13 +438,7 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 
 	var sites *forward.Forwarder
 	if opts.SiteRuntime {
-		sites = &forward.Forwarder{
-			Spec:              siteSpec,
-			SiteRuntimeSocket: siteSpec.Socket,
-			Listen:            node.Listen,
-			Attribute:         gateway.Attributor(node.WhoIs),
-			Log:               say,
-		}
+		sites = siteForwarding(siteSpec, node, say)
 		defer sites.Stop()
 	}
 
@@ -437,8 +446,9 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 	err = configs.Run(runCtx, func(document *config.Document) error {
 		if err := document.Adopt(node, store); err != nil {
 			if sites != nil {
+				// The node goes on, and asks for a document again.
 				configs.OnUnchanged = nil
-				sites.Stop()
+				sites.Drop()
 			}
 			return err
 		}
