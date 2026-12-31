@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Writes the licence notices of everything compiled into a 6net binary.
+# Writes the licence notices of everything compiled into one of 6net's binaries.
 #
-#   release/notices.sh BINARY OUT        (run from client/; `make release-binary` does)
+#   release/notices.sh BINARY OUT        (run from client/, as `make release-binary`
+#                                     and Dockerfile.gateway do)
 #
 # The binary says which modules it was built from (`go version -m`), and each
 # module's licence files are read from the module cache at exactly that
@@ -56,7 +57,7 @@ trap 'rm -f "$tmp"' EXIT
   cat <<EOF
 Third-party notices for 6net
 
-6net's own source is MIT: see the LICENSE file beside this one. The 6net
+6net's own source is MIT: see the LICENSE file beside this one. The $(basename "$binary")
 binary is that source compiled together with the software below. Each part
 keeps its own licence, and its copyright notice and licence text follow.
 EOF
