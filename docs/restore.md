@@ -71,14 +71,17 @@ It is done when `control_report()` says `unfinished_commands: 0`.
 
 **6. Restore the head**, if its database is lost too: the copy of its database
 and `noise_private.key`, in the places its configuration names. Then move its
-count of nodes to the highest number the control plane has on record, so that
-the next device is given a number of its own. In the control plane's database:
+counts of nodes and of join keys to the highest numbers the control plane has
+on record, so that the next device and the next key are given numbers of their
+own. In the control plane's database:
 
-    SELECT max(head_node_id::bigint) FROM nodes;
+    SELECT coalesce(max(head_node_id::bigint), 0) FROM nodes;
+    SELECT coalesce(max(preauth_key_id::bigint), 0) FROM enrollments;
 
-and in the head's, with that number for N:
+and in the head's, with the first number for N and the second for K:
 
     UPDATE sqlite_sequence SET seq = max(seq, N) WHERE name = 'nodes';
+    UPDATE sqlite_sequence SET seq = max(seq, K) WHERE name = 'pre_auth_keys';
 
 **7. Start the head, without its registry cache.** Delete the file its
 `registry.cache_path` names first, whether or not the head was restored.

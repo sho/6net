@@ -141,6 +141,17 @@ reconciles() {
 # in, as the accounts tenant is told.
 in_networks() { TENANT=accounts api_ok GET "/nodes/$(node "$1")" | jq '.network_ids | length'; }
 
+# counts_past TABLE CONTROL-TABLE COLUMN: the head's count of what it numbers
+# in its table is moved to the highest number the control plane has on record.
+counts_past() {
+  local highest
+  highest=$(pg "$(url_file control)" psql -XAtc "SELECT coalesce(max($3::bigint), 0) FROM $2") ||
+    fail "the highest $3 the control plane has could not be read"
+  sqlite3 "$RUN/head/db.sqlite" "UPDATE sqlite_sequence SET seq = max(seq, $highest) WHERE name = '$1'"
+  [ "$(sqlite3 "$RUN/head/db.sqlite" "SELECT seq FROM sqlite_sequence WHERE name = '$1'")" -ge "$highest" ] ||
+    fail "the head's count of $1 was not moved to $highest"
+}
+
 # head_back: the head is started with no cache of what the control plane told it.
 head_back() {
   rm -f "$RUN/head/registry-cache.json"
@@ -228,7 +239,7 @@ same_gateway() {
 # Ada and Bob are the scripted tenant's people: ac1 and ac2. Pat and Sue sign
 # in: ac3 and ac4 are Pat's, ac5 is Sue's, and Harbor is Pat's organisation.
 scenario_ac() {
-  local net ada bob a b c d e x3 x4 x5 org slug sue path service gateway at served highest
+  local net ada bob a b c d e x3 x4 x5 org slug sue path service gateway at served
   mkdir -p "$RUN/streams" "$RUN/lost"
   net=$(network ac-acme)
   place_gateway "$net"
@@ -335,11 +346,8 @@ scenario_ac() {
   reads ac-pat "$org" "Saved"
   reconciles
   ok "every part is started from backups, the accounts service's the older: its owner removes the member again while it is paused, and it is reconciled"
-  highest=$(pg "$(url_file control)" psql -XAtc "SELECT max(head_node_id::bigint) FROM nodes") ||
-    fail "the control plane's highest node number could not be read"
-  sqlite3 "$RUN/head/db.sqlite" "UPDATE sqlite_sequence SET seq = max(seq, $highest) WHERE name = 'nodes'"
-  [ "$(sqlite3 "$RUN/head/db.sqlite" "SELECT seq FROM sqlite_sequence WHERE name = 'nodes'")" -ge "$highest" ] ||
-    fail "the head's count of nodes was not moved to $highest"
+  counts_past nodes nodes head_node_id
+  counts_past pre_auth_keys enrollments preauth_key_id
   head_back
   launch_gateway
   gateway_serves_again "$served"
