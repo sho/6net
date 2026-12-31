@@ -36,8 +36,8 @@ defmodule SixnetWeb.Overlay.HeadController do
       the only 409 here the head simply waits out, because the change stream is
       about to tell it the document exists.
     * **410** — spent. A pre-auth key past its ten minutes, or a change cursor
-      below the compaction horizon. Both mean "start again" rather than
-      "try again".
+      below the compaction horizon or past the end of the stream. Each means
+      "start again" rather than "try again".
     * **403** — compromised. A different machine presented itself for a
       pre-auth key that is already bound, and the enrollment is now dead in a
       way nothing can talk it back out of.
@@ -67,10 +67,11 @@ defmodule SixnetWeb.Overlay.HeadController do
   replayed. A `since` below the compaction horizon is a **410**, decided
   before the response is opened: a status cannot be revised halfway through a
   200, so the check comes first and carries the horizon so the head can say
-  how far it fell behind. A `since` above what `overlay_changes.seq` can hold
-  is a **422** like any other cursor that does not parse — the column is an
-  `int8` and a parameter past its ceiling is not a cursor this stream could
-  ever have issued.
+  how far it fell behind. A `since` past the newest change is answered the
+  same way. A `since` above what `overlay_changes.seq` can hold is a **422**
+  like any other cursor that does not parse — the column is an `int8` and a
+  parameter past its ceiling is not a cursor this stream could ever have
+  issued.
 
   The stream's two bounds are `Sixnet.Overlay.ChangeStream`'s own unless
   something in front of this controller puts `:overlay_changes_opts` in

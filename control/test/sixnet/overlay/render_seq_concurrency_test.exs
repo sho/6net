@@ -19,6 +19,10 @@ defmodule Sixnet.Overlay.Render.SeqConcurrencyTest do
 
   Enrolling a node queues a render, and an unboxed insert commits it:
   `Sixnet.Unboxed` takes those back out.
+
+  The same connections hold that the end of the stream is always on it: a
+  cursor one connection reads as the newest is taken by another, whatever a
+  third is in the middle of.
   """
 
   use ExUnit.Case, async: false
@@ -31,6 +35,7 @@ defmodule Sixnet.Overlay.Render.SeqConcurrencyTest do
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Change
+  alias Sixnet.Overlay.ChangeStream
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.Render.Store
   alias Sixnet.Repo
@@ -109,5 +114,125 @@ defmodule Sixnet.Overlay.Render.SeqConcurrencyTest do
       end)
 
     assert Enum.sort(committed) == Enum.sort(seqs)
+  end
+
+  defp unboxed(fun), do: Sandbox.unboxed_run(Repo, fun)
+
+  defp put(node, value), do: Store.put_world(Repo, node.id, 1, %{"v" => value})
+
+  # A transaction on a connection of its own, open until told how to end.
+  defp hold(fun) do
+    test = self()
+
+    task =
+      Task.async(fn ->
+        unboxed(fn ->
+          Repo.transact(fn ->
+            fun.()
+            send(test, :held)
+            receive do: (answer -> answer)
+          end)
+        end)
+      end)
+
+    assert_receive :held, 5_000
+    task
+  end
+
+  defp let_go(task, answer) do
+    send(task.pid, answer)
+    Task.await(task)
+  end
+
+  # What a head that is up to date asks next, each on a connection as it comes.
+  defp end_admitted? do
+    tail = unboxed(&ChangeStream.tail/0)
+    unboxed(fn -> ChangeStream.admit(tail) end) == :ok
+  end
+
+  test "the end is on the stream while a render is open, and once it is undone", ctx do
+    [first, second | _] = ctx.nodes
+    {:ok, {_world, %{seq: seq}}} = unboxed(fn -> put(first, 1) end)
+
+    render = hold(fn -> {:ok, _} = put(second, 1) end)
+
+    assert unboxed(&ChangeStream.tail/0) == seq
+    assert end_admitted?()
+
+    assert let_go(render, {:error, :undone}) == {:error, :undone}
+
+    assert unboxed(&ChangeStream.tail/0) == seq
+    assert end_admitted?()
+
+    # The number that was undone is the next one's: there is no gap.
+    assert {:ok, {_world, %{seq: next}}} = unboxed(fn -> put(second, 2) end)
+    assert next == seq + 1
+    assert end_admitted?()
+  end
+
+  test "a connection in use since before a change takes that change as a cursor", ctx do
+    [first | _] = ctx.nodes
+    test = self()
+
+    other =
+      Task.async(fn ->
+        unboxed(fn ->
+          Repo.transact(fn ->
+            before = ChangeStream.tail()
+            send(test, :read)
+            receive do: ({:ask, seq} -> {:ok, {before, seq, ChangeStream.admit(seq)}})
+          end)
+        end)
+      end)
+
+    assert_receive :read, 5_000
+    {:ok, {_world, %{seq: seq}}} = unboxed(fn -> put(first, 1) end)
+    send(other.pid, {:ask, seq})
+
+    assert {:ok, {before, ^seq, :ok}} = Task.await(other)
+    assert before < seq
+  end
+
+  test "the end is on the stream throughout renders, some undone, and compaction", ctx do
+    writers =
+      for node <- ctx.nodes do
+        Task.async(fn ->
+          for value <- 1..20 do
+            unboxed(fn ->
+              Repo.transact(fn ->
+                {:ok, _} = put(node, value)
+                if rem(value, 4) == 0, do: {:error, :undone}, else: {:ok, :kept}
+              end)
+            end)
+          end
+        end)
+      end
+
+    compactor =
+      Task.async(fn ->
+        for _ <- 1..20 do
+          soon = DateTime.add(DateTime.utc_now(), 60, :second)
+          {:ok, deleted} = unboxed(fn -> Store.compact_changes(Repo, soon) end)
+          deleted
+        end
+      end)
+
+    asked = asked_until_done([compactor | writers], [])
+
+    assert length(asked) > 10
+    assert Enum.all?(asked)
+    assert Enum.sum(Task.await(compactor)) > 0
+
+    for writer <- writers do
+      assert Enum.frequencies(Task.await(writer)) == %{{:ok, :kept} => 15, {:error, :undone} => 5}
+    end
+  end
+
+  defp asked_until_done(tasks, asked) do
+    asked = [end_admitted?() | asked]
+
+    if Enum.any?(tasks, &Process.alive?(&1.pid)),
+      do: asked_until_done(tasks, asked),
+      else: asked
   end
 end

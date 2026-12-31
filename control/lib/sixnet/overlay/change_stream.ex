@@ -20,9 +20,10 @@ defmodule Sixnet.Overlay.ChangeStream do
   what it means rather than cut by a middlebox that does not.
 
   The one refusal is `{:error, :behind_horizon}`: the cursor is below the
-  compaction horizon and the events it missed no longer exist.
-  `admit/1` is how a caller asks BEFORE it commits to a status code, since a
-  410 cannot be sent halfway through a 200. The rule itself lives in
+  compaction horizon and the events it missed no longer exist, or it is past
+  the end of the stream and was not issued by it. `admit/1` is how a caller
+  asks BEFORE it commits to a status code, since a 410 cannot be sent halfway
+  through a 200. The rule itself lives in
   `Sixnet.Overlay.Render.Store.changes_since/2` and is not restated here.
 
   ## Waking, and the keepalive that is also a re-read
@@ -98,11 +99,12 @@ defmodule Sixnet.Overlay.ChangeStream do
   Whether a cursor is still on the stream, asked before a response is opened.
 
   `{:error, {:behind_horizon, horizon}}` carries the oldest seq the stream
-  still holds, which is what a 410 reports so the head can say how far it fell
-  behind. The decision is `Sixnet.Overlay.Render.Store.changes_since/2`'s;
-  this only asks it early enough to matter.
+  still holds, or `nil` when it holds none, which is what a 410 reports so the
+  head can say how far it fell behind. The decision is
+  `Sixnet.Overlay.Render.Store.changes_since/2`'s; this only asks it early
+  enough to matter.
   """
-  @spec admit(non_neg_integer()) :: :ok | {:error, {:behind_horizon, pos_integer()}}
+  @spec admit(non_neg_integer()) :: :ok | {:error, {:behind_horizon, pos_integer() | nil}}
   def admit(cursor) when is_integer(cursor) and cursor >= 0 do
     case Store.changes_since(cursor, limit: 1) do
       {:ok, _changes} -> :ok
