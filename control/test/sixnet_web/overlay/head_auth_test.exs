@@ -392,7 +392,7 @@ defmodule SixnetWeb.Overlay.HeadAuthTest do
       for _call <- 1..2, do: OverlayHeadRateLimiter.allow?()
 
       for _time <- 1..10 do
-        :ok = OverlayHeadRateLimit.prepare()
+        :ok = OverlayHeadRateLimit.clear()
 
         log =
           capture_log(fn ->
@@ -434,6 +434,6 @@ defmodule SixnetWeb.Overlay.HeadAuthTest do
   defp forget do
     :ok = OverlayHeadRateLimiter.reset()
     :ok = OverlayHeadRefusalRateLimiter.reset()
-    :ok = OverlayHeadRateLimit.prepare()
+    :ok = OverlayHeadRateLimit.clear()
   end
 end

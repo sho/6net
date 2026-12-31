@@ -56,8 +56,19 @@ defmodule SixnetWeb.Plugs.OverlayHeadRateLimit do
   @spec prepare() :: :ok
   def prepare do
     counters = :atomics.new(2, signed: true)
-    :atomics.put(counters, @said_at, System.monotonic_time(:millisecond) - @say_every_ms)
+    :atomics.put(counters, @said_at, unsaid())
     :persistent_term.put(__MODULE__, counters)
+  end
+
+  @doc """
+  Puts the counters back to no refusal said yet. It reads them where `prepare/0`
+  put them, and fails if they are not there. For tests.
+  """
+  @spec clear() :: :ok
+  def clear do
+    counters = :persistent_term.get(__MODULE__)
+    :atomics.put(counters, @said_at, unsaid())
+    :atomics.put(counters, @refused, 0)
   end
 
   @doc "Sets when a refusal was last said, in monotonic milliseconds. For tests."
@@ -82,6 +93,9 @@ defmodule SixnetWeb.Plugs.OverlayHeadRateLimit do
       )
     end
   end
+
+  # Long enough ago that the next refusal is said.
+  defp unsaid, do: System.monotonic_time(:millisecond) - @say_every_ms
 
   defp counters, do: :persistent_term.get(__MODULE__)
 end
