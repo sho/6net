@@ -235,6 +235,9 @@ func TestUpStartsTheRecord(t *testing.T) {
 	if !node.HoldsToRules() {
 		t.Fatal("a node Up brought up does not hold its connections to its rules")
 	}
+	if !node.Says() {
+		t.Error("a node Up brought up has nowhere to say that it did not wait for its engine")
+	}
 	if within := node.CloseWithin(); within != 5*time.Second {
 		t.Errorf("a node Up brought up waits %s for its engine to close, want 5s", within)
 	}

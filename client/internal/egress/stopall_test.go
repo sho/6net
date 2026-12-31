@@ -174,8 +174,8 @@ func TestAStopOfTheExitsEndsAtItsLimit(t *testing.T) {
 	}
 }
 
-// The reports have what is left of the limit once the last tunnel is reset, and
-// do not wait for a client's node that has gone quiet.
+// The reports that are left go once the last tunnel is reset, and do not wait for a
+// client's node that has gone quiet.
 func TestTheReportsDoNotWaitForANodeThatGoesQuiet(t *testing.T) {
 	rig := egresstest.New(t)
 	began := time.Now()
@@ -242,6 +242,9 @@ func TestTheResetsHaveTheirLimitAndTheReportsTimeOfTheirOwn(t *testing.T) {
 		t.Errorf("the last tunnel was reset after %s, want no more than %s", took, parting.Limit)
 	}
 	<-over
+	if parting.Limit != 3*time.Second || egress.LastReports != 2*time.Second {
+		t.Errorf("the resets have %s and the reports %s, want the three and two seconds that the README adds up", parting.Limit, egress.LastReports)
+	}
 	if took, most := time.Since(began), parting.Limit+egress.LastReports; took > most+time.Second/2 {
 		t.Errorf("the stop took %s, want no more than %s", took, most)
 	}

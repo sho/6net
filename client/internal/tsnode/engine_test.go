@@ -288,10 +288,29 @@ func TestCloseWaitsForAnEngineThatEndsInTime(t *testing.T) {
 }
 
 // The machine's routes and resolver are put back in interface mode, however long
-// that takes.
-func TestAnInterfaceNodeWaitsForAllOfItsClose(t *testing.T) {
+// that takes, and whether or not the netstack that answers names has closed.
+func TestAnInterfaceNodePutsTheMachineBackWhateverItsNetstackDoes(t *testing.T) {
 	if within := interfaceNode(nil, "tun0", func() {}).closeWithin; within != 0 {
 		t.Errorf("an interface node's close is waited for for %s, want as long as it takes", within)
+	}
+
+	var said, did []string
+	say := func(format string, args ...any) { said = append(said, fmt.Sprintf(format, args...)) }
+	back := func() { time.Sleep(20 * time.Millisecond); did = append(did, "machine put back") }
+	closeInterface(func() { time.Sleep(20 * time.Millisecond); did = append(did, "netstack closed") }, back, time.Minute, say)
+	if strings.Join(did, ", ") != "netstack closed, machine put back" || len(said) != 0 {
+		t.Errorf("a netstack that closes: %q, and said %q", did, said)
+	}
+
+	did = nil
+	hangs := make(chan struct{})
+	defer close(hangs)
+	closeInterface(func() { <-hangs }, back, 50*time.Millisecond, say)
+	if strings.Join(did, ", ") != "machine put back" {
+		t.Errorf("a netstack that does not close: %q, want the machine put back", did)
+	}
+	if len(said) != 1 || !strings.Contains(said[0], "had not closed after 50ms") {
+		t.Errorf("a netstack that does not close: said %q, want one line", said)
 	}
 }
 

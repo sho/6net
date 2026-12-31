@@ -2161,22 +2161,24 @@ status stays as it was: `live`, and `stale` once it is 90 seconds old. `stale`
 still asks what it asked before, whether the daemon is running, and `stopped`
 is only ever the daemon's own account. So does a stop that takes longer than
 the supervisor waits before it kills (`TimeoutStopSec` under systemd,
-`ExitTimeOut` under launchd): the word is written after the engine has
-closed, and a daemon killed while it closes has not written it.
+`ExitTimeOut` under launchd): the word is written once the engine has closed or
+is no longer waited for, and a daemon killed before that has not written it.
 
 <a id="how-long-a-stop-takes"></a>
 **How long a stop may take.** The parts of a daemon tell their peers one after
-the other, and most stops are over in well under a second. At most it is three
-seconds for the shares, three for the connections through `--socks5`, five for
-the exits of a device that is one, and then five for the engine. That is sixteen
-seconds in userspace mode for a daemon that has all of them. An engine that has
-not closed by then is not waited for: the daemon says so in its log and ends,
-and what was left of the engine goes with it. In interface mode the engine is
-waited for for as long as it takes, because it puts the machine's routes and
-resolver back. Whatever stops the daemon has to allow it that long before it
-kills it. The ten seconds that Docker allows can be too few for a device that is
-an exit, and are for one that shares ports too: start its container with
-`--stop-timeout 20`.
+the other, and most stops are over much sooner than this. At most it is three
+seconds for the shares, or for the forward of a device that forwards, three for
+the connections through `--socks5`, five for the exits of a device that is one,
+and then five for the engine. That is sixteen seconds in userspace mode for a
+daemon that has all of them. An engine that has not closed by then is not waited
+for: the daemon says so in its log and ends, and what was left of the engine
+goes with it. In interface mode the five seconds are for the part of the engine
+that answers names. What puts the machine's routes and resolver back comes after
+it, and is waited for for as long as it takes. Whatever stops the daemon has to allow it that long before it kills it.
+The ten seconds that Docker allows can be too few for a device that is an exit.
+They are too few for one that shares ports as well, and for one with `--socks5`
+beside `--forward-shares` or `--forward`, which may take eleven. Start such a
+container with `--stop-timeout 20`.
 
 The word is written only by a program that holds the state directory:
 
@@ -2332,10 +2334,10 @@ leases", below).
   seconds more: the stop is over as soon as they have their answers, and one
   that has none by then is given up
   ([the whole daemon's stop](#how-long-a-stop-takes)). Most callers hear the
-  reset, and not always all: it is sent once. A document that the node cannot use changes
-  nothing here: it is logged and asked for again, and the tunnels carry on
-  under the one the node has. The node says one line
-  for each: `egress: closed <organization> [<address>]:<port> and the tunnels
+  reset, and not always all: it is sent once. A document that the node cannot
+  use changes nothing here: it is logged and asked for again, and the tunnels
+  carry on under the one the node has. The node says one line for each:
+  `egress: closed <organization> [<address>]:<port> and the tunnels
   open through it: this node's document no longer names it`. Another
   organization's listener on the same node is left alone, with its tunnels. A
   listener that cannot be bound leaves the others serving, and the document is
@@ -2950,9 +2952,10 @@ devices hold to it before it closes its node. A request in flight has a second
 to finish. After that its connection is closed, so the device is told the
 gateway has gone and asks again, and does not wait for its own request to run
 out. The stop takes about a second while a device is connected and two at
-most, a lease's caller that is still taking its answer included, and a second signal changes nothing. Its node is closed then, which is waited for for
-five seconds at most. A stop timeout of ten seconds, which is Docker's default,
-is enough.
+most, a lease's caller that is still taking its answer included, and a second
+signal changes nothing. Its node is closed then, which is waited for for five
+seconds at most. A stop timeout of ten seconds, which is Docker's default, is
+enough.
 
 The leases that are open are closed first, as the stop begins, at both ends:
 the service at the far end is told its connection has ended, and the caller is

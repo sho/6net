@@ -383,7 +383,7 @@ func occupy(dir string, flags int) (held *os.File, release func(), err error) {
 		ours := occupied.dirs[which]
 		occupied.Unlock()
 		if ours && errors.Is(err, ErrBusy) {
-			return nil, nil, fmt.Errorf("%w. The holder is this same program: a node it brought up on this directory has not been closed. Close that node before bringing one up again", err)
+			return nil, nil, fmt.Errorf("%w. The holder is this same program: a node it brought up on this directory has not been closed, or its engine has not finished closing. Close that node before bringing one up again. If it is closed already and this lasts, start the program again", err)
 		}
 		return nil, nil, err
 	}

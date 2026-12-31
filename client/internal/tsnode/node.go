@@ -78,11 +78,12 @@ type Node struct {
 	close func()
 	// closeWithin is how long Close waits for close. Zero is for as long as it
 	// takes, which is interface mode's: its close puts the machine's routes and
-	// resolver back, and the connections are the kernel's and not the engine's.
+	// resolver back, and has a limit of its own for what comes before that
+	// (closeInterface).
 	closeWithin time.Duration
 	// down is closed once close has returned, and nil until it is called.
 	down chan struct{}
-	// say is where Close says that it did not wait any longer (SayClosed).
+	// say is where a close says that it did not wait any longer (SayClosed).
 	say func(format string, args ...any)
 
 	// iface is the kernel interface the overlay is on — utun4, tailscale0 —
@@ -590,8 +591,9 @@ func (n *Node) selfStatus(ctx context.Context) (*ipnstate.Status, error) {
 	return status, nil
 }
 
-// closeLimit is how long Close waits for the engine of a node in userspace mode.
-// The engine itself sets no limit to how long it takes to close.
+// closeLimit is how long Close waits for the engine of a node in userspace mode,
+// and for the netstack that answers names in interface mode. Neither sets a limit
+// itself to how long it takes to close.
 const closeLimit = 5 * time.Second
 
 // Close releases every explicit listener, and the engine too where this Node
@@ -603,13 +605,16 @@ const closeLimit = 5 * time.Second
 // goroutines, its sockets and its session with the head. It goes with the
 // process, and in a process that goes on it may stay: AfterClose is for what
 // must not be given to another node before it has gone.
+//
+// In interface mode it returns once the machine's routes and resolver are back,
+// however long that takes (closeInterface).
 func (n *Node) Close() {
 	n.mu.Lock()
 	for a, ln := range n.listeners {
 		ln.Close()
 		delete(n.listeners, a)
 	}
-	closeEngine, say := n.close, n.say
+	closeEngine := n.close
 	n.close = nil
 	if closeEngine == nil {
 		n.mu.Unlock()
@@ -630,9 +635,17 @@ func (n *Node) Close() {
 	select {
 	case <-down:
 	case <-late:
-		if say != nil {
-			say("tsnode: the overlay engine had not closed after %s, and is not waited for any longer", n.closeWithin)
-		}
+		n.tell("tsnode: the overlay engine had not closed after %s, and is not waited for any longer", n.closeWithin)
+	}
+}
+
+// tell says something of a close, where SayClosed has it said.
+func (n *Node) tell(format string, args ...any) {
+	n.mu.Lock()
+	say := n.say
+	n.mu.Unlock()
+	if say != nil {
+		say(format, args...)
 	}
 }
 
