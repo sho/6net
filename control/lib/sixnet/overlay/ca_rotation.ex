@@ -597,6 +597,10 @@ defmodule Sixnet.Overlay.CARotation do
   # `since` is the documents rendered for the node from the one it says its
   # roots are from: whether they are all still there (`whole`), and whether
   # some or every one of them carries the root.
+  #
+  # Uncompiled (`Sixnet.Repo.uncompiled/1`): several things are read for each node
+  # and root, so PostgreSQL's estimate grows with their number, and from some
+  # number on it would compile the statement at every read.
   defp standings([]), do: %{}
 
   defp standings(roots) do
@@ -704,7 +708,7 @@ defmodule Sixnet.Overlay.CARotation do
         accepted_at: acceptance.at
       }
     )
-    |> Repo.all()
+    |> then(&Repo.uncompiled(fn -> Repo.all(&1) end))
     |> Enum.group_by(& &1.root)
   end
 
