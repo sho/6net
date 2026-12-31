@@ -189,6 +189,25 @@ func (c *resettable) Gone() bool {
 	return false
 }
 
+// Far is what has become of the far end by now (package undelivered). An
+// endpoint that broke says whether the far end's own end of the stream had come
+// before that (ended), so one that had finished is said to have.
+func (c *resettable) Far() undelivered.Far {
+	if c.own == nil {
+		return undelivered.Broke
+	}
+	switch tcp.EndpointState(c.own.State()) {
+	case tcp.StateCloseWait, tcp.StateClosing, tcp.StateLastAck, tcp.StateTimeWait, tcp.StateClose:
+		return undelivered.Finished
+	case tcp.StateError:
+		if c.own.RcvClosed {
+			return undelivered.Finished
+		}
+		return undelivered.Broke
+	}
+	return undelivered.There
+}
+
 // ended reports, for a connection that has no more to read, whether its far
 // end ended its side.
 //
@@ -344,6 +363,12 @@ func (c *held) EndQueued() bool {
 
 // Gone is what the connection under it answers.
 func (c *held) Gone() bool { return undelivered.Gone(c.Conn) }
+
+// Far is what the connection under it answers.
+func (c *held) Far() undelivered.Far { return undelivered.Look(c.Conn) }
+
+// Refused is what the connection under it answers of a write that was refused.
+func (c *held) Refused(err error) undelivered.Far { return undelivered.Refused(c.Conn, err) }
 
 // SetKeepAliveConfig is what the connection under it does with it, a kernel's
 // or the netstack's.
