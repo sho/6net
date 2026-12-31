@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/carry"
+	"github.com/sho/6net/client/internal/undelivered/undeliveredtest"
 )
 
 func count(p *Proxy) int {
@@ -148,7 +149,7 @@ func TestAProgramThatIsGoneGivesItsPlaceBackAndOneThatWaitsKeepsIt(t *testing.T)
 		goes    func(t *testing.T, program net.Conn)
 	}{
 		"on a port, it breaks":     {"tcp", breaks},
-		"on a port, it hangs up":   {"tcp", hangsUp},
+		"on a port, it hangs up":   {"tcp", undeliveredtest.HangsUp},
 		"on a socket, it hangs up": {"unix", func(_ *testing.T, program net.Conn) { _ = program.Close() }},
 		"on a port, it waits":      {"tcp", nil},
 		"on a socket, it waits":    {"unix", nil},
@@ -177,7 +178,11 @@ func TestAProgramThatIsGoneGivesItsPlaceBackAndOneThatWaitsKeepsIt(t *testing.T)
 			finishes(t, proxy, program, far)
 			if c.goes != nil {
 				c.goes(t, program)
+				went := time.Now()
 				soon(t, "the place of a program that is gone", func() bool { return count(proxy) == 0 })
+				if took := time.Since(went); took > 12*time.Second {
+					t.Errorf("a program that is gone was found out after %s, want it asked every two seconds", took)
+				}
 				nobodyListens(t, far)
 				return
 			}

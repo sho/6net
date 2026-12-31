@@ -1,5 +1,6 @@
-// Package undeliveredtest holds that a listener accepts what
-// undelivered.Listen does.
+// Package undeliveredtest is what the tests of several packages share about
+// connections: that a listener accepts what undelivered.Listen does, and a
+// program that hangs up.
 package undeliveredtest
 
 import (

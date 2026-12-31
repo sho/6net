@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/carry"
+	"github.com/sho/6net/client/internal/undelivered"
 )
 
 // Preflight is the loopback CONNECT proxy a case node points HTTPS_PROXY at.
@@ -42,6 +43,9 @@ type Preflight struct {
 	// alive is how the relay is asked whether it is there; zero means
 	// tunnelAlive. A test's knob, as DialTimeout is.
 	alive asking
+	// silence is how long the relay has to take what a program said before it
+	// went; zero means carry.Silence. A test's knob too.
+	silence time.Duration
 
 	// mu guards the connections there are to the relay. open has each that is
 	// being dialled or carried, the oldest first. carried says there has been
@@ -286,7 +290,47 @@ func (p *Preflight) handle(client net.Conn) {
 	//
 	// What the program said before the relay was reached is read already.
 	early, _ := br.Peek(br.Buffered())
-	carry.Both(carried.life, upstream, client, early, carry.Linger)
+	carry.Noting(carried.life, upstream, client, early, carry.Linger, func() { go carried.watch(client, upstream, p.silence) })
+}
+
+// watch asks after a program that has finished sending, and once it is found to
+// be gone, and the relay's node has what it said, resets the relay's side:
+// nobody waits for the answer, and the relay can give the tunnel's place back. A
+// program that is there keeps its tunnel.
+//
+// The relay has been told that the stream ended, so to stop the carrying would
+// close its side the ordinary way, and tell it nothing. A tunnel that ends by
+// itself meanwhile, or is stopped, has been closed so, and is left at that: a
+// reset would drop what the node is still delivering.
+func (c *carriage) watch(program, relay net.Conn, silence time.Duration) {
+	undelivered.Ask(program)
+	if !undelivered.UntilGone(program, c.life.Done()) {
+		return
+	}
+	hasAll(relay, silence, c.life.Done())
+	if c.life.Err() != nil {
+		return
+	}
+	carry.Reset(relay)
+	c.cut()
+}
+
+// hasAll waits until far's system has everything that was written to it, and the
+// end of the stream where the connection can tell (undelivered.WaitEnd), for a
+// tunnel whose client has finished sending and is gone. Until then the tunnel is
+// not over: far may be slow, or the way to it out.
+//
+// far has silence for it, and zero is carry.Silence. The carrying counts the
+// same limit from when the client finished, which is earlier, so a tunnel whose
+// far side has not got it all is ended there first: far is closed the ordinary
+// way, and what this end's system still holds goes on being delivered. The limit
+// here is the last there is. One whose connection is over gets no more, and is
+// not waited for.
+func hasAll(far net.Conn, silence time.Duration, over <-chan struct{}) {
+	if silence == 0 {
+		silence = carry.Silence
+	}
+	undelivered.WaitEnd(far, silence, time.Now().Add(silence), over)
 }
 
 // The name matched is the name dialled, so the preflight's fast refusal must be

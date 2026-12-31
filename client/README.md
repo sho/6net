@@ -2274,15 +2274,25 @@ leases", below).
   `egress.RunProxy` stands between a program and the relay and passes on how
   each ended, with the same limits: the end of a stream as an end, and a
   break as a reset. A program that hangs up on the proxy has hung up on the
-  relay. When the proxy's node stops, each program with a connection open
-  through it is reset, and so is the relay's side. The node stays up for that,
-  for a second at most: it resets a few connections at a time, the oldest
-  first, and asks the relay's node for an answer before the next few and after
-  the last, and a program that asks for a tunnel meanwhile gets none. What is
-  still open towards the end of that second is reset at once. Those resets may
-  not arrive, and neither may one that is sent while other tunnels fill the
-  way to the relay. The relay then has a client that is gone without a word,
-  and gives its places back as it does for one (below).
+  relay. It reads at first as one that has finished sending and waits for its
+  answer, so the proxy asks this machine's system about it. Once the program is
+  gone, and the relay's node has what it said and the end of its stream, the
+  proxy resets the relay's side. That is about a minute after the program hung
+  up, on Linux and macOS as they come. A tunnel whose relay's node has not got
+  it all ten minutes after the program finished sending is closed the ordinary
+  way, and what the proxy's node still holds goes on being delivered. A tunnel
+  that ends by itself meanwhile, or is stopped, is closed the ordinary way,
+  and the relay finds its client gone by asking (below). A program that only
+  waits keeps its tunnel and has its answer, within the same limits. When the
+  proxy's node stops, each program with a connection open through it is reset,
+  and so is the relay's side. The node stays up for that, for a second at
+  most: it resets a few connections at a time, the oldest first, and asks the
+  relay's node for an answer before the next few and after the last, and a
+  program that asks for a tunnel meanwhile gets none. What is still open
+  towards the end of that second is reset at once. Those resets may not
+  arrive, and neither may one that is sent while other tunnels fill the way to
+  the relay. The relay then has a client that is gone without a word, and
+  gives its places back as it does for one (below).
 - **How many tunnels an exit relay carries.** At most 1024 at once for each
   organization the node is an exit for, and at most 256 of them from one
   client address. One more is answered `429 Too Many Requests`, with
@@ -2293,11 +2303,14 @@ leases", below).
   about, and then once every ten seconds. A request
   has its place from when the relay knows which address it came from, so one
   that is still being decided counts, and gives it back when it is refused or
-  when its tunnel is over. A request that cannot be read, that is for an IP
-  literal that is not allowed, or whose sender the relay cannot name, takes
-  none. A connection waits until its request is read and has a place or a
-  refusal. At most 1024 wait at once for each organization, and at most 256 of
-  them from one client address, beside the places. One more from an address
+  when its tunnel is over. Where a client that had finished sending is gone, its
+  tunnel is over once the host's system has what the client said, whether or not
+  the host has answered, and at the latest ten minutes after the relay found the
+  client gone. A request that cannot be read, that is for an IP literal that is
+  not allowed, or whose sender the relay cannot name, takes none. A connection
+  waits until its request is read and has a place or a refusal. At most 1024
+  wait at once for each organization, and at most 256 of them from one client
+  address, beside the places. One more from an address
   that has 256 waiting is reset before anything on it is read. Where 1024
   wait, the address that has the most of them gives way to one that has at
   least two fewer: its oldest waiting connection is reset, and the new one
