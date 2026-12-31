@@ -367,6 +367,9 @@ func (c *held) Gone() bool { return undelivered.Gone(c.Conn) }
 // Far is what the connection under it answers.
 func (c *held) Far() undelivered.Far { return undelivered.Look(c.Conn) }
 
+// Refused is what the connection under it answers of a write that was refused.
+func (c *held) Refused(err error) undelivered.Far { return undelivered.Refused(c.Conn, err) }
+
 // SetKeepAliveConfig is what the connection under it does with it, a kernel's
 // or the netstack's.
 func (c *held) SetKeepAliveConfig(config net.KeepAliveConfig) error {

@@ -1,7 +1,10 @@
 package tsnode
 
 import (
+	"errors"
 	"io"
+	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -47,6 +50,9 @@ func TestAFarEndIsSeenWithoutReading(t *testing.T) {
 				}
 			}
 			is("once it was reset", broken)
+			if got := undelivered.Refused(near, errors.New("endpoint is closed for send")); got != broken {
+				t.Errorf("once it refuses a write it is %v, want %v", got, broken)
+			}
 		})
 	}
 	if got := (&resettable{}).Far(); got != undelivered.Broke {
@@ -74,5 +80,24 @@ func TestAFarEndThatFinishedHasFinishedThoughThisEndBrokeAfter(t *testing.T) {
 	reaches(t, near, tcp.StateError)
 	if got := near.Far(); got != undelivered.Finished {
 		t.Errorf("it is %v, want %v", got, undelivered.Finished)
+	}
+}
+
+// A connection of the system's own is asked with the error of the write: it says
+// of itself only what no write was told.
+func TestARefusedWriteIsJudgedByTheConnectionUnderIt(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	want := undelivered.Refused(conn, syscall.EPIPE)
+	if got := undelivered.Refused(&held{Conn: conn}, syscall.EPIPE); got != want || got == undelivered.There {
+		t.Errorf("its far side is %v, want %v", got, want)
 	}
 }

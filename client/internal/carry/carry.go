@@ -77,8 +77,10 @@ const Linger = 30 * time.Second
 //
 // It is also how long a side may take nothing at a time while the other, which
 // has ended its stream, still has something unread here. There is no limit on
-// how long all of it takes. The same goes where the other has closed a Unix
-// socket, which does not say whether it had finished.
+// how long all of it takes. The same goes where the other's connection is over
+// and the system does not say whether it had finished: a Unix socket, and a TCP
+// connection on macOS (undelivered.Closed). To cut a whole answer is worse than
+// to keep the place of a program that broke.
 //
 // A side that has ended its stream may have hung up, which looks the same from
 // here, and nobody would say so again. Ten minutes is what a gateway gives the
@@ -279,6 +281,7 @@ func (l *lookout) look() {
 	case undelivered.Closed:
 		l.to.takesWithin(l.most.silence, 0)
 	case undelivered.Broke:
+		l.from.isBroken.Store(true)
 		l.to.takesWithin(l.most.linger, l.most.silence)
 	}
 }
@@ -321,8 +324,9 @@ func waits(finished, other *end, most limits) {
 // alone and be saying more.
 //
 // Only a Unix socket can do that. A TCP connection that takes no more is over,
-// and what is left of it is what this end's system has, so there is a time by
-// which that has been taken.
+// and what is left of it is what this end's system has. Where it broke there is a
+// time by which that has been taken. Where it had finished, or that cannot be
+// told, the other is owed all of it.
 func gone(refuses, other *end, most limits) {
 	refuses.refuses.Store(true)
 	if other.refuses.Load() {
@@ -332,16 +336,11 @@ func gone(refuses, other *end, most limits) {
 		return
 	}
 	refuses.saysWithin(most.silence)
-	if refuses.finished.Load() {
-		// It refuses because it is over, and it had finished before.
+	if refuses.mayHaveFinished() {
 		other.takesWithin(most.silence, 0)
 		return
 	}
-	longest := most.silence
-	if _, unix := refuses.Conn.(*net.UnixConn); unix {
-		longest = 0
-	}
-	other.takesWithin(most.linger, longest)
+	other.takesWithin(most.linger, most.silence)
 }
 
 // end is one of the two connections, as it is read, written and closed here.
@@ -349,8 +348,9 @@ func gone(refuses, other *end, most limits) {
 // **A read says the end of the stream only where the far side ended it.** The
 // system gives the error of a connection that broke to the first call that
 // meets it, and every read after that says the end of the stream. The first may
-// be the write of the copy going the other way. So a read that is told the
-// stream has ended asks what became of the writes first (brokeWriting).
+// be the look at a side that is not read, which remembers it (isBroken), or the
+// write of the copy going the other way. So a read that is told the stream has
+// ended asks what became of the writes first (brokeWriting).
 //
 // A far side that was seen to have ended its stream (finished) has ended it,
 // whatever the system says of the connection by the time all of it is read: a
@@ -383,6 +383,9 @@ type end struct {
 	// finished says the far side was seen to have ended its stream before that
 	// was read.
 	finished atomic.Bool
+	// isBroken says the far side was seen to have broken. A system says that
+	// once, so neither a read nor a write is told it afterwards.
+	isBroken atomic.Bool
 
 	// refuses says a write was refused, so nothing is on its way to the far
 	// side.
@@ -469,7 +472,7 @@ func (e *end) Read(b []byte) (int, error) {
 		if errors.As(err, &system) {
 			err = io.EOF
 		}
-	case errors.Is(err, io.EOF) && e.brokeWriting():
+	case errors.Is(err, io.EOF) && (e.isBroken.Load() || e.brokeWriting()):
 		err = errBroke
 	}
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -502,6 +505,21 @@ func (e *end) brokeWriting() bool {
 		close(e.answered)
 	})
 	return e.broken
+}
+
+// mayHaveFinished reports, for a far side that takes no more, whether it had ended
+// its stream before, or the system does not say that it had not.
+func (e *end) mayHaveFinished() bool {
+	if e.finished.Load() || e.isBroken.Load() {
+		return e.finished.Load()
+	}
+	e.writing.Lock()
+	defer e.writing.Unlock()
+	switch undelivered.Refused(e.Conn, e.failed) {
+	case undelivered.Finished, undelivered.Closed:
+		return true
+	}
+	return false
 }
 
 // Write writes all of b. Where the far side has a limit it ends with

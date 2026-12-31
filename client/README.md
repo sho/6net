@@ -1723,10 +1723,13 @@ neither is a connection from this device to itself.
   seconds and the ten minutes above. If it finished, the side that is owed has
   ten minutes to take something, and ten again each time it does, however long
   all of it takes. The same goes for a program whose Unix socket is closed,
-  which does not say whether the program had finished. What cannot be seen is an
-  end that has not arrived: a program can hang up with more still unsent than
-  this machine's system has room for. Such a connection stays open while the
-  side that takes nothing is there.
+  which does not say whether the program had finished, and it still goes when
+  the peer says something more to it. On macOS it goes for a side whose port
+  is reset too: macOS does not say whether that side had finished first, so
+  the other has the ten minutes to take what it was told, and is then reset.
+  What cannot be seen is an end that has not arrived: a program can hang up
+  with more still unsent than this machine's system has room for. Such a
+  connection stays open while the side that takes nothing is there.
 - At most 1024 connections are carried at once, over every shared port
   together, and at most 256 of them from one peer address. One more is
   reset as it arrives. 6net's gateway is one peer, so an `api` share has at

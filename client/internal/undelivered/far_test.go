@@ -4,6 +4,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -37,6 +39,11 @@ func TestAFarSideIsSeenWithoutReading(t *testing.T) {
 	finishes := func(far net.Conn) { _ = far.(interface{ CloseWrite() error }).CloseWrite() }
 	closes := func(far net.Conn) { _ = far.Close() }
 	breaks := func(far net.Conn) { _ = far.(*net.TCPConn).SetLinger(0); _ = far.Close() }
+	// Of a port that is over macOS does not say whether it had finished.
+	broke, finishedFirst := Broke, Finished
+	if runtime.GOOS != "linux" {
+		broke, finishedFirst = Closed, Closed
+	}
 	type step struct {
 		does func(far net.Conn)
 		want Far
@@ -45,9 +52,9 @@ func TestAFarSideIsSeenWithoutReading(t *testing.T) {
 		open  func(*testing.T) (far, near net.Conn)
 		steps []step
 	}{
-		"a port that finishes, and is reset": {port, []step{{finishes, Finished}, {breaks, Broke}}},
+		"a port that finishes, and is reset": {port, []step{{finishes, Finished}, {breaks, finishedFirst}}},
 		"a port that is closed":              {port, []step{{closes, Finished}}},
-		"a port that breaks":                 {port, []step{{breaks, Broke}}},
+		"a port that breaks":                 {port, []step{{breaks, broke}}},
 		"a socket that finishes, and closes": {sockets, []step{{finishes, Finished}, {closes, Closed}}},
 		"a socket that is closed":            {sockets, []step{{closes, Closed}}},
 	} {
@@ -61,6 +68,13 @@ func TestAFarSideIsSeenWithoutReading(t *testing.T) {
 			}
 			for i, s := range c.steps {
 				s.does(far)
+				if i > 0 || s.want != Finished { // it is over then, and a look before that says what it was
+					for deadline := time.Now().Add(10 * time.Second); !Gone(near); time.Sleep(time.Millisecond) {
+						if time.Now().After(deadline) {
+							t.Fatalf("after step %d it is not over", i)
+						}
+					}
+				}
 				for deadline := time.Now().Add(10 * time.Second); Look(near) != s.want; time.Sleep(time.Millisecond) {
 					if time.Now().After(deadline) {
 						t.Fatalf("after step %d it is %v, want %v", i, Look(near), s.want)
@@ -83,3 +97,64 @@ func TestAFarSideIsSeenWithoutReading(t *testing.T) {
 type says struct{ net.Conn }
 
 func (says) Far() Far { return Broke }
+
+type saysOfAWrite struct{ says }
+
+func (saysOfAWrite) Refused(error) Far { return Finished }
+
+// A write that is refused says what had become of the far side, as far as the
+// system does.
+func TestARefusedWriteSaysWhatBecameOfTheFarSide(t *testing.T) {
+	refused := func(t *testing.T, near net.Conn) error {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			if _, err := near.Write([]byte("x")); err != nil {
+				return err
+			}
+		}
+		t.Fatal("nothing was refused")
+		return nil
+	}
+	is := func(t *testing.T, conn net.Conn, err error, want Far) {
+		t.Helper()
+		if got := Refused(conn, err); got != want {
+			t.Errorf("a far side that refused with %v is %v, want %v", err, got, want)
+		}
+	}
+	broke, finished := Broke, Finished
+	if runtime.GOOS != "linux" {
+		broke, finished = Closed, Closed
+	}
+	t.Run("a port that broke", func(t *testing.T) {
+		far, near := pair(t)
+		_ = far.SetLinger(0)
+		_ = far.Close()
+		is(t, near, refused(t, near), broke)
+	})
+	t.Run("a port that closed", func(t *testing.T) {
+		far, near := pair(t)
+		_ = far.Close()
+		for deadline := time.Now().Add(10 * time.Second); Look(near) != Finished; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("its end did not come")
+			}
+		}
+		is(t, near, refused(t, near), finished)
+	})
+	t.Run("a socket", func(t *testing.T) {
+		far, near := sockets(t)
+		_ = far.Close()
+		is(t, near, refused(t, near), Closed)
+	})
+	t.Run("one that was closed here", func(t *testing.T) {
+		_, near := pair(t)
+		_ = near.Close()
+		is(t, near, refused(t, near), There)
+	})
+	near, far := net.Pipe()
+	defer near.Close()
+	defer far.Close()
+	is(t, near, syscall.EPIPE, There)
+	is(t, says{near}, syscall.EPIPE, Broke)
+	is(t, saysOfAWrite{says{near}}, syscall.ECONNRESET, Finished)
+}

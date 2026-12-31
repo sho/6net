@@ -30,12 +30,17 @@ func farOfPort(fd int) Far {
 	}
 	switch info.State {
 	case tcpsClosed:
-		return Broke
+		return Closed
 	case tcpsCloseWait, tcpsClosing, tcpsLastAck, tcpsTimeWait:
 		return Finished
 	}
 	return There
 }
+
+// refusedByPort is what the error of a TCP socket whose connection is over says
+// of its far side. A far side that broke, and one that had finished and was reset
+// later, leave the same error on the socket, and a write is told EPIPE of either.
+func refusedByPort(unix.Errno) Far { return Closed }
 
 // isOver reports whether a TCP socket's connection is over: its far side reset
 // it, or stopped answering, or both sides ended and have everything. Which of
