@@ -617,8 +617,8 @@ Deploy every instance of `control/` first, at a release that has
 /networks/:id/nodes/:node_id/place`. There is no migration here. Before a
 `control/` without the setting the page says that it could not show this, and
 offers nothing. Before one that has the setting and not `/removed`, it shows the
-setting, says that it could not show the devices taken out nor those that wait,
-and answers 503. The page of a person's device then cannot tell how it stands
+setting, says that it could not show the devices taken out, nor those that wait
+if there are any, and answers 503. The page of a person's device then cannot tell how it stands
 where it is not in.
 
 **Before going back to a release of this service without the page**, turn
@@ -655,8 +655,8 @@ The control API keeps the list
 of it is kept here, so:
 
 - a page that could not be told which devices were taken out says so and answers
-  503. It then does not say which ones wait either: one that was taken out would
-  be among them for all it knows;
+  503. If any device waits, it then does not say which either: one that was taken
+  out would be among them for all it knows;
 - the two lists are read one after the other. A device that is on both was taken
   out in between, and is shown under "Taken out" alone;
 - a device is taken out only where the control API lists it in the organisation

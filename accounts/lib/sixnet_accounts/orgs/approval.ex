@@ -38,7 +38,7 @@ defmodule SixnetAccounts.Orgs.Approval do
 
   The two lists are not of one moment. A device on both was taken out since the
   first was read, and is told of as that and not as waiting. So where the
-  devices taken out are not known, neither are those that wait.
+  devices taken out are not known, neither are those that wait, if any does.
 
   An answer that cannot be read is `:unknown`, and never an empty list or a
   setting that is off. A `control/` without these routes is answered for in

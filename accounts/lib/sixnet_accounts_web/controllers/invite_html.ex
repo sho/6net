@@ -71,8 +71,8 @@ defmodule SixnetAccountsWeb.InviteHTML do
 
   def no_choice(_device),
     do:
-      "It has not finished joining 6net, and comes in with you. " <>
-        "Once it has, you can keep it out on its own page."
+      "It has not finished joining 6net, and comes in with you unless the organisation has " <>
+        "taken it out. Once it has joined 6net, you can keep it out on its own page."
 
   @doc "The status, and what to tell somebody who has not joined for want of what they chose."
   def not_joined(reason)

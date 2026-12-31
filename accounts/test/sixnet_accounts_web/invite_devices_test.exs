@@ -256,7 +256,7 @@ defmodule SixnetAccountsWeb.InviteDevicesTest do
       assert Enum.sort(Map.keys(form)) == ids([ctx.laptop, unlisted, kept])
       assert ticked(form) == ids([ctx.laptop])
       for new <- [unlisted, kept], do: assert(form[new.node_id]["shown"] == "no_choice")
-      assert page =~ "comes in with you"
+      assert page =~ "comes in with you unless the organisation has taken it out."
       assert page =~ "You keep it out, and it stays out."
       refute page =~ "ada-phone"
 

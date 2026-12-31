@@ -11,6 +11,7 @@ defmodule SixnetAccountsWeb.TakeOutWebTest do
   alias SixnetAccounts.Control.Command
   alias SixnetAccounts.Control.State
   alias SixnetAccounts.Orgs
+  alias SixnetAccounts.Orgs.Device
   alias SixnetAccounts.Orgs.DeviceAddress
   alias SixnetAccounts.Orgs.Membership
   alias SixnetAccounts.Orgs.Org
@@ -312,6 +313,29 @@ defmodule SixnetAccountsWeb.TakeOutWebTest do
     end
   end
 
+  describe "a name" do
+    test "is the control API's on the page that asks where none is kept here, as text", ctx do
+      device = Repo.get_by!(Device, node_id: ctx.devices.ada)
+      Repo.update!(Ecto.Changeset.change(device, name: nil))
+
+      for {name, shown} <- [{"<b>x</b>", "&lt;b&gt;x&lt;/b&gt;"}, {nil, "this device"}] do
+        control(ctx, %{node_path(ctx, :ada) => {200, %{node(ctx, :ada) | "name" => name}}})
+        page = ctx.bob_conn |> ask(ctx.devices.ada) |> html_response(200)
+        assert page =~ shown
+        refute page =~ "<b>x"
+      end
+    end
+
+    test "is shown as text on the lists, whatever is in it", ctx do
+      named = %{name: "<b>x</b>"}
+      waiting = waiting(ctx, [row(ctx, :cy, named)])
+      control(ctx, Map.merge(waiting, removed(ctx, [row(ctx, :ada, named)])))
+      page = devices(ctx.bob_conn)
+      assert length(String.split(page, "&lt;b&gt;x&lt;/b&gt;")) == 3
+      refute page =~ "<b>x"
+    end
+  end
+
   describe "a device that is not in" do
     # What the control API says of it elsewhere is asked for by neither.
     test "has one answer whatever the reason, and nothing is sent to take it out", ctx do
@@ -443,6 +467,34 @@ defmodule SixnetAccountsWeb.TakeOutWebTest do
       assert devices(ctx.ada_conn) =~ "None of your devices is taken out."
     end
 
+    test "could not be told where nothing is asked: 503, and the setting is shown", ctx do
+      control(ctx, %{
+        net(ctx) => {200, %{device_approval: false}},
+        net(ctx, "/removed") => :no_answer
+      })
+
+      page = devices(ctx.bob_conn, 503)
+      assert page =~ "could not show the devices that were taken out"
+      assert page =~ "Turn approval on"
+      refute page =~ "let-in"
+    end
+
+    test "is said to be unknown alone where it is known that none waits", ctx do
+      control(ctx, %{net(ctx, "/removed") => :no_answer})
+      page = devices(ctx.bob_conn, 503)
+      assert page =~ "could not show the devices that were taken out"
+      assert page =~ "No device is waiting."
+    end
+
+    test "says that a device let in may be kept out, once, whether or not approval is on", ctx do
+      for asks? <- [true, false] do
+        control(ctx, Map.put(removed(ctx, []), net(ctx), {200, %{device_approval: asks?}}))
+        page = devices(ctx.bob_conn)
+        said = "A device's person can keep it out of a network."
+        assert length(String.split(page, said)) == 2
+      end
+    end
+
     test "is shown where only the devices that wait could not be", ctx do
       control(ctx, Map.put(removed(ctx, [row(ctx, :ada)]), net(ctx, "/waiting"), :no_answer))
       {before, list} = ctx.bob_conn |> devices(503) |> halves()
@@ -514,7 +566,8 @@ defmodule SixnetAccountsWeb.TakeOutWebTest do
       # The list that is read after does not say so either.
       others = [
         row(ctx, :cy),
-        row(ctx, :ada, %{enrollment_id: UUIDv7.generate()})
+        row(ctx, :ada, %{enrollment_id: UUIDv7.generate()}),
+        row(ctx, :cy, %{enrollment_id: ControlStub.claim_of(ctx.devices.ada)})
       ]
 
       for answers <- [
