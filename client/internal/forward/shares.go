@@ -13,6 +13,7 @@ import (
 
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/gateway"
+	"github.com/sho/6net/client/internal/parting"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/version"
 )
@@ -80,6 +81,10 @@ type Shares struct {
 	// Dial reaches the port on this machine. Loopback, bounded by DialTimeout,
 	// when nil.
 	Dial func(ctx context.Context, port uint16) (net.Conn, error)
+
+	// Ask is whether a peer's node answers: tsnode.Node.Ask, outside the tests.
+	// Without it nobody is waited for when the shares are stopped.
+	Ask parting.Ask
 
 	// Except is a port that is never carried, and Why says what holds it. It
 	// is this node's own SOCKS5 port: a share carried to that would hand the
@@ -178,10 +183,17 @@ func (s *Shares) Apply(ctx context.Context, document *config.Document) {
 	}
 }
 
-// Stop unbinds every port and closes every open connection.
+// Stop unbinds every port and resets every open connection, a few at a time, so
+// that the peers hear of it before the node is closed (parting.End). It is what
+// ends the shares of a node that stops: the end of Apply's context does not.
 func (s *Shares) Stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var open []parting.Conn
+	for _, b := range s.bound {
+		open = append(open, b.leave()...)
+	}
+	parting.End(open, s.Ask, parting.Limit)
 	for t, b := range s.bound {
 		b.stop()
 		delete(s.bound, t)

@@ -304,6 +304,7 @@ func forwarding(opts Options, a Attendance, logf func(string, ...any)) *forward.
 		Spec:      opts.Forward,
 		Listen:    a.Session.Node.Listen,
 		Attribute: gateway.Attributor(a.Session.Node.WhoIs),
+		Ask:       a.Session.Node.Ask,
 		Log:       logf,
 	}
 	if opts.Forward.Kind == forward.KindSiteRuntime {

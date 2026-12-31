@@ -23,6 +23,9 @@ type carrier interface {
 	// Holds is whether an address is this node's own. A share is not carried
 	// for the node itself (forward.Shares.Self).
 	Holds(ctx context.Context, addr netip.Addr) (bool, error)
+	// Ask is whether a peer's node answers, which a share asks as it is stopped
+	// (forward.Shares.Ask).
+	Ask(ctx context.Context, from, far netip.Addr) bool
 }
 
 // machine is what a node in userspace does for the machine it runs on: the
@@ -51,6 +54,7 @@ func serveMachine(opts Options, node carrier, logf func(format string, args ...a
 			Listen:    node.Listen,
 			Attribute: gateway.Attributor(node.WhoIs),
 			Self:      node.Holds,
+			Ask:       node.Ask,
 			Log:       logf,
 			Except:    port,
 			Why:       "it is this node's own SOCKS5 port",

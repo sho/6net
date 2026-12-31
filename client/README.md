@@ -1689,8 +1689,11 @@ neither is a connection from this device to itself.
 - **A side reads the end of the stream only where the other side ended it.**
   Where one side breaks instead (its connection is reset, or it stops
   answering, or the node's rules withdraw it), the other is reset: it reads
-  what it had been given and then an error. When the share ends, or the client
-  stops, both sides are reset at once. A peer whose connection never reached
+  what it had been given and then an error. When the share ends, both sides are
+  reset at once. When the client stops, they are reset sixteen at a time, and
+  the peers' devices are asked for an answer before the next, for three seconds
+  at most. What is still open then is reset at once. Most peers hear it, and not
+  always all: a reset is sent once. A peer whose connection never reached
   the program is reset too, whether it was turned away, nothing listens on the
   port, or the share ended first. A side whose stream had ended before then is
   closed the ordinary way. A program that is killed with nothing unread is
@@ -1739,7 +1742,8 @@ Unix socket on this machine.
 - The two sides end as a share's do, above, with one difference: a Unix socket
   has no reset to send, so a program whose gateway breaks, or whose forward
   ends, reads the end of the stream. The gateway is reset when the program's
-  connection says that it broke, and when the forward ends.
+  connection says that it broke, and when the forward ends. When the client
+  stops, the gateway's connections are ended as a share's are then.
 - **Which organisation.** `KIND=SOCKET` is for the device's home organisation,
   the one whose gateway its config names. `KIND@ORG=SOCKET` is for the
   organisation named, by its id or its slug, and for no other. On a device
@@ -2311,7 +2315,8 @@ leases", below).
   end of that second is reset at once. Those resets may not arrive, and
   neither may one that is sent while other tunnels fill the way to the relay.
   The relay then has a client that is gone without a word, and gives its
-  places back as it does for one (below).
+  places back as it does for one (below). A `site_runtime` forward beside the
+  proxy is stopped before it, as a share is, with a second of its own.
 - **How many tunnels an exit relay carries.** At most 1024 at once for each
   organization the node is an exit for, and at most 256 of them from one
   client address. One more is answered `429 Too Many Requests`, with
@@ -2609,7 +2614,9 @@ leases", below).
   reset if the two nodes are still peers, and otherwise hears nothing more.
 - **Interface mode.** The node resets the connections it holds. A connection
   another program holds through the overlay interface is not the node's to
-  close.
+  close. That is so when the client stops, too: the programs' own systems hold
+  those connections, the client does not end them, and a peer finds out by its
+  own time limits.
 
 To go back to leaving such connections open, without another build: set
 `OVERLAY_LEAVE_WITHDRAWN_OPEN=1` for `6net serve` (and `6net join`, which

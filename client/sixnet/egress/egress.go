@@ -282,7 +282,8 @@ type ProxyOptions struct {
 // end the tunnels through it and for the relay to hear that they are over
 // (Preflight.Drain). It takes a round trip to the relay for every few tunnels
 // and one more, and all of this only where those do not fit, or the relay does
-// not answer.
+// not answer. A site_runtime forward that is stopped with it has as long again,
+// before it, for the gateway's connections (forward.Forwarder.StopWithin).
 const drainWait = time.Second
 
 // RunProxy brings the node up on the overlay and serves the loopback CONNECT
@@ -428,6 +429,8 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 			SiteRuntimeSocket: siteSpec.Socket,
 			Listen:            node.Listen,
 			Attribute:         gateway.Attributor(node.WhoIs),
+			Ask:               node.Ask,
+			StopWithin:        drainWait,
 			Log:               say,
 		}
 		defer sites.Stop()
