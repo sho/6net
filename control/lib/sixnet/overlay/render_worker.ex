@@ -728,7 +728,7 @@ defmodule Sixnet.Overlay.RenderWorker do
 
     case inputs(node, now) do
       {:ok, inputs} ->
-        {:ok, %{world: world(node, inputs, nil), config: config(node, inputs, nil)}}
+        {:ok, %{world: world(node, inputs, nil), config: config(node, inputs)}}
 
       {:skip, reason} ->
         {:skip, reason}
@@ -1270,9 +1270,11 @@ defmodule Sixnet.Overlay.RenderWorker do
 
   defp write_config(%Node{} = node, inputs) do
     latest = Store.latest_config(node.id)
-    config = config(node, inputs, latest)
+    config = config(node, inputs)
 
     if moved?(config, latest) do
+      config = Map.put(config, "revision", Store.next_config(Repo, node.id))
+
       with {:ok, _revision} <-
              Store.put_config(Repo, node.id, Render.renderer_version(), config),
            do: {:ok, true}
@@ -1281,7 +1283,8 @@ defmodule Sixnet.Overlay.RenderWorker do
     end
   end
 
-  defp config(%Node{} = node, inputs, latest) do
+  # Numbered 1, which `write_config/2` replaces in a document that is stored.
+  defp config(%Node{} = node, inputs) do
     {origin, origins} = origins(node, inputs.grants)
 
     Render.config_for(
@@ -1291,7 +1294,7 @@ defmodule Sixnet.Overlay.RenderWorker do
       inputs.reach_grants,
       inputs.org_egress,
       %{
-        revision: next_revision(latest),
+        revision: 1,
         capver_floor: Capver.floor(),
         origin: origin,
         origins: origins,
@@ -1351,7 +1354,7 @@ defmodule Sixnet.Overlay.RenderWorker do
     end
   end
 
-  # The number `Store` is about to allocate, computed here because the
+  # The number `Store` is about to allocate for a World, computed here because the
   # renderer stamps it INTO the document and the comparison below has to
   # ignore it. Both reads happen under the one render lock this transaction
   # holds, so they cannot disagree.

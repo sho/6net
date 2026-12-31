@@ -676,6 +676,8 @@ defmodule Sixnet.Overlay.CARotation do
         spoken_revision: report.revision,
         # Revisions of a node count up by one, so this many rows is every
         # document from the one it named to its newest, the named one too.
+        # They skip once where `Sixnet.Overlay.ConfigFloor` was raised, and a
+        # node is then waited for until it names a document from after that.
         whole:
           fragment(
             "coalesce(? = ? - ? + 1, false)",

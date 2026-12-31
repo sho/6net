@@ -112,6 +112,7 @@ defmodule Sixnet.Overlay.Render.Store do
   import Ecto.Query
 
   alias Sixnet.Overlay.Change
+  alias Sixnet.Overlay.ConfigFloor
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeConfigRevision
@@ -510,7 +511,7 @@ defmodule Sixnet.Overlay.Render.Store do
   def put_config(repo, node_id, renderer_version, rendered) do
     AfterCommit.transact(fn ->
       lock!(repo)
-      revision = next_revision(repo, NodeConfigRevision, node_id)
+      revision = next_config(repo, node_id)
 
       with {:ok, written} <-
              insert_revision(
@@ -526,6 +527,20 @@ defmodule Sixnet.Overlay.Render.Store do
         {:ok, written}
       end
     end)
+  end
+
+  @doc """
+  The number of the node's next config: one past its last, and past the floor
+  (`Sixnet.Overlay.ConfigFloor`).
+
+  Under the `overlay:render` lock, which the caller holds. A render stamps it
+  into the document it then has `put_config/4` store, which asks again in the
+  same transaction and is told the same.
+  """
+  @spec next_config(Ecto.Repo.t(), Ecto.UUID.t()) :: pos_integer()
+  def next_config(repo, node_id) do
+    in_transaction!(repo)
+    max(next_revision(repo, NodeConfigRevision, node_id), ConfigFloor.number(repo) + 1)
   end
 
   @doc """

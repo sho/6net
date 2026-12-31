@@ -5,6 +5,7 @@ defmodule Sixnet.Release do
   """
   alias Sixnet.Import.Gentility
   alias Sixnet.Overlay.CARotation
+  alias Sixnet.Overlay.ConfigFloor
   alias Sixnet.Overlay.DerpConvergence
   alias Sixnet.Overlay.GatewayBootstrap
   alias Sixnet.Overlay.GatewayMove
@@ -549,6 +550,40 @@ defmodule Sixnet.Release do
     # of a document.
     for {node_id, why} <- failed, do: IO.puts("not filled: node #{node_id}: #{why}")
     :ok
+  end
+
+  @doc """
+  Has configuration numbers continue past any given out before, after the
+  database was restored from a backup (`Sixnet.Overlay.ConfigFloor`). Run it
+  when the restore is done and before the service starts:
+
+      bin/sixnet eval 'Sixnet.Release.restored()'
+
+  It stores the time, as whole seconds since the start of 2026 by the
+  database's clock, and every config stored from then on is numbered past it.
+  It prints the number it stored. The number is only ever raised: where the
+  one that is stored is at or past the clock, that one is kept and the command
+  says so. That is right when it has just been run. Otherwise the clock is
+  behind: put it right, and run the command again.
+
+  Fails, with nothing stored, where the clock gives a number that no config
+  could be numbered after.
+  """
+  def restored do
+    case with_repo(fn -> ConfigFloor.raise_to_clock(Repo) end) do
+      {:ok, {:raised, number}} ->
+        IO.puts("configurations are numbered past #{number} from now on")
+
+      {:ok, {:kept, number, clock}} ->
+        IO.puts(
+          "configurations are numbered past #{number}, as they were: the clock says #{clock}, " <>
+            "which is not more. Unless this command has just been run, the clock is behind"
+        )
+
+      {:error, {:out_of_range, clock}} ->
+        raise "nothing was stored: the database's clock gives #{clock}, " <>
+                "which no configuration can be numbered after"
+    end
   end
 
   @doc """

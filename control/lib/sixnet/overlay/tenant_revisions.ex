@@ -39,6 +39,9 @@ defmodule Sixnet.Overlay.TenantRevisions do
     * a release from before these tables, running beside this one, stored a
       revision. It writes no row and moves no mark.
 
+  A device's next config after `Sixnet.Overlay.ConfigFloor` was raised is not
+  numbered one past its last, and is taken for the last of these.
+
   Then two things happen, and neither is a write on a read:
 
     * A read (`read/3`, `newest/3`) answers `:behind`, and

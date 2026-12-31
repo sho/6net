@@ -36,6 +36,7 @@ defmodule Sixnet.Overlay.CARotationTest do
   alias Sixnet.Overlay.CAAcceptance
   alias Sixnet.Overlay.CAKey
   alias Sixnet.Overlay.CARotation
+  alias Sixnet.Overlay.ConfigFloor
   alias Sixnet.Overlay.Ingress
   alias Sixnet.Overlay.InternalToken
   alias Sixnet.Overlay.NodeClaim
@@ -607,6 +608,32 @@ defmodule Sixnet.Overlay.CARotationTest do
 
       assert behind(:staged) == %{ctx.server.id => :not_reported}
       assert {:error, {:not_converged, [_server]}} = CARotation.activate(second.fingerprint)
+    end
+
+    test "a document from past a raised floor is waited for as any other is", ctx do
+      second = staged_and_held(ctx)
+      assert behind(:staged) == %{}
+
+      {:ok, {:raised, floor}} = ConfigFloor.raise_to_clock(Repo)
+      %{renderer_version: version, rendered: rendered} = newest(ctx.server)
+
+      {:ok, %{revision: revision}} =
+        Repo.transact(fn ->
+          Store.lock!(Repo)
+          next = Store.next_config(Repo, ctx.server.id)
+          Store.put_config(Repo, ctx.server.id, version, Map.put(rendered, "revision", next))
+        end)
+
+      assert revision > floor
+
+      # It was handed nothing from past the floor yet, so its word is about a
+      # document from before it.
+      assert Map.keys(behind(:staged)) == [ctx.server.id]
+      assert {:error, {:not_converged, [_server]}} = CARotation.activate(second.fingerprint)
+
+      assert %{"revision" => ^revision} = poll(ctx.server)
+      assert behind(:staged) == %{}
+      assert {:ok, _activated} = CARotation.activate(second.fingerprint)
     end
 
     test "moves to the root it is told to, and to no other", ctx do

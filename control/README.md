@@ -701,6 +701,36 @@ node whose World would not change gets no new revision, so it is safe to run
 again. Until a node's render is done, `GET /check` already answers by this
 release's rules, and the node's stored World is the later release's.
 
+### After the database is restored from a backup
+
+    bin/sixnet eval 'Sixnet.Release.restored()'
+
+Run it when the restore and any migration are done, and before the service
+starts. Configuration numbers then continue past any given out before. It
+stores one number, the seconds since the start of 2026 by the database
+server's clock, and prints it. Every config stored from then on is numbered
+past it. The number is only ever raised, so running it twice does no harm.
+Where the stored number is at or past the clock it is kept, and the command says
+so: unless it was just run, the clock is behind. Where the clock gives a number
+no config could be numbered after, it stores nothing and fails.
+
+A config's number goes up by one with each config, and by more at the first one
+stored for a device after this. A device that two tenants have is numbered for
+each of them by that tenant's own count, which goes on by one. Its rows are
+filled again at that first config ([the tenant revision
+tables](#the-tenant-revision-tables-at-the-deploy-that-first-has-them)): where a
+device has more than 5,000 stored configs, run `fill_tenant_revisions()` once
+the log names it. While the root of the certificate authority is being
+replaced, a device counts as holding a root once it has taken a config stored
+after this.
+
+The number is in a table of its own, `overlay_config_floor`, which migration
+`20261231000100` makes. It takes no lock on another table, and the release before
+this one neither reads nor writes it. It is empty until the command is run.
+Going down is refused once it holds a number.
+
+The whole procedure for a restore is [`docs/restore.md`](../docs/restore.md).
+
 ### Letting tenants define kinds of service
 
 A tenant may define kinds of service of its own
@@ -1987,7 +2017,8 @@ How a network is doing, under the same path:
 
 `world` answers a `world` and a `config`, each with its own `revision`. The two
 are separate counts, so a config's number, from `config.revision` or from
-`stale_config_revisions[].latest` in `health`, is not a World's number.
+`stale_config_revisions[].latest` in `health`, is not a World's number. Numbers
+go up and are not always consecutive: a config's can go up by more than one.
 `?revision=N` takes a World's number, and is 404 for one the World has not
 reached: for a device two tenants have, one that the reader's own count of
 its World has not reached (see [one device, two
