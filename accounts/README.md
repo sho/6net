@@ -752,6 +752,39 @@ owner can take a device out.
 `6net accept` asks nothing: every device comes in, but for one that its person
 keeps out of the organisation already or that the organisation has taken out.
 
+### What the answer to a join says
+
+The answer to a join tells the person how each of their devices stands in the
+organisation, where the request asks for it: `POST /cli/v1/invites/accept` with
+`with_devices: true` beside the `token`. `devices` then has one entry for each,
+in the order of `GET /cli/v1/devices`, with `node_id`, `name` (which may be
+null), `this_device` and `state`, the first of these that holds:
+
+| `state` | The device |
+|---|---|
+| `kept_out` | is one that its person keeps out |
+| `expired` | has its place, and its sign-in has expired |
+| `in` | is in |
+| `taken_out` | was taken out by an owner, and stays out until one lets it in |
+| `waiting` | waits for an owner to let it in |
+| `not_yet` | is none of these at that moment: it has not finished joining 6net, or its place is still to be made |
+| `unknown` | is one that `control/` did not say this of |
+
+- Nothing of this is read or answered where the request does not ask, or for
+  somebody who is a member already.
+- It is read once they have joined, and the answer is 200 whatever comes of it.
+  It takes three seconds at most. What has no answer by then is `unknown`, and
+  where the devices themselves could not be read there is no `devices`. A person
+  with no device has an empty list.
+- Each read is of a whole list, so there are as many for one device as for a
+  hundred. While a device is `not_yet` the organisation's nodes are read again,
+  four times in all at most.
+- Where it cannot be told what they keep out, every device is `unknown`. Where
+  the answer's `in_force` is false, one that they keep out is told of, and the
+  others are `unknown`.
+- One that is being removed is left out, and so is one that this service has not
+  read of yet, since it joined 6net only a moment ago.
+
 ### Deploying the device page
 
 Deploy every instance of `control/` first, at a release where only a device's own

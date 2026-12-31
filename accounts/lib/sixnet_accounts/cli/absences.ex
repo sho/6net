@@ -17,8 +17,8 @@ defmodule SixnetAccounts.Cli.Absences do
   signed in and holds them to be the device's person as well.
 
   No list of what somebody keeps out is given for anybody but themselves:
-  `read/2` asks for the account's own, and there is no argument to ask for
-  another's.
+  `read/2` and `kept_out_of/2` ask for the account's own, and there is no
+  argument to ask for another's.
 
   ## Which claim
 
@@ -182,6 +182,13 @@ defmodule SixnetAccounts.Cli.Absences do
   defp kept_out(account, %Device{node_id: node_id}) do
     with rows when is_list(rows) <- absences(account),
          do: for({network, ^node_id} <- rows, into: MapSet.new(), do: network)
+  end
+
+  @doc "The devices that the account keeps out of the organisation, by node id."
+  @spec kept_out_of(Account.t(), Org.t()) :: MapSet.t(Ecto.UUID.t()) | :unknown
+  def kept_out_of(%Account{} = account, %Org{id: org_id}) do
+    with rows when is_list(rows) <- absences(account),
+         do: for({^org_id, node} <- rows, into: MapSet.new(), do: node)
   end
 
   # Each network and device that the account keeps apart. One row that cannot be
