@@ -320,10 +320,12 @@ func (c *carriage) watch(program, relay net.Conn, silence time.Duration) {
 // tunnel whose client has finished sending and is gone. Until then the tunnel is
 // not over: far may be slow, or the way to it out.
 //
-// far has silence for it, and zero is carry.Silence, which is as long as a
-// tunnel is kept for a host that says nothing. One that has not got it all by
-// then is given up, and the tunnel ended with what it has. One whose connection
-// is over gets no more, and is not waited for.
+// far has silence for it, and zero is carry.Silence. The carrying counts the
+// same limit from when the client finished, which is earlier, so a tunnel whose
+// far side has not got it all is ended there first: far is closed the ordinary
+// way, and what this end's system still holds goes on being delivered. The limit
+// here is the last there is. One whose connection is over gets no more, and is
+// not waited for.
 func hasAll(far net.Conn, silence time.Duration, over <-chan struct{}) {
 	if silence == 0 {
 		silence = carry.Silence

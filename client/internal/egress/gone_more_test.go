@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -191,6 +192,28 @@ func TestAFarSideIsOwedWhatWasSaidForTenMinutes(t *testing.T) {
 		hasAll(never{}, 0, nil)
 		if took := time.Since(began).Round(time.Second); took != 10*time.Minute {
 			t.Errorf("a far side that takes nothing was given %s, want ten minutes", took)
+		}
+	})
+}
+
+// little is a far side that takes a byte whenever it is asked.
+type little struct {
+	net.Conn
+	left atomic.Int64
+}
+
+func (l *little) Queued() (int64, bool) { return l.left.Add(-1), true }
+
+// Ten minutes is all the time there is, also for a far side that goes on taking
+// a little.
+func TestAFarSideThatTakesALittleHasTenMinutesToo(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		far := &little{}
+		far.left.Store(1 << 40)
+		began := time.Now()
+		hasAll(far, 0, nil)
+		if took := time.Since(began).Round(time.Second); took != 10*time.Minute {
+			t.Errorf("a far side that takes a little at a time was given %s, want ten minutes", took)
 		}
 	})
 }
