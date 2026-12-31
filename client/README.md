@@ -3108,7 +3108,8 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   returned by `Join`/`Rejoin`. A revoked node ends with
   `embedded.ErrNodeRevoked`, marks `status.json`, and closes itself.
   `Node.DialInOrg` reaches other devices: one of the node's own addresses is
-  refused with `embedded.ErrOwnAddress`.
+  refused with `embedded.ErrOwnAddress`. A dial that is under way when the node
+  is closed, or that begins later, fails with `net.ErrClosed`.
 - `sixnet/state` — atomic `0600`/`0711` state store (`Store`, `Node`,
   `Enrollment`, `Status`, `NetCheck`, `ValidateGateway`). `Store` owns node
   identity, staged enrollments, status snapshots, and net-check observations
