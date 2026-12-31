@@ -249,3 +249,19 @@ func TestNobodyIsWaitedForWhereThereIsNobodyToAsk(t *testing.T) {
 		}
 	})
 }
+
+// Where the time is up before the last few are answered for, their node is asked
+// once more in what is left.
+func TestTheLastFewAreAskedAfterWhereTheirAnswerWasCutShort(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const slow = 500 * time.Millisecond
+		o := newOverlay(map[netip.Addr]time.Duration{far(1): slow})
+		End(o.open(4*batch, far(1)), o.ask, Limit)
+		if o.cuts[4*batch-1] != 4*slow {
+			t.Fatalf("the last was cut after %s, want %s", o.cuts[4*batch-1], 4*slow)
+		}
+		if took, want := time.Since(o.began), Limit-Limit/5+slow; took != want {
+			t.Errorf("it took %s, want %s: the last few are asked after", took, want)
+		}
+	})
+}

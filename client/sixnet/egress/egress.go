@@ -87,6 +87,20 @@ var (
 	exitsOn     = internal.NewRelays
 )
 
+// siteForwarding is the forwarder ProxyOptions.SiteRuntime asks for. It is a
+// variable for the same reason, and for no other.
+var siteForwarding = func(spec forward.Spec, node *tsnode.Node, say func(string, ...any)) *forward.Forwarder {
+	return &forward.Forwarder{
+		Spec:              spec,
+		SiteRuntimeSocket: spec.Socket,
+		Listen:            node.Listen,
+		Attribute:         gateway.Attributor(node.WhoIs),
+		Ask:               node.Ask,
+		StopWithin:        drainWait,
+		Log:               say,
+	}
+}
+
 // RelayOptions configures a standalone egress relay session.
 type RelayOptions struct {
 	// Env is the join environment. When zero, RunRelay reads OVERLAY_*
@@ -424,15 +438,7 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 
 	var sites *forward.Forwarder
 	if opts.SiteRuntime {
-		sites = &forward.Forwarder{
-			Spec:              siteSpec,
-			SiteRuntimeSocket: siteSpec.Socket,
-			Listen:            node.Listen,
-			Attribute:         gateway.Attributor(node.WhoIs),
-			Ask:               node.Ask,
-			StopWithin:        drainWait,
-			Log:               say,
-		}
+		sites = siteForwarding(siteSpec, node, say)
 		defer sites.Stop()
 	}
 
@@ -440,8 +446,9 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 	err = configs.Run(runCtx, func(document *config.Document) error {
 		if err := document.Adopt(node, store); err != nil {
 			if sites != nil {
+				// The node goes on, and asks for a document again.
 				configs.OnUnchanged = nil
-				sites.Stop()
+				sites.Drop()
 			}
 			return err
 		}

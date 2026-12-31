@@ -242,3 +242,42 @@ func TestAForwardsStopHasALimitOfItsOwn(t *testing.T) {
 	}
 	wasReset(t, conn)
 }
+
+// A connection that is over is not among those a stop ends.
+func TestAConnectionThatIsOverIsForgotten(t *testing.T) {
+	h := newShared(t)
+	h.apply(document(share("api", 8080, "approved")))
+	conn := h.connect(nodeAddress, 8080)
+	if _, err := roundTrip(conn, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	for _, b := range h.shares.bound {
+		soon(t, "the connection was forgotten", func() bool {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return len(b.lives) == 0 && len(b.conns) == 0
+		})
+	}
+}
+
+// A forward that is dropped ends what it carries at once, asks nobody, and is
+// bound again by the next document.
+func TestAForwardThatIsDroppedEndsAtOnceAndBindsAgain(t *testing.T) {
+	h, a := newHarness(t), &asked{on: make(chan struct{})}
+	h.echo()
+	h.forwarder.Ask = a.ask
+	t.Cleanup(h.forwarder.Drop)
+	for range 2 {
+		h.forwarder.Apply(t.Context(), document(vmrunner("approved", true)))
+		conn := h.connect()
+		if _, err := roundTrip(conn, "hello"); err != nil {
+			t.Fatal(err)
+		}
+		h.forwarder.Drop()
+		wasReset(t, conn)
+	}
+	if !a.nobody() {
+		t.Error("a peer was asked")
+	}
+}

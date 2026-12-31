@@ -366,7 +366,8 @@ func (f *Forwarder) wait(reason string) {
 
 // Stop unbinds and resets every open connection, a few at a time, so that the
 // peers hear of it before the node is closed (parting.End). It is what ends a
-// binding of a node that stops: the end of Apply's context does not.
+// binding of a node that stops: the end of Apply's context does not. A node that
+// goes on running drops it instead (Drop).
 func (f *Forwarder) Stop() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -376,6 +377,19 @@ func (f *Forwarder) Stop() {
 			within = parting.Limit
 		}
 		parting.End(f.current.leave(), f.Ask, within)
+		f.current.stop()
+		f.current = nil
+	}
+}
+
+// Drop unbinds and resets every open connection at once, and asks nobody. It is
+// for a node that goes on running without a document it can use: what the last
+// one let in is not held open, and the resets have a node to leave by. Apply
+// binds again.
+func (f *Forwarder) Drop() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.current != nil {
 		f.current.stop()
 		f.current = nil
 	}
@@ -608,17 +622,18 @@ type life struct {
 // serve accepts on ln until the binding is stopped, and hands each connection to
 // carries. name is what a line about its accepting begins with.
 //
-// The end of ctx ends nothing here, so whoever serves has to stop the binding:
-// ctx is the daemon's, and ends as the daemon is told to stop, when the peers
-// are still to be told of it a few at a time (Stop).
+// The end of ctx closes the listener and ends no connection, so whoever serves
+// has to stop the binding: ctx is the daemon's, and ends as the daemon is told to
+// stop, when the peers are still to be told of it a few at a time (Stop).
 func serve(ctx context.Context, t target, name string, ln net.Listener, logf func(string, ...any), carries func(context.Context, *binding, net.Conn)) *binding {
-	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	accepting, accepted := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	b := &binding{target: t, cancel: cancel, ln: ln, accepting: accepting, conns: map[net.Conn]bool{}}
 	b.unlisten = sync.OnceFunc(func() {
 		accepted()
 		_ = ln.Close()
 	})
+	context.AfterFunc(accepting, b.unlisten)
 
 	b.wg.Add(1)
 	go func() {

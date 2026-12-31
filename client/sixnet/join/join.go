@@ -73,6 +73,22 @@ var (
 	reach       = resolveIdentity
 )
 
+// forwarding is the forwarder Options.Forward asks for. It is a variable for the
+// same reason, and for no other.
+var forwarding = func(spec forward.Spec, node *tsnode.Node, say func(string, ...any)) *forward.Forwarder {
+	f := &forward.Forwarder{
+		Spec:      spec,
+		Listen:    node.Listen,
+		Attribute: gateway.Attributor(node.WhoIs),
+		Ask:       node.Ask,
+		Log:       say,
+	}
+	if spec.Kind == forward.KindSiteRuntime {
+		f.SiteRuntimeSocket = spec.Socket
+	}
+	return f
+}
+
 // Options configures a foreground headless join session.
 type Options struct {
 	// Env is the join environment. When zero, Run reads OVERLAY_* variables
@@ -205,23 +221,16 @@ func Run(ctx context.Context, opts Options) error {
 
 	var forwarder *forward.Forwarder
 	if opts.Forward != (forward.Spec{}) {
-		forwarder = &forward.Forwarder{
-			Spec:      opts.Forward,
-			Listen:    node.Listen,
-			Attribute: gateway.Attributor(node.WhoIs),
-			Log:       say,
-		}
-		if opts.Forward.Kind == forward.KindSiteRuntime {
-			forwarder.SiteRuntimeSocket = opts.Forward.Socket
-		}
+		forwarder = forwarding(opts.Forward, node, say)
 		defer forwarder.Stop()
 	}
 
 	err = configs.Run(runCtx, func(document *config.Document) error {
 		if err := document.Adopt(node, store); err != nil {
 			if forwarder != nil {
+				// The node goes on, and asks for a document again.
 				configs.OnUnchanged = nil
-				forwarder.Stop()
+				forwarder.Drop()
 			}
 			return err
 		}
