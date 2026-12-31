@@ -4009,10 +4009,10 @@ scenario_y() {
   ok "the head read the control plane $reads times while the organisation filled to forty nodes, and none was refused"
 
   # A program on this machine with no credential asks one of the head's routes
-  # on the control plane until it is told to slow down, and goes on asking. It
-  # asks for a node called `stranger`, so that its calls can be told from the
-  # head's in the log. It is refused and nothing else, a port is shared and
-  # reached meanwhile, and none of the head's calls is refused.
+  # on the control plane until it is told to slow down, and goes on asking while
+  # a port is shared and reached. It asks for a node called `stranger`, so that
+  # its calls can be told from the head's in the log. It is refused and nothing
+  # else, and none of the head's calls is refused.
   before=$(head_asked)
   "$RUN/bin/stackprobe" --ask "$CONTROL/overlay/head/world/stranger" --every 20ms \
     > "$RUN/log/y-stranger.log" 2>&1 &
@@ -4021,7 +4021,7 @@ scenario_y() {
   i=0
   until grep -q '^refused$' "$RUN/log/y-stranger.log"; do
     i=$((i + 1))
-    [ "$i" -le 60 ] || fail "a caller with no credential asked for thirty seconds and was never told to slow down"
+    [ "$i" -le 60 ] || fail "a caller with no credential kept asking and was never told to slow down"
     sleep 0.5
   done
   listen y2 "$b" 8082
