@@ -404,10 +404,15 @@ make test
 ```
 
 The default Make target and CI build with CGO disabled and the tags
-`ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop`.
+`ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop,ts_omit_webclient`.
 Use this profile for distribution. A plain Go build uses upstream feature
 defaults and may open PeerAPI listeners. The restricted test checks each
 real engine's PeerAPI URLs in `TestMultiOrgConnections`.
+
+`ts_omit_webclient` leaves out the engine's web page for managing a node, with
+the font and scripts it carries. 6net has no use for the page. The tag stays
+when the engine is brought to a newer upstream release: the release workflow
+fails if a built `6net` holds the page's module.
 
 ## Release
 
@@ -3001,7 +3006,7 @@ replace tailscale.com => github.com/gentility-ai/genscale v1.101.0-pre.6net.8
 ```
 
 Build release binaries and Sites guest connectors with the restricted profile
-(`-tags ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop`).
+(`-tags ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop,ts_omit_webclient`).
 All supported public seams live under `github.com/sho/6net/client/sixnet`:
 
 - `sixnet` — persistent `Client` (`Stage`, `Run` with `Forward` and `Lifecycle`
