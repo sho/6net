@@ -569,10 +569,15 @@ defmodule Sixnet.Release do
   The number is only ever raised. Run again in the same second, it is kept and
   the command says so.
 
-  Fails, with nothing changed, where the clock cannot be right: it is behind
-  the number that is stored, it and this host's clock are more than five
-  minutes apart, or it gives a number no config could be numbered after. Put
-  the clock right and run the command again before the service starts.
+  Fails, with nothing changed, where the clock gives less than the number that
+  is stored, where it and this host's clock are more than five minutes apart,
+  or where it gives a number no config could be numbered after. Where the
+  clock is wrong, put it right and run the command again before the service
+  starts.
+
+  The number is only ever raised, so one that was stored while the clock was
+  ahead stays, and the command fails until the clock has passed it. This
+  release gives the command no way past that.
   """
   def restored do
     case with_repo(fn -> ConfigFloor.raise_to_clock(Repo) end) do
@@ -584,8 +589,8 @@ defmodule Sixnet.Release do
 
       {:error, {:behind, number, clock}} ->
         raise "nothing was changed: configurations are numbered past #{number}, and the " <>
-                "database's clock gives #{clock}, which is less. Put it right and run this " <>
-                "again before the service starts"
+                "database's clock gives #{clock}, which is less. Either the clock is behind, " <>
+                "or the number was stored while it was ahead"
 
       {:error, {:clocks_apart, database, host}} ->
         raise "nothing was changed: the database's clock says #{database} and this host's " <>

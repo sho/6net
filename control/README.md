@@ -712,10 +712,13 @@ number, the seconds since the start of 2026 by the database server's clock, and
 prints it. Every config stored from then on is numbered past it. The number is
 only ever raised, so running it twice does no harm.
 
-It fails, with nothing changed, where the clock cannot be right: it is behind
-the number that is stored, it and the clock of the host the command runs on are
-more than five minutes apart, or no config could be numbered after what it
-gives. Put the clock right and run the command again before the service starts.
+It fails, with nothing changed, where the clock gives less than the number that
+is stored, where it and the clock of the host the command runs on are more than
+five minutes apart, or where no config could be numbered after what it gives.
+Where the clock is wrong, put it right and run the command again before the
+service starts. A number that was stored while the clock was ahead stays, and
+the command fails until the clock has passed it: this release gives it no way
+past that.
 
 A config's number goes up by one with each config, and by more at the first one
 stored for a device after this. A device that two tenants have is numbered for

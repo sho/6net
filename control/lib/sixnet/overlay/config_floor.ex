@@ -80,7 +80,8 @@ defmodule Sixnet.Overlay.ConfigFloor do
           {:ok, {:raised | :kept, pos_integer()}} | {:error, refusal()}
   def raise_to_clock(repo, opts \\ []) do
     repo.transact(fn ->
-      # In the order an enrolment takes them (`Sixnet.Overlay.Nodes.enroll/2`).
+      # The fleet's lock first, and then the render lock. Nothing else takes
+      # both.
       :ok = CA.lock_fleet(:shared)
       :ok = Store.lock!(repo)
       at = opts[:database] || Store.clock(repo)

@@ -54,10 +54,12 @@ run before the control plane is started:
 Configuration numbers then continue past any given out before. A configuration
 that is stored before it is run is not covered by it. It goes by the database
 server's clock, which has to be right, and prints the number it stored. It
-fails, with nothing changed, where that clock is behind the number that is
-stored already, or more than five minutes from the clock of the host it runs
-on: put the clock right and run it again, and do not start the control plane
-until it has succeeded.
+fails, with nothing changed, where that clock gives less than the number that is
+stored already, or is more than five minutes from the clock of the host it runs
+on. Where the clock is wrong, put it right and run it again. Do not start the
+control plane until it has succeeded. The number is only ever raised, so one
+that was stored while the clock was ahead stays, and the command fails until the
+clock has passed it: this release gives it no way past that.
 
 **3. Pause the accounts service** before it runs. This writes to its database
 and needs nothing else:
