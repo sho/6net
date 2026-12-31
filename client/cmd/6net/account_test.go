@@ -612,6 +612,23 @@ func TestAcceptSaysHowEachDeviceStands(t *testing.T) {
 				"  laptop (this device): it is in Acme.\n" +
 				"  a\uFFFD[2Jb\uFFFDc: you keep it out of Acme.\n",
 		},
+		"two with one name, and a third with another": {
+			object{"devices": []object{
+				{"node_id": "n1", "name": "laptop", "this_device": true, "state": "in"},
+				{"node_id": "n2", "name": "phone", "this_device": false, "state": "in"},
+				{"node_id": "n3\x1b", "name": "laptop", "this_device": false, "state": "waiting"},
+			}},
+			list + "  laptop (id n1, this device): it is in Acme.\n" +
+				"  phone: it is in Acme.\n" +
+				"  laptop (id n3\uFFFD): it waits for an owner of Acme to let it in.\n",
+		},
+		"two with no name": {
+			object{"devices": []object{
+				{"node_id": "n1", "name": nil, "this_device": true, "state": "in"},
+				{"node_id": "n2", "name": nil, "this_device": false, "state": "in"},
+			}},
+			list + "  n1 (this device): it is in Acme.\n  n2: it is in Acme.\n",
+		},
 		"not in force yet": {
 			object{"in_force": false, "devices": []object{
 				{"node_id": "n1", "name": "laptop", "this_device": true, "state": "unknown"},

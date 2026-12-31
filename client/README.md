@@ -556,14 +556,16 @@ Sign in with a 6net account using OAuth device authorization (RFC 8628):
   taken out. Once you have joined, the command says how each of your devices
   stands there: that it is in, that you keep it out, that an owner took it
   out, that it waits for an owner, that its sign-in has expired, that it is
-  not in yet, or that 6net could not tell. A device that joined 6net only a
-  moment ago may not be listed. Where the accounts service does not say how
-  they stand, the command says what holds for all of them. It asks you
-  nothing, and it cannot leave a device out, since a CLI login speaks for its
-  own device alone. To do that before you join, open the link in a browser:
-  the page has your devices, once the organization's network is ready.
-  Afterwards a device can be kept out on its own page. Where an organization's
-  owners let devices in themselves, each of yours waits for that.
+  not in yet, or that 6net could not tell. Devices that have the same name are
+  told with their ids, as `6net devices` prints them. A device that joined
+  6net only a moment ago may not be listed. Where the accounts service does
+  not say how they stand, the command says what holds for all of them. It asks
+  you nothing, and it cannot leave a device out, since a CLI login speaks for
+  its own device alone. To do that before you join, open the link in a
+  browser: the page has your devices, once the organization's network is
+  ready. Afterwards a device can be kept out on its own page. Where an
+  organization's owners let devices in themselves, each of yours waits for
+  that.
 - `6net share` requires an explicit `--org` slug and `--kind` (`ssh`, `desk`,
   or `api`). `ssh` and `desk` open the port only to your other devices in that
   organization; `api` also allows 6net's gateway.
