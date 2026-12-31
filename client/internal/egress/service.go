@@ -95,11 +95,12 @@ type Serving struct {
 // on, so they can be bound again as soon as Stop has returned.
 //
 // The wait for the reports has a limit, stopWait: a report has two seconds
-// of its own, and whoever stops a relay, to apply a document or to end the
-// node, is not kept longer than that by anything a request was doing.
+// of its own, and whoever applies a document is not kept longer than that by
+// anything a request was doing.
 //
 // It is for a node that goes on. Every connection is reset at once, for the
-// resets have a node to leave by.
+// resets have a node to leave by. The exits of a node that stops are ended
+// together (Relays.StopAll).
 func (s *Serving) Stop() {
 	wait := s.wait
 	if wait == 0 {
@@ -111,9 +112,9 @@ func (s *Serving) Stop() {
 }
 
 // leave closes the listener and has the relay take nothing new (Relay.leave).
-func (s *Serving) leave(turns chan struct{}) []parting.Conn {
+func (s *Serving) leave(turns chan struct{}, told <-chan struct{}) []parting.Conn {
 	_ = s.listener.Close()
-	return s.Relay.leave(turns)
+	return s.Relay.leave(turns, told)
 }
 
 // end closes the listener, ends what is still there, and waits for the reports

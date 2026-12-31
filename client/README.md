@@ -2147,6 +2147,20 @@ the supervisor waits before it kills (`TimeoutStopSec` under systemd,
 `ExitTimeOut` under launchd): the word is written after the engine has
 closed, and a daemon killed while it closes has not written it.
 
+<a id="how-long-a-stop-takes"></a>
+**How long a stop may take.** The parts of a daemon tell their peers one after
+the other, and most stops are over in well under a second. At most it is three
+seconds for the shares, three for the connections through `--socks5`, five for
+the exits of a device that is one, and then five for the engine. That is sixteen
+seconds in userspace mode for a daemon that has all of them. An engine that has
+not closed by then is not waited for: the daemon says so in its log and ends,
+and what was left of the engine goes with it. In interface mode the engine is
+waited for for as long as it takes, because it puts the machine's routes and
+resolver back. Whatever stops the daemon has to allow it that long before it
+kills it. The ten seconds that Docker allows can be too few for a device that is
+an exit, and are for one that shares ports too: start its container with
+`--stop-timeout 20`.
+
 The word is written only by a program that holds the state directory:
 
 - A second daemon that is refused with 75 because the directory is in use
@@ -2294,12 +2308,16 @@ leases", below).
   another port or address. Its tunnels are reset at once then. When the client
   stops, its listeners are closed first and the tunnels carry on until it is
   their turn: they are reset sixteen at a time, over all its exits, and the
-  callers' devices are asked for an answer before the next. Each tunnel is
-  reported to 6net once it is reset, two at a time while others are still to
-  be, and the rest when all are. The resets and the reports have three seconds
-  together. What is still open shortly before the end of them is reset at
-  once, and a report that has no answer at the end is given up. Most callers
-  hear the reset, and not always all: it is sent once. The node says one line
+  callers' devices are asked for an answer before the next. The resets have
+  three seconds, and what is still open shortly before the end of them is reset
+  at once. Each tunnel is reported to 6net once it is reset, two at a time while
+  others are still to be, and the rest when all are. The reports have up to two
+  seconds more: the stop is over as soon as they have their answers, and one
+  that has none by then is given up
+  ([the whole daemon's stop](#how-long-a-stop-takes)). Most callers hear the
+  reset, and not always all: it is sent once. A document that the node cannot use changes
+  nothing here: it is logged and asked for again, and the tunnels carry on
+  under the one the node has. The node says one line
   for each: `egress: closed <organization> [<address>]:<port> and the tunnels
   open through it: this node's document no longer names it`. Another
   organization's listener on the same node is left alone, with its tunnels. A
@@ -2911,8 +2929,9 @@ devices hold to it before it closes its node. A request in flight has a second
 to finish. After that its connection is closed, so the device is told the
 gateway has gone and asks again, and does not wait for its own request to run
 out. The stop takes about a second while a device is connected and two at
-most, a lease's caller that is still taking its answer included, and a second signal changes nothing. A stop timeout of ten seconds,
-which is Docker's default, is enough.
+most, a lease's caller that is still taking its answer included, and a second signal changes nothing. Its node is closed then, which is waited for for
+five seconds at most. A stop timeout of ten seconds, which is Docker's default,
+is enough.
 
 The leases that are open are closed first, as the stop begins, at both ends:
 the service at the far end is told its connection has ended, and the caller is
@@ -2965,7 +2984,9 @@ One program at a time runs a state directory
 modes and `embedded.Join` and `Rejoin` end with an error that is
 `state.ErrBusy` when another program holds theirs, before they bring a node
 up. An embedded node holds its directory until it is closed: close one
-before bringing another up on the same directory.
+before bringing another up on the same directory. `Close` waits five seconds at
+most for the engine. One that has not closed by then is still running, and
+keeps the directory until it is down, or until the program ends.
 
 A device that is already joined is given to a second organization with
 `client.Attach(ctx, nodeID, enrollment)`. It keeps its key and its addresses.

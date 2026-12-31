@@ -138,6 +138,9 @@ type Node struct {
 	readyFn  func() bool
 	revFn    func() int64
 	closeFn  func()
+	// downFn runs what it is given once the engine that closeFn closes is down
+	// (tsnode.Node.AfterClose). With none it is down when closeFn returns.
+	downFn func(func())
 	// release lets the state directory go (state.Occupy). It is called
 	// last, once the engine is down, and closed says that it was (holds).
 	release   func()
@@ -281,10 +284,21 @@ func (n *Node) holds(release func()) {
 	n.releaseMu.Lock()
 	defer n.releaseMu.Unlock()
 	if n.closed {
-		release()
+		n.letGo(release)
 		return
 	}
 	n.release = release
+}
+
+// letGo lets the directory go once nothing is running in it. An engine that
+// Close did not wait for keeps it, so that no other is started on the same
+// directory beside it.
+func (n *Node) letGo(release func()) {
+	if n.downFn == nil {
+		release()
+		return
+	}
+	n.downFn(release)
 }
 
 func startNode(
@@ -316,6 +330,7 @@ func startNode(
 			client.CloseIdleConnections()
 			tsNode.Close()
 		},
+		downFn: tsNode.AfterClose,
 		attachFn: func(ctx context.Context, e state.Enrollment) (string, error) {
 			// The credential on disk, and the trust root the last document
 			// left there.
@@ -498,7 +513,9 @@ func (n *Node) Attach(ctx context.Context, enrollment state.Enrollment) (string,
 func (n *Node) Ended() <-chan error { return n.ended }
 
 // Close stops background loops and shuts down the embedded overlay engine.
-// Calling Close multiple times is safe.
+// Calling Close multiple times is safe. The engine is waited for for five
+// seconds; one that takes longer keeps the state directory until it is down, so
+// that Join and Rejoin on it answer state.ErrBusy.
 func (n *Node) Close() {
 	n.closeOnce.Do(func() {
 		if n.closeFn != nil {
@@ -511,7 +528,7 @@ func (n *Node) Close() {
 		release := n.release
 		n.releaseMu.Unlock()
 		if release != nil {
-			release()
+			n.letGo(release)
 		}
 	})
 }

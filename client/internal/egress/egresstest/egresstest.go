@@ -567,6 +567,9 @@ func (e *Tunnel) Flows(when string) {
 	}
 }
 
+// Close is the client going, with the tunnel open.
+func (e *Tunnel) Close() { _ = e.conn.Close() }
+
 // Ends reads the tunnel until it is closed, and fails if it is still open
 // five seconds on.
 func (e *Tunnel) Ends(when string) {

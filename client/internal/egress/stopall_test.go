@@ -141,8 +141,8 @@ func TestExitsThatLeaveCarryTheirTunnelsUntilTheyAreStopped(t *testing.T) {
 	tunnel.Ends("once the exits were stopped")
 }
 
-// A stop is over at its limit, whatever is still under way: here a dial that does
-// not hear that it was given up.
+// A stop does not wait for what is still under way once the reports have had their
+// time: here a dial that does not hear that it was given up.
 func TestAStopOfTheExitsEndsAtItsLimit(t *testing.T) {
 	rig := egresstest.New(t)
 	dialling, release := make(chan struct{}), make(chan struct{})
@@ -164,14 +164,173 @@ func TestAStopOfTheExitsEndsAtItsLimit(t *testing.T) {
 
 	began := time.Now()
 	rig.Relays.StopAll()
-	if took := time.Since(began); took < parting.Limit-time.Second/10 || took > parting.Limit+time.Second {
-		t.Errorf("the stop took %s, want its limit, %s", took, parting.Limit)
+	if took := time.Since(began); took < egress.LastReports || took > egress.LastReports+time.Second {
+		t.Errorf("the stop took %s, want the time that the reports have, %s", took, egress.LastReports)
 	}
 	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
 	var late net.Error
 	if n, err := client.Read(make([]byte, 1)); n != 0 || err == nil || err == io.EOF || errors.As(err, &late) && late.Timeout() {
 		t.Errorf("its client read %d bytes and then %v, want a reset", n, err)
 	}
+}
+
+// The reports have what is left of the limit once the last tunnel is reset, and
+// do not wait for a client's node that has gone quiet.
+func TestTheReportsDoNotWaitForANodeThatGoesQuiet(t *testing.T) {
+	rig := egresstest.New(t)
+	began := time.Now()
+	// It answers until half of the limit is over, and nothing after that.
+	rig.Relays.Ask = func(ctx context.Context, _, _ netip.Addr) bool {
+		if time.Since(began) < parting.Limit/2 {
+			select {
+			case <-time.After(400 * time.Millisecond):
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+		<-ctx.Done()
+		return false
+	}
+	rig.Relays.Apply(document(acme))
+	const open = 100
+	for range open {
+		rig.Open(inAcme, 8443, "example.test:443")
+	}
+	rig.MuteReports()
+	began = time.Now()
+	over := make(chan struct{})
+	go func() { defer close(over); rig.Relays.StopAll() }()
+	for rig.Reports() < open {
+		select {
+		case <-over:
+			t.Fatalf("%d of %d tunnels were reported when the stop was over", rig.Reports(), open)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if at := time.Since(began); at > parting.Limit-parting.Limit/5+300*time.Millisecond {
+		t.Errorf("the last report went out %s after the stop began, want it as the last tunnel is reset", at)
+	}
+	<-over
+}
+
+// The resets have their limit, and the reports a time of their own after it: the
+// first take all of theirs here, and no report has an answer.
+func TestTheResetsHaveTheirLimitAndTheReportsTimeOfTheirOwn(t *testing.T) {
+	rig := egresstest.New(t)
+	rig.Relays.Ask = func(ctx context.Context, _, _ netip.Addr) bool {
+		select {
+		case <-time.After(parting.Limit / 10):
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	rig.Relays.Apply(document(acme))
+	var open []*egresstest.Tunnel
+	for range 200 {
+		open = append(open, rig.Open(inAcme, 8443, "example.test:443"))
+	}
+	rig.MuteReports()
+	began := time.Now()
+	over := make(chan struct{})
+	go func() { defer close(over); rig.Relays.StopAll() }()
+	for _, tunnel := range open {
+		tunnel.Ends("as the exits were stopped")
+	}
+	if took := time.Since(began); took > parting.Limit {
+		t.Errorf("the last tunnel was reset after %s, want no more than %s", took, parting.Limit)
+	}
+	<-over
+	if took, most := time.Since(began), parting.Limit+egress.LastReports; took > most+time.Second/2 {
+		t.Errorf("the stop took %s, want no more than %s", took, most)
+	}
+	if n := rig.Reports(); n != len(open) {
+		t.Errorf("%d tunnels were reported, want all %d", n, len(open))
+	}
+}
+
+// A stop is over as soon as the reports have their answers, however little the
+// clients' nodes say, and does not take the time that it may.
+func TestAStopWhoseReportsAreAnsweredEndsAtOnce(t *testing.T) {
+	rig := egresstest.New(t)
+	rig.Relays.Ask = func(context.Context, netip.Addr, netip.Addr) bool { return true }
+	rig.Relays.Apply(document(acme))
+	const open = 40
+	for range open {
+		rig.Open(inAcme, 8443, "example.test:443")
+	}
+	began := time.Now()
+	rig.Relays.StopAll()
+	if took := time.Since(began); took > time.Second {
+		t.Errorf("the stop took %s, want it over with the last answer", took)
+	}
+	if n := rig.Reports(); n != open {
+		t.Errorf("%d tunnels were reported, want all %d", n, open)
+	}
+}
+
+// The reports that are left let the last resets leave the node before they go.
+func TestTheLastReportsLetTheLastResetsOut(t *testing.T) {
+	rig, a := egresstest.New(t), newAsked()
+	rig.Relays.Ask = a.ask
+	rig.Relays.Apply(document(acme))
+	const open = 10
+	var last *egresstest.Tunnel
+	for range open {
+		last = rig.Open(inAcme, 8443, "example.test:443")
+	}
+	rig.MuteReports()
+	over := make(chan struct{})
+	go func() { defer close(over); rig.Relays.StopAll() }()
+	within(t, "the clients' node was asked", a.came)
+	began := time.Now() // before the last reset, whenever that is
+	a.on <- struct{}{}
+	within(t, "the node was asked after the last", a.came)
+	last.Ends("once its node had answered")
+	for rig.Reports() < 3 {
+		if time.Since(began) > 5*time.Second {
+			t.Fatal("the reports waited for the clients' node")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if waited := time.Since(began); waited < parting.Leave {
+		t.Errorf("a third report went %s after the last reset, want %s between them", waited, parting.Leave)
+	}
+	a.on <- struct{}{}
+	within(t, "the stop was over", over)
+}
+
+// The reports of exits that have left take turns with those of the stop that
+// follows: there are two at a time over both.
+func TestTheTurnsAreTheSameFromTheFirst(t *testing.T) {
+	rig, a := egresstest.New(t), newAsked()
+	rig.Relays.Ask = a.ask
+	rig.Relays.Apply(document(acme))
+	var open []*egresstest.Tunnel
+	for range 20 {
+		open = append(open, rig.Open(inAcme, 8443, "example.test:443"))
+	}
+	rig.MuteReports()
+	rig.Relays.Leave()
+	for _, tunnel := range open[:2] {
+		tunnel.Close()
+	}
+	for deadline := time.Now().Add(5 * time.Second); rig.Reports() < 2 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	over := make(chan struct{})
+	go func() { defer close(over); rig.Relays.StopAll() }()
+	within(t, "the clients' node was asked", a.came)
+	a.on <- struct{}{}
+	within(t, "the node was asked after the first few", a.came)
+	time.Sleep(50 * time.Millisecond) // for one too many to show
+	if n := rig.Reports(); n != 2 {
+		t.Errorf("%d tunnels were being reported beside the resets, want 2", n)
+	}
+	a.on <- struct{}{}
+	a.on <- struct{}{}
+	within(t, "the stop was over", over)
 }
 
 // Between nodes: a client's node has tunnels open through an exit and only reads.

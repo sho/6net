@@ -225,7 +225,8 @@ func TestARealEngineCarriesAConnectionBetweenItsOwnAddressesAndTheRecordLeavesIt
 	}
 }
 
-// Up, the way a node comes up in userspace mode, starts the record.
+// Up, the way a node comes up in userspace mode, starts the record, and gives the
+// engine it built a limit to close in.
 func TestUpStartsTheRecord(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
@@ -233,5 +234,8 @@ func TestUpStartsTheRecord(t *testing.T) {
 	node := head.Up(t, ctx, t.TempDir(), t.Logf)
 	if !node.HoldsToRules() {
 		t.Fatal("a node Up brought up does not hold its connections to its rules")
+	}
+	if within := node.CloseWithin(); within != 5*time.Second {
+		t.Errorf("a node Up brought up waits %s for its engine to close, want 5s", within)
 	}
 }

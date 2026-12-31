@@ -19,8 +19,7 @@ import (
 )
 
 // Limit is the longest that a stop takes over it. It is short because a stop is
-// waited for: a container is given ten seconds before it is killed. An exit
-// relay has the reports of its tunnels to send in the same time. And it costs
+// waited for: a container is given ten seconds before it is killed. And it costs
 // little to be short, since what is still open at the limit is reset at once,
 // which is no worse than to have reset everything at once.
 //
@@ -42,10 +41,11 @@ const (
 	// quiet is how long a node has for an answer. One that gives none is taken
 	// for gone, and is not asked again.
 	quiet = time.Second
-	// leave is how long the last resets to nodes that do not answer have to leave
-	// this node.
-	leave = 50 * time.Millisecond
 )
+
+// Leave is how long resets that nobody answers for have to leave this node, before
+// it is closed or sends much else.
+const Leave = 50 * time.Millisecond
 
 // Conn is a connection to a peer.
 type Conn struct {
@@ -75,10 +75,12 @@ func (c Conn) path() path { return path{c.Local, c.Far} }
 //
 // Every node is asked once before anything is reset. The questions go out a batch
 // at a time too, for they fill the same queues, but no batch waits for the
-// answers to the one before it (apart). So nodes that are gone cost the time of
-// one question and not of one each, and the others are not kept waiting for them.
-// The connections of a node that has answered go a batch at a time, in the order
-// given.
+// answers to the one before it (apart). So nodes that are gone by then cost the
+// time of one question and not of one each, and the others are not kept waiting
+// for them. The connections of a node that has answered go a batch at a time, in
+// the order given. A node that goes quiet once it has answered costs the time of
+// one question for the batch that meets it, and what it has left is not reset
+// with a batch any more. Several that do, in as many batches, cost it each time.
 //
 // The connections of a node that did not answer, and what is left when a fifth
 // of within is, are reset at once and together. Those resets may not arrive, and
@@ -157,7 +159,7 @@ func End(open []Conn, ask Ask, within time.Duration) {
 	if gone && ask != nil {
 		select {
 		case <-ctx.Done():
-		case <-time.After(leave):
+		case <-time.After(Leave):
 		}
 	}
 }

@@ -124,8 +124,10 @@ type Relay struct {
 	leaving bool
 	// lives has every accepted connection until it is over.
 	lives map[net.Conn]*life
-	// turns is whose turn it is to report, where the relay is leaving (report).
+	// turns is whose turn it is to report, where the relay is leaving, and told
+	// is closed once every report may go (report).
 	turns chan struct{}
+	told  <-chan struct{}
 
 	// waiting has each accepted connection whose request has neither a place
 	// nor a refusal yet, and waitingFrom has them by the address they came from,
@@ -275,12 +277,13 @@ func (r *Relay) Shutdown(ctx context.Context) error {
 // work for it ends here, and its client is reset when it is its turn. A refusal
 // that was given is an answer, and its client is not among them.
 //
-// What is over meanwhile is reported as turns has room, until Shutdown, which is
-// to follow: it ends what is still there, and waits for the reports.
-func (r *Relay) leave(turns chan struct{}) []parting.Conn {
+// What is over meanwhile is reported as turns has room, and once told is closed
+// without that. Shutdown is to follow: it ends what is still there, and waits for
+// the reports.
+func (r *Relay) leave(turns chan struct{}, told <-chan struct{}) []parting.Conn {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.leaving, r.turns = true, turns
+	r.leaving, r.turns, r.told = true, turns, told
 	r.lifeLocked()
 	r.stop()
 
@@ -334,15 +337,22 @@ func (r *Relay) ends(l *life) {
 
 // report says how an admitted request came out. It goes by the queues that the
 // resets go by, so while a relay is leaving the reports take turns, and fill none.
-// Once it is shut there are no more resets to come, and they all go.
+// Once told is closed, or the relay is shut, there are no more resets to come, and
+// they all go.
+//
+// A request that was admitted and got no answer, because the relay is leaving, may
+// be reported before its client is reset. It carried nothing and will carry
+// nothing, so the report is true by then, and its client's turn does not wait for
+// it (cut).
 func (r *Relay) report(fact string, toHost, fromHost int64, reason string) {
 	r.mu.Lock()
-	turns, shut := r.turns, r.lifeLocked().Done()
+	turns, told, shut := r.turns, r.told, r.lifeLocked().Done()
 	r.mu.Unlock()
 	if turns != nil {
 		select {
 		case turns <- struct{}{}:
 			defer func() { <-turns }()
+		case <-told:
 		case <-shut:
 		}
 	}

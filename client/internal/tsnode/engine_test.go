@@ -3,12 +3,15 @@ package tsnode
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sho/6net/client/internal/product"
 
@@ -220,6 +223,76 @@ func TestCloseRunsTheCloseSeamOnce(t *testing.T) {
 	}
 
 	testNode(nil).Close() // no seam: nothing to run, and no panic
+}
+
+// An engine that does not end is not waited for past the limit, which is said
+// where the node says what it closed. What waits for the engine is still held
+// then, and a second Close neither waits nor closes again.
+func TestCloseDoesNotWaitForAnEngineThatDoesNotEnd(t *testing.T) {
+	const limit = 100 * time.Millisecond
+	ending := make(chan struct{})
+	var closes atomic.Int32
+	var said []string
+	n := testNode(nil)
+	n.close = func() { closes.Add(1); <-ending }
+	n.closeWithin = limit
+	n.SayClosed(func(format string, args ...any) { said = append(said, fmt.Sprintf(format, args...)) })
+
+	began := time.Now()
+	n.Close()
+	if took := time.Since(began); took < limit || took > limit+5*time.Second {
+		t.Errorf("Close took %s, want its limit, %s", took, limit)
+	}
+	if len(said) != 1 || !strings.Contains(said[0], "had not closed after 100ms") {
+		t.Errorf("Close said %q, want one line that it did not wait", said)
+	}
+	n.Close()
+	if closes.Load() != 1 || len(said) != 1 {
+		t.Errorf("a second Close closed %d times in all and said %q", closes.Load(), said)
+	}
+
+	down := make(chan struct{})
+	n.AfterClose(func() { close(down) })
+	select {
+	case <-down:
+		t.Fatal("the engine was taken for down while it was closing")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(ending)
+	select {
+	case <-down:
+	case <-time.After(5 * time.Second):
+		t.Fatal("never told that the engine was down")
+	}
+}
+
+// An engine that ends in time is waited for, and nothing is said. What waits for
+// it runs before AfterClose returns, as it does where there is no engine.
+func TestCloseWaitsForAnEngineThatEndsInTime(t *testing.T) {
+	ended := false
+	n := testNode(nil)
+	n.close = func() { time.Sleep(50 * time.Millisecond); ended = true }
+	n.closeWithin = time.Minute
+	n.SayClosed(func(format string, args ...any) { t.Errorf("Close said "+format, args...) })
+	n.Close()
+	if !ended {
+		t.Error("Close returned before the engine was down")
+	}
+	for name, node := range map[string]*Node{"closed": n, "without an engine": testNode(nil)} {
+		ran := false
+		node.AfterClose(func() { ran = true })
+		if !ran {
+			t.Errorf("%s: what waited for the engine did not run at once", name)
+		}
+	}
+}
+
+// The machine's routes and resolver are put back in interface mode, however long
+// that takes.
+func TestAnInterfaceNodeWaitsForAllOfItsClose(t *testing.T) {
+	if within := interfaceNode(nil, "tun0", func() {}).closeWithin; within != 0 {
+		t.Errorf("an interface node's close is waited for for %s, want as long as it takes", within)
+	}
 }
 
 // The cleanup restores the resolver configuration and nothing else: the

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/parting"
@@ -48,14 +49,21 @@ type Relays struct {
 	// unbound is every listener document names that could not be bound, and
 	// what was said of it.
 	unbound map[listener]string
-	// turns has room for atOnce reports, once the node is stopping.
+	// turns has room for atOnce reports, once the node is stopping, and told is
+	// closed, by tell, once every reset has gone and the other reports may go.
 	turns chan struct{}
+	told  chan struct{}
+	tell  func()
 }
 
 // atOnce is how many tunnels are reported at the same time, over all exits, while
 // others are still to be reset. It is as many connections as an HTTP client keeps
 // to one host, so the reports go by those and open no others.
 const atOnce = http.DefaultMaxIdleConnsPerHost
+
+// LastReports is the longest that StopAll waits for the reports once the resets
+// are over. It is what a single report has for its answer (NewAdmitClient).
+const LastReports = 2 * time.Second
 
 // NewRelays is a node's exits, on the overlay as the node is on it. Nothing
 // is bound until a document is applied.
@@ -132,10 +140,11 @@ func (r *Relays) Leave() { r.leave() }
 func (r *Relays) leave() (open []parting.Conn) {
 	r.unbound = nil
 	if r.turns == nil {
-		r.turns = make(chan struct{}, atOnce)
+		r.turns, r.told = make(chan struct{}, atOnce), make(chan struct{})
+		r.tell = sync.OnceFunc(func() { close(r.told) })
 	}
 	for _, l := range r.serving() {
-		open = append(open, r.running[l].leave(r.turns)...)
+		open = append(open, r.running[l].leave(r.turns, r.told)...)
 	}
 	return open
 }
@@ -145,15 +154,35 @@ func (r *Relays) leave() (open []parting.Conn) {
 // hear of it before the node is closed (parting.End), and waits for the tunnels
 // to report their close.
 //
-// The resets and the reports have parting.Limit together. A tunnel is reported
-// once both its ends have their reset, a few at a time beside the resets of
-// those after it (atOnce), and what is not reported when all are reset is then
-// reported together. A report that has no answer at the limit is given up.
+// A tunnel is reported once both its ends have their reset, a few at a time
+// beside the resets of those after it (atOnce). When the last is reset, and that
+// reset has had parting.Leave to go out ahead of them, all the others are
+// reported together, whether or not the clients' nodes have answered by then.
+//
+// The resets have parting.Limit, and the reports LastReports more. It returns as
+// soon as every report has its answer, and gives up those that have none by then.
 func (r *Relays) StopAll() {
-	ctx, cancel := context.WithTimeout(context.Background(), parting.Limit)
-	defer cancel()
-	parting.End(r.leave(), r.Ask, parting.Limit)
+	open := r.leave()
+	ended := make(chan struct{})
+	go func() {
+		defer r.tell()
+		for _, c := range open {
+			select {
+			case <-c.Over:
+			case <-ended:
+				return
+			}
+		}
+		select {
+		case <-time.After(parting.Leave):
+		case <-ended:
+		}
+	}()
+	parting.End(open, r.Ask, parting.Limit)
+	close(ended)
 
+	ctx, cancel := context.WithTimeout(context.Background(), LastReports)
+	defer cancel()
 	var stopping sync.WaitGroup
 	for _, serving := range r.running {
 		stopping.Go(func() { serving.end(ctx) })

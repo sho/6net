@@ -206,6 +206,28 @@ func TestANodeLetsItsStateDirectoryGoWhenItCloses(t *testing.T) {
 			t.Errorf("Close did %v, want the engine down and then the directory let go, once", order)
 		}
 	})
+	// An engine that Close did not wait for is still running in it.
+	t.Run("with the engine still closing", func(t *testing.T) {
+		released := 0
+		var down []func()
+		n := &Node{downFn: func(f func()) { down = append(down, f) }}
+		n.holds(func() { released++ })
+		n.Close()
+		if released != 0 || len(down) != 1 {
+			t.Fatalf("the directory was let go %d times before the engine was down", released)
+		}
+		down[0]()
+		if released != 1 {
+			t.Errorf("the directory was let go %d times once the engine was down, want once", released)
+		}
+
+		n = &Node{downFn: n.downFn}
+		n.Close()
+		n.holds(func() { released++ })
+		if released != 1 || len(down) != 2 {
+			t.Errorf("a node that had closed already let the directory go before its engine was down")
+		}
+	})
 	t.Run("closed before", func(t *testing.T) {
 		released := 0
 		n := &Node{}

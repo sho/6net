@@ -139,8 +139,8 @@ func TestNodesThatAreGoneCostOneQuestionTogether(t *testing.T) {
 				t.Errorf("%s was asked %d times, want once", node, len(o.asked[node]))
 			}
 		}
-		if took := time.Since(o.began); took != quiet+leave {
-			t.Errorf("it took %s, want %s", took, quiet+leave)
+		if took := time.Since(o.began); took != quiet+Leave {
+			t.Errorf("it took %s, want %s", took, quiet+Leave)
 		}
 	})
 }
@@ -176,7 +176,7 @@ func TestANodeThatGoesQuietIsNotAskedAgain(t *testing.T) {
 		if len(o.cuts) != 6*batch {
 			t.Errorf("%d connections were cut, want all %d", len(o.cuts), 6*batch)
 		}
-		if took, want := time.Since(o.began), trip+quiet+3*trip+leave; took != want {
+		if took, want := time.Since(o.began), trip+quiet+3*trip+Leave; took != want {
 			t.Errorf("it took %s, want %s", took, want)
 		}
 	})
@@ -286,6 +286,23 @@ func TestTheFirstQuestionsGoABatchAtATime(t *testing.T) {
 			if o.cuts[n] < 2*apart {
 				t.Errorf("connection %d was cut after %s, before the last question at %s", n, o.cuts[n], 2*apart)
 			}
+		}
+	})
+}
+
+// The first questions do not outlast the time for the resets, however many nodes
+// there are.
+func TestTheFirstQuestionsEndWithTheTimeForTheResets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var nodes []netip.Addr
+		for n := range 40 * batch {
+			nodes = append(nodes, far(n))
+		}
+		o := newOverlay(map[netip.Addr]time.Duration{})
+		const within = 100 * time.Millisecond
+		End(o.open(1, nodes...), o.ask, within)
+		if took := time.Since(o.began); took > within {
+			t.Errorf("it took %s, want no more than %s", took, within)
 		}
 	})
 }

@@ -76,6 +76,14 @@ type Node struct {
 	// engine (Up, upInterface), and is nil for a Node wrapped around somebody
 	// else's server (New): that server stays its owner's to close.
 	close func()
+	// closeWithin is how long Close waits for close. Zero is for as long as it
+	// takes, which is interface mode's: its close puts the machine's routes and
+	// resolver back, and the connections are the kernel's and not the engine's.
+	closeWithin time.Duration
+	// down is closed once close has returned, and nil until it is called.
+	down chan struct{}
+	// say is where Close says that it did not wait any longer (SayClosed).
+	say func(format string, args ...any)
 
 	// iface is the kernel interface the overlay is on — utun4, tailscale0 —
 	// and empty in userspace mode, where there is none.
@@ -582,21 +590,71 @@ func (n *Node) selfStatus(ctx context.Context) (*ipnstate.Status, error) {
 	return status, nil
 }
 
+// closeLimit is how long Close waits for the engine of a node in userspace mode.
+// The engine itself sets no limit to how long it takes to close.
+const closeLimit = 5 * time.Second
+
 // Close releases every explicit listener, and the engine too where this Node
 // built it. It is safe to call twice: the second call finds nothing left to
 // close. A server the caller passed to New stays the caller's.
+//
+// In userspace mode it returns after closeLimit whether the engine is down or
+// not, and says so. What is left then is the engine as far as it came, with its
+// goroutines, its sockets and its session with the head. It goes with the
+// process, and in a process that goes on it may stay: AfterClose is for what
+// must not be given to another node before it has gone.
 func (n *Node) Close() {
 	n.mu.Lock()
 	for a, ln := range n.listeners {
 		ln.Close()
 		delete(n.listeners, a)
 	}
-	closeEngine := n.close
+	closeEngine, say := n.close, n.say
 	n.close = nil
+	if closeEngine == nil {
+		n.mu.Unlock()
+		return
+	}
+	down := make(chan struct{})
+	n.down = down
 	n.mu.Unlock()
 
-	if closeEngine != nil {
+	go func() {
+		defer close(down)
 		closeEngine()
+	}()
+	var late <-chan time.Time
+	if n.closeWithin > 0 {
+		late = time.After(n.closeWithin)
+	}
+	select {
+	case <-down:
+	case <-late:
+		if say != nil {
+			say("tsnode: the overlay engine had not closed after %s, and is not waited for any longer", n.closeWithin)
+		}
+	}
+}
+
+// AfterClose runs f once the engine that Close closes is down: before it returns
+// where the engine is down already or was never closed, and otherwise when it
+// is, which may be never.
+func (n *Node) AfterClose(f func()) {
+	n.mu.Lock()
+	down := n.down
+	n.mu.Unlock()
+	if down == nil {
+		f()
+		return
+	}
+	select {
+	case <-down:
+		f()
+	default:
+		go func() {
+			<-down
+			f()
+		}()
 	}
 }
 

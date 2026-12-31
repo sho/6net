@@ -81,7 +81,7 @@ func TestARequestWithNoAnswerIsResetInItsTurn(t *testing.T) {
 			}
 			eventually(t, "it to be accepted", func() bool { d.Relay.mu.Lock(); defer d.Relay.mu.Unlock(); return d.active == 1 })
 
-			open := d.Relay.leave(make(chan struct{}, 1))
+			open := d.Relay.leave(make(chan struct{}, 1), make(chan struct{}))
 			if len(open) != 1 || open[0].Far != clientAt(0) {
 				t.Fatalf("those to be told are %+v, want the one client", open)
 			}
@@ -163,7 +163,7 @@ func TestThoseToBeToldAreTheOnesThatAreOwedIt(t *testing.T) {
 	say(t, turned, asks)
 	<-reporting
 
-	open := d.Relay.leave(make(chan struct{}, 1))
+	open := d.Relay.leave(make(chan struct{}, 1), make(chan struct{}))
 	var told []netip.Addr
 	for _, c := range open {
 		told = append(told, c.Far)
@@ -194,7 +194,7 @@ func TestAReportWaitsForItsTurnAndHoldsUpNoReset(t *testing.T) {
 	relay, rec, client, host := tunnel(t, time.Minute, "")
 	turns := make(chan struct{}, 1)
 	turns <- struct{}{}
-	open := relay.leave(turns)
+	open := relay.leave(turns, make(chan struct{}))
 	if len(open) != 1 {
 		t.Fatalf("%d connections are to be told, want the tunnel", len(open))
 	}
