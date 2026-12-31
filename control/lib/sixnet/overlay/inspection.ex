@@ -1023,7 +1023,7 @@ defmodule Sixnet.Overlay.Inspection do
 
     base
     |> told_to(org.id, q_opts.platform_nodes)
-    |> told_here(org.id)
+    |> told_here(org.id, node_id)
     |> scope_recent(q_opts)
     |> then(&Repo.uncompiled(fn -> Repo.all(&1) end))
     |> Enum.map(&entry(:node_events, &1, %{kind: :node, id: &1.node_id}))
@@ -1212,25 +1212,9 @@ defmodule Sixnet.Overlay.Inspection do
   end
 
   # Of those, what is this organization's to be told: see `timeline/2`, "What is
-  # told of a device itself". Each asks for the device's place by
-  # `node_grants (node_id, organization_id)`, and for that place's events by
-  # `node_grant_events (node_grant_id, seq)`.
-  defp told_here(events, org_id) do
-    ended_since =
-      from(ended in NodeGrantEvent,
-        where: ended.node_grant_id == parent_as(:given).node_grant_id,
-        where: ended.kind == "deactivated" and ended.seq > parent_as(:given).seq,
-        where: ended.occurred_at < parent_as(:event).occurred_at
-      )
-
-    during_a_stay =
-      from(given in of_its_place(org_id),
-        as: :given,
-        where: given.kind in ["granted", "reactivated"],
-        where: given.occurred_at <= parent_as(:event).occurred_at,
-        where: not exists(ended_since)
-      )
-
+  # told of a device itself". The stays are worked out once for the whole read,
+  # and each event is held against those of its device.
+  defp told_here(events, org_id, node_id) do
     ended_a_stay =
       from(ended in of_its_place(org_id),
         where: ended.kind == "deactivated",
@@ -1255,10 +1239,47 @@ defmodule Sixnet.Overlay.Inspection do
       )
 
     from([event: event] in events,
+      left_join: stays in subquery(stays(org_id, node_id)),
+      on: stays.node_id == event.node_id,
       where:
-        exists(during_a_stay) or
+        fragment("coalesce(? @> ?, false)", stays.during, event.occurred_at) or
           (event.kind in ["revoked", "claim_ended"] and exists(ended_a_stay)) or
           (event.kind in ["enrolled", "claimed"] and exists(joined_here))
+    )
+  end
+
+  # When each device that has, or had, a place there was in it, as one
+  # `tsmultirange`; of the one device where `node_id` names it. A stay runs from
+  # the event that gave the place to the first, by time, of the ends that were
+  # written after it, both included. An end that a clock behind the other's wrote
+  # can be before the beginning, and then there is no time in the stay.
+  defp stays(org_id, node_id) do
+    places = where(NodeGrant, [place], place.organization_id == ^org_id)
+    places = if node_id, do: where(places, [place], place.node_id == ^node_id), else: places
+
+    # Read from the place's last event back, so that the ends seen by then are
+    # those written after.
+    events =
+      from(event in NodeGrantEvent,
+        join: place in subquery(places),
+        on: place.id == event.node_grant_id,
+        where: event.kind in ["granted", "reactivated", "deactivated"],
+        windows: [later: [partition_by: event.node_grant_id, order_by: [desc: event.seq]]],
+        select: %{
+          node_id: place.node_id,
+          kind: event.kind,
+          began: event.occurred_at,
+          ended: event.occurred_at |> min() |> filter(event.kind == "deactivated") |> over(:later)
+        }
+      )
+
+    from(stay in subquery(events),
+      where: stay.kind != "deactivated" and (is_nil(stay.ended) or stay.began <= stay.ended),
+      group_by: stay.node_id,
+      select: %{
+        node_id: stay.node_id,
+        during: fragment("range_agg(tsrange(?, ?, '[]'))", stay.began, stay.ended)
+      }
     )
   end
 

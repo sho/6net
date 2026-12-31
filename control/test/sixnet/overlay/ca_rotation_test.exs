@@ -526,6 +526,14 @@ defmodule Sixnet.Overlay.CARotationTest do
 
   # ── The gate, and forcing it ──────────────────────────────────────────────
 
+  # The setting is the transaction's, and a test is one, so it is still there to
+  # be read.
+  test "the database does not compile the read of how the nodes stand" do
+    Repo.query!("SET LOCAL jit = on")
+    assert %{nodes: _nodes} = CARotation.status()
+    assert %Postgrex.Result{rows: [["off"]]} = Repo.query!("SHOW jit")
+  end
+
   describe "activate/2" do
     test "forced, moves issuance and names the nodes it left behind", ctx do
       {:ok, %{root: second}} = CARotation.stage()

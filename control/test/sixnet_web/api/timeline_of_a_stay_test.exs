@@ -95,20 +95,17 @@ defmodule SixnetWeb.Api.TimelineOfAStayTest do
   defp rest(ctx, network),
     do: Enum.reject(timeline(ctx, network), &(&1["ledger"] == "node_events"))
 
-  # The ledgers take no change to a row. This is a host whose clock was behind
-  # when it wrote a place's end, or a row of a release that marked none, or two
-  # events of one instant. The role is this transaction's, which is the test's
-  # own and is rolled back, and is put back at once.
+  # The place's last event of the kind, changed. The ledgers take no change to a
+  # row. This is a host whose clock was behind when it wrote a place's end, or a
+  # row of a release that marked none, or two events of one instant. The role is
+  # this transaction's, which is the test's own and is rolled back, and is put
+  # back at once.
   defp rewritten!(ctx, kind, network, change) do
     %NodeGrant{id: place} = place_of(ctx, network)
+    of_kind = from(e in NodeGrantEvent, where: e.kind == ^kind and e.node_grant_id == ^place)
+    last = from(e in of_kind, order_by: [desc: e.seq], limit: 1, select: e.id)
     Repo.query!("SET LOCAL session_replication_role = replica")
-
-    {1, _rows} =
-      Repo.update_all(
-        from(e in NodeGrantEvent, where: e.kind == ^kind and e.node_grant_id == ^place),
-        change
-      )
-
+    {1, _rows} = Repo.update_all(from(e in of_kind, where: e.id in subquery(last)), change)
     Repo.query!("SET LOCAL session_replication_role = origin")
   end
 
@@ -201,6 +198,22 @@ defmodule SixnetWeb.Api.TimelineOfAStayTest do
       rewritten!(ctx, "reactivated", ctx.work, set: [occurred_at: ctx.just_after])
       assert told(ctx, ctx.work) == []
     end
+  end
+
+  # Of the ends written after a stay began, the first by time is its end, also
+  # where that is a later stay's, by a clock that was behind.
+  test "a stay is over at the earliest end written since it began", ctx do
+    dated!(ctx)
+    for verb <- [:delete, :put, :delete], do: member(ctx, verb, ctx.work)
+    assert told(ctx, ctx.work) == ["claim_expiry_set"]
+    dated = from(e in NodeEvent, where: e.node_id == ^ctx.laptop, order_by: [desc: e.seq])
+    %NodeEvent{kind: "claim_expiry_set", occurred_at: at} = Repo.one!(limit(dated, 1))
+
+    rewritten!(ctx, "deactivated", ctx.work, set: [occurred_at: at])
+    assert told(ctx, ctx.work) == ["claim_expiry_set"]
+    just_before = DateTime.add(at, -1, :microsecond)
+    rewritten!(ctx, "deactivated", ctx.work, set: [occurred_at: just_before])
+    assert told(ctx, ctx.work) == []
   end
 
   describe "the end of a device" do
