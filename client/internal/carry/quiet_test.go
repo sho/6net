@@ -732,6 +732,36 @@ func TestAPeerIsLookedAtBeforeItIsClosedAtTheLinger(t *testing.T) {
 	}
 }
 
+// goesAfterALook is a peer that is there when it is looked at, and breaks right
+// after.
+type goesAfterALook struct {
+	*scripted
+	looks int
+}
+
+func (s *goesAfterALook) Gone() bool { return s.looks > 1 }
+func (s *goesAfterALook) Far() undelivered.Far {
+	s.looks++
+	return undelivered.There
+}
+
+// A system says once that a peer broke. And one that was there as it was looked
+// at may break right after. Neither has said all it had to say.
+func TestAPeerThatBrokeHasNotSaidAll(t *testing.T) {
+	broke := endOf(&tells{scripted: idle(), fars: []undelivered.Far{undelivered.Broke, undelivered.There}, gone: true})
+	broke.whole = true
+	broke.look()
+	if broke.hasSaidAll() {
+		t.Error("a peer that was seen to break had said all")
+	}
+	breaks := endOf(&goesAfterALook{scripted: idle()})
+	breaks.whole = true
+	breaks.look()
+	if breaks.hasSaidAll() {
+		t.Error("a peer that broke right after the look had said all")
+	}
+}
+
 // Nor does that wait go on for ever: the program has the silence to take
 // something, and the carrying can be stopped.
 func TestAProgramIsWaitedForNoLongerThanTheSilenceThoughItsPeerHasFinished(t *testing.T) {
