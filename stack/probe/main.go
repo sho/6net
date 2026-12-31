@@ -75,7 +75,8 @@ func main() {
 func run(ctx context.Context) int {
 	var dir, socket, origin, file, hostname, answer, say, lease, name, streams, carries, door string
 	var leave, writeUnit bool
-	var serviceRoot string
+	var serviceRoot, ask string
+	var every time.Duration
 	flag.StringVar(&dir, "state-dir", "", "device state directory (absolute)")
 	flag.StringVar(&socket, "control", "", "unix socket the harness drives this device through")
 	flag.StringVar(&origin, "origin", "", "trusted control origin, for a first join")
@@ -91,9 +92,14 @@ func run(ctx context.Context) int {
 	flag.StringVar(&streams, "streams", "", "the directory --lease's or --door's end of the stream is written to")
 	flag.StringVar(&carries, "forward", "", "carry the one service of this kind that the control plane marks to this socket, for the home organization's gateway or the named one's: <kind>[@<organization>]=<socket>")
 	flag.StringVar(&door, "door", "", "be a program on this machine and no device: accept streams on this unix socket, as the program behind a door")
+	flag.StringVar(&ask, "ask", "", "be a program on this machine and no device: ask this URL again and again, with no credential, until stopped")
+	flag.DurationVar(&every, "every", 20*time.Millisecond, "how long --ask waits between one answer and its next question")
 	flag.Parse()
 	if answer != "" {
 		return fail(local(ctx, answer, say))
+	}
+	if ask != "" {
+		return fail(asking(ctx, ask, every))
 	}
 	if lease != "" {
 		return fail(leased(ctx, lease, name, streams))
@@ -294,6 +300,45 @@ func local(ctx context.Context, address, say string) error {
 	}()
 	if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
 		return err
+	}
+	return nil
+}
+
+// asking is a program on this machine that holds no credential and asks one
+// URL until it is stopped: one question at a time, with a wait of --every after
+// each answer. It says when it is first told to slow down (429), and when it is
+// stopped it says how often it was given each answer.
+func asking(ctx context.Context, url string, every time.Duration) error {
+	client := &http.Client{Timeout: 3 * time.Second}
+	answers := map[string]int{}
+	slowed := false
+	for ctx.Err() == nil {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return err
+		}
+		answer := "none"
+		if response, err := client.Do(request); err == nil {
+			io.Copy(io.Discard, response.Body)
+			response.Body.Close()
+			answer = fmt.Sprint(response.StatusCode)
+			if response.StatusCode == http.StatusTooManyRequests && !slowed {
+				slowed = true
+				fmt.Println("refused")
+			}
+		}
+		answers[answer]++
+		select {
+		case <-ctx.Done():
+		case <-time.After(every):
+		}
+	}
+	for _, answer := range []string{"200", "401", "404", "409", "429", "none"} {
+		fmt.Printf("answered %s %d\n", answer, answers[answer])
+		delete(answers, answer)
+	}
+	for answer, times := range answers {
+		fmt.Printf("answered %s %d\n", answer, times)
 	}
 	return nil
 }

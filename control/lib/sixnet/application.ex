@@ -7,6 +7,7 @@ defmodule Sixnet.Application do
 
   @impl true
   def start(_type, _args) do
+    :ok = SixnetWeb.Plugs.OverlayHeadRateLimit.prepare()
     :ok = Sixnet.Overlay.ComputerRunners.load!()
     :ok = Sixnet.Overlay.DerpRegions.load!()
     :ok = Sixnet.Overlay.DerpMetricsWorker.load!()
@@ -38,6 +39,7 @@ defmodule Sixnet.Application do
       SixnetWeb.ApiRateLimiter,
       SixnetWeb.NodeRevokeRateLimiter,
       SixnetWeb.OverlayHeadRateLimiter,
+      SixnetWeb.OverlayHeadRefusalRateLimiter,
       SixnetWeb.OverlayDerpRateLimiter,
       SixnetWeb.OverlayDerpRefusalRateLimiter,
       SixnetWeb.OverlayRefusalsRateLimiter,

@@ -12,7 +12,7 @@ defmodule SixnetWeb.AddressRateLimitTest do
   test "address limiters share the budget across an IPv6 /64, but not across prefixes" do
     for limiter <- [
           SixnetWeb.NodeRevokeRateLimiter,
-          SixnetWeb.OverlayHeadRateLimiter
+          SixnetWeb.OverlayHeadRefusalRateLimiter
         ] do
       prefix = System.unique_integer([:positive]) |> rem(65_535)
       first = {0x2001, 0xDB8, prefix, 1, 0, 0, 0, 1}

@@ -76,6 +76,11 @@ defmodule SixnetWeb.Overlay.HeadControllerTest do
   end
 
   describe "authentication" do
+    # The refusals here spend the address's bucket, counted from none.
+    setup do
+      :ok = SixnetWeb.OverlayHeadRefusalRateLimiter.reset()
+    end
+
     test "a call with no bearer at all is refused", %{conn: conn} do
       assert conn |> get(~p"/overlay/head/world/hn-1") |> json_response(401)
       assert conn |> get(~p"/overlay/head/changes") |> json_response(401)

@@ -30,12 +30,24 @@ defmodule SixnetWeb.Plugs.OverlayHeadAuth do
   secret shorter than 32 bytes (`config/runtime.exs`); development simply has
   no channel until an operator sets one.
 
-  ## Every refusal is logged, with who and why
+  ## The check comes first
+
+  This plug runs before the head's rate limit
+  (`SixnetWeb.Plugs.OverlayHeadRateLimit`), so only a call that presented the
+  secret is counted against it. The check is two hashes and a comparison, and
+  reads no database.
+
+  ## A refusal spends its own bucket, and is logged while that holds
+
+  A refused call spends `SixnetWeb.OverlayHeadRefusalRateLimiter`, keyed on
+  the TCP peer, and only a refused call does. While that bucket holds, a
+  refusal is 401 and a warning says who and why. Once it is empty, refusals are
+  429 and that warning is not written.
 
   A refusal here is either a head somebody has misconfigured or somebody
   knocking, and nothing else in the app will ever mention it: this caller has
   no session, no organization and no membership, so it appears in no audit
-  trail and on no page. The log line is the only record, so it names the
+  trail and on no page. The warning is the only record, so it names the
   remote address and which of the two refusals it was — inlined into the
   message, because `Logger` drops bare keyword metadata.
   """
@@ -45,6 +57,8 @@ defmodule SixnetWeb.Plugs.OverlayHeadAuth do
   import Plug.Conn
 
   require Logger
+
+  alias SixnetWeb.OverlayHeadRefusalRateLimiter
 
   @impl Plug
   def init(opts), do: opts
@@ -83,15 +97,33 @@ defmodule SixnetWeb.Plugs.OverlayHeadAuth do
   end
 
   defp refuse(conn, reason) do
-    Logger.warning(
-      "overlay head channel refused a call - " <>
-        "reason: #{reason}, remote_ip: #{remote_ip(conn)}, path: #{conn.request_path}"
-    )
+    case OverlayHeadRefusalRateLimiter.allow?(peer_address(conn)) do
+      :allow ->
+        Logger.warning(
+          "overlay head channel refused a call - " <>
+            "reason: #{reason}, remote_ip: #{remote_ip(conn)}, path: #{conn.request_path}"
+        )
 
+        halt_with(conn, 401, "unauthorized")
+
+      :deny ->
+        conn |> put_resp_header("retry-after", "60") |> halt_with(429, "rate_limited")
+    end
+  end
+
+  defp halt_with(conn, status, error) do
     conn
     |> put_resp_content_type("application/json")
-    |> send_resp(401, Jason.encode!(%{error: "unauthorized"}))
+    |> send_resp(status, Jason.encode!(%{error: error}))
     |> halt()
+  end
+
+  # The TCP peer, and no forwarding header.
+  defp peer_address(conn) do
+    case get_peer_data(conn) do
+      %{address: address} -> address
+      _peer_data -> :unknown_peer
+    end
   end
 
   defp remote_ip(conn), do: conn.remote_ip |> :inet.ntoa() |> to_string()
