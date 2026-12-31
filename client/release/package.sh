@@ -115,7 +115,7 @@ class Sixnet < Formula
   desc "One device in many organizations at once, with nothing open by default"
   homepage "https://6net.io"
   version "$VERSION"
-  license all_of: ["MIT", "BSD-3-Clause"]
+  license all_of: ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MIT"]
 
   on_macos do
     on_arm do

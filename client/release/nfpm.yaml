@@ -16,9 +16,15 @@ priority: optional
 maintainer: The 6net authors
 vendor: 6net
 homepage: https://6net.io
-# 6net's own code, and genscale's, the fork of Tailscale it is built on. The
-# licences of the other modules are in THIRD-PARTY-NOTICES.txt with these two.
-license: MIT AND BSD-3-Clause
+# Every licence that something compiled into the binary is under, in one
+# expression for the .deb, the .rpm and the Homebrew formula in package.sh,
+# which says the same. It is derived from the modules `go version -m` lists in
+# the four release binaries, each module's licence files at that version, as
+# notices.sh reads them, and Go's own licence. A module under several counts
+# with each. Go's own library counts by its licence file, and the notices inside
+# single source files of it are left out.
+# Derive it again whenever the engine or a dependency changes.
+license: Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND MIT
 # The first line is the package's summary.
 description: |-
   6net client: one device in many organizations, nothing open by default
