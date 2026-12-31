@@ -94,12 +94,18 @@ defmodule Sixnet.Overlay.Render.Store do
   non-empty and its cursor is below `min(seq) - 1` — that is, it is missing an
   event that has been compacted away. `changes_since/2` answers such a cursor
   `{:error, :behind_horizon}`, which is the 410 in master §2.3 and the signal
-  for the head to clear its cursor and full-refresh. The rule is decided here
-  and nowhere else.
+  for the head to clear its cursor and full-refresh. A cursor past the newest
+  `seq` is answered the same: this stream did not issue it. The rule is decided
+  here and nowhere else.
 
   `min(seq) - 1` rather than `min(seq)`: a cursor equal to `min(seq) - 1` is a
   head whose next wanted event is exactly the oldest one still present, and it
   has missed nothing.
+
+  The newest `seq` never goes down: compaction keeps each node's newest
+  change, no node's row is ever deleted, and `next_seq/1` allocates from the
+  same highest row that `tail/0` answers and a cursor is compared with. So a
+  cursor this stream issued is never past its end.
 
   ## These tables are not ledgers
 
@@ -595,6 +601,8 @@ defmodule Sixnet.Overlay.Render.Store do
   The refusal is the 410 in master §2.3: the cursor is below the compaction
   horizon, the events it missed no longer exist, and the head must clear its
   cursor and full-refresh rather than resume from a stream with a hole in it.
+  A cursor past the newest `seq` is refused the same way, `0` on an empty
+  stream excepted: that is where an empty stream starts.
 
   It carries the horizon it was measured against, because that is the number
   the 410 reports and this is the one read that is guaranteed to have seen it.
@@ -603,26 +611,25 @@ defmodule Sixnet.Overlay.Render.Store do
   head it fell behind a floor that was never the one it missed.
   """
   @spec changes_since(non_neg_integer(), keyword()) ::
-          {:ok, [Change.t()]} | {:error, {:behind_horizon, pos_integer()}}
+          {:ok, [Change.t()]} | {:error, {:behind_horizon, pos_integer() | nil}}
   def changes_since(since, opts \\ []) when is_integer(since) and since >= 0 do
     limit = Keyword.get(opts, :limit, @default_limit)
 
-    case horizon() do
-      nil ->
-        {:ok, []}
+    # Both ends in one statement, so they are of one moment.
+    {oldest, newest} =
+      Repo.one(from(change in Change, select: {min(change.seq), max(change.seq)}))
 
-      oldest when since < oldest - 1 ->
-        {:error, {:behind_horizon, oldest}}
-
-      _oldest ->
-        {:ok,
-         Repo.all(
-           from(change in Change,
-             where: change.seq > ^since,
-             order_by: change.seq,
-             limit: ^limit
-           )
-         )}
+    if since > (newest || 0) or since < (oldest || 0) - 1 do
+      {:error, {:behind_horizon, oldest}}
+    else
+      {:ok,
+       Repo.all(
+         from(change in Change,
+           where: change.seq > ^since,
+           order_by: change.seq,
+           limit: ^limit
+         )
+       )}
     end
   end
 

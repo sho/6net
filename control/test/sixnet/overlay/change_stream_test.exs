@@ -61,9 +61,15 @@ defmodule Sixnet.Overlay.ChangeStreamTest do
   defp emissions({:ok, acc}), do: Enum.reverse(acc)
 
   describe "admit/1" do
-    test "an empty stream admits every cursor" do
-      assert ChangeStream.admit(0) == :ok
-      assert ChangeStream.admit(99) == :ok
+    test "an empty stream admits its own end" do
+      assert ChangeStream.admit(ChangeStream.tail()) == :ok
+    end
+
+    test "a cursor past the end is refused", ctx do
+      change = write(ctx.laptop)
+
+      assert ChangeStream.admit(change.seq) == :ok
+      assert ChangeStream.admit(change.seq + 1) == {:error, {:behind_horizon, change.seq}}
     end
 
     test "a cursor that has missed a compacted event is refused", ctx do
