@@ -36,7 +36,10 @@ defmodule Sixnet.Api.Policy do
   @spec list_services(Tenant.t(), term(), map()) :: {:ok, [map()]} | error()
   def list_services(tenant, network_id, filters) do
     with {:ok, network} <- Lookup.network(tenant, network_id) do
-      {:ok, matching(services(network), filters, [:kind, :state, :node_id, :desk_machine_id])}
+      {:ok,
+       filters["node_id"]
+       |> on_node(&Overlay.services_on(network, &1), fn -> services(network) end)
+       |> matching(filters, [:kind, :state, :node_id, :desk_machine_id])}
     end
   end
 
@@ -276,8 +279,8 @@ defmodule Sixnet.Api.Policy do
   def list_reach(tenant, network_id, filters) do
     with {:ok, network} <- Lookup.network(tenant, network_id) do
       {:ok,
-       network
-       |> Overlay.paths()
+       filters["node_id"]
+       |> on_node(&Overlay.paths_of(network, &1), fn -> Overlay.paths(network) end)
        |> matching(filters, [:status, :basis, :basis_ref])
        |> Enum.filter(fn path ->
          filters["service_id"] in [nil, path.service.id] and
@@ -735,6 +738,18 @@ defmodule Sixnet.Api.Policy do
   defp future(at) do
     with {:ok, at} <- Params.stored_time(at),
          do: if(DateTime.after?(at, DateTime.utc_now()), do: {:ok, at}, else: {:error, :invalid})
+  end
+
+  # The rows of the node a list is asked for, or every row where it names none.
+  # A node is named by its id as the list itself writes it: another writing of
+  # the same id names none, and no node has it.
+  defp on_node(nil, _its, every), do: every.()
+
+  defp on_node(node_id, its, _every) do
+    case Ecto.UUID.cast(node_id) do
+      {:ok, ^node_id} -> its.(node_id)
+      _no_id -> []
+    end
   end
 
   # An unknown value for a filter matches nothing, and neither does any value,

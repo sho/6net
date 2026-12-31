@@ -55,6 +55,8 @@ defmodule SixnetAccountsWeb.OrgsPagesTest do
       for {method, path} <- [
             {:get, "/orgs/#{org.slug}"},
             {:get, "/orgs/nothing-here"},
+            {:get, "/orgs/#{org.slug}%00"},
+            {:post, "/orgs/%00/close"},
             {:post, "/orgs/#{org.slug}/close"},
             {:post, "/orgs/#{org.slug}/invites"},
             {:post, "/orgs/#{org.slug}/members/#{bob.id}/remove"}

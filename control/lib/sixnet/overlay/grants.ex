@@ -160,12 +160,16 @@ defmodule Sixnet.Overlay.Grants do
     NetworkPolicyEvent
   ]
 
-  @doc "The organizations in which a node currently holds an active grant."
+  @doc """
+  The organizations in which a node currently holds an active grant, by id. A
+  change to a node is announced to them one after another, in this order.
+  """
   @spec active_organization_ids(Ecto.UUID.t()) :: [Ecto.UUID.t()]
   def active_organization_ids(node_id) do
     Repo.all(
       from(grant in NodeGrant,
         where: grant.node_id == ^node_id and grant.status == :active,
+        order_by: grant.organization_id,
         select: grant.organization_id
       )
     )

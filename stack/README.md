@@ -14,8 +14,8 @@ it may use, named in `STACK_DATABASE_URL` as `ecto://USER:PASS@HOST:PORT/DATABAS
 It needs no root, no TUN device and no Docker. The first run builds the head
 and the relay and takes some minutes. Later runs take about thirty minutes
 on a Mac without scenario o, which has not been timed: about eighteen for
-scenarios a to f, k to n, t and v to z (`--no-accounts`), of which v is about
-four, x about three and y about two (z has not been timed), and
+scenarios a to f, k to n, t, v to z and ab (`--no-accounts`), of which v is
+about four, x about three and y about two (z and ab have not been timed), and
 about twelve for g to j and p to s (`--accounts`).
 
 It prints one line for each check as it goes, and at the end one line for each
@@ -53,8 +53,8 @@ told to.
 The control plane has three tenants, each made with
 `Sixnet.Release.create_tenant`:
 
-- **The scripted tenant** is a credential and `curl`. Scenarios a to f, k to o, t and v to z drive
-  `/api/v1` with it for networks, people, enrolments, services, paths and
+- **The scripted tenant** is a credential and `curl`. Scenarios a to f, k to o, t, v to z and
+  ab drive `/api/v1` with it for networks, people, enrolments, services, paths and
   policies, and its devices join with an enrolment file. Its devices hold the
   control plane's own address as their origin, which is what `LOGIN_ORIGIN` is
   set to.
@@ -138,6 +138,7 @@ and holds open, and not on requests.
 | y | Forty nodes registered in one organisation, and what a device joining and a path revoked cost the head. The head holds a World for every node registered with it, whether or not the node's device runs, and the control plane answers the head 600 times a minute. Two devices run, and one reaches a port the other shares. Thirty-three more join, three at a time, and each is switched off once it has joined: it stays registered. The head's reads of Worlds are counted from the control plane's log, and a join may cost twenty; the count for each is printed. Three more join at once, and the path is revoked three seconds into their joining: nothing passes on it within ten seconds. One of those three then shares a port and is reached on it. The control plane has refused the head no read while the organisation filled |
 | z | A device that one organisation exports to another over a [link](../docs/policy.md#links-between-organisations), as its person joins the second and leaves it. By the link, a device of the second reaches it on the exported port. Its person joins the second organisation: the device is there under its own name, at the address it had, and the rule for the link lets nothing through to it. It shares another port there and is reached on it. Its person leaves: the device is there by the link again under the link's name, it is reached on the exported port, and the port it shared is closed. Its person joins again: neither port is open. The device holds the one address there throughout, and its daemon never stops |
 | aa | An organisation that two people are in, and an owner and a person who each decide about the person's device, on the pages of the accounts service. One person makes the organisation, has it ask for approval, saves an access policy that lets its devices reach each other, and makes an invitation link. The other joins by it with two devices. Both wait: each is given a document made after that, in which a port newly shared in their person's own organisation is open, and neither holds an address in the organisation they wait for. The owner lets one in: it and the owner's device reach each other, and the other still holds no address there. Then the owner lets the other in. The owner takes the first out: nothing passes between it and the owner's device either way, and it holds no address there. The owner lets it back in: it holds the address it had, and the two reach each other again. The owner takes it out once more, its person keeps it out on its own page, and the owner lets it back in: it stays out until its person lets it back, on the same address. Each time it is out, the person's other device still reaches the owner's, and in the person's own organisation the two still reach each other |
+| ab | A tenant defines three [kinds of service of its own](../control/README.md#a-tenants-own-kinds-of-service), one for each answer to who reaches a service of the kind, and another tenant is shown none of them. A machine of the tenant's own has a service of each, approved in the call that puts it, and a person's device is the one that asks. One of an open kind is closed until a path is opened to it; then the device reaches it, and a stream through a lease from the organisation's gateway flows to another of the kind. One of an owner's kind is reached by the path opened to it, and no lease is given to it. No path is opened to one of a gateway's kind, a stream through a lease flows to it, and under a policy that opens every port of every device to every device the device reaches a port with no service and not that kind's. The open kind is then retired: it takes no new service, the one that stands is reached as before, and both streams have flowed throughout |
 
 Scenario p runs `6net leave` itself, once, where it must refuse. The harness
 runs that command nowhere else, because it begins with the machine's installed
@@ -288,8 +289,8 @@ the config channel, presence and what a revocation does are the client's own
 code.
 
 Scenario w starts one with `--forward vmrunner=SOCKET`, which is the daemon's
-own option (`serve.Options.Forward`) as a product built on the client sets it
-for a runner's host: the `6net` command has no such flag. The program behind
+own option (`serve.Options.Forward`), as `6net serve --userspace --forward` and
+a product built on the client set it for a runner's host. The program behind
 the socket is the probe again with `--door SOCKET`, which is no device and
 accepts streams on a unix socket.
 
@@ -352,7 +353,7 @@ DIR the unit `6net install` writes for `--state-dir`, and starts nothing.
     stack/run --head-ref REF        # a branch, tag or commit of the head
     stack/run --head-repo DIR       # a head from a local clone, with --head-ref
     stack/run --only a,d            # some scenarios
-    stack/run --no-accounts         # a to f, k to o, t and v to z: no accounts service is built or started
+    stack/run --no-accounts         # a to f, k to o, t, v to z and ab: no accounts service is built or started
     stack/run --accounts            # g to j, p to s, u and aa: the scenarios that sign a person in
     stack/run --keep                # leave the run's directory and processes
     stack/run --stop DIR            # stop a stack that was kept, and remove its directory

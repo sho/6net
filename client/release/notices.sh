@@ -16,9 +16,11 @@ out=${2:?usage: notices.sh BINARY OUT}
 
 rule() { printf '%s\n' "================================================================================"; }
 
-# The licence files at the top of a directory, in a stable order.
+# The licence files at the top of a directory, whole and in a stable order. A
+# module's NOTICE is one of them: Apache-2.0 asks that it travels with the
+# licence. A Go source file with such a name is not.
 licences() {
-  find "$1" -maxdepth 1 -type f \( -iname 'LICEN[SC]E*' -o -iname 'COPYING*' \
+  find "$1" -maxdepth 1 -type f ! -name '*.go' \( -iname 'LICEN[SC]E*' -o -iname 'COPYING*' \
     -o -iname 'NOTICE*' -o -iname 'PATENTS*' -o -iname 'UNLICENSE*' \) | LC_ALL=C sort
 }
 

@@ -177,6 +177,11 @@ defmodule SixnetAccounts.OrgsTest do
       assert Orgs.for_member(bob, org.slug) == {:error, :not_found}
     end
 
+    test "by a slug with a NUL byte is of no organisation", %{bob: bob, org: org} do
+      for slug <- [<<0>>, org.slug <> <<0>>, <<0>> <> org.slug],
+          do: assert(Orgs.for_member(bob, slug) == {:error, :not_found})
+    end
+
     test "of someone else's organisation is nobody there", %{org: org} do
       stranger = account!()
       assert Orgs.rename(stranger, org.id, "Mine") == {:error, :not_found}
