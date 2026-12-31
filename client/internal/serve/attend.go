@@ -178,18 +178,12 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 	admit := egress.NewAdmitClient(g, base, a.Identity.NodeCredential)
 
 	exits := egress.NewRelays(a.Session.Node, admit, logf)
-	defer exits.StopAll()
-
 	forwarder := forwarding(opts, a, logf)
-	if forwarder != nil {
-		defer forwarder.Stop()
-	}
-
 	local, err := serveMachine(opts, a.Session.Node, logf)
 	if err != nil {
 		return err
 	}
-	defer local.stop()
+	defer end(exits, forwarder, local)
 
 	refreshHook := func(document *config.Document) {
 		if opts.Lifecycle != nil {
@@ -226,6 +220,19 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 		refreshHook(document)
 		exits.Retry()
 	})
+}
+
+// end stops what the node serves, before the node is closed. Each part tells its
+// peers and takes its time over it, one after the other, for they share the way
+// out. None takes a new connection meanwhile: the shares and the forward stopped
+// with the daemon's context, and the exits are told first.
+func end(exits *egress.Relays, forwarder *forward.Forwarder, local *machine) {
+	exits.Leave()
+	local.stop()
+	if forwarder != nil {
+		forwarder.Stop()
+	}
+	exits.StopAll()
 }
 
 // follow runs the config channel: apply on every new document, and refresh on

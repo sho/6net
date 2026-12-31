@@ -1,11 +1,14 @@
 package egress
 
 import (
+	"context"
 	"fmt"
+	"net/http"
 	"slices"
 	"sync"
 
 	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/parting"
 	"github.com/sho/6net/client/internal/tsnode"
 )
 
@@ -21,8 +24,8 @@ import (
 // one listener is still a stop and a start, because a listener is bound to
 // one port on one address and there is nothing to move.
 //
-// It is the config loop's own: Apply, Retry and StopAll are called one at a
-// time, from there or once it has ended.
+// It is the config loop's own: Apply, Retry, Leave and StopAll are called one
+// at a time, from there or once it has ended.
 type Relays struct {
 	// Listen binds a listener, and Wire turns a document into what a relay
 	// is built from. NewRelays gives both as the node's own.
@@ -32,6 +35,10 @@ type Relays struct {
 	// and which clients a relay had no place for. A relay says that while it
 	// serves, so Log is called from more than one place at once.
 	Log func(format string, args ...any)
+	// Ask is whether a client's node answers, which StopAll asks between the
+	// connections it resets (parting.Ask). With none nobody is asked, and they
+	// are all reset at once.
+	Ask parting.Ask
 
 	running map[listener]*Serving
 	// document is the last one applied, and literals is its list, which is
@@ -41,7 +48,14 @@ type Relays struct {
 	// unbound is every listener document names that could not be bound, and
 	// what was said of it.
 	unbound map[listener]string
+	// turns has room for atOnce reports, once the node is stopping.
+	turns chan struct{}
 }
+
+// atOnce is how many tunnels are reported at the same time, over all exits, while
+// others are still to be reset. It is as many connections as an HTTP client keeps
+// to one host, so the reports go by those and open no others.
+const atOnce = http.DefaultMaxIdleConnsPerHost
 
 // NewRelays is a node's exits, on the overlay as the node is on it. Nothing
 // is bound until a document is applied.
@@ -52,6 +66,7 @@ func NewRelays(node *tsnode.Node, admit *AdmitClient, log func(string, ...any)) 
 			return NewConfig(document, node, admit)
 		},
 		Log: log,
+		Ask: node.Ask,
 	}
 }
 
@@ -107,18 +122,41 @@ func (r *Relays) Retry() {
 	r.bind(r.Wire(r.document), missing, said)
 }
 
-// StopAll closes every listener and the tunnels open through it, as the node
-// does when it stops, and leaves nothing for Retry to bind.
-//
-// They are closed together, so the wait for close reports is the slowest
-// exit's and not the sum of them: stopWait at most, however many exits there
-// are.
-func (r *Relays) StopAll() {
+// Leave closes every listener and takes nothing new, as the node does first when
+// it is told to stop, and leaves nothing for Retry to bind. The tunnels that are
+// open are carried until StopAll, which is to follow.
+func (r *Relays) Leave() { r.leave() }
+
+// leave is Leave, and every connection that StopAll ends, one exit's after
+// another's.
+func (r *Relays) leave() (open []parting.Conn) {
 	r.unbound = nil
+	if r.turns == nil {
+		r.turns = make(chan struct{}, atOnce)
+	}
+	for _, l := range r.serving() {
+		open = append(open, r.running[l].leave(r.turns)...)
+	}
+	return open
+}
+
+// StopAll ends every exit of a node that stops: it does what Leave does, resets
+// the connections of all of them together, a few at a time, so that the clients
+// hear of it before the node is closed (parting.End), and waits for the tunnels
+// to report their close.
+//
+// The resets and the reports have parting.Limit together. A tunnel is reported
+// once both its ends have their reset, a few at a time beside the resets of
+// those after it (atOnce), and what is not reported when all are reset is then
+// reported together. A report that has no answer at the limit is given up.
+func (r *Relays) StopAll() {
+	ctx, cancel := context.WithTimeout(context.Background(), parting.Limit)
+	defer cancel()
+	parting.End(r.leave(), r.Ask, parting.Limit)
 
 	var stopping sync.WaitGroup
 	for _, serving := range r.running {
-		stopping.Go(serving.Stop)
+		stopping.Go(func() { serving.end(ctx) })
 	}
 	stopping.Wait()
 	clear(r.running)

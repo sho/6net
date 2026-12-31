@@ -2,6 +2,7 @@ package egress
 
 import (
 	"bufio"
+	"cmp"
 	"container/list"
 	"context"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/sho/6net/client/internal/carry"
 	"github.com/sho/6net/client/internal/listening"
+	"github.com/sho/6net/client/internal/parting"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/undelivered"
 )
@@ -116,7 +118,14 @@ type Relay struct {
 	cond     *sync.Cond
 	active   int
 	accepted map[net.Conn]struct{}
-	shutdown bool
+
+	// leaving is that nothing new is taken: no connection, and no request that
+	// has no answer yet.
+	leaving bool
+	// lives has every accepted connection until it is over.
+	lives map[net.Conn]*life
+	// turns is whose turn it is to report, where the relay is leaving (report).
+	turns chan struct{}
 
 	// waiting has each accepted connection whose request has neither a place
 	// nor a refusal yet, and waitingFrom has them by the address they came from,
@@ -130,12 +139,27 @@ type Relay struct {
 	places int
 	from   map[netip.Addr]int
 
-	// ctx is what the relay's onward work for a request runs on: who the
-	// peer is, the question to 6net, the lookup, the dial and the tunnel.
-	// Shutdown ends it, so a relay that is shut has nothing still under way
-	// for anybody.
+	// ctx is what a tunnel runs on, and asking what the relay's onward work for
+	// a request that has no answer yet does: who the peer is, the question to
+	// 6net, the lookup and the dial. Shutdown ends both, so a relay that is shut
+	// has nothing still under way for anybody, and leave ends asking alone.
+	ctx, asking  context.Context
+	cancel, stop context.CancelFunc
+}
+
+// life is one client's connection, from when it is accepted until it is over.
+type life struct {
+	conn net.Conn
+	// ctx ends when it is this connection's turn to be ended.
 	ctx    context.Context
 	cancel context.CancelFunc
+	// tunnel is that it has become one. It is then the tunnel's to reset.
+	tunnel bool
+	// came is how many had been accepted before it.
+	came uint64
+	// over is closed by done, once the client has been told how it ended.
+	over chan struct{}
+	done func()
 }
 
 // defaultHeaderDeadline bounds header reading, at a relay and at the loopback
@@ -224,7 +248,7 @@ func (r *Relay) WaitIdle() {
 // own time limit, and it is what the wait is for.
 func (r *Relay) Shutdown(ctx context.Context) error {
 	r.mu.Lock()
-	r.shutdown = true
+	r.leaving = true
 	for c := range r.accepted {
 		carry.Reset(c)
 	}
@@ -243,6 +267,87 @@ func (r *Relay) Shutdown(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// leave takes nothing new from now on, and is every connection there is that is
+// owed no answer, the oldest first, for whoever ends them (parting.End). Tunnels
+// are carried until then. A request that has no answer yet gets none: the onward
+// work for it ends here, and its client is reset when it is its turn. A refusal
+// that was given is an answer, and its client is not among them.
+//
+// What is over meanwhile is reported as turns has room, until Shutdown, which is
+// to follow: it ends what is still there, and waits for the reports.
+func (r *Relay) leave(turns chan struct{}) []parting.Conn {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.leaving, r.turns = true, turns
+	r.lifeLocked()
+	r.stop()
+
+	var lives []*life
+	for c, l := range r.lives {
+		if _, unanswered := r.accepted[c]; unanswered || l.tunnel {
+			lives = append(lives, l)
+		}
+	}
+	slices.SortFunc(lives, func(a, b *life) int { return cmp.Compare(a.came, b.came) })
+	open := make([]parting.Conn, 0, len(lives))
+	for _, l := range lives {
+		// One with no address of 6net's is with nobody who can be asked.
+		local, _ := tsnode.AddrPort(l.conn.LocalAddr())
+		far, _ := tsnode.AddrPort(l.conn.RemoteAddr())
+		open = append(open, parting.Conn{
+			Local: local.Addr(), Far: far.Addr(),
+			Cut: func() { r.cut(l) }, Over: l.over,
+		})
+	}
+	return open
+}
+
+// cut ends one connection of a relay that is leaving. A tunnel resets its own
+// two ends.
+func (r *Relay) cut(l *life) {
+	r.mu.Lock()
+	_, unanswered := r.accepted[l.conn]
+	r.mu.Unlock()
+	l.cancel()
+	if unanswered {
+		carry.Reset(l.conn)
+		l.done()
+	}
+}
+
+// ends closes a client's connection once its request is dealt with. One that got
+// no answer because the relay is leaving waits for its turn, and is reset then:
+// closed here, it would read the end of a stream.
+func (r *Relay) ends(l *life) {
+	r.mu.Lock()
+	_, unanswered := r.accepted[l.conn]
+	waits := r.leaving && unanswered
+	r.mu.Unlock()
+	if waits {
+		<-l.ctx.Done()
+	}
+	_ = l.conn.Close()
+	l.done()
+}
+
+// report says how an admitted request came out. It goes by the queues that the
+// resets go by, so while a relay is leaving the reports take turns, and fill none.
+// Once it is shut there are no more resets to come, and they all go.
+func (r *Relay) report(fact string, toHost, fromHost int64, reason string) {
+	r.mu.Lock()
+	turns, shut := r.turns, r.lifeLocked().Done()
+	r.mu.Unlock()
+	if turns != nil {
+		select {
+		case turns <- struct{}{}:
+			defer func() { <-turns }()
+		case <-shut:
+		}
+	}
+	// It has the admit client's own time limit, and does not end with the relay.
+	_ = r.Admit.Close(context.Background(), fact, toHost, fromHost, reason)
 }
 
 // SetLiteralAllow replaces the literals this relay may be asked for, while it
@@ -271,6 +376,7 @@ func (r *Relay) life() context.Context {
 func (r *Relay) lifeLocked() context.Context {
 	if r.ctx == nil {
 		r.ctx, r.cancel = context.WithCancel(context.Background())
+		r.asking, r.stop = context.WithCancel(r.ctx)
 	}
 	return r.ctx
 }
@@ -285,7 +391,7 @@ func (r *Relay) accept(c net.Conn) bool {
 	client := at.Addr()
 
 	r.mu.Lock()
-	if r.shutdown {
+	if r.leaving {
 		r.mu.Unlock()
 		carry.Reset(c)
 		return false
@@ -296,6 +402,7 @@ func (r *Relay) accept(c net.Conn) bool {
 			r.accepted = make(map[net.Conn]struct{})
 		}
 		r.accepted[c] = struct{}{}
+		r.liveLocked(c)
 		r.waitLocked(c, client)
 		r.active++
 	}
@@ -307,6 +414,22 @@ func (r *Relay) accept(c net.Conn) bool {
 		carry.Reset(out)
 	}
 	return out != c
+}
+
+func (r *Relay) liveLocked(c net.Conn) {
+	if r.lives == nil {
+		r.lives = make(map[net.Conn]*life)
+	}
+	l := &life{conn: c, came: r.came, over: make(chan struct{})}
+	l.ctx, l.cancel = context.WithCancel(r.lifeLocked())
+	l.done = sync.OnceFunc(func() {
+		l.cancel()
+		r.mu.Lock()
+		delete(r.lives, c)
+		r.mu.Unlock()
+		close(l.over)
+	})
+	r.lives[c] = l
 }
 
 // roomLocked makes room for c, which is client's, to wait. out is the
@@ -390,15 +513,17 @@ func (r *Relay) waitedLocked(c net.Conn) {
 }
 
 // refuse answers a request that is not let through. The answer is whole, and
-// handle closes the connection after it, so it is no longer Shutdown's to
-// reset. A relay that is shut has reset it, and answers nothing.
+// handle closes the connection after it, so it is no longer the relay's to
+// reset. A relay that is leaving, or is shut, answers nothing.
 func (r *Relay) refuse(c net.Conn, code int, reason string) {
 	r.mu.Lock()
-	shut := r.shutdown
-	delete(r.accepted, c)
+	leaving := r.leaving
+	if !leaving {
+		delete(r.accepted, c)
+	}
 	r.waitedLocked(c)
 	r.mu.Unlock()
-	if !shut {
+	if !leaving {
 		writeStatus(c, code, reason)
 	}
 }
@@ -485,13 +610,13 @@ func (r *Relay) Serve(ln net.Listener) error {
 }
 
 func (r *Relay) handle(client net.Conn) {
-	defer client.Close()
+	r.mu.Lock()
+	l, ctx := r.lives[client], r.asking
+	r.mu.Unlock()
+	defer r.ends(l)
 
-	// Everything asked or dialled for this request ends when the relay is
-	// shut. What is reported once the request is over is not: reported has
-	// the close reports, each inside the admit client's own time limit.
-	ctx := r.life()
-	reported := context.WithoutCancel(ctx)
+	// Everything asked or dialled for this request ends when the relay takes
+	// nothing new. What is reported once the request is over is not (report).
 
 	// The request must arrive within the header deadline; a peer that connects
 	// and says nothing is dropped instead of held. The deadline is lifted the
@@ -590,24 +715,30 @@ func (r *Relay) handle(client net.Conn) {
 	}
 	if err := hygiene(addrs); err != nil {
 		refuse(http.StatusForbidden, err.Error())
-		_ = r.Admit.Close(reported, decision.FactID, 0, 0, "hygiene_refused")
+		r.report(decision.FactID, 0, 0, "hygiene_refused")
 		return
 	}
 
 	upstream, err := r.dialPinned(ctx, addrs, port)
 	if err != nil {
 		refuse(http.StatusBadGateway, "upstream unreachable")
-		_ = r.Admit.Close(reported, decision.FactID, 0, 0, "upstream_unreachable")
+		r.report(decision.FactID, 0, 0, "upstream_unreachable")
 		return
 	}
 	defer upstream.Close()
 
+	if ctx.Err() != nil {
+		// The relay is leaving, and opens no more.
+		r.report(decision.FactID, 0, 0, "eof")
+		return
+	}
 	writeStatus(client, http.StatusOK, "")
 
-	// From here it is a tunnel, and Shutdown ends it through ctx: an end whose
+	// From here it is a tunnel, and is ended through its ctx: an end whose
 	// stream had not ended is reset, where closing it would say that it had.
 	r.mu.Lock()
 	delete(r.accepted, client)
+	l.tunnel = true
 	r.mu.Unlock()
 
 	// What the client said before it was answered is read already.
@@ -622,7 +753,7 @@ func (r *Relay) handle(client net.Conn) {
 	// waits for the answer then, and the tunnel is over once the host's system
 	// has what the client said. Until then the client keeps its place: the
 	// connection to the host is open for it.
-	carrying, over := context.WithCancel(ctx)
+	carrying, over := context.WithCancel(l.ctx)
 	defer over()
 	toHost, fromHost := carry.Noting(carrying, upstream, client, early, linger, func() {
 		go func() {
@@ -634,10 +765,11 @@ func (r *Relay) handle(client net.Conn) {
 	})
 
 	// The tunnel is over. Its report has its own time limit, and holds nobody
-	// else's place.
+	// else's place, nor the turn of the connections that end after it.
+	l.done()
 	give()
 
-	_ = r.Admit.Close(reported, decision.FactID, toHost, fromHost, "eof")
+	r.report(decision.FactID, toHost, fromHost, "eof")
 }
 
 // dialPinned dials exactly the addresses CheckResolved just cleared, in order,

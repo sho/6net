@@ -265,3 +265,27 @@ func TestTheLastFewAreAskedAfterWhereTheirAnswerWasCutShort(t *testing.T) {
 		}
 	})
 }
+
+// The first questions go out a batch at a time, and no batch waits for the
+// answers to the one before it. Nothing is cut before the last of them.
+func TestTheFirstQuestionsGoABatchAtATime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var nodes []netip.Addr
+		after := map[netip.Addr]time.Duration{}
+		for n := range 2*batch + 1 {
+			nodes = append(nodes, far(n))
+			after[far(n)] = 0
+		}
+		delete(after, far(0)) // which is gone
+		o := newOverlay(after)
+		End(o.open(1, nodes...), o.ask, Limit)
+		for n, node := range nodes {
+			if want := time.Duration(n/batch) * apart; o.asked[node][0] != want {
+				t.Errorf("node %d was asked after %s, want %s", n, o.asked[node][0], want)
+			}
+			if o.cuts[n] < 2*apart {
+				t.Errorf("connection %d was cut after %s, before the last question at %s", n, o.cuts[n], 2*apart)
+			}
+		}
+	})
+}

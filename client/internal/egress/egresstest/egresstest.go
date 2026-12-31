@@ -496,6 +496,21 @@ func (r *Rig) Asked(address string, port uint16, target string) (*Tunnel, int) {
 	return &Tunnel{t: r.t, conn: conn, reader: reader}, response.StatusCode
 }
 
+// Dial is a connection to the exit at the address and port, on which nothing has
+// been said.
+func (r *Rig) Dial(address string, port uint16) net.Conn {
+	r.t.Helper()
+	r.mu.Lock()
+	at := r.bound[netip.AddrPortFrom(netip.MustParseAddr(address), port)]
+	r.mu.Unlock()
+	conn, err := net.DialTimeout("tcp", at.Addr().String(), 2*time.Second)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
 // Open opens a tunnel that must be let through.
 func (r *Rig) Open(address string, port uint16, target string) *Tunnel {
 	r.t.Helper()
@@ -514,9 +529,16 @@ func (r *Rig) Refused(address string, port uint16, target, what string) {
 	}
 }
 
-// Gone is an exit that is not there: nothing answers at its address and port.
+// Gone is an exit that is not there: its listener is closed, and nothing answers
+// at its address and port.
 func (r *Rig) Gone(address string, port uint16, what string) {
 	r.t.Helper()
+	r.mu.Lock()
+	held := r.bound[netip.AddrPortFrom(netip.MustParseAddr(address), port)]
+	r.mu.Unlock()
+	if held != nil && !held.closed() {
+		r.t.Errorf("%s is still bound", what)
+	}
 	if _, status := r.Asked(address, port, "example.test:443"); status != 0 {
 		r.t.Errorf("%s still answers: a request to it was answered %d", what, status)
 	}

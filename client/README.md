@@ -2270,23 +2270,31 @@ leases", below).
   ordinary way, and the caller is reset. Where one end
   breaks the other is given what the first had said and then reset: it reads
   an error and not the end of the stream. A relay that is closed resets both
-  ends of its tunnels at once, and a caller whose request has no answer yet. A
+  ends of its tunnels, and a caller whose request has no answer yet. A
   request it had refused is answered whole. A listener is closed, with every
   tunnel open through it, when the node's document no longer names it: the
   service's approval was withdrawn, the service was removed, or it moved to
-  another port or address. The node says one line for each: `egress: closed
-  <organization> [<address>]:<port> and the tunnels open through it: this
-  node's document no longer names it`. Another organization's listener on the
-  same node is left alone, with its tunnels. A listener that cannot be bound
-  leaves the others serving, and the document is applied. The node says once,
-  and again when the reason is another, `egress: <organization>
-  [<address>]:<port> is not bound, and is tried again while this node's
-  document names it: <reason>`, and it
-  tries again on each poll that finds nothing new, which on an idle node is
-  about twice a minute. That line is the only place it is said: `6net status`
+  another port or address. Its tunnels are reset at once then. When the client
+  stops, its listeners are closed first and the tunnels carry on until it is
+  their turn: they are reset sixteen at a time, over all its exits, and the
+  callers' devices are asked for an answer before the next. Each tunnel is
+  reported to 6net once it is reset, two at a time while others are still to
+  be, and the rest when all are. The resets and the reports have three seconds
+  together. What is still open shortly before the end of them is reset at
+  once, and a report that has no answer at the end is given up. Most callers
+  hear the reset, and not always all: it is sent once. The node says one line
+  for each: `egress: closed <organization> [<address>]:<port> and the tunnels
+  open through it: this node's document no longer names it`. Another
+  organization's listener on the same node is left alone, with its tunnels. A
+  listener that cannot be bound leaves the others serving, and the document is
+  applied. The node says once, and again when the reason is another, `egress:
+  <organization> [<address>]:<port> is not bound, and is tried again while
+  this node's document names it: <reason>`, and it tries again on each poll
+  that finds nothing new, which on an idle node is about twice a minute. That
+  line is the only place it is said: `6net status`
   lists the service as the document has it, approved, and does not say that it
   is not bound. A relay's work for a request that has no answer yet ends
-  when the relay is closed, and its dial to a destination has a time limit:
+  when its listener is closed, and its dial to a destination has a time limit:
   ten seconds for each address the name resolved to. The list of IP literals
   in a node's document is given to every relay the node runs, with each
   document, and the next request is judged by the new list. It is one list,
