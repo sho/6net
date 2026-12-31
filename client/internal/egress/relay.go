@@ -138,10 +138,11 @@ type Relay struct {
 	cancel context.CancelFunc
 }
 
-// defaultHeaderDeadline bounds header reading. Generous — an honest client
-// writes its CONNECT the moment the overlay connection is up, even over a
-// relayed path — but finite, so a peer that connects and then says nothing is
-// dropped rather than holding a goroutine for as long as it likes.
+// defaultHeaderDeadline bounds header reading, at a relay and at the loopback
+// proxy. Generous — an honest client writes its CONNECT the moment the overlay
+// connection is up, even over a relayed path — but finite, so a peer that
+// connects and then says nothing is dropped rather than holding a goroutine for
+// as long as it likes.
 const defaultHeaderDeadline = 10 * time.Second
 
 // maxRequest is how long a request may be, at a relay and at the loopback

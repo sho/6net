@@ -30,6 +30,11 @@ import (
 //
 // An empty Allow forwards everything: "we were told no hint" is not "deny".
 //
+// The relay is dialled once a program's request is whole, and the program has
+// the time for it that the relay would give it. How many programs are still
+// sending theirs has no limit of its own: each holds one connection of this
+// process for that time at the most, and only this machine can reach the proxy.
+//
 // Closing its listener ends none of the connections it carries. Drain does.
 type Preflight struct {
 	Allow     []string
@@ -152,8 +157,9 @@ const batch = 16
 // relay that is under way: both ends of each are reset. It returns once the
 // relay's node has heard so, so that the node here can be closed, or when it
 // has had all of within. From when it begins no program gets a tunnel. A proxy
-// that never went to the relay has said nothing, and is not waited for, and
-// neither is a program that has connected and not asked for anything.
+// that never went to the relay has said nothing, and is not waited for. Neither
+// is a program whose request is not whole: it is refused if it finishes it, and
+// closed when its time is up.
 //
 // A reset is sent once, and is only queued on the node when a connection is
 // over. The relay keeps the tunnel, and its place, where it is lost: a node
@@ -224,12 +230,19 @@ func (p *Preflight) Serve(ln net.Listener) error {
 func (p *Preflight) handle(client net.Conn) {
 	defer client.Close()
 
-	// Only the request is read within the limit, as at the relay.
+	// Only the request is read within the limits, as at the relay. A program
+	// that has not finished it in time is closed, and answered nothing.
+	_ = client.SetReadDeadline(time.Now().Add(defaultHeaderDeadline))
 	br := bufio.NewReader(io.LimitReader(client, maxRequest))
 	req, err := http.ReadRequest(br)
 	if err != nil {
 		return
 	}
+	_ = client.SetReadDeadline(time.Time{})
+	// A CONNECT is whole at the end of its header, whatever that says of a
+	// body: what follows is the tunnel's. To send a body on would be to wait for
+	// the program with a connection to the relay open.
+	req.Body, req.ContentLength, req.TransferEncoding, req.Trailer = http.NoBody, 0, nil, nil
 	if req.Method != http.MethodConnect {
 		writeStatus(client, http.StatusMethodNotAllowed, "only CONNECT")
 		return
@@ -282,7 +295,7 @@ func (p *Preflight) handle(client net.Conn) {
 	defer upstream.Close()
 	p.alive.Ask(upstream)
 
-	// Forwarded verbatim: the relay re-parses the request line itself, and
+	// The request line is forwarded as it came: the relay parses it itself, and
 	// rewriting it here would put a second opinion in the path.
 	if err := req.Write(upstream); err != nil {
 		// The relay is gone, and nobody has answered: the program reads that,

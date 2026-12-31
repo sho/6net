@@ -339,7 +339,8 @@ func TestAConnectionIsNeverCountedAsNeither(t *testing.T) {
 }
 
 // A connection that gave way while its request was being looked at is given no
-// place, and 6net is not asked about it.
+// place, and 6net is not asked about it. What is said of it is that it was
+// before its request, and nothing of a tunnel.
 func TestAConnectionThatGaveWayGetsNoPlace(t *testing.T) {
 	d := newDoor(t, 2, 2)
 	who := inquiry{asked: make(chan struct{}), told: make(chan struct{})}
@@ -359,6 +360,15 @@ func TestAConnectionThatGaveWayGetsNoPlace(t *testing.T) {
 	})
 	if all, _ := d.taken(); all != 0 || d.admits.Load() != 0 {
 		t.Errorf("it has a place (%d), or 6net was asked about it (%d)", all, d.admits.Load())
+	}
+	said := d.said()
+	if len(said) == 0 {
+		t.Error("the node said nothing of a connection that gave way")
+	}
+	for _, line := range said {
+		if !strings.Contains(line, "before its request") {
+			t.Errorf("the node said %q of a connection that only gave way", line)
+		}
 	}
 }
 

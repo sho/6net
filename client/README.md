@@ -2297,14 +2297,15 @@ leases", below).
   and the relay finds its client gone by asking (below). A program that only
   waits keeps its tunnel and has its answer, within the same limits. When the
   proxy's node stops, each program with a connection open through it is reset,
-  and so is the relay's side. The node stays up for that, for a second at
-  most: it resets a few connections at a time, the oldest first, and asks the
-  relay's node for an answer before the next few and after the last, and a
-  program that asks for a tunnel meanwhile gets none. What is still open
-  towards the end of that second is reset at once. Those resets may not
-  arrive, and neither may one that is sent while other tunnels fill the way to
-  the relay. The relay then has a client that is gone without a word, and
-  gives its places back as it does for one (below).
+  and so is the relay's side. A side that has had the end of its stream already
+  has all of it, and is closed the ordinary way. The node stays up for that,
+  for a second at most: it resets a few connections at a time, the oldest
+  first, and asks the relay's node for an answer before the next few and after
+  the last, and a program that asks for a tunnel meanwhile gets none. What is
+  still open towards the end of that second is reset at once. Those resets may
+  not arrive, and neither may one that is sent while other tunnels fill the
+  way to the relay. The relay then has a client that is gone without a word,
+  and gives its places back as it does for one (below).
 - **How many tunnels an exit relay carries.** At most 1024 at once for each
   organization the node is an exit for, and at most 256 of them from one
   client address. One more is answered `429 Too Many Requests`, with
@@ -2318,20 +2319,29 @@ leases", below).
   when its tunnel is over. Where a client that had finished sending is gone, its
   tunnel is over once the host's system has what the client said, whether or not
   the host has answered, and at the latest ten minutes after the relay found the
-  client gone. A request that cannot be read, that is for an IP literal that is
-  not allowed, or whose sender the relay cannot name, takes none. A connection
-  waits until its request is read and has a place or a refusal. At most 1024
-  wait at once for each organization, and at most 256 of them from one client
-  address, beside the places. One more from an address
-  that has 256 waiting is reset before anything on it is read. Where 1024
-  wait, the address that has the most of them gives way to one that has at
-  least two fewer: its oldest waiting connection is reset, and the new one
-  waits. Where no address has that many more, the new one is reset. The log
+  client gone. The relay looks for that once it has read the end of what the
+  client said, and it reads on only as the host takes what came before. So a
+  host that takes nothing keeps the client's place for as long as that end is
+  not read, and the ten minutes do not start before then. A request that
+  cannot be read, that is for an IP literal that is not allowed, or whose
+  sender the relay cannot name, takes none. A connection waits until its
+  request is read and has a place or a refusal. At most 1024 wait at once for
+  each organization, and at most 256 of them from one client address, beside
+  the places. One more from an address that has 256 waiting is reset before
+  anything on it is read. Where 1024 wait, the address that has the most of
+  them gives way to one that has at least two fewer: its oldest waiting
+  connection is reset, and the new one waits. Where no address has that many
+  more, the new one is reset. The log
   says `refused <client> before its request: <reason>`, about the address
   whose connection was reset, as often as it says the line above and counted
-  apart from it. A connection that has sent no request after ten seconds is
-  closed. A request may be 64 KiB long, at the relay and at the loopback
-  proxy; a longer one is ended. A tunnel is not closed for
+  apart from it. A connection whose request is not whole after ten seconds is
+  closed, with no answer. A request may be 64 KiB long; a longer one is ended.
+  Both hold at the relay and at the loopback proxy, which dials the relay once
+  it has the whole request: a program that is still sending one has nothing at
+  the relay, and a proxy that stops does not wait for it. How many may be
+  sending theirs to the proxy at once has no limit: each has ten seconds at the
+  most, and the proxy listens on loopback only. A request is whole at the end
+  of its header, and what follows is the tunnel's. A tunnel is not closed for
   being quiet while neither end has finished, so a client can keep all 256 of
   its places for as long as it likes, and an address that has none left is
   refused while others are not. A client whose machine is gone without a word
