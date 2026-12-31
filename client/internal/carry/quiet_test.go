@@ -1,0 +1,333 @@
+package carry
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/sho/6net/client/internal/undelivered"
+	"github.com/sho/6net/client/internal/undelivered/undeliveredtest"
+)
+
+// balks is a side that says nothing, and takes nothing until it is told to.
+type balks struct {
+	net.Conn // the carrying's end of a pipe, which holds nothing
+	far      net.Conn
+
+	asked     chan struct{} // closed by the first write
+	askedOnce sync.Once
+	over      chan struct{} // closed once it was told how its stream came out
+	overOnce  sync.Once
+	how       string
+}
+
+func newBalks(t *testing.T) *balks {
+	near, far := net.Pipe()
+	t.Cleanup(func() { near.Close(); far.Close() })
+	return &balks{Conn: near, far: far, asked: make(chan struct{}), over: make(chan struct{})}
+}
+
+func (b *balks) is(how string) { b.overOnce.Do(func() { b.how = how; close(b.over) }) }
+
+func (b *balks) Write(p []byte) (int, error) {
+	b.askedOnce.Do(func() { close(b.asked) })
+	return b.Conn.Write(p)
+}
+func (b *balks) CloseWrite() error { b.is("ended"); return nil }
+func (b *balks) Reset() error      { b.is("reset"); return b.Conn.Close() }
+func (b *balks) Close() error      { b.is("closed"); return b.Conn.Close() }
+
+// takes is everything that is still to come, and how it came out. Between two
+// reads of some bytes it pauses.
+func (b *balks) takes(t *testing.T, some int, pause time.Duration) ([]byte, string) {
+	t.Helper()
+	var got []byte
+	read := make(chan struct{})
+	go func() {
+		defer close(read)
+		for buf := make([]byte, some); ; time.Sleep(pause) {
+			n, err := b.far.Read(buf)
+			if got = append(got, buf[:n]...); err != nil {
+				return
+			}
+		}
+	}()
+	select {
+	case <-b.over:
+	case <-time.After(30 * time.Second):
+		t.Fatal("nobody said how its stream came out")
+	}
+	b.Conn.Close()
+	<-read
+	return got, b.how
+}
+
+func aPort(t *testing.T) (far, here net.Conn) { return pair(t) }
+
+func aSocket(t *testing.T) (far, here net.Conn) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "carry") // t.TempDir is too long a path for a socket
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	ln, err := net.Listen("unix", filepath.Join(dir, "s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if here, err = net.Dial("unix", ln.Addr().String()); err != nil {
+		t.Fatal(err)
+	}
+	if far, err = ln.Accept(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { far.Close(); here.Close() })
+	return far, here
+}
+
+// quietly carries a connection, first as the program's and then as the peer's,
+// with a side that takes nothing. test has the far end of the connection, which
+// has said spoken: part of that waits in a write, and the rest is not read.
+func quietly(t *testing.T, name string, open func(*testing.T) (far, here net.Conn), most limits,
+	test func(t *testing.T, far, here net.Conn, to *balks, done <-chan struct{})) {
+	for _, who := range []string{"the program", "the peer"} {
+		t.Run(name+", "+who, func(t *testing.T) {
+			t.Parallel()
+			far, here := open(t)
+			to := newBalks(t)
+			ctx, stop := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if who == "the program" {
+					both(ctx, here, to, nil, most, func() {})
+				} else {
+					both(ctx, to, here, nil, most, func() {})
+				}
+			}()
+			t.Cleanup(func() { stop(); <-done })
+			half := len(spoken) / 2
+			says(t, far, spoken[:half])
+			<-to.asked
+			says(t, far, spoken[half:])
+			test(t, far, here, to, done)
+		})
+	}
+}
+
+var spoken = string(bytes.Repeat([]byte("01234567"), 1<<9))
+
+// looks is long enough for a waiting write's other side to have been looked at.
+const looks = undelivered.Often + undelivered.Often/2
+
+func becomes(t *testing.T, conn net.Conn, want undelivered.Far) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); undelivered.Look(conn) != want; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("its far side is %v, want %v", undelivered.Look(conn), want)
+		}
+	}
+}
+
+// A side that breaks while the other takes nothing and says nothing is missed,
+// though nobody reads it then. The other has its time to take what it is owed,
+// and is reset.
+func TestABreakIsSeenWhileTheOtherSideTakesNothing(t *testing.T) {
+	quietly(t, "a port", aPort, limits{linger: 300 * time.Millisecond, silence: long},
+		func(t *testing.T, far, _ net.Conn, to *balks, done <-chan struct{}) {
+			breaks(t, far.(*net.TCPConn))
+			soon(t, done)
+			if to.how != "reset" {
+				t.Errorf("the other was %s, want it reset", to.how)
+			}
+		})
+}
+
+// Between two of the system's own connections, with every buffer on the way
+// full.
+func TestABreakIsSeenWhereNothingFitsAnyMore(t *testing.T) {
+	for _, who := range []string{"the program", "the peer"} {
+		t.Run(who, func(t *testing.T) {
+			t.Parallel()
+			c := carries(t, limits{linger: 300 * time.Millisecond, silence: long})
+			far := c.program
+			if who == "the peer" {
+				far = c.peer
+			}
+			for wrote := 0; ; {
+				_ = far.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
+				n, err := far.Write(make([]byte, 64<<10))
+				if wrote += n; err != nil {
+					break
+				}
+				if wrote > noRoom {
+					t.Fatal("there is room for all of it: this test needs a copy that waits")
+				}
+			}
+			breaks(t, far)
+			c.over()
+		})
+	}
+}
+
+// A side that finishes the ordinary way has said all it had to say, and the
+// other may pause for longer than the linger and still has all of it, and its
+// end. So it is where the system has forgotten the connection by then and
+// resets it, and where a Unix socket does not say how it came to be closed.
+func TestAnEndIsWholeForASideThatPauses(t *testing.T) {
+	most := limits{linger: 100 * time.Millisecond, silence: long}
+	whole := func(t *testing.T, to *balks) {
+		t.Helper()
+		select {
+		case <-to.over:
+			t.Fatalf("the other was %s before it had taken anything", to.how)
+		case <-time.After(looks):
+		}
+		if got, how := to.takes(t, 512, 0); string(got) != spoken || how != "ended" {
+			t.Errorf("the other had %d bytes and was %s, want %d and their end", len(got), how, len(spoken))
+		}
+	}
+	quietly(t, "a port", aPort, most, func(t *testing.T, far, here net.Conn, to *balks, _ <-chan struct{}) {
+		_ = far.Close()
+		becomes(t, here, undelivered.Finished)
+		whole(t, to)
+	})
+	quietly(t, "a socket", aSocket, most, func(t *testing.T, far, here net.Conn, to *balks, _ <-chan struct{}) {
+		_ = far.Close()
+		becomes(t, here, undelivered.Closed)
+		whole(t, to)
+	})
+	// What a system does about a minute after its program closed: the end first,
+	// and then a reset.
+	quietly(t, "a port, reset afterwards", aPort, most, func(t *testing.T, far, here net.Conn, to *balks, _ <-chan struct{}) {
+		finishes(t, far.(*net.TCPConn))
+		time.Sleep(looks)
+		breaks(t, far.(*net.TCPConn))
+		becomes(t, here, undelivered.Broke)
+		whole(t, to)
+	})
+	// The other learns that the connection is over by saying something on it.
+	quietly(t, "a port, reset afterwards and written to", aPort, most, func(t *testing.T, far, here net.Conn, to *balks, _ <-chan struct{}) {
+		finishes(t, far.(*net.TCPConn))
+		time.Sleep(looks)
+		breaks(t, far.(*net.TCPConn))
+		becomes(t, here, undelivered.Broke)
+		if _, err := to.far.Write([]byte("are you there")); err != nil {
+			t.Fatal(err)
+		}
+		whole(t, to)
+	})
+	quietly(t, "a port that is forgotten", aPort, most, func(t *testing.T, far, here net.Conn, to *balks, _ <-chan struct{}) {
+		undeliveredtest.HangsUp(t, far)
+		time.Sleep(looks)
+		undelivered.Ask(here)
+		becomes(t, here, undelivered.Broke)
+		whole(t, to)
+	})
+}
+
+// A side that takes nothing for the silence, once the other is seen to have
+// finished, is given up. One that takes a little at a time may take longer than
+// that over all of it.
+func TestAnEndGivesTheOtherSideTheSilenceToTakeSomethingIn(t *testing.T) {
+	for name, open := range map[string]func(*testing.T) (far, here net.Conn){"a port": aPort, "a socket": aSocket} {
+		quietly(t, name+", nothing is taken", open, limits{linger: long, silence: time.Second},
+			func(t *testing.T, far, _ net.Conn, to *balks, done <-chan struct{}) {
+				_ = far.Close()
+				soon(t, done)
+				if to.how != "reset" {
+					t.Errorf("the other was %s, want it reset", to.how)
+				}
+			})
+		quietly(t, name+", a little is", open, limits{linger: long, silence: 3 * time.Second},
+			func(t *testing.T, far, _ net.Conn, to *balks, _ <-chan struct{}) {
+				_ = far.Close()
+				time.Sleep(looks)
+				began := time.Now()
+				got, how := to.takes(t, len(spoken)/8, 700*time.Millisecond)
+				if string(got) != spoken || how != "ended" {
+					t.Errorf("the other had %d bytes and was %s, want %d and their end", len(got), how, len(spoken))
+				}
+				if took := time.Since(began); took < 3*time.Second {
+					t.Fatalf("it took %s over it: this test needs more than the silence", took)
+				}
+			})
+	}
+}
+
+// answers is a connection that says for itself what has become of its far side,
+// and keeps when it was asked.
+type answers struct {
+	net.Conn
+	began time.Time
+	far   undelivered.Far
+	when  []time.Duration
+}
+
+func (a *answers) Far() undelivered.Far {
+	a.when = append(a.when, time.Since(a.began))
+	return a.far
+}
+
+// The other side is looked at every two seconds while a write waits, and at no
+// other time, and once there is something to see no more.
+func TestTheOtherSideIsLookedAtOnlyWhileAWriteWaits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		near, far := net.Pipe()
+		defer near.Close()
+		defer far.Close()
+		from := &answers{began: time.Now()}
+		out := &lookout{from: endOf(from), to: endOf(near), most: patient}
+		writes := func(waits time.Duration) {
+			t.Helper()
+			go func() {
+				time.Sleep(waits)
+				_, _ = io.ReadFull(far, make([]byte, 1))
+			}()
+			if _, err := out.Write([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writes(0)
+		time.Sleep(time.Minute)
+		for range 10 {
+			writes(time.Second)
+		}
+		if len(from.when) != 0 {
+			t.Fatalf("it was looked at after %v, though no write waited for two seconds", from.when)
+		}
+		from.began = time.Now()
+		writes(5 * time.Second)
+		time.Sleep(time.Minute)
+		if len(from.when) != 2 || from.when[0] != 2*time.Second || from.when[1] != 4*time.Second {
+			t.Errorf("it was looked at after %v, want 2s and 4s", from.when)
+		}
+		from.far, from.when = undelivered.Finished, nil
+		writes(5 * time.Second)
+		writes(5 * time.Second)
+		if len(from.when) != 1 {
+			t.Errorf("once it had finished it was looked at %d times, want once", len(from.when))
+		}
+
+		// A side that was told its own end has a connection that says it is over
+		// when both have finished. The other has its limit from its own end.
+		from.far, from.when = undelivered.Broke, nil
+		near, far = net.Pipe() // the first has a limit by now
+		defer near.Close()
+		defer far.Close()
+		out = &lookout{from: endOf(from), to: endOf(near), most: patient}
+		out.from.whole = true
+		writes(5 * time.Second)
+		if len(from.when) != 0 {
+			t.Errorf("a side that was told its end was looked at after %v", from.when)
+		}
+	})
+}

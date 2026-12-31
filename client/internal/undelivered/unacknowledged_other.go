@@ -12,3 +12,9 @@ func isOver(int) bool { return false }
 
 // hungUp cannot tell here.
 func hungUp(int) bool { return false }
+
+// farOfPort cannot tell here.
+func farOfPort(int) Far { return There }
+
+// farOfSocket cannot tell here.
+func farOfSocket(int) Far { return There }

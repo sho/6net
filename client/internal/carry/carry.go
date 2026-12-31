@@ -17,9 +17,17 @@
 // with what it has. One that is gone is owed nothing, though it had ended its
 // stream and nobody reads it any more. Stopping the carrying waits for nobody.
 //
-// **Nothing is carried for ever once a side is done.** While both sides are
-// open a connection may be as quiet as it likes. When one has ended its stream,
-// or takes no more, the other has the limits below.
+// **Nothing is carried for ever once a side is seen to be done.** While both
+// sides are open a connection may be as quiet as it likes. When one has ended its
+// stream, or takes no more, the other has the limits below. That holds too where
+// the other takes nothing, so that what the first said last is not read yet:
+// while a write waits, the side it came from is looked at every two seconds
+// (lookout).
+//
+// An end that has not arrived is not seen. A side can hang up with more still
+// unsent than this end's system has room for, and that looks the same as one
+// that is there and waits. Such a connection is carried for as long as the side
+// that takes nothing is there.
 //
 // What cannot be seen cannot be passed on. A program that is killed with
 // nothing unread is closed by its system the ordinary way, which reads as an
@@ -66,6 +74,11 @@ const Linger = 30 * time.Second
 // answer has not ended. The other has the whole of what it was told, and its
 // end, and is closed the ordinary way: it learns that nobody listens any more
 // when it next says something.
+//
+// It is also how long a side may take nothing at a time while the other, which
+// has ended its stream, still has something unread here. There is no limit on
+// how long all of it takes. The same goes where the other has closed a Unix
+// socket, which does not say whether it had finished.
 //
 // A side that has ended its stream may have hung up, which looks the same from
 // here, and nobody would say so again. Ten minutes is what a gateway gives the
@@ -127,7 +140,7 @@ func both(ctx context.Context, program, peer net.Conn, early []byte, most limits
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		defer close(peerDone)
-		n, how := pass(here, io.MultiReader(bytes.NewReader(early), there))
+		n, how := pass(io.MultiReader(bytes.NewReader(early), there), &lookout{from: there, to: here, most: most})
 		toProgram = n
 		if how == refused {
 			// What the program had still to say, and how it ended, is the
@@ -145,7 +158,7 @@ func both(ctx context.Context, program, peer net.Conn, early []byte, most limits
 		over(here, there, how, most)
 	})
 	wg.Go(func() {
-		n, how := pass(there, here)
+		n, how := pass(here, &lookout{from: here, to: there, most: most})
 		toPeer = n
 		if how == refused {
 			// The peer is gone, and the other direction finds out how. Until
@@ -188,8 +201,8 @@ const (
 	refused
 )
 
-// pass copies from src to dst until one of them is done with.
-func pass(dst *end, src io.Reader) (n int64, how outcome) {
+// pass copies from src to a side until one of them is done with.
+func pass(src io.Reader, dst *lookout) (n int64, how outcome) {
 	buf := make([]byte, 32<<10)
 	for {
 		got, err := src.Read(buf)
@@ -203,6 +216,70 @@ func pass(dst *end, src io.Reader) (n int64, how outcome) {
 		if err != nil {
 			return n, whyRead(err)
 		}
+	}
+}
+
+// lookout writes to one side what the other said, and looks after the other
+// while a write waits. Nobody reads it then, so that it has finished, or broke,
+// would not be noticed for as long as the first takes nothing.
+//
+// It only looks, and only then: a side that is read says itself what becomes of
+// it. What it sees sets a limit on the writes, and nothing is closed here.
+type lookout struct {
+	from, to *end
+	most     limits
+
+	mu      sync.Mutex
+	timer   *time.Timer
+	waiting bool
+	// over says there is no more to look for.
+	over bool
+}
+
+func (l *lookout) Write(b []byte) (int, error) {
+	l.wait(true)
+	defer l.wait(false)
+	return l.to.Write(b)
+}
+
+func (l *lookout) wait(waiting bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.waiting = waiting
+	switch {
+	case l.over:
+	case !waiting:
+		l.timer.Stop()
+	case l.timer == nil:
+		l.timer = time.AfterFunc(undelivered.Often, l.look)
+	default:
+		l.timer.Reset(undelivered.Often)
+	}
+}
+
+func (l *lookout) look() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.waiting || l.over {
+		return
+	}
+	l.over = true
+	if l.from.toldItsEnd() {
+		// The side that takes nothing has ended its own stream, and has its
+		// limit already (waits).
+		return
+	}
+	switch undelivered.Look(l.from.Conn) {
+	case undelivered.There:
+		l.over = false
+		l.timer.Reset(undelivered.Often)
+	case undelivered.Finished:
+		l.from.finished.Store(true)
+		l.to.takesWithin(l.most.silence, 0)
+	case undelivered.Closed:
+		l.to.takesWithin(l.most.silence, 0)
+	case undelivered.Broke:
+		l.to.takesWithin(l.most.linger, l.most.silence)
 	}
 }
 
@@ -255,6 +332,11 @@ func gone(refuses, other *end, most limits) {
 		return
 	}
 	refuses.saysWithin(most.silence)
+	if refuses.finished.Load() {
+		// It refuses because it is over, and it had finished before.
+		other.takesWithin(most.silence, 0)
+		return
+	}
 	longest := most.silence
 	if _, unix := refuses.Conn.(*net.UnixConn); unix {
 		longest = 0
@@ -269,6 +351,11 @@ func gone(refuses, other *end, most limits) {
 // meets it, and every read after that says the end of the stream. The first may
 // be the write of the copy going the other way. So a read that is told the
 // stream has ended asks what became of the writes first (brokeWriting).
+//
+// A far side that was seen to have ended its stream (finished) has ended it,
+// whatever the system says of the connection by the time all of it is read: a
+// system forgets a connection its program has closed, and resets it when it is
+// asked about it.
 //
 // One copy reads it and one writes it, and it may be ended from either.
 type end struct {
@@ -292,6 +379,10 @@ type end struct {
 	limiting sync.Mutex
 	hears    atomic.Int64
 	takes    atomic.Pointer[patience]
+
+	// finished says the far side was seen to have ended its stream before that
+	// was read.
+	finished atomic.Bool
 
 	// refuses says a write was refused, so nothing is on its way to the far
 	// side.
@@ -372,7 +463,13 @@ func (e *end) Read(b []byte) (int, error) {
 		_ = e.Conn.SetReadDeadline(time.Now().Add(quiet))
 	}
 	n, err := e.Conn.Read(b)
-	if errors.Is(err, io.EOF) && e.brokeWriting() {
+	var system syscall.Errno
+	switch {
+	case e.finished.Load():
+		if errors.As(err, &system) {
+			err = io.EOF
+		}
+	case errors.Is(err, io.EOF) && e.brokeWriting():
 		err = errBroke
 	}
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -494,6 +591,14 @@ func (e *end) finish() bool {
 		_ = half.CloseWrite()
 	}
 	return ok
+}
+
+// toldItsEnd reports whether the far side has been told that its stream has
+// ended.
+func (e *end) toldItsEnd() bool {
+	e.ending.Lock()
+	defer e.ending.Unlock()
+	return e.whole
 }
 
 // deliver is cut once the far side's system has all that was written, or the

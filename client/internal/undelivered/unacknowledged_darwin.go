@@ -8,9 +8,34 @@ func unacknowledged(fd int) (int, error) {
 	return unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_NWRITE)
 }
 
-// tcpsClosed is the state of a TCP connection that is over
-// (netinet/tcp_fsm.h).
-const tcpsClosed = 0
+// The states of a TCP connection (netinet/tcp_fsm.h) that is over, and those of
+// one whose far side has ended its stream.
+const (
+	tcpsClosed    = 0
+	tcpsCloseWait = 5
+	tcpsClosing   = 7
+	tcpsLastAck   = 8
+	tcpsTimeWait  = 10
+)
+
+// endedEvent is what a poll says of a Unix socket whose far side has ended its
+// stream, where nothing else is asked.
+const endedEvent = unix.POLLHUP
+
+// farOfPort is what has become of the far side of a TCP socket.
+func farOfPort(fd int) Far {
+	info, err := unix.GetsockoptTCPConnectionInfo(fd, unix.IPPROTO_TCP, unix.TCP_CONNECTION_INFO)
+	if err != nil {
+		return There
+	}
+	switch info.State {
+	case tcpsClosed:
+		return Broke
+	case tcpsCloseWait, tcpsClosing, tcpsLastAck, tcpsTimeWait:
+		return Finished
+	}
+	return There
+}
 
 // isOver reports whether a TCP socket's connection is over: its far side reset
 // it, or stopped answering, or both sides ended and have everything. Which of

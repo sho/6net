@@ -1634,10 +1634,11 @@ curl --proxy socks5://127.0.0.1:1080 'http://[fd06:6e7:0:a::9]:8080/'
   nothing for ten minutes after the program has finished is given up, and the
   program is reset: an answer that takes longer to begin, or stops for longer,
   is cut. A program may go on sending for 30 seconds after its peer has
-  finished. A program that hangs up reads as one that has finished, until its
-  system says otherwise: on a unix socket within seconds, and on a loopback port
-  about a minute after it hung up, on Linux and macOS as they come. Then its
-  connection is over and its place free.
+  finished. A side that takes nothing meanwhile is given up as a share's is
+  ("A side that takes nothing", below). A program that hangs up reads as one that
+  has finished, until its system says otherwise: on a unix socket within seconds,
+  and on a loopback port about a minute after it hung up, on Linux and macOS as
+  they come. Then its connection is over and its place free.
 - A peer whose machine is gone without a word is given up in about five
   minutes, and the program is reset: a connection on which nothing passes has
   its peer asked after as an exit relay's tunnel has its client ("When access
@@ -1716,6 +1717,16 @@ neither is a connection from this device to itself.
   connection is over is owed nothing, and is not waited for. Delivered means that
   the side's system has it. What a program's own system had not passed on when
   the program hung up is lost there.
+- **A side that takes nothing is not waited for for ever once the other is seen
+  to be done.** While a side takes nothing, this client looks every two seconds
+  what has become of the other. If that broke, the side that is owed has the 30
+  seconds and the ten minutes above. If it finished, the side that is owed has
+  ten minutes to take something, and ten again each time it does, however long
+  all of it takes. The same goes for a program whose Unix socket is closed,
+  which does not say whether the program had finished. What cannot be seen is an
+  end that has not arrived: a program can hang up with more still unsent than
+  this machine's system has room for. Such a connection stays open while the
+  side that takes nothing is there.
 - At most 1024 connections are carried at once, over every shared port
   together, and at most 256 of them from one peer address. One more is
   reset as it arrives. 6net's gateway is one peer, so an `api` share has at
@@ -2338,9 +2349,13 @@ leases", below).
   tunnel is over once the host's system has what the client said, whether or not
   the host has answered, and at the latest ten minutes after the relay found the
   client gone. The relay looks for that once it has read the end of what the
-  client said, and it reads on only as the host takes what came before. So a
-  host that takes nothing keeps the client's place for as long as that end is
-  not read, and the ten minutes do not start before then. A request that
+  client said, and it reads on only as the host takes what came before. A host
+  that takes nothing meanwhile is given up as a share's side is ("A side that
+  takes nothing", above): ten minutes after it last took something, where the
+  client is seen to have finished, and 30 seconds after, where the client's
+  connection is seen to have broken. A client that has more to send than the
+  relay's node has room for is not seen to have finished, and keeps its place
+  while it and the host are there. A request that
   cannot be read, that is for an IP literal that is not allowed, or whose
   sender the relay cannot name, takes none. A connection waits until its
   request is read and has a place or a refusal. At most 1024 wait at once for
