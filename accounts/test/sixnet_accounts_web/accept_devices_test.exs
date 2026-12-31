@@ -253,6 +253,20 @@ defmodule SixnetAccountsWeb.AcceptDevicesTest do
       assert length(reads()) == 6
     end
 
+    test "is told as the last reading has it, and so are the others", ctx do
+      {:ok, asked} = Agent.start_link(fn -> 0 end)
+
+      control(%{
+        nodes_path(ctx) => fn ->
+          if Agent.get_and_update(asked, &{&1, &1 + 1}) == 0,
+            do: nodes([row(ctx.laptop)]),
+            else: nodes([row(ctx.laptop, %{"claim_lapsed" => true}), row(ctx.phone)])
+        end
+      })
+
+      assert states(accept(ctx)) == [{"laptop", "expired"}, {"phone", "in"}]
+    end
+
     test "is looked for four times at most, whatever the number of devices", ctx do
       assert states(accept(ctx)) == [{"laptop", "not_yet"}, {"phone", "not_yet"}]
       of_two = Enum.sort(reads())
@@ -293,6 +307,7 @@ defmodule SixnetAccountsWeb.AcceptDevicesTest do
         })
 
         joined_with!(ctx, [{"laptop", "unknown"}, {"phone", "kept_out"}])
+        assert length(reads()) == 4
       end
     end
 
@@ -310,11 +325,27 @@ defmodule SixnetAccountsWeb.AcceptDevicesTest do
     test "whose a listed device is, or its address, it is unknown", ctx do
       for fields <- [
             %{"owner" => %{"kind" => "user", "id" => ctx.bob.id}},
+            %{"owner" => %{"kind" => "machine", "id" => ctx.ada.id}},
             %{"owner" => nil},
             %{"address" => nil}
           ] do
         control(%{nodes_path(ctx) => nodes([row(ctx.laptop), row(ctx.phone, fields)])})
         joined_with!(ctx, [{"laptop", "in"}, {"phone", "unknown"}])
+      end
+    end
+
+    test "of a list that has her device as somebody else's, it is not on that list", ctx do
+      bobs = %{ctx.phone | account_id: ctx.bob.id}
+      in_place = %{nodes_path(ctx) => nodes([row(ctx.laptop)])}
+
+      for {lists, state} <- [
+            {%{"removed" => on(:removed, [bobs]), "waiting" => on(:waiting, [ctx.phone])},
+             "waiting"},
+            {%{"waiting" => on(:waiting, [bobs])}, "not_yet"}
+          ] do
+        lists = Map.new(lists, fn {list, answer} -> {list_path(ctx, list), answer} end)
+        control(Map.merge(in_place, lists))
+        joined_with!(ctx, [{"laptop", "in"}, {"phone", state}])
       end
     end
 
@@ -343,6 +374,29 @@ defmodule SixnetAccountsWeb.AcceptDevicesTest do
     assert states(answer) == [{"laptop", "unknown"}, {"phone", "kept_out"}]
     assert reads() == [absences_path(ctx)]
     assert Repo.exists?(from(c in Command, where: c.state in ^Command.unfinished()))
+  end
+
+  # The process that reads them ends as it has read them.
+  test "where the devices themselves cannot be read there is no list of them", ctx do
+    event = [:sixnet_accounts, :repo, :query]
+    :ok = :telemetry.attach(__MODULE__, event, &__MODULE__.end_reader/4, self())
+    on_exit(fn -> :telemetry.detach(__MODULE__) end)
+
+    answer = accept(ctx)
+    assert_received :reader_ended
+    assert %{"result" => "joined", "in_force" => true} = answer
+    refute is_map_key(answer, "devices")
+    assert reads() == []
+    assert member?(ctx)
+  end
+
+  # Called in the process that made the query. Only one that the test's own
+  # started, and not the test's own, is ended.
+  def end_reader(_event, _measurements, metadata, test) do
+    if metadata.source == "devices" and test in Process.get(:"$callers", []) do
+      send(test, :reader_ended)
+      Process.exit(self(), :kill)
+    end
   end
 
   test "a read that hangs is given up after three seconds, and they have joined", ctx do
@@ -379,15 +433,19 @@ defmodule SixnetAccountsWeb.AcceptDevicesTest do
     end
   end
 
-  # The nodes that were read first still hold.
+  # The nodes that were read first still hold. They came late, so that three
+  # seconds more from there would be past the bound.
   test "a second reading that hangs leaves what the first said, in the same three seconds", ctx do
     {:ok, asked} = Agent.start_link(fn -> 0 end)
 
     control(%{
       nodes_path(ctx) => fn ->
-        if Agent.get_and_update(asked, &{&1, &1 + 1}) == 0,
-          do: nodes([row(ctx.laptop)]),
-          else: Process.sleep(:infinity)
+        if Agent.get_and_update(asked, &{&1, &1 + 1}) == 0 do
+          Process.sleep(1_500)
+          nodes([row(ctx.laptop)])
+        else
+          Process.sleep(:infinity)
+        end
       end
     })
 

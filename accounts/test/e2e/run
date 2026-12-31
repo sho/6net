@@ -12,7 +12,8 @@
 #
 # E2E_CONTROL_RELEASE=<dir> uses a release already built from control/ and
 # leaves it in place. PG* settings name the Postgres server; postgres/postgres
-# on localhost by default, as in config/test.exs.
+# on localhost by default, as in config/test.exs. PGPORT is honoured by both
+# halves: the control plane's database, and the one that `mix test` uses.
 
 set -euo pipefail
 
