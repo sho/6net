@@ -65,6 +65,11 @@ defmodule SixnetWeb.Api.PlaceAbsenceTest do
     for device <- devices, do: device["node_id"]
   end
 
+  defp removed(ctx, network) do
+    %{"removed" => devices} = call!(ctx.cred, :get, "/networks/#{network}/removed", 200)
+    for device <- devices, do: device["node_id"]
+  end
+
   defp join!(cred, network, person) do
     path = "/networks/#{network}/members/#{person}/enrollments"
     %{"enrollment" => material} = call!(cred, :post, path, 201, %{label: "laptop"})
@@ -300,16 +305,36 @@ defmodule SixnetWeb.Api.PlaceAbsenceTest do
       run_queued()
       assert in?(ctx, work)
 
-      place(ctx, :delete, work, 200)
-      assert waiting(ctx, work) == [laptop]
-
       # Kept out while it waits, it is off the list, and on it again after.
+      for verb <- [:delete, :put], do: member(ctx, verb, work)
+      assert waiting(ctx, work) == [laptop]
       keep_out!(ctx, work)
       assert waiting(ctx, work) == []
       let_back!(ctx, work)
       assert waiting(ctx, work) == [laptop]
       place(ctx, :put, work, 200)
       assert in?(ctx, work)
+    end
+
+    test "is on the list of those taken out all the while it is one", ctx do
+      %{work: work, laptop: laptop} = ctx
+      approval(ctx, :put, work)
+      place(ctx, :delete, work, 200)
+      list = call!(ctx.cred, :get, "/networks/#{work}/removed", 200)
+      assert %{"removed" => [%{"node_id" => ^laptop}]} = list
+
+      # The same answer to the letter, so none says that its person keeps it out.
+      for change <- [&keep_out!/2, &let_back!/2] do
+        change.(ctx, work)
+        assert call!(ctx.cred, :get, "/networks/#{work}/removed", 200) == list
+        assert waiting(ctx, work) == []
+      end
+
+      # Kept out, and let in by the network: it is on neither list.
+      keep_out!(ctx, work)
+      assert %{"status" => "absent"} = place(ctx, :put, work, 200)
+      assert removed(ctx, work) == []
+      assert waiting(ctx, work) == []
     end
 
     test "is not let in when the network stops asking", ctx do
@@ -692,15 +717,18 @@ defmodule SixnetWeb.Api.PlaceAbsenceTest do
       assert %{"error" => "not_found"} = place(ctx, :delete, acme, 404)
       assert %{"status" => "absent"} = place(ctx, :put, acme, 200)
       assert %{"status" => "removed"} = place(ctx, :delete, acme, 200)
+      assert removed(ctx, acme) == [phone]
       let_back!(ctx, acme)
       reconciled!(ctx, [acme])
-      assert waiting(ctx, acme) == [phone]
+      assert waiting(ctx, acme) == []
+      assert removed(ctx, acme) == [phone]
 
       keep_out!(ctx, acme)
       assert %{"status" => "absent"} = place(ctx, :put, acme, 200)
       let_back!(ctx, acme)
       reconciled!(ctx, [acme])
       assert waiting(ctx, acme) == []
+      assert removed(ctx, acme) == []
       assert %NodeGrant{status: :active, link_id: nil} = row(ctx, acme)
     end
 

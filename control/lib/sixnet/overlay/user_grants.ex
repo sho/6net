@@ -858,6 +858,47 @@ defmodule Sixnet.Overlay.UserGrants do
   end
 
   @doc """
+  What `taken_out?/3` answers, as a condition for a query that has the live claim
+  of the network's tenant on the device as `:claim`, and the network as
+  `:network`. It is of a device with no active place of its own there.
+  """
+  @spec taken_out() :: Ecto.Query.dynamic_expr()
+  def taken_out do
+    dynamic(
+      exists(PlaceStanding.here(:removed)) or
+        (not exists(PlaceStanding.here()) and exists(ended_by_an_administrator()))
+    )
+  end
+
+  # The device's own place, where `ended_by_an_administrator?/1` is so of it: its
+  # last end is none of those that undo themselves.
+  defp ended_by_an_administrator do
+    last =
+      from(later in NodeGrantEvent,
+        where: later.node_grant_id == parent_as(:own).id and later.kind == "deactivated",
+        select: max(later.seq)
+      )
+
+    undone =
+      from(e in NodeGrantEvent,
+        where: e.node_grant_id == parent_as(:own).id and e.seq == subquery(last),
+        where:
+          fragment("?->>'reason'", e.payload) in ^[@membership_ended, @kept_out] or
+            (is_nil(fragment("?->>'claim_id'", e.payload)) and
+               e.occurred_at < parent_as(:claim).claimed_at) or
+            fragment("?->>'claim_id' <> ?::text", e.payload, parent_as(:claim).id)
+      )
+
+    from(place in NodeGrant,
+      as: :own,
+      where: place.node_id == parent_as(:claim).node_id,
+      where: place.organization_id == parent_as(:network).id,
+      where: place.status == :inactive and is_nil(place.link_id),
+      where: not exists(undone)
+    )
+  end
+
+  @doc """
   Whether a place of a device's own that has ended was ended by a decision
   about the place, and so stands: no membership brings it back, and no link
   takes it.

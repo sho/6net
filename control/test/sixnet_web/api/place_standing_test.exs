@@ -33,6 +33,7 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
   alias Sixnet.Overlay.UserGrants
   alias Sixnet.Overlay.UserGrantWorker
   alias Sixnet.Repo
+  alias Sixnet.Subjects
 
   # A World rendered with no login origin says so.
   @moduletag :capture_log
@@ -153,17 +154,28 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
     OrgLinks.sweep(Actor.system(:link_sweep))
   end
 
-  # `:in`, `:out`, or `:waits`, as the network's own lists have it.
-  defp has(ctx, %{node: node}, network) do
-    %{"nodes" => nodes} = call!(ctx.cred, :get, "/networks/#{network}/nodes", 200)
-    %{"waiting" => waiting} = call!(ctx.cred, :get, "/networks/#{network}/waiting", 200)
+  # `:in`, `:removed`, `:waits`, or `:out` for none of these, as the network's own
+  # lists have it.
+  defp has(ctx, %{node: node} = device, network) do
+    on =
+      for {list, state} <- [{"nodes", :in}, {"removed", :removed}, {"waiting", :waits}],
+          %{^list => devices} = call!(ctx.cred, :get, "/networks/#{network}/#{list}", 200),
+          Enum.any?(devices, &(&1["node_id"] == node)),
+          do: state
 
-    case {Enum.any?(nodes, &(&1["node_id"] == node)),
-          Enum.any?(waiting, &(&1["node_id"] == node))} do
-      {true, false} -> :in
-      {false, true} -> :waits
-      {false, false} -> :out
-    end
+    assert length(on) <= 1
+    assert :removed in on == taken_out?(device, network)
+    List.first(on, :out)
+  end
+
+  # What decides whether anything gives it a place, of a member's device that has
+  # none of its own.
+  defp taken_out?(%{node: node, person: person}, network) do
+    place = row(node, network)
+
+    Subjects.live_membership(network, person) != nil and
+      not match?(%NodeGrant{status: :active, link_id: nil}, place) and
+      UserGrants.taken_out?(node, network, place)
   end
 
   defp same!(ctx, network) do
@@ -174,7 +186,7 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
 
   # Brings both to a state, the one of them kept out, and has the network decide
   # each way. `ends` is what they have for no call, a `PUT` last and a `DELETE`
-  # last, once the absence is over.
+  # last, once the absence is over, or for the very calls where that is not enough.
   defp histories(ctx, state, answers, ends) do
     for calls <- @calls do
       club = club!(ctx)
@@ -184,9 +196,14 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
       for verb <- calls, do: assert(both(ctx, verb, club) in answers[verb])
       refute row(ctx.kept.node, club) |> active?()
 
+      # What the network has taken out it is told, and not that one is kept out.
+      assert has(ctx, ctx.kept, club) == :removed == (has(ctx, ctx.twin, club) == :removed)
+
       absence(ctx, :delete, club)
       settle(ctx, [club])
-      assert same!(ctx, club) == ends[List.last(calls)], "after #{inspect(calls)}"
+
+      assert same!(ctx, club) == (ends[calls] || ends[List.last(calls)]),
+             "after #{inspect(calls)}"
 
       # A place that is there has no standing beside it.
       if active?(row(ctx.kept.node, club)),
@@ -214,7 +231,7 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
       end
 
       answers = [put: ["absent"], delete: ["removed"]]
-      histories(ctx, state, answers, %{nil => :in, put: :in, delete: :out})
+      histories(ctx, state, answers, %{nil => :in, put: :in, delete: :removed})
     end
 
     test "where they were in and the network asks since", ctx do
@@ -226,7 +243,7 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
       end
 
       answers = [put: ["absent"], delete: ["removed"]]
-      histories(ctx, state, answers, %{nil => :in, put: :in, delete: :waits})
+      histories(ctx, state, answers, %{nil => :in, put: :in, delete: :removed})
     end
 
     test "where they never had a place", ctx do
@@ -238,7 +255,7 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
       end
 
       answers = [put: ["absent"], delete: ["removed"]]
-      histories(ctx, state, answers, %{nil => :in, put: :in, delete: :out})
+      histories(ctx, state, answers, %{nil => :in, put: :in, delete: :removed})
     end
 
     test "where the network has taken them out before", ctx do
@@ -251,7 +268,7 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
       end
 
       answers = [put: ["absent"], delete: ["removed"]]
-      histories(ctx, state, answers, %{nil => :out, put: :in, delete: :out})
+      histories(ctx, state, answers, %{nil => :removed, put: :in, delete: :removed})
     end
 
     test "where the network asks and never let them in", ctx do
@@ -263,7 +280,8 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
       end
 
       answers = [put: ["absent"], delete: ["removed", {404, "not_found"}]]
-      histories(ctx, state, answers, %{nil => :waits, put: :in, delete: :waits})
+      ends = %{[:put, :delete] => :removed, nil => :waits, put: :in, delete: :waits}
+      histories(ctx, state, answers, ends)
     end
 
     test "where the network asks and they left and came back", ctx do
@@ -278,7 +296,8 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
       end
 
       answers = [put: ["absent"], delete: ["removed", {404, "not_found"}]]
-      histories(ctx, state, answers, %{nil => :waits, put: :in, delete: :waits})
+      ends = %{[:put, :delete] => :removed, nil => :waits, put: :in, delete: :waits}
+      histories(ctx, state, answers, ends)
     end
 
     test "where they have never been members", ctx do
@@ -364,7 +383,7 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
     absence(ctx, :delete, club)
     settle(ctx, [club])
     assert row(ctx.kept.node, club) == nil
-    assert has(ctx, ctx.kept, club) == :out
+    assert has(ctx, ctx.kept, club) == :removed
   end
 
   test "between the absence and the place it is the network's to decide", ctx do
@@ -383,7 +402,7 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
     assert has(ctx, ctx.kept, club) == :out
     assert "removed" = both(ctx, :delete, club)
     settle(ctx, [club])
-    assert same!(ctx, club) == :waits
+    assert same!(ctx, club) == :removed
 
     club = in_and_kept_out.()
     absence(ctx, :delete, club)
@@ -391,7 +410,7 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
     assert same!(ctx, club) == :in
 
     # A closed network makes no place for as long as it is closed.
-    for {verb, ends} <- [{nil, :in}, {:delete, :waits}] do
+    for {verb, ends} <- [{nil, :in}, {:delete, :removed}] do
       club = in_and_kept_out.()
       call!(ctx.cred, :put, "/networks/#{club}/closure", 200)
       absence(ctx, :delete, club)
@@ -406,7 +425,7 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
   end
 
   test "a network with its gateway away makes no place, and can take the device out", ctx do
-    for {verb, ends} <- [{nil, :in}, {:delete, :out}] do
+    for {verb, ends} <- [{nil, :in}, {:delete, :removed}] do
       club = club!(ctx)
       members(ctx, :put, club)
       settle(ctx, [club])
@@ -557,7 +576,7 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
     assert PlaceStanding.of(ctx.kept.node, club) == :removed
     absence(ctx, :delete, club)
     settle(ctx, [club])
-    assert has(ctx, ctx.kept, club) == :out
+    assert has(ctx, ctx.kept, club) == :removed
   end
 
   describe "a standing that a place has come and gone beside" do
@@ -597,13 +616,27 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
 
       beside(fn ->
         settle(ctx, [club])
+        for verb <- [:delete, :put], do: members(ctx, verb, club)
+      end)
+
+      asks(ctx, :put, club)
+      settle(ctx, [club])
+      assert [%{standing: :in}] = Repo.all(PlaceStanding)
+      assert same!(ctx, club) == :waits
+    end
+
+    test "does not keep a device off the list of those taken out", %{club: club} = ctx do
+      absence(ctx, :delete, club)
+
+      beside(fn ->
+        settle(ctx, [club])
         assert "removed" = decide(ctx, ctx.kept, :delete, club)
       end)
 
       decide(ctx, ctx.twin, :delete, club)
       asks(ctx, :put, club)
       assert [%{standing: :in}] = Repo.all(PlaceStanding)
-      assert same!(ctx, club) == :waits
+      assert same!(ctx, club) == :removed
     end
 
     test "does not undo a removal", %{club: club} = ctx do
@@ -618,11 +651,11 @@ defmodule SixnetWeb.Api.PlaceStandingTest do
       assert PlaceStanding.get(ctx.kept.node, club) == nil
       decide(ctx, ctx.twin, :delete, club)
       settle(ctx, [club])
-      assert same!(ctx, club) == :out
+      assert same!(ctx, club) == :removed
       members(ctx, :delete, club)
       members(ctx, :put, club)
       settle(ctx, [club])
-      assert same!(ctx, club) == :out
+      assert same!(ctx, club) == :removed
       assert "active" = both(ctx, :put, club)
     end
 

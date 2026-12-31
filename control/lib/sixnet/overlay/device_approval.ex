@@ -11,7 +11,8 @@ defmodule Sixnet.Overlay.DeviceApproval do
     * `Sixnet.Overlay.Grants.ensure/4`, which makes or brings back every place
       that nobody decided about, makes none for a device that is not approved
       (`unapproved?/2`).
-    * `list/1` is the devices that wait.
+    * `list/1` is the devices that wait, and `removed/1` those that the network has
+      taken out, in the same form.
     * The links' sweep does not ask for a place on behalf of one that waits
       (`Sixnet.Overlay.OrgLinks.link_places_of_members/0`).
 
@@ -19,8 +20,13 @@ defmodule Sixnet.Overlay.DeviceApproval do
 
   A device of a live member, in a network that asks, with no active place of its
   own there. So a device that is in when the network begins to ask stays in, and
-  one whose place has ended waits, whatever ended it: its person's membership,
-  the tenant's letting the device go, or a decision to take it out.
+  one whose place has ended waits where its person's membership ended it or the
+  tenant let the device go.
+
+  One that a decision took out does not wait: the network has decided about it, and
+  that stands until it lets the device in (`Sixnet.Overlay.UserGrants.taken_out?/3`).
+  It is on the other list, `removed/1`, in a network that asks and in one that does
+  not, and whether or not its person keeps it out.
 
   A place that is a link's is not the device's own. The device keeps it while it
   waits, as the link's, and accepting the link was the consent to that one.
@@ -64,6 +70,7 @@ defmodule Sixnet.Overlay.DeviceApproval do
   alias Sixnet.Overlay.PlaceAbsence
   alias Sixnet.Overlay.PlaceDecision
   alias Sixnet.Overlay.PlaceStanding
+  alias Sixnet.Overlay.UserGrants
   alias Sixnet.Overlay.UserGrantWorker
   alias Sixnet.Repo
   alias Sixnet.Subjects.Membership
@@ -84,11 +91,24 @@ defmodule Sixnet.Overlay.DeviceApproval do
   each as `:claim`, and the network as `:network`.
   """
   @spec waiting() :: Ecto.Query.t()
-  def waiting,
-    do: from([claim: _claim] in unapproved(), where: not exists(PlaceAbsence.here()))
+  def waiting do
+    from([claim: _claim] in unapproved(),
+      where: not exists(PlaceAbsence.here()),
+      where: ^dynamic(not (^UserGrants.taken_out()))
+    )
+  end
 
-  # Those, and the ones that would wait if their person did not keep them out.
+  # Those, the ones that would wait if their person did not keep them out, and the
+  # ones that were taken out.
   defp unapproved do
+    from([network: network] in with_no_place(),
+      where: network.device_approval and not exists(PlaceStanding.here(:in))
+    )
+  end
+
+  # Every device of a live member that has no active place of its own in the
+  # network, by the claim of the network's tenant.
+  defp with_no_place do
     own =
       from(place in NodeGrant,
         where: place.node_id == parent_as(:claim).node_id,
@@ -105,15 +125,14 @@ defmodule Sixnet.Overlay.DeviceApproval do
       on: membership.organization_id == network.id and membership.user_id == claim.user_id,
       join: node in Node,
       on: node.id == claim.node_id,
-      where: network.device_approval and is_nil(claim.ended_at) and is_nil(membership.ended_at),
-      where: node.status == :active and not exists(own),
-      where: not exists(PlaceStanding.here(:in))
+      where: is_nil(claim.ended_at) and is_nil(membership.ended_at),
+      where: node.status == :active and not exists(own)
     )
   end
 
   @doc """
   Whether the network asks for approval and has not let the device in: it waits,
-  or would if its person did not keep it out.
+  or would if its person did not keep it out, or was taken out.
   """
   @spec unapproved?(Ecto.UUID.t(), Ecto.UUID.t()) :: boolean()
   def unapproved?(node_id, network_id) do
@@ -130,10 +149,22 @@ defmodule Sixnet.Overlay.DeviceApproval do
   tags or services.
   """
   @spec list(Network.ref()) :: [device()]
-  def list(%{id: network_id}) do
+  def list(network), do: listed(waiting(), network)
+
+  @doc """
+  The devices of the network's members that it has taken out, and has not let in
+  since: those of which `Sixnet.Overlay.UserGrants.taken_out?/3` is so. In the
+  order and the form of `list/1`. Whether a device's person keeps it out as well is
+  not said, and makes no difference to whether it is here.
+  """
+  @spec removed(Network.ref()) :: [device()]
+  def removed(network),
+    do: with_no_place() |> where(^UserGrants.taken_out()) |> listed(network)
+
+  defp listed(devices, %{id: network_id}) do
     now = ClaimExpiry.clock()
 
-    from([claim: claim, network: network] in waiting(),
+    from([claim: claim, network: network] in devices,
       where: network.id == ^network_id,
       join: person in Subject,
       on: person.id == claim.user_id,
