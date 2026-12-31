@@ -93,6 +93,18 @@ defmodule Sixnet.Overlay.GrantsEnsureTest do
              )
   end
 
+  test "the organizations a node is granted in are named by id, whatever came first", ctx do
+    node = ungranted_node(ctx)
+    ids = for _ <- 1..4, do: Sixnet.AccountsFixtures.organization_fixture().id
+
+    for id <- Enum.sort(ids, :desc) do
+      scope = Sixnet.Actor.system(:test, network_id: id)
+      {:ok, _grant} = Grants.grant(scope, node, Repo.get!(Network, id))
+    end
+
+    assert Grants.active_organization_ids(node.id) == Enum.sort(ids)
+  end
+
   test "an already-active grant is a no-op — no second append, no second slot", ctx do
     _gw = gateway_fixture(ctx.scope)
     node = ungranted_node(ctx)
