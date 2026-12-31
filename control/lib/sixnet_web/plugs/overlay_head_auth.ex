@@ -118,8 +118,7 @@ defmodule SixnetWeb.Plugs.OverlayHeadAuth do
     |> halt()
   end
 
-  # The TCP peer and never a forwarding header: a key the caller can set is
-  # not a rate limit.
+  # The TCP peer, and no forwarding header.
   defp peer_address(conn) do
     case get_peer_data(conn) do
       %{address: address} -> address

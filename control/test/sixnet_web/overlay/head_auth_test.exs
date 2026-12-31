@@ -191,8 +191,6 @@ defmodule SixnetWeb.Overlay.HeadAuthTest do
       assert conn |> get(~p"/overlay/head/world/hn-1") |> json_response(429)
     end
 
-    # The warning alone: the endpoint's own lines for the request and its
-    # answer are not this plug's.
     test "refusals past the bucket are not warned of", %{conn: conn} do
       for _call <- 1..3, do: get(conn, ~p"/overlay/head/world/hn-1")
 
@@ -370,6 +368,16 @@ defmodule SixnetWeb.Overlay.HeadAuthTest do
             do: ctx.conn |> as_head(ctx.secret) |> get(~p"/overlay/head/world/hn-1")
       end)
 
+      # Not before the minute is up.
+      OverlayHeadRateLimit.said(System.monotonic_time(:millisecond) - 50_000)
+
+      early =
+        capture_log(fn ->
+          ctx.conn |> as_head(ctx.secret) |> get(~p"/overlay/head/world/hn-1")
+        end)
+
+      refute early =~ "refused the head"
+
       OverlayHeadRateLimit.said(System.monotonic_time(:millisecond) - 60_000)
 
       again =
@@ -377,7 +385,27 @@ defmodule SixnetWeb.Overlay.HeadAuthTest do
           ctx.conn |> as_head(ctx.secret) |> get(~p"/overlay/head/world/hn-1")
         end)
 
-      assert again =~ "refused: 5 since this was last said"
+      assert again =~ "refused: 6 since this was last said"
+    end
+
+    test "a head refused many times in the same instant is said once", ctx do
+      for _call <- 1..2, do: OverlayHeadRateLimiter.allow?()
+
+      for _time <- 1..10 do
+        :ok = OverlayHeadRateLimit.prepare()
+
+        log =
+          capture_log(fn ->
+            1..300
+            |> Task.async_stream(
+              fn _call -> assert OverlayHeadRateLimit.call(ctx.conn, []).status == 429 end,
+              max_concurrency: 60
+            )
+            |> Stream.run()
+          end)
+
+        assert length(Regex.scan(~r/refused the head/, log)) == 1
+      end
     end
 
     test "a call without the secret is never logged as the head refused", ctx do
@@ -406,6 +434,6 @@ defmodule SixnetWeb.Overlay.HeadAuthTest do
   defp forget do
     :ok = OverlayHeadRateLimiter.reset()
     :ok = OverlayHeadRefusalRateLimiter.reset()
-    :ok = OverlayHeadRateLimit.forget()
+    :ok = OverlayHeadRateLimit.prepare()
   end
 end

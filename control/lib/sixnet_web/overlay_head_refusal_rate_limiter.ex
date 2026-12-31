@@ -6,9 +6,7 @@ defmodule SixnetWeb.OverlayHeadRefusalRateLimiter do
 
   Keyed on the TCP peer, and spent only by refusals
   (`SixnetWeb.Plugs.OverlayHeadAuth`). Once it is empty, refusals are 429 and
-  the warning that names the caller is not written. The endpoint's own lines
-  for a request and its answer are written either way, at a log level that
-  writes them.
+  the warning that names the caller is not written.
   """
 
   alias SixnetWeb.RateLimiter

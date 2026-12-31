@@ -7,7 +7,8 @@ defmodule SixnetWeb.OverlayHeadRateLimiter do
   address each calls from. Only a call that presented the secret spends it
   (`SixnetWeb.Plugs.OverlayHeadRateLimit`).
 
-  Its capacity has to stay above what a head may ask by its own settings.
+  Its capacity has to stay above what all the heads on the secret may ask
+  together by their own settings.
   """
 
   alias SixnetWeb.RateLimiter

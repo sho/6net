@@ -8,10 +8,10 @@ defmodule SixnetWeb.Plugs.OverlayHeadRateLimit do
 
   ## A refusal is logged
 
-  The bucket holds more than a head asks by its own settings, so a refusal
-  here means a head at fault, or settings that have to be put right. It is
-  logged as a warning, once a minute at most, with how many calls were refused
-  since it was last said.
+  The bucket holds more than all the heads on the secret ask together by their
+  own settings, so a refusal here means a head at fault, or settings that have
+  to be put right. It is logged as a warning, once a minute at most, with how
+  many calls were refused since it was last said.
   """
 
   @behaviour Plug
@@ -49,11 +49,15 @@ defmodule SixnetWeb.Plugs.OverlayHeadRateLimit do
     end
   end
 
-  @doc "Forgets when a refusal was last said. For tests."
-  @spec forget() :: :ok
-  def forget do
-    :persistent_term.erase(__MODULE__)
-    :ok
+  @doc """
+  Makes the two counters, with no refusal said yet. The application calls it
+  before it takes a request.
+  """
+  @spec prepare() :: :ok
+  def prepare do
+    counters = :atomics.new(2, signed: true)
+    :atomics.put(counters, @said_at, System.monotonic_time(:millisecond) - @say_every_ms)
+    :persistent_term.put(__MODULE__, counters)
   end
 
   @doc "Sets when a refusal was last said, in monotonic milliseconds. For tests."
@@ -79,19 +83,5 @@ defmodule SixnetWeb.Plugs.OverlayHeadRateLimit do
     end
   end
 
-  # Made by the first refusal. Two first refusals in the same instant, on two
-  # processes, can each make a pair, and the line is then written twice. Every
-  # refusal after finds the pair that was stored last.
-  defp counters do
-    case :persistent_term.get(__MODULE__, nil) do
-      nil ->
-        counters = :atomics.new(2, signed: true)
-        :atomics.put(counters, @said_at, System.monotonic_time(:millisecond) - @say_every_ms)
-        :persistent_term.put(__MODULE__, counters)
-        counters
-
-      counters ->
-        counters
-    end
-  end
+  defp counters, do: :persistent_term.get(__MODULE__)
 end

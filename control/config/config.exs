@@ -124,8 +124,9 @@ config :sixnet, SixnetWeb.ApiRateLimiter, capacity: 30, refill_window_ms: 60_000
 config :sixnet, SixnetWeb.NodeRevokeRateLimiter, capacity: 30, refill_window_ms: 60_000
 
 # The head on `/overlay/head/*`, after its bearer: one bucket for every head on
-# the secret. It has to stay above what a head may ask by its own settings,
-# `registry.read_burst` and `registry.read_rate`. A refusal is logged
+# the secret. It has to stay above what all the heads on the secret may ask
+# together by their own settings, `registry.read_burst` and
+# `registry.read_rate`. A refusal is logged
 # (SixnetWeb.Plugs.OverlayHeadRateLimit).
 config :sixnet, SixnetWeb.OverlayHeadRateLimiter, capacity: 6_000, refill_window_ms: 60_000
 
