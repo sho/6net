@@ -48,10 +48,10 @@ RUN go mod download
 COPY . .
 
 # The distribution profile: CGO off and the restricted tags, so the gateway
-# opens no PeerAPI listener and carries no exit-node or Taildrop code.
+# opens no PeerAPI listener and carries no exit-node, Taildrop or web page code.
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build \
       -trimpath \
-      -tags ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop \
+      -tags ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop,ts_omit_webclient \
       -ldflags "-s -w -X github.com/sho/6net/client/internal/version.Connector=${VERSION} -X github.com/sho/6net/client/internal/version.Commit=${COMMIT}" \
       -o /out/6net-gateway \
       ./cmd/6net-gateway
