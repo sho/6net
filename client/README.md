@@ -3640,9 +3640,10 @@ Each part keeps its licence, and a copy of a binary must come with their
 copyright notices and licence texts.
 
 What is compiled into `6net` is under five licences: Apache-2.0, BSD-2-Clause,
-BSD-3-Clause, ISC and MIT. The `.deb`, the `.rpm` and the Homebrew formula name
-all five. `THIRD-PARTY-NOTICES.txt` says which part is under which, and every
-release artifact carries it:
+BSD-3-Clause, ISC and MIT. The `.rpm` and the Homebrew formula name all five
+in their licence field; a `.deb` has no such field, and its `copyright` file
+holds the texts. `THIRD-PARTY-NOTICES.txt` says which part is under which, and
+every release artifact carries it:
 [Licences in each artifact](#licences-in-each-artifact) says where. The five
 are derived again whenever the engine or a dependency changes, as the comment
 in [`release/nfpm.yaml`](release/nfpm.yaml) says.
