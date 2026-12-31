@@ -23,6 +23,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
 
   alias SixnetAccounts.Accounts.Account
   alias SixnetAccounts.Accounts.Closing
+  alias SixnetAccounts.Cli.Absences
   alias SixnetAccounts.Cli.DeviceExpiry
   alias SixnetAccounts.Cli.Devices
   alias SixnetAccounts.Cli.Enrolment
@@ -32,6 +33,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
   alias SixnetAccounts.Control.Lanes
   alias SixnetAccounts.Control.State
   alias SixnetAccounts.Orgs
+  alias SixnetAccounts.Orgs.Approval
   alias SixnetAccounts.Orgs.Device
   alias SixnetAccounts.Orgs.Inspection
   alias SixnetAccounts.Orgs.Invites
@@ -46,8 +48,13 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
   defmodule Lossy do
     @moduledoc "Forwards each call to the control plane, and loses the first answer to every key."
 
-    def start(url),
-      do: Agent.start_link(fn -> %{url: url, seen: MapSet.new(), lost: []} end, name: __MODULE__)
+    def start(url) do
+      state = %{url: url, seen: MapSet.new(), lost: [], losing: true}
+      Agent.start_link(fn -> state end, name: __MODULE__)
+    end
+
+    @doc "Loses no answer from here on."
+    def lose_no_more, do: Agent.update(__MODULE__, &%{&1 | losing: false})
 
     def lost, do: Agent.get(__MODULE__, & &1.lost)
 
@@ -77,7 +84,7 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
       first? =
         key != nil and
           Agent.get_and_update(__MODULE__, fn state ->
-            if key in state.seen do
+            if key in state.seen or not state.losing do
               {false, state}
             else
               lost = [{conn.method, conn.request_path} | state.lost]
@@ -2089,6 +2096,49 @@ defmodule SixnetAccounts.E2E.TwoOrgsTest do
         do: assert({method, "/api/v1/networks/#{nook.id}/nodes/#{phone}/absence"} in Lossy.lost())
 
     refute State.paused?()
+  end
+
+  # Joined within the request, as where no answer is lost.
+  test "the answer to a join from the CLI tells how each of the person's devices stands", ctx do
+    native = ctx.native
+    {ada_browser, ada} = signed_up(unique_email())
+    {_bob_browser, bob} = signed_up(unique_email())
+    {:ok, yard} = Orgs.create(bob, "Yard")
+    deliver_all()
+    yard = Repo.reload!(yard)
+    assert {:ok, _org} = Approval.put(bob, yard.slug, true)
+
+    [{token, laptop}, {_token, phone}] =
+      for label <- ["laptop", "phone"] do
+        token = cli_login!(ctx, ada_browser, label)
+        material = enrol!(ctx, token, label)["enrollment"]
+        node = addressed!(native, Repo.reload!(Orgs.personal(ada)).id, register!(material))
+
+        read_events_until(fn ->
+          Enum.any?(Orgs.devices(Orgs.personal(ada)), &(&1.node_id == node))
+        end)
+
+        {token, node}
+      end
+
+    # She keeps the phone out before she joins, as the invitation's page does.
+    said =
+      for node <- [laptop, phone], into: %{} do
+        claim = Repo.get!(Device, node).enrollment_id || ""
+        {node, %{claim: claim, kept_out: false, comes_in: node == laptop}}
+      end
+
+    assert Absences.before_joining(ada, yard, said) == :ok
+    deliver_all()
+    Lossy.lose_no_more()
+
+    {:ok, _invite, invite} = Invites.create(bob, yard.id, nil)
+    body = %{token: invite, with_devices: true}
+    assert {200, answer} = cli(ctx, token, :post, "/invites/accept", json: body)
+    assert %{"result" => "joined", "in_force" => true, "devices" => devices} = answer
+
+    assert Enum.map(devices, &{&1["node_id"], &1["state"]}) ==
+             [{laptop, "waiting"}, {phone, "kept_out"}]
   end
 
   # The design's check that the test does not pass for the wrong reason.

@@ -12,6 +12,7 @@ defmodule SixnetAccountsWeb.CliController do
 
   use SixnetAccountsWeb, :controller
 
+  alias SixnetAccounts.Cli.Arrivals
   alias SixnetAccounts.Cli.Devices
   alias SixnetAccounts.Cli.Enrolling
   alias SixnetAccounts.Cli.Shares
@@ -184,7 +185,11 @@ defmodule SixnetAccountsWeb.CliController do
 
   defp org_view(org), do: %{id: org.id, slug: org.slug, name: org.name}
 
-  @doc "Accepts an invitation link: `{token}`."
+  @doc """
+  Accepts an invitation link: `{token}`. With `with_devices: true` the answer to
+  a join tells the person how each of their devices stands in the organisation
+  (`SixnetAccounts.Cli.Arrivals`), if it could be read which they are.
+  """
   def accept_invite(conn, params) do
     account = conn.assigns.account
 
@@ -192,17 +197,33 @@ defmodule SixnetAccountsWeb.CliController do
       {:ok, result, org} ->
         in_force = result == :already_member or Control.deliver([org.id]) == :in_force
 
-        json(conn, %{
+        answer = %{
           result: result,
           in_force: in_force,
           org: %{id: org.id, slug: org.slug, name: org.name}
-        })
+        }
+
+        if result == :joined and params["with_devices"] == true,
+          do: json(conn, Map.merge(answer, arrivals(conn, org, in_force))),
+          else: json(conn, answer)
 
       {:error, {:rate_limited, seconds}} ->
         conn |> put_resp_header("retry-after", to_string(seconds)) |> error(429, "rate_limited")
 
       {:error, reason} ->
         refuse(conn, reason)
+    end
+  end
+
+  defp arrivals(conn, org, in_force) do
+    %{account: account, cli_token: token} = conn.assigns
+
+    case Arrivals.read(account, org, in_force) do
+      :unknown ->
+        %{}
+
+      devices ->
+        %{devices: Enum.map(devices, &Map.put(&1, :this_device, &1.node_id == token.node_id))}
     end
   end
 

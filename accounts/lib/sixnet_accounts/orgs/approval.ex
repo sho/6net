@@ -139,7 +139,7 @@ defmodule SixnetAccounts.Orgs.Approval do
   """
   @spec held(Account.t(), Org.t(), Ecto.UUID.t()) :: :taken_out | :waiting | :neither | :unknown
   def held(%Account{} = account, %Org{} = org, node_id) do
-    case on?("removed", account, org, node_id) do
+    case on?(:removed, account, org, node_id) do
       true ->
         :taken_out
 
@@ -147,7 +147,7 @@ defmodule SixnetAccounts.Orgs.Approval do
         :unknown
 
       false ->
-        case on?("waiting", account, org, node_id) do
+        case on?(:waiting, account, org, node_id) do
           true -> :waiting
           false -> :neither
           :unknown -> :unknown
@@ -155,9 +155,22 @@ defmodule SixnetAccounts.Orgs.Approval do
     end
   end
 
-  defp on?(list, %Account{id: id} = account, org, node_id) do
-    with rows when is_list(rows) <- everybodys(account, org, list),
-         do: Enum.any?(rows, &(&1.node_id == node_id and &1.owner == id))
+  defp on?(list, account, org, node_id) do
+    case theirs_on(list, account, org) do
+      :unknown -> :unknown
+      theirs -> node_id in theirs
+    end
+  end
+
+  @doc """
+  The account's devices that wait in the organisation, or those that were taken
+  out of it, by node id. The caller knows them to be a member of it.
+  """
+  @spec theirs_on(:waiting | :removed, Account.t(), Org.t()) ::
+          MapSet.t(Ecto.UUID.t()) | :unknown
+  def theirs_on(list, %Account{id: id} = account, %Org{} = org) do
+    with rows when is_list(rows) <- everybodys(account, org, to_string(list)),
+         do: for(%{owner: ^id, node_id: node} <- rows, into: MapSet.new(), do: node)
   end
 
   # A whole list, "waiting" or "removed", `owner` still an account's id.
