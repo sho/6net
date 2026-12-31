@@ -123,9 +123,11 @@ type RelayOptions struct {
 // longer names it, and left alone by a change to another. One that cannot be
 // bound is said in Log and tried again on each poll that finds nothing new.
 //
-// Every listener and tunnel is closed before it returns. They are closed
-// together, and the wait for the tunnels' close reports is five seconds at
-// most, however many listeners there are.
+// Every listener and tunnel is closed before it returns: the listeners first,
+// and the tunnels a few at a time, so that the clients hear of it before the node
+// is closed. That takes three seconds at most, and the tunnels' close reports two
+// more, however many listeners there are. The node is closed then, which is waited
+// for for five seconds.
 //
 // A revoked node ends with sixnet.ErrNodeRevoked as exitcodes.EnrollRefused,
 // whether the head or the config channel said so, and status.json says it too.

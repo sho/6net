@@ -70,6 +70,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"time"
 
 	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/sysenv"
@@ -331,7 +332,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	sys.Set(ns)
 	// Last in, so first undone: tsnet Server.close closes the netstack
 	// before the backend.
-	undo = append(undo, func() { ns.Close() })
+	undo = append(undo, func() { closeInterface(func() { ns.Close() }, func() {}, closeLimit, logf) })
 
 	// getLocalBackend: the store, at the path tsnet uses, so a node that
 	// switches mode comes back as itself.
@@ -396,16 +397,35 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 		return nil, fmt.Errorf("tsnode: joining %s: %w", opts.ControlURL, err)
 	}
 
-	node := interfaceNode(lb, devName, func() {
+	var node *Node
+	node = interfaceNode(lb, devName, func() {
 		// tsnet Server.close's order, without the LocalAPI.
-		ns.Close()
-		lb.Shutdown()
-		netMon.Close()
-		dialer.Close()
-		bus.Close()
+		closeInterface(func() { ns.Close() }, func() {
+			lb.Shutdown()
+			netMon.Close()
+			dialer.Close()
+			bus.Close()
+		}, closeLimit, node.tell)
 	})
 	node.revoked = revoked.ch
 	return node, nil
+}
+
+// closeInterface closes the netstack that answers names and then the rest. The
+// rest is what puts the machine's routes and resolver back, so it is waited for
+// without a limit, and does not wait for the netstack longer than within.
+func closeInterface(names, rest func(), within time.Duration, say func(format string, args ...any)) {
+	gone := make(chan struct{})
+	go func() {
+		defer close(gone)
+		names()
+	}()
+	select {
+	case <-gone:
+	case <-time.After(within):
+		say("tsnode: the netstack that answers names had not closed after %s, and is not waited for any longer", within)
+	}
+	rest()
 }
 
 // awaitRunning waits on lb's IPN bus until the backend is Running, the context

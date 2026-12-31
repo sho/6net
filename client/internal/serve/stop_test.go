@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/egress/egresstest"
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/forward"
 	"github.com/sho/6net/client/internal/state"
@@ -51,7 +52,10 @@ func greets(t *testing.T, program net.Listener) {
 
 // shared is a machine that shares one port of a program that greets, and where
 // its peers connect.
-func shared(t *testing.T, node *answering) (m *machine, tell context.CancelFunc, at string) {
+func shared(t *testing.T, node interface {
+	carrier
+	listener(netip.AddrPort) net.Listener
+}) (m *machine, tell context.CancelFunc, at string) {
 	t.Helper()
 	program, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -216,4 +220,48 @@ func TestADaemonThatStopsEndsWhatItsForwardCarries(t *testing.T) {
 	if err == nil || errors.Is(err, io.EOF) || errors.As(err, &late) && late.Timeout() {
 		t.Errorf("once the daemon had stopped, a connection through its forward read %v, want a reset", err)
 	}
+}
+
+// A node that stops takes nothing new at its exits from the first, though its
+// shares are stopped before them. What the exits carry flows until it is their
+// turn.
+func TestANodesExitsTakeNothingNewWhileItsSharesStop(t *testing.T) {
+	rig := egresstest.New(t)
+	rig.Relays.Apply(egresstest.Document(egresstest.Beta))
+	tunnel := rig.Open(egresstest.InBeta, 8443, "example.test:443")
+	node := &slow{asked: make(chan struct{}, 10), on: make(chan struct{})}
+	m, _, at := shared(t, node)
+	conn, ok := greeted(at)
+	if !ok {
+		t.Fatal("the shared port does not carry")
+	}
+	defer conn.Close()
+
+	over := make(chan struct{})
+	go func() { defer close(over); end(rig.Relays, nil, m) }()
+	select {
+	case <-node.asked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the shares were not stopped")
+	}
+	rig.Gone(egresstest.InBeta, 8443, "the exit of a node that stops")
+	tunnel.Flows("while the shares were stopped")
+	close(node.on)
+	<-over
+	tunnel.Ends("once the node had stopped")
+}
+
+// slow is a node whose peers answer once they are let go on.
+type slow struct {
+	carrying
+	asked, on chan struct{}
+}
+
+func (n *slow) Ask(ctx context.Context, _, _ netip.Addr) bool {
+	n.asked <- struct{}{}
+	select {
+	case <-n.on:
+	case <-ctx.Done():
+	}
+	return ctx.Err() == nil
 }

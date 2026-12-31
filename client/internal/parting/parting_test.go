@@ -139,8 +139,8 @@ func TestNodesThatAreGoneCostOneQuestionTogether(t *testing.T) {
 				t.Errorf("%s was asked %d times, want once", node, len(o.asked[node]))
 			}
 		}
-		if took := time.Since(o.began); took != quiet+leave {
-			t.Errorf("it took %s, want %s", took, quiet+leave)
+		if took := time.Since(o.began); took != quiet+Leave {
+			t.Errorf("it took %s, want %s", took, quiet+Leave)
 		}
 	})
 }
@@ -176,7 +176,7 @@ func TestANodeThatGoesQuietIsNotAskedAgain(t *testing.T) {
 		if len(o.cuts) != 6*batch {
 			t.Errorf("%d connections were cut, want all %d", len(o.cuts), 6*batch)
 		}
-		if took, want := time.Since(o.began), trip+quiet+3*trip+leave; took != want {
+		if took, want := time.Since(o.began), trip+quiet+3*trip+Leave; took != want {
 			t.Errorf("it took %s, want %s", took, want)
 		}
 	})
@@ -262,6 +262,47 @@ func TestTheLastFewAreAskedAfterWhereTheirAnswerWasCutShort(t *testing.T) {
 		}
 		if took, want := time.Since(o.began), Limit-Limit/5+slow; took != want {
 			t.Errorf("it took %s, want %s: the last few are asked after", took, want)
+		}
+	})
+}
+
+// The first questions go out a batch at a time, and no batch waits for the
+// answers to the one before it. Nothing is cut before the last of them.
+func TestTheFirstQuestionsGoABatchAtATime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var nodes []netip.Addr
+		after := map[netip.Addr]time.Duration{}
+		for n := range 2*batch + 1 {
+			nodes = append(nodes, far(n))
+			after[far(n)] = 0
+		}
+		delete(after, far(0)) // which is gone
+		o := newOverlay(after)
+		End(o.open(1, nodes...), o.ask, Limit)
+		for n, node := range nodes {
+			if want := time.Duration(n/batch) * apart; o.asked[node][0] != want {
+				t.Errorf("node %d was asked after %s, want %s", n, o.asked[node][0], want)
+			}
+			if o.cuts[n] < 2*apart {
+				t.Errorf("connection %d was cut after %s, before the last question at %s", n, o.cuts[n], 2*apart)
+			}
+		}
+	})
+}
+
+// The first questions do not outlast the time for the resets, however many nodes
+// there are.
+func TestTheFirstQuestionsEndWithTheTimeForTheResets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var nodes []netip.Addr
+		for n := range 40 * batch {
+			nodes = append(nodes, far(n))
+		}
+		o := newOverlay(map[netip.Addr]time.Duration{})
+		const within = 100 * time.Millisecond
+		End(o.open(1, nodes...), o.ask, within)
+		if took := time.Since(o.began); took > within {
+			t.Errorf("it took %s, want no more than %s", took, within)
 		}
 	})
 }

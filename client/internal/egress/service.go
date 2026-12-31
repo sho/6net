@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"sync"
 	"time"
+
+	"github.com/sho/6net/client/internal/parting"
 )
 
 // ServiceConfig is one entry of the config document's `services` array, reduced
@@ -93,18 +95,33 @@ type Serving struct {
 // on, so they can be bound again as soon as Stop has returned.
 //
 // The wait for the reports has a limit, stopWait: a report has two seconds
-// of its own, and whoever stops a relay, to apply a document or to end the
-// node, is not kept longer than that by anything a request was doing.
+// of its own, and whoever applies a document is not kept longer than that by
+// anything a request was doing.
+//
+// It is for a node that goes on. Every connection is reset at once, for the
+// resets have a node to leave by. The exits of a node that stops are ended
+// together (Relays.StopAll).
 func (s *Serving) Stop() {
+	wait := s.wait
+	if wait == 0 {
+		wait = stopWait
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	s.end(ctx)
+}
+
+// leave closes the listener and has the relay take nothing new (Relay.leave).
+func (s *Serving) leave(turns chan struct{}, told <-chan struct{}) []parting.Conn {
+	_ = s.listener.Close()
+	return s.Relay.leave(turns, told)
+}
+
+// end closes the listener, ends what is still there, and waits for the reports
+// until ctx ends.
+func (s *Serving) end(ctx context.Context) {
 	s.stop.Do(func() {
 		_ = s.listener.Close()
-
-		wait := s.wait
-		if wait == 0 {
-			wait = stopWait
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), wait)
-		defer cancel()
 		_ = s.Relay.Shutdown(ctx)
 	})
 }

@@ -2161,8 +2161,24 @@ status stays as it was: `live`, and `stale` once it is 90 seconds old. `stale`
 still asks what it asked before, whether the daemon is running, and `stopped`
 is only ever the daemon's own account. So does a stop that takes longer than
 the supervisor waits before it kills (`TimeoutStopSec` under systemd,
-`ExitTimeOut` under launchd): the word is written after the engine has
-closed, and a daemon killed while it closes has not written it.
+`ExitTimeOut` under launchd): the word is written once the engine has closed or
+is no longer waited for, and a daemon killed before that has not written it.
+
+<a id="how-long-a-stop-takes"></a>
+**How long a stop may take.** The parts of a daemon tell their peers one after
+the other, and most stops are over much sooner than this. At most it is three
+seconds for the shares, or for the forward of a device that forwards, three for
+the connections through `--socks5`, five for the exits of a device that is one,
+and then five for the engine. That is sixteen seconds in userspace mode for a
+daemon that has all of them. An engine that has not closed by then is not waited
+for: the daemon says so in its log and ends, and what was left of the engine
+goes with it. In interface mode the five seconds are for the part of the engine
+that answers names. What puts the machine's routes and resolver back comes after
+it, and is waited for for as long as it takes. Whatever stops the daemon has to allow it that long before it kills it.
+The ten seconds that Docker allows can be too few for a device that is an exit.
+They are too few for one that shares ports as well, and for one with `--socks5`
+beside `--forward-shares` or `--forward`, which may take eleven. Start such a
+container with `--stop-timeout 20`.
 
 The word is written only by a program that holds the state directory:
 
@@ -2304,23 +2320,35 @@ leases", below).
   ordinary way, and the caller is reset. Where one end
   breaks the other is given what the first had said and then reset: it reads
   an error and not the end of the stream. A relay that is closed resets both
-  ends of its tunnels at once, and a caller whose request has no answer yet. A
+  ends of its tunnels, and a caller whose request has no answer yet. A
   request it had refused is answered whole. A listener is closed, with every
   tunnel open through it, when the node's document no longer names it: the
   service's approval was withdrawn, the service was removed, or it moved to
-  another port or address. The node says one line for each: `egress: closed
-  <organization> [<address>]:<port> and the tunnels open through it: this
-  node's document no longer names it`. Another organization's listener on the
-  same node is left alone, with its tunnels. A listener that cannot be bound
-  leaves the others serving, and the document is applied. The node says once,
-  and again when the reason is another, `egress: <organization>
-  [<address>]:<port> is not bound, and is tried again while this node's
-  document names it: <reason>`, and it
-  tries again on each poll that finds nothing new, which on an idle node is
-  about twice a minute. That line is the only place it is said: `6net status`
+  another port or address. Its tunnels are reset at once then. When the client
+  stops, its listeners are closed first and the tunnels carry on until it is
+  their turn: they are reset sixteen at a time, over all its exits, and the
+  callers' devices are asked for an answer before the next. The resets have
+  three seconds, and what is still open shortly before the end of them is reset
+  at once. Each tunnel is reported to 6net once it is reset, two at a time while
+  others are still to be, and the rest when all are. The reports have up to two
+  seconds more: the stop is over as soon as they have their answers, and one
+  that has none by then is given up
+  ([the whole daemon's stop](#how-long-a-stop-takes)). Most callers hear the
+  reset, and not always all: it is sent once. A document that the node cannot
+  use changes nothing here: it is logged and asked for again, and the tunnels
+  carry on under the one the node has. The node says one line for each:
+  `egress: closed <organization> [<address>]:<port> and the tunnels
+  open through it: this node's document no longer names it`. Another
+  organization's listener on the same node is left alone, with its tunnels. A
+  listener that cannot be bound leaves the others serving, and the document is
+  applied. The node says once, and again when the reason is another, `egress:
+  <organization> [<address>]:<port> is not bound, and is tried again while
+  this node's document names it: <reason>`, and it tries again on each poll
+  that finds nothing new, which on an idle node is about twice a minute. That
+  line is the only place it is said: `6net status`
   lists the service as the document has it, approved, and does not say that it
   is not bound. A relay's work for a request that has no answer yet ends
-  when the relay is closed, and its dial to a destination has a time limit:
+  when its listener is closed, and its dial to a destination has a time limit:
   ten seconds for each address the name resolved to. The list of IP literals
   in a node's document is given to every relay the node runs, with each
   document, and the next request is judged by the new list. It is one list,
@@ -2924,8 +2952,10 @@ devices hold to it before it closes its node. A request in flight has a second
 to finish. After that its connection is closed, so the device is told the
 gateway has gone and asks again, and does not wait for its own request to run
 out. The stop takes about a second while a device is connected and two at
-most, a lease's caller that is still taking its answer included, and a second signal changes nothing. A stop timeout of ten seconds,
-which is Docker's default, is enough.
+most, a lease's caller that is still taking its answer included, and a second
+signal changes nothing. Its node is closed then, which is waited for for five
+seconds at most. A stop timeout of ten seconds, which is Docker's default, is
+enough.
 
 The leases that are open are closed first, as the stop begins, at both ends:
 the service at the far end is told its connection has ended, and the caller is
@@ -2978,7 +3008,9 @@ One program at a time runs a state directory
 modes and `embedded.Join` and `Rejoin` end with an error that is
 `state.ErrBusy` when another program holds theirs, before they bring a node
 up. An embedded node holds its directory until it is closed: close one
-before bringing another up on the same directory.
+before bringing another up on the same directory. `Close` waits five seconds at
+most for the engine. One that has not closed by then is still running, and
+keeps the directory until it is down, or until the program ends.
 
 A device that is already joined is given to a second organization with
 `client.Attach(ctx, nodeID, enrollment)`. It keeps its key and its addresses.

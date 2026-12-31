@@ -3,6 +3,7 @@ package tsnode
 import (
 	"net"
 	"net/netip"
+	"time"
 )
 
 // What the tests outside this package (tsnode_test), which bring a real
@@ -10,6 +11,13 @@ import (
 
 // HoldsToRules says whether the node holds its connections to its rules.
 func (n *Node) HoldsToRules() bool { return n.standing != nil }
+
+// CloseWithin is how long Close waits for the node's engine, or zero for as long
+// as it takes.
+func (n *Node) CloseWithin() time.Duration { return n.closeWithin }
+
+// Says is whether the node has somewhere to say that it did not wait for a close.
+func (n *Node) Says() bool { return n.say != nil }
 
 // HoldToRules starts the record on a node that New made, as Up does.
 func (n *Node) HoldToRules(opts Options) { n.holdToRules(opts) }

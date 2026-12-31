@@ -19,8 +19,7 @@ import (
 )
 
 // Limit is the longest that a stop takes over it. It is short because a stop is
-// waited for: a container is given ten seconds before it is killed, and an exit
-// relay may need five of them for the reports of its tunnels. And it costs
+// waited for: a container is given ten seconds before it is killed. And it costs
 // little to be short, since what is still open at the limit is reset at once,
 // which is no worse than to have reset everything at once.
 //
@@ -35,13 +34,18 @@ const (
 	// they are for, and the server 32 for one client; where there is no more
 	// room, packets are lost. This leaves half to everything else.
 	batch = 16
+	// apart is how long after one another the first questions go out, a batch of
+	// them at a time: long enough for a batch to leave the node, and short enough
+	// that a thousand nodes are asked in a third of a second.
+	apart = 5 * time.Millisecond
 	// quiet is how long a node has for an answer. One that gives none is taken
 	// for gone, and is not asked again.
 	quiet = time.Second
-	// leave is how long the last resets to nodes that do not answer have to leave
-	// this node.
-	leave = 50 * time.Millisecond
 )
+
+// Leave is how long resets that nobody answers for have to leave this node, before
+// it is closed or sends much else.
+const Leave = 50 * time.Millisecond
 
 // Conn is a connection to a peer.
 type Conn struct {
@@ -69,10 +73,14 @@ func (c Conn) path() path { return path{c.Local, c.Far} }
 // answered that they had their turn, or when it has had all of within. There are
 // to be no new ones by now. A nil ask is answered by nobody.
 //
-// Every node is asked once before anything is reset, all of them together. So
-// nodes that are gone cost the time of one question and not of one each, and the
-// others are not kept waiting for them. The connections of a node that has
-// answered go a batch at a time, in the order given.
+// Every node is asked once before anything is reset. The questions go out a batch
+// at a time too, for they fill the same queues, but no batch waits for the
+// answers to the one before it (apart). So nodes that are gone by then cost the
+// time of one question and not of one each, and the others are not kept waiting
+// for them. The connections of a node that has answered go a batch at a time, in
+// the order given. A node that goes quiet once it has answered costs the time of
+// one question for the batch that meets it, and what it has left is not reset
+// with a batch any more. Several that do, in as many batches, cost it each time.
 //
 // The connections of a node that did not answer, and what is left when a fifth
 // of within is, are reset at once and together. Those resets may not arrive, and
@@ -97,7 +105,13 @@ func End(open []Conn, ask Ask, within time.Duration) {
 	nodes := map[path]standing{}
 	all := paths(open)
 	first := make(chan answer, len(all))
-	for _, p := range all {
+	for i, p := range all {
+		if i > 0 && i%batch == 0 {
+			select {
+			case <-time.After(apart):
+			case <-paced.Done():
+			}
+		}
 		go func() { first <- answer{p, asked(paced, ask, p)} }()
 	}
 
@@ -145,7 +159,7 @@ func End(open []Conn, ask Ask, within time.Duration) {
 	if gone && ask != nil {
 		select {
 		case <-ctx.Done():
-		case <-time.After(leave):
+		case <-time.After(Leave):
 		}
 	}
 }

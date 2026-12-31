@@ -230,6 +230,7 @@ func Up(ctx context.Context, opts Options) (*Node, error) {
 		return nil, err
 	}
 	// Either way up, and before anybody has the node.
+	node.say = opts.Logf
 	node.holdToRules(opts)
 	return node, nil
 }
@@ -338,6 +339,7 @@ func up(ctx context.Context, opts Options) (*Node, error) {
 		return nil, err
 	}
 	node.close = func() { srv.Close() }
+	node.closeWithin = closeLimit
 	node.revoked = revoked.ch
 
 	return node, nil

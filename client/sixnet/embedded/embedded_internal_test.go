@@ -101,6 +101,10 @@ func TestStartNodeLifecycleAndUnexpectedEnd(t *testing.T) {
 		t.Fatalf("startNode: %v", err)
 	}
 	defer n.Close()
+	// What waits for the engine to be down asks the node that was started.
+	if n.downFn == nil {
+		t.Error("the node would let its state directory go without asking whether its engine is down")
+	}
 
 	if n.NodeID() != "phone-1" || !n.Ready() || n.Revision() != 1 || metrics.NodeID != "phone-1" {
 		t.Fatalf("unexpected started state: id=%s ready=%v rev=%d metrics=%+v", n.NodeID(), n.Ready(), n.Revision(), metrics)

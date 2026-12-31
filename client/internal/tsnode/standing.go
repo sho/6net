@@ -333,11 +333,18 @@ func (n *Node) holdToRules(opts Options) {
 }
 
 // SayClosed gives the node somewhere to say that it closed a connection
-// because access to it was withdrawn: one line for each, naming the flow.
-// Until it is called that goes where the engine's own chatter goes
-// (Options.Logf), which most callers do not show.
+// because access to it was withdrawn: one line for each, naming the flow. That
+// Close did not wait for its engine is said there too. Until it is called that
+// goes where the engine's own chatter goes (Options.Logf), which most callers do
+// not show.
 func (n *Node) SayClosed(say func(format string, args ...any)) {
-	if n == nil || n.standing == nil {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	n.say = say
+	n.mu.Unlock()
+	if n.standing == nil {
 		return
 	}
 	n.standing.mu.Lock()
