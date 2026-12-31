@@ -37,6 +37,16 @@ jobs:
       - run: go test -tags "$TAGS" ./...
       - run: go build -tags "$TAGS" ./cmd/6net
       - run: go build -tags "$TAGS" ./cmd/6net-gateway
+      # As client-release.yml asks of the binaries it builds.
+      - name: The engine's web page is not in the gateway
+        run: |
+          modules=$(go version -m 6net-gateway)
+          grep -F 'tailscale.com' <<< "$modules" > /dev/null ||
+            { echo "::error::6net-gateway does not list the engine among its modules"; exit 1; }
+          if grep -F 'web-client-prebuilt' <<< "$modules"; then
+            echo "::error::6net-gateway holds the engine's web page: is ts_omit_webclient still among this workflow's TAGS, and still what leaves it out?"
+            exit 1
+          fi
       - run: GOOS=linux GOARCH=amd64 go build -tags "$TAGS" -o /dev/null ./cmd/6net-gateway
 
   # The platform gateway's image, built without publishing it.
