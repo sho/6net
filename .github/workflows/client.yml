@@ -36,6 +36,7 @@ jobs:
       # itself passes, so what is asked for is the line that says it ran.
       - name: Interface mode lets only DNS through to the engine's service address
         run: |
+          set -o pipefail
           go test -tags interface_root -exec sudo -count=1 -v \
             -run '^TestInterfaceModeLetsOnlyDNSThroughToTheServiceAddress$' ./internal/tsnode | tee "$RUNNER_TEMP/interface.log"
           grep -F -e '--- PASS: TestInterfaceModeLetsOnlyDNSThroughToTheServiceAddress' "$RUNNER_TEMP/interface.log"
