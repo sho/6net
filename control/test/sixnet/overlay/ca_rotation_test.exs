@@ -36,6 +36,7 @@ defmodule Sixnet.Overlay.CARotationTest do
   alias Sixnet.Overlay.CAAcceptance
   alias Sixnet.Overlay.CAKey
   alias Sixnet.Overlay.CARotation
+  alias Sixnet.Overlay.ConfigFloor
   alias Sixnet.Overlay.Ingress
   alias Sixnet.Overlay.InternalToken
   alias Sixnet.Overlay.NodeClaim
@@ -607,6 +608,74 @@ defmodule Sixnet.Overlay.CARotationTest do
 
       assert behind(:staged) == %{ctx.server.id => :not_reported}
       assert {:error, {:not_converged, [_server]}} = CARotation.activate(second.fingerprint)
+    end
+
+    test "a document from past a raised floor is waited for as any other is", ctx do
+      second = staged_and_held(ctx)
+      assert behind(:staged) == %{}
+
+      {:ok, {:raised, floor}} = ConfigFloor.raise_to_clock(Repo)
+      Enum.each(ctx.fleet, &poll/1)
+      assert behind(:staged) == %{}
+      %{renderer_version: version, rendered: rendered} = newest(ctx.server)
+
+      {:ok, %{revision: revision}} =
+        Repo.transact(fn ->
+          Store.lock!(Repo)
+          next = Store.next_config(Repo, ctx.server.id)
+          Store.put_config(Repo, ctx.server.id, version, Map.put(rendered, "revision", next))
+        end)
+
+      assert revision > floor
+
+      # It was handed nothing from past the floor yet, so its word is about a
+      # document from before it.
+      assert Map.keys(behind(:staged)) == [ctx.server.id]
+      assert {:error, {:not_converged, [_server]}} = CARotation.activate(second.fingerprint)
+
+      assert %{"revision" => ^revision} = poll(ctx.server)
+      assert behind(:staged) == %{}
+      assert {:ok, _activated} = CARotation.activate(second.fingerprint)
+    end
+
+    test "after a floor is raised no node holds a root until it has said so again", ctx do
+      second = staged_and_held(ctx)
+      assert behind(:staged) == %{}
+
+      {:ok, {:raised, _floor}} = ConfigFloor.raise_to_clock(Repo)
+      waited_for = Map.new(ctx.fleet, &{&1.id, :not_confirmed})
+      assert behind(:staged) == waited_for
+      assert behind(:issuing) == waited_for
+      assert {:error, {:not_converged, _fleet}} = CARotation.activate(second.fingerprint)
+
+      # No document was rendered since: each is asked, and says what it said.
+      assert poll(ctx.server) == :unchanged
+      assert behind(:staged) == Map.delete(waited_for, ctx.server.id)
+      Enum.each(ctx.fleet, &poll/1)
+      assert behind(:staged) == %{}
+      assert {:ok, _activated} = CARotation.activate(second.fingerprint)
+    end
+
+    test "after a floor is raised no node has dropped a root until it has said so again", ctx do
+      second = staged_and_held(ctx)
+      {:ok, _moved} = CARotation.activate(second.fingerprint)
+      issue()
+      {:ok, _retired} = CARotation.retire(ctx.first.fingerprint)
+      run_queued()
+
+      # The laptop drops the root, and the server says that it still has it.
+      poll(ctx.laptop)
+      hears(ctx.server)
+      still = %{ctx.server.id => :reports_it}
+      assert %{trusting: ^still, unknown: []} = retirement(ctx.first)
+
+      {:ok, {:raised, _floor}} = ConfigFloor.raise_to_clock(Repo)
+      laptop = ctx.laptop.id
+      assert %{trusting: ^still, unknown: [^laptop]} = retirement(ctx.first)
+
+      Enum.each(ctx.fleet, &poll/1)
+      assert %{trusting: none, unknown: []} = retirement(ctx.first)
+      assert none == %{}
     end
 
     test "moves to the root it is told to, and to no other", ctx do

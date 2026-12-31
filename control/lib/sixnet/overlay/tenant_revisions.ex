@@ -45,8 +45,8 @@ defmodule Sixnet.Overlay.TenantRevisions do
       `Sixnet.Overlay.TenantView` counts from the device's whole stored
       history, as it would with no table. The answer is the one complete rows
       would give.
-    * The next write to the device finds the mark is not at the revision
-      before its own, and `fill/5` writes the rows of both its documents
+    * The next write to the device finds the mark is not at the newest
+      revision stored before its own, and `fill/5` writes the rows of both its documents
       again from the whole stored history, the new revision included, and
       moves both marks. Both, whichever the write stored: a write of a World
       alone would otherwise leave the config read from its whole history
@@ -161,7 +161,7 @@ defmodule Sixnet.Overlay.TenantRevisions do
         :ok
 
       tenants ->
-        if through(repo, node_id, document) == revision - 1 do
+        if through(repo, node_id, document) == before(repo, document, node_id, revision) do
           append(repo, document, written, tenants)
           mark(repo, node_id, document, revision)
         else
@@ -197,6 +197,18 @@ defmodule Sixnet.Overlay.TenantRevisions do
     end
 
     :ok
+  end
+
+  # The newest stored revision before this one, 0 where it is the first. Read
+  # and not worked out: the numbers go up and are not always consecutive
+  # (`Sixnet.Overlay.ConfigFloor`).
+  defp before(repo, document, node_id, revision) do
+    repo.one(
+      from(row in schema(document),
+        where: row.node_id == ^node_id and row.revision < ^revision,
+        select: coalesce(max(row.revision), 0)
+      )
+    )
   end
 
   defp stored_count(repo, document, node_id),
