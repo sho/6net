@@ -555,6 +555,9 @@ Sign in with a 6net account using OAuth device authorization (RFC 8628):
 - `6net share` requires an explicit `--org` slug and `--kind` (`ssh`, `desk`,
   or `api`). `ssh` and `desk` open the port only to your other devices in that
   organization; `api` also allows 6net's gateway.
+- Where 6net cannot find out what it has to know first, `6net share` and
+  `6net unshare` change nothing, end with an error and ask for the same command
+  again. After such an answer to `6net unshare` the port may still be open.
 - `6net logout` confirms device removal (`DELETE /cli/v1/device`) or token
   revocation (`DELETE /cli/v1/token`) with the accounts service before deleting
   the local login. That removes the device from the account's organizations

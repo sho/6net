@@ -806,6 +806,14 @@ func cmdDevices(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag 
 	return nil
 }
 
+// toAskAgain is whether err is the accounts service's answer that it could not
+// find out what it has to know first. It has changed nothing then, and the same
+// request can be made again.
+func toAskAgain(err error) bool {
+	var answered *accountscli.APIError
+	return errors.As(err, &answered) && answered.StatusCode == http.StatusServiceUnavailable && answered.Code == "retry"
+}
+
 func cmdShare(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, portArg, orgFlag, kindFlag string, out io.Writer, deps accountDeps) error {
 	port, err := accountscli.ValidatePort(portArg)
 	if err != nil {
@@ -824,6 +832,10 @@ func cmdShare(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, p
 		return err
 	}
 	resp, err := client.SharePort(ctx, orgSlug, port, kindFlag)
+	if toAskAgain(err) {
+		return fmt.Errorf("could not share port %d in %s: 6net could not find out whether this device has an address there, and changed nothing (%w)\n"+
+			"Run the same command again in a moment", port, orgSlug, err)
+	}
 	if err != nil {
 		return err
 	}
@@ -866,6 +878,10 @@ func cmdUnshare(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag,
 		return err
 	}
 	resp, err := client.UnsharePort(ctx, orgSlug, port)
+	if toAskAgain(err) {
+		return fmt.Errorf("port %d may still be open in %s: 6net could not find out what is open there, and changed nothing (%w)\n"+
+			"Run the same command again in a moment", port, orgSlug, err)
+	}
 	if err != nil {
 		return err
 	}
