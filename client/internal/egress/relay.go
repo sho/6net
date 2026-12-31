@@ -98,6 +98,9 @@ type Relay struct {
 	// alive is how clients are asked whether they are there; zero means
 	// tunnelAlive. A test's knob, as HeaderDeadline is.
 	alive asking
+	// silence is how long a host has to take what a client said before it went;
+	// zero means carry.Silence. A test's knob too.
+	silence time.Duration
 
 	// mu guards the connection set, the in-flight counter, the shutdown flag,
 	// the relay's context, the places, and LiteralAllow once the relay serves.
@@ -662,13 +665,16 @@ func (r *Relay) handle(client net.Conn) {
 	}
 	// A client that has finished sending is read no more, so that it has gone
 	// has to be looked for: its proxy resets the connection once its program is
-	// gone, and its system, asked (alive), once nobody there knows of it. The
-	// host has what it said, and nobody waits for the answer.
+	// gone, and its system, asked (alive), once nobody there knows of it. Nobody
+	// waits for the answer then, and the tunnel is over once the host's system
+	// has what the client said. Until then the client keeps its place: the
+	// connection to the host is open for it.
 	carrying, over := context.WithCancel(ctx)
 	defer over()
 	toHost, fromHost := carry.Noting(carrying, upstream, client, early, linger, func() {
 		go func() {
 			if undelivered.UntilGone(client, carrying.Done()) {
+				hasAll(upstream, r.silence, carrying.Done())
 				over()
 			}
 		}()

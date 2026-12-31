@@ -132,8 +132,7 @@ func TestTheRelayHasWhatAProgramSaidBeforeItWent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	conn := &toRelay{ended: make(chan struct{}), reset: make(chan struct{})}
-	conn.queued.Store(1000)
+	conn := owing()
 	_, dial := behind(t, func(context.Context) (net.Conn, error) {
 		up, err := net.Dial("tcp", ln.Addr().String())
 		if err != nil {

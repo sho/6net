@@ -178,7 +178,11 @@ func TestAProgramThatIsGoneGivesItsPlaceBackAndOneThatWaitsKeepsIt(t *testing.T)
 			finishes(t, proxy, program, far)
 			if c.goes != nil {
 				c.goes(t, program)
+				went := time.Now()
 				soon(t, "the place of a program that is gone", func() bool { return count(proxy) == 0 })
+				if took := time.Since(went); took > 12*time.Second {
+					t.Errorf("a program that is gone was found out after %s, want it asked every two seconds", took)
+				}
 				nobodyListens(t, far)
 				return
 			}
