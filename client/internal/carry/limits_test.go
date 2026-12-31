@@ -350,7 +350,7 @@ func TestASideThatTakesNothingOfItsAnswerIsGivenUp(t *testing.T) {
 // A break reaches a side that is not reading, though the copy that would read
 // of the break is waiting to write to that side.
 func TestABreakReachesASideThatIsNotReading(t *testing.T) {
-	most := limits{linger: 300 * time.Millisecond, silence: long}
+	most := afterABreak(300 * time.Millisecond)
 	for name, programBreaks := range map[string]bool{"the program breaks": true, "the peer breaks": false} {
 		t.Run(name, func(t *testing.T) {
 			c := carries(t, most)
