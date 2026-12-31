@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -598,6 +599,52 @@ func TestCLIShareAndUnshareExactMessagesAndValidation(t *testing.T) {
 		if code := runWithDeps(t.Context(), args, nil, &out, &stderr, sixnet.Service.CheckOwner, accountDeps{}); code != exitcodes.Usage {
 			t.Fatalf("expected Usage exit for %v, got %d (stderr=%s)", args, code, stderr.String())
 		}
+	}
+}
+
+// Where the accounts service could not find out what it has to know first, the
+// person is told what that leaves, and to run the command again. Any other
+// answer is not worded so.
+func TestShareAndUnshareSayWhatAnAnswerToAskAgainLeaves(t *testing.T) {
+	const again = "(accounts service answered 503 retry)\nRun the same command again in a moment\n"
+	share, unshare := []string{"share", "22", "--kind", "ssh"}, []string{"unshare", "22"}
+	for name, c := range map[string]struct {
+		args   []string
+		status int
+		code   string
+		want   string
+	}{
+		"share": {share, 503, "retry",
+			"6net: could not share port 22 in acme-k7q2x: 6net could not find out whether this device has an address there, and changed nothing " + again},
+		"unshare": {unshare, 503, "retry",
+			"6net: port 22 may still be open in acme-k7q2x: 6net could not find out what is open there, and changed nothing " + again},
+		"share, not ready":             {share, 503, "not_ready", "6net: accounts service answered 503 not_ready\n"},
+		"unshare, not ready":           {unshare, 503, "not_ready", "6net: accounts service answered 503 not_ready\n"},
+		"unshare, with another status": {unshare, 502, "retry", "6net: accounts service answered 502 retry\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			asked := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				asked++
+				w.Header().Set("Retry-After", "2")
+				w.WriteHeader(c.status)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": c.code})
+			}))
+			defer srv.Close()
+			stateDir := t.TempDir()
+			if err := (&accountscli.AuthStore{Dir: stateDir}).Save(accountscli.Credentials{Origin: srv.URL, Token: "6nc_auth"}); err != nil {
+				t.Fatal(err)
+			}
+			var out, stderr bytes.Buffer
+			args := append(slices.Clone(c.args), "--org", "acme-k7q2x", "--state-dir", stateDir)
+			code := runWithDeps(t.Context(), args, nil, &out, &stderr, sixnet.Service.CheckOwner, accountDeps{})
+			if code == 0 || out.Len() > 0 || stderr.String() != c.want {
+				t.Errorf("exit %d, said %q and %q, want an error alone, %q", code, out.String(), stderr.String(), c.want)
+			}
+			if asked != 1 {
+				t.Errorf("the service was asked %d times, want once", asked)
+			}
+		})
 	}
 }
 
