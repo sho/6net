@@ -740,11 +740,66 @@ func cmdAccept(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 	} else {
 		fmt.Fprintf(out, "Joined %s (%s) (taking effect).\n", orgName, orgSlug)
 	}
-	// The answer does not say which devices are in, or whether owners let each
-	// one in there.
-	fmt.Fprintf(out, "All your devices come in with you, except any you keep out of %s or that %s has taken out. If its owners let devices in themselves, each of yours waits for that.\n"+
-		"You can keep a device out later, on the device's own page at %s\n", orgName, orgName, client.BaseURL)
+	switch {
+	case resp.Devices == nil:
+		// The service does not say which devices are in, or whether owners let
+		// each one in there.
+		fmt.Fprintf(out, "All your devices come in with you, except any you keep out of %s or that %s has taken out. If its owners let devices in themselves, each of yours waits for that.\n", orgName, orgName)
+	case len(resp.Devices) == 0:
+		fmt.Fprintln(out, "6net knows of no devices of yours.")
+	default:
+		fmt.Fprintln(out, "Your devices, as they stand now. One that joined 6net only a moment ago may not be listed.")
+		named := map[string]int{}
+		for _, d := range resp.Devices {
+			named[terminal.Text(d.Name)]++
+		}
+		for _, d := range resp.Devices {
+			fmt.Fprintf(out, "  %s: %s\n", arrivalName(d, named[terminal.Text(d.Name)] > 1), arrivalText(d.State, orgName))
+		}
+	}
+	fmt.Fprintf(out, "You can keep a device out later, on the device's own page at %s\n", client.BaseURL)
 	return nil
+}
+
+// arrivalName is what a device is called where a person is told how it stands:
+// its name, or its id where it has none. One that shares its name with another is
+// told by both, the id as `6net devices` prints it.
+func arrivalName(d accountscli.Arrival, shared bool) string {
+	name, id := terminal.Text(d.Name), terminal.Text(d.NodeID)
+	var about []string
+	if name == "" {
+		name = id
+	} else if shared {
+		about = append(about, "id "+id)
+	}
+	if d.ThisDevice {
+		about = append(about, "this device")
+	}
+	if len(about) > 0 {
+		name += " (" + strings.Join(about, ", ") + ")"
+	}
+	return name
+}
+
+// arrivalText is how a device stands in the organization its person has just
+// joined. A word from a later service is told as one that could not be told.
+func arrivalText(state, org string) string {
+	switch state {
+	case accountscli.ArrivalKeptOut:
+		return "you keep it out of " + org + "."
+	case accountscli.ArrivalExpired:
+		return "its sign-in has expired. Sign in on it again."
+	case accountscli.ArrivalIn:
+		return "it is in " + org + "."
+	case accountscli.ArrivalTakenOut:
+		return "an owner of " + org + " took it out. It stays out until an owner lets it in."
+	case accountscli.ArrivalWaiting:
+		return "it waits for an owner of " + org + " to let it in."
+	case accountscli.ArrivalNotYet:
+		return "it is not in " + org + " yet. It has not finished joining 6net, or its place there is still being made."
+	default:
+		return "6net could not tell how it stands in " + org + "."
+	}
 }
 
 func cmdDevices(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag string, asJSON bool, out io.Writer, deps accountDeps) error {

@@ -742,13 +742,55 @@ type AcceptInviteResponse struct {
 	Result  string `json:"result"`
 	InForce bool   `json:"in_force"`
 	Org     OrgRef `json:"org"`
+
+	// Devices is how each of the person's devices stands in the organization
+	// once they have joined, in the order to show them. Nil is that the service
+	// did not say, as one from before it could does not, and an empty list that
+	// it knows of no devices of theirs. It can lack one that joined 6net only a
+	// moment ago.
+	Devices Arrivals `json:"devices"`
 }
 
-// AcceptInvite calls POST /cli/v1/invites/accept with the extracted invite token.
+// Arrival is how one device stands in an organization its person has just joined.
+type Arrival struct {
+	NodeID     string `json:"node_id"`
+	Name       string `json:"name"`
+	ThisDevice bool   `json:"this_device"`
+	// State is one of the Arrival constants. Any other word is to be read as
+	// ArrivalUnknown.
+	State string `json:"state"`
+}
+
+const (
+	ArrivalKeptOut  = "kept_out"  // its person keeps it out
+	ArrivalExpired  = "expired"   // it has its place, and its sign-in has expired
+	ArrivalIn       = "in"        // it is in
+	ArrivalTakenOut = "taken_out" // an owner took it out, and it stays out until one lets it in
+	ArrivalWaiting  = "waiting"   // it waits for an owner to let it in
+	ArrivalNotYet   = "not_yet"   // it has not finished joining 6net, or its place is still to be made
+	ArrivalUnknown  = "unknown"   // the service could not tell
+)
+
+// Arrivals is a list of them. The person has joined by the time it is read, so
+// one that cannot be read is no error: it is a list the service did not give.
+type Arrivals []Arrival
+
+func (a *Arrivals) UnmarshalJSON(raw []byte) error {
+	var list []Arrival
+	if json.Unmarshal(raw, &list) != nil {
+		list = nil
+	}
+	*a = list
+	return nil
+}
+
+// AcceptInvite calls POST /cli/v1/invites/accept with the extracted invite token,
+// and asks how each of the person's devices stands there afterwards.
 func (c *Client) AcceptInvite(ctx context.Context, inviteToken string) (AcceptInviteResponse, error) {
 	req := struct {
-		Token string `json:"token"`
-	}{Token: inviteToken}
+		Token       string `json:"token"`
+		WithDevices bool   `json:"with_devices"`
+	}{Token: inviteToken, WithDevices: true}
 	var resp AcceptInviteResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/cli/v1/invites/accept", true, nil, req, &resp, http.StatusOK); err != nil {
 		return AcceptInviteResponse{}, err
