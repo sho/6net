@@ -154,12 +154,14 @@ func (p *Preflight) asked(ctx context.Context) bool {
 const batch = 16
 
 // Drain ends every connection the proxy is carrying, and every dial to the
-// relay that is under way: both ends of each are reset. It returns once the
-// relay's node has heard so, so that the node here can be closed, or when it
-// has had all of within. From when it begins no program gets a tunnel. A proxy
-// that never went to the relay has said nothing, and is not waited for. Neither
-// is a program whose request is not whole: it is refused if it finishes it, and
-// closed when its time is up.
+// relay that is under way: both ends of each are reset, except one that has
+// been told already that its stream has ended, which is closed the ordinary
+// way. What the node still holds for the relay on such a one is lost when it is
+// closed. It returns once the relay's node has heard of the resets, so that the
+// node here can be closed, or when it has had all of within. From when it
+// begins no program gets a tunnel. A proxy that never went to the relay has
+// said nothing, and is not waited for. Neither is a program whose request is
+// not whole: it is refused if it finishes it, and closed when its time is up.
 //
 // A reset is sent once, and is only queued on the node when a connection is
 // over. The relay keeps the tunnel, and its place, where it is lost: a node

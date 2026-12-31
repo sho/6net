@@ -2297,15 +2297,18 @@ leases", below).
   and the relay finds its client gone by asking (below). A program that only
   waits keeps its tunnel and has its answer, within the same limits. When the
   proxy's node stops, each program with a connection open through it is reset,
-  and so is the relay's side. A side that has had the end of its stream already
-  has all of it, and is closed the ordinary way. The node stays up for that,
-  for a second at most: it resets a few connections at a time, the oldest
-  first, and asks the relay's node for an answer before the next few and after
-  the last, and a program that asks for a tunnel meanwhile gets none. What is
-  still open towards the end of that second is reset at once. Those resets may
-  not arrive, and neither may one that is sent while other tunnels fill the
-  way to the relay. The relay then has a client that is gone without a word,
-  and gives its places back as it does for one (below).
+  and so is the relay's side. A side that has been told already that its
+  stream has ended is closed the ordinary way. A program then has all of it.
+  What the proxy's node still holds for the relay is lost with the node: the
+  relay has a client that is gone without a word, and the host reads an error
+  and not the end. The node stays up for the resets, for a second at most: it
+  resets a few connections at a time, the oldest first, and asks the relay's
+  node for an answer before the next few and after the last, and a program
+  that asks for a tunnel meanwhile gets none. What is still open towards the
+  end of that second is reset at once. Those resets may not arrive, and
+  neither may one that is sent while other tunnels fill the way to the relay.
+  The relay then has a client that is gone without a word, and gives its
+  places back as it does for one (below).
 - **How many tunnels an exit relay carries.** At most 1024 at once for each
   organization the node is an exit for, and at most 256 of them from one
   client address. One more is answered `429 Too Many Requests`, with

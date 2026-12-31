@@ -29,7 +29,9 @@ func TestAProgramHasTenSecondsToFinishItsRequest(t *testing.T) {
 					return nil, errors.New("no relay")
 				}}
 				program, here := net.Pipe()
+				defer program.Close()
 				began := time.Now()
+				_ = program.SetReadDeadline(began.Add(time.Minute))
 				go proxy.handle(here)
 				written := make(chan struct{})
 				go func() {
@@ -50,6 +52,7 @@ func TestAProgramHasTenSecondsToFinishItsRequest(t *testing.T) {
 				if took := time.Since(began); took != 10*time.Second {
 					t.Errorf("the program was closed after %s, want 10s", took)
 				}
+				program.Close()
 				<-written
 				synctest.Wait()
 				if len(proxy.open) > 0 || proxy.carried {
@@ -57,6 +60,17 @@ func TestAProgramHasTenSecondsToFinishItsRequest(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// A program whose request cannot be read reads the end of the stream, and no
+// answer. It is not reset.
+func TestAProgramWithNoRequestReadsTheEndOfTheStream(t *testing.T) {
+	_, dial := behind(t, func(context.Context) (net.Conn, error) { return nil, errors.New("no relay") })
+	program := dial()
+	say(t, program, "this is no request\r\n\r\n")
+	if got, err := heard(t, program); got != "" || err != nil {
+		t.Errorf("the program read %q, %v, want the end of the stream alone", got, err)
 	}
 }
 
@@ -177,13 +191,15 @@ func TestADrainDoesNotWaitForARequest(t *testing.T) {
 				dials := 0
 				proxy := &Preflight{DialRelay: func(context.Context) (net.Conn, error) {
 					dials++
-					conn, _ := net.Pipe()
-					return conn, nil
+					conn, relay := net.Pipe()
+					return conn, relay.Close()
 				}}
 				// It has carried something, so the drain asks the relay.
 				proxy.end(proxy.begin())
 				program, here := net.Pipe()
+				defer program.Close()
 				began := time.Now()
+				_ = program.SetReadDeadline(began.Add(time.Minute))
 				go proxy.handle(here)
 				say(t, program, asks[:len("CONNECT ")])
 
