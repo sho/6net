@@ -1365,6 +1365,12 @@ directory ([below](#an-install-that-stages-an-enrollment)). Before, the daemon a
 relay, a proxy, a gateway or an embedded node started on a directory in use
 brought a second node up on the same key.
 
+The directory is let go once the node's engine is down. Where one of them
+returns before that, because the engine took longer to close than it is waited
+for, the directory stays held until the engine is down or the program ends.
+Whoever wants it meanwhile is told that it is in use, and where that is the same
+program, that it is the holder itself.
+
 An embedded node that ends does not let the directory go by ending. A node
 that was revoked closes itself, and the directory is free after that. One
 that ended for any other reason, its config channel refused for one, tells
@@ -2174,11 +2180,11 @@ daemon that has all of them. An engine that has not closed by then is not waited
 for: the daemon says so in its log and ends, and what was left of the engine
 goes with it. In interface mode the five seconds are for the part of the engine
 that answers names. What puts the machine's routes and resolver back comes after
-it, and is waited for for as long as it takes. Whatever stops the daemon has to allow it that long before it kills it.
-The ten seconds that Docker allows can be too few for a device that is an exit.
-They are too few for one that shares ports as well, and for one with `--socks5`
-beside `--forward-shares` or `--forward`, which may take eleven. Start such a
-container with `--stop-timeout 20`.
+it, and is waited for for as long as it takes. Whatever stops the daemon has to
+allow it that long before it kills it. The ten seconds that Docker allows can be
+too few for a device that is an exit. They are too few for one that shares ports
+as well, and for one with `--socks5` beside `--forward-shares` or `--forward`,
+which may take eleven. Start such a container with `--stop-timeout 20`.
 
 The word is written only by a program that holds the state directory:
 

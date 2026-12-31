@@ -11,6 +11,7 @@ import (
 	"github.com/sho/6net/client/internal/enroll"
 	internal "github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 	"github.com/sho/6net/client/sixnet/exitcodes"
 	"github.com/sho/6net/client/sixnet/state"
 )
@@ -146,6 +147,33 @@ func TestTheModesStartInADirectoryACommandWouldRefuse(t *testing.T) {
 			if err := run("link"); !errors.Is(err, state.ErrBusy) || *calls != 0 {
 				t.Errorf("%s beside a holder of the same directory by another name = %v, bringing a node up %d times, want state.ErrBusy and none", name, err, *calls)
 			}
+		})
+	}
+}
+
+// Each mode keeps its state directory until its node's engine is down, also when
+// it returns before that.
+func TestTheModesHoldTheirStateDirectoryUntilTheirEngineIsDown(t *testing.T) {
+	for name, run := range modes(t) {
+		t.Run(name, func(t *testing.T) {
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			join, toControl := joinOverlay, reach
+			t.Cleanup(func() { joinOverlay, reach = join, toControl })
+			tsnodetest.HeldWhileClosing(t, dir, func(node *tsnode.Node) {
+				unreached := errors.New("6net was not reached")
+				joinOverlay = func(context.Context, enroll.Env, func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+					return node, nil, nil
+				}
+				reach = func(context.Context, enroll.Env, *internal.Store, *tsnode.Node, []netip.Addr) (internal.Node, string, *enroll.Hop, error) {
+					return internal.Node{}, "", nil, unreached
+				}
+				if err := run(dir); !errors.Is(err, unreached) {
+					t.Fatalf("%s = %v", name, err)
+				}
+			})
 		})
 	}
 }

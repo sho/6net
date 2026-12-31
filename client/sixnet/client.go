@@ -219,7 +219,7 @@ func (c Client) store() *state.Store {
 }
 
 // Exclusive ownership covers staging, the entire session and leave
-// (state.Exclusive).
+// (state.Exclusive). The daemon's lasts until its engine is down (daemon).
 func (c Client) exclusive(fn func(*state.Store) error) error {
 	return state.Exclusive(c.store().Dir, fn)
 }
@@ -399,18 +399,29 @@ func (c Client) daemon(ctx context.Context, deps serve.Deps, said *bool) error {
 		}
 		defer release()
 	}
-	return c.exclusive(func(store *state.Store) error {
+	return state.ExclusiveUntil(c.store().Dir, func(store *state.Store) (func(func()), error) {
 		// The daemon before this one may have left its last word. It goes
 		// first, before anything that can fail: from here a daemon runs.
 		if err := store.ClearStopped(); err != nil && c.Log != nil {
 			c.Log("could not take back that the daemon stopped, so its status will say so until its first write: %v", err)
+		}
+		// The engine may still be closing when the daemon has ended, and the
+		// directory is its own until it is down.
+		var after func(func())
+		join := deps.Join
+		deps.Join = func(ctx context.Context, env enroll.Env, noAddress func(context.Context) bool) (serve.Session, error) {
+			session, err := join(ctx, env, noAddress)
+			if err == nil && session.Node != nil {
+				after = session.Node.AfterClose
+			}
+			return session, err
 		}
 		err := c.held(ctx, store, proxy, deps)
 		// No defer: a daemon that panics has not stopped by its own account,
 		// and writes nothing.
 		c.lastWord(store, err)
 		*said = true
-		return err
+		return after, err
 	})
 }
 

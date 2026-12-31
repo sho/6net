@@ -215,22 +215,26 @@ func bring(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool
 	// is closed (state.Occupy): a second node on it is a second engine on
 	// one identity, and a command that changes the identity must find it in
 	// use. One that is held ends this with ErrBusy. Whatever ends the
-	// bringing up below lets it go, and so does Close.
+	// bringing up below lets it go, and so does Close, each once the node's
+	// engine is down.
 	release, err := state.Occupy(env.StateDir)
 	if err != nil {
 		return nil, JoinMetrics{}, err
 	}
-	node, metrics, err := bringHeld(ctx, env, stored, enrolled, opts, logf, readyTimeout, release)
-	if err != nil {
-		release()
-	}
-	return node, metrics, err
+	return bringHeld(ctx, env, stored, enrolled, opts, logf, readyTimeout, release)
 }
 
 // bringHeld is bring with the state directory held. A node it answers lets
-// the directory go when it is closed, after its engine is down (release);
-// on an error the caller does.
-func bringHeld(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool, opts Options, logf func(string, ...any), readyTimeout time.Duration, release func()) (*Node, JoinMetrics, error) {
+// the directory go when it is closed, after its engine is down (release). On
+// an error it is let go here: at once where no node came up, and otherwise
+// after the engine of the one that did is down.
+func bringHeld(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool, opts Options, logf func(string, ...any), readyTimeout time.Duration, release func()) (_ *Node, _ JoinMetrics, reterr error) {
+	letGo := release
+	defer func() {
+		if reterr != nil {
+			letGo()
+		}
+	}()
 	t0 := time.Now()
 	tsNode, addresses, err := join(ctx, env, logf)
 	store := &state.Store{Dir: env.StateDir}
@@ -240,6 +244,8 @@ func bringHeld(ctx context.Context, env enroll.Env, stored state.Node, enrolled 
 		}
 		return nil, JoinMetrics{}, fmt.Errorf("join: %w", err)
 	}
+	// Every way out below that is an error closes the node first.
+	letGo = func() { tsNode.AfterClose(release) }
 	netmap := time.Since(t0)
 	logf("embedded: netmap in %s, %d address(es)", netmap.Round(time.Millisecond), len(addresses))
 
