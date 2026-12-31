@@ -2281,14 +2281,15 @@ leases", below).
   they come. A relay's node that has not got it all ten minutes after the program
   was found gone is reset with what it has. A program that only waits keeps its
   tunnel and has its answer, within the same limits. When the proxy's node
-  stops, each program with a connection open through it is reset, and so is the relay's side. The node stays up for that,
-  for a second at most: it resets a few connections at a time, the oldest
-  first, and asks the relay's node for an answer before the next few and after
-  the last, and a program that asks for a tunnel meanwhile gets none. What is
-  still open towards the end of that second is reset at once. Those resets may
-  not arrive, and neither may one that is sent while other tunnels fill the
-  way to the relay. The relay then has a client that is gone without a word,
-  and gives its places back as it does for one (below).
+  stops, each program with a connection open through it is reset, and so is
+  the relay's side. The node stays up for that, for a second at most: it
+  resets a few connections at a time, the oldest first, and asks the relay's
+  node for an answer before the next few and after the last, and a program
+  that asks for a tunnel meanwhile gets none. What is still open towards the
+  end of that second is reset at once. Those resets may not arrive, and
+  neither may one that is sent while other tunnels fill the way to the relay.
+  The relay then has a client that is gone without a word, and gives its
+  places back as it does for one (below).
 - **How many tunnels an exit relay carries.** At most 1024 at once for each
   organization the node is an exit for, and at most 256 of them from one
   client address. One more is answered `429 Too Many Requests`, with
@@ -2304,8 +2305,9 @@ leases", below).
   the host has answered, and at the latest ten minutes after the relay found the
   client gone. A request that cannot be read, that is for an IP literal that is
   not allowed, or whose sender the relay cannot name, takes none. A connection
-  waits until its request is read and has a place or a refusal. At most 1024 wait at once for each organization, and at most 256 of
-  them from one client address, beside the places. One more from an address
+  waits until its request is read and has a place or a refusal. At most 1024
+  wait at once for each organization, and at most 256 of them from one client
+  address, beside the places. One more from an address
   that has 256 waiting is reset before anything on it is read. Where 1024
   wait, the address that has the most of them gives way to one that has at
   least two fewer: its oldest waiting connection is reset, and the new one
