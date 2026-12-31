@@ -261,6 +261,11 @@ func up(ctx context.Context, opts Options) (*Node, error) {
 		UserLogf:   opts.Logf,
 	}
 
+	if err := startOwn(srv); err != nil {
+		srv.Close()
+		return nil, fmt.Errorf("tsnode: joining %s: %w", opts.ControlURL, err)
+	}
+
 	// The watcher's context, and the one Up itself waits on, so that seeing a
 	// login request is enough to end the wait. So is a head that takes the
 	// registration and then holds no such node.
@@ -338,6 +343,23 @@ func up(ctx context.Context, opts Options) (*Node, error) {
 	return node, nil
 }
 
+// startOwn starts srv, and has the client that everything here asks the node
+// with (WhoIs, its status, its notifications) send no credentials.
+//
+// That client reaches the node inside this process, where nobody asks for any.
+// On macOS it would look for those of the Tailscale app before every request:
+// it runs lsof for them, one request at a time.
+//
+// It is one client for the whole server, so this comes before its first request.
+func startOwn(srv *tsnet.Server) error {
+	client, err := srv.LocalClient() // which starts srv
+	if err != nil {
+		return fmt.Errorf("starting the node: %w", err)
+	}
+	client.OmitAuth = true
+	return nil
+}
+
 // checkJoin refuses the two joins that cannot work in either mode: no head to
 // join, and nothing to present — no auth key and no state a previous join
 // persisted.
@@ -373,8 +395,7 @@ type loginBus interface {
 // before any watcher of ours could exist. NotifyInitialState makes the current
 // state the first notification, so the race has no side to lose on.
 func watchForLogin(ctx context.Context, srv *tsnet.Server, stop context.CancelFunc) (<-chan struct{}, error) {
-	// LocalClient starts the server, which is what puts a bus there to watch.
-	// srv.Up does the same thing a moment later and finds it already started.
+	// The server is started already (startOwn), so there is a bus to watch.
 	client, err := srv.LocalClient()
 	if err != nil {
 		return nil, fmt.Errorf("local client: %w", err)
