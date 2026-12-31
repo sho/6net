@@ -509,6 +509,74 @@ func TestCLIAcceptRefusesCLIArgsAndReadsStdin(t *testing.T) {
 	}
 }
 
+// Whoever joins is told what becomes of their devices: at a terminal before they
+// paste the link, and once they have joined. A member already is told nothing of
+// it, since nothing changed.
+func TestAcceptSaysWhatBecomesOfThePersonsDevices(t *testing.T) {
+	const before = "All your devices join the organization with you, except any you keep out of it or that it has taken out.\n" +
+		"To leave one out first, open the invite link in a browser instead.\n" +
+		"Paste invite link or token: "
+	const after = "All your devices come in with you, except any you keep out of Acme or that Acme has taken out. If its owners let devices in themselves, each of yours waits for that.\n" +
+		"You can keep a device out later, on the device's own page at "
+	for name, c := range map[string]struct {
+		result            string
+		inForce, terminal bool
+		want              string
+		says              bool
+	}{
+		"joined, at a terminal":     {"joined", true, true, "Joined Acme (acme-k7q2x).\n", true},
+		"joined, from a pipe":       {"joined", true, false, "Joined Acme (acme-k7q2x).\n", true},
+		"joined, not in force yet":  {"joined", false, false, "Joined Acme (acme-k7q2x) (taking effect).\n", true},
+		"a member, at a terminal":   {"already_member", true, true, "Already a member of Acme (acme-k7q2x).\n", false},
+		"a member, and from a pipe": {"already_member", true, false, "Already a member of Acme (acme-k7q2x).\n", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"result": c.result, "in_force": c.inForce,
+					"org": map[string]string{"id": "o2", "slug": "acme-k7q2x", "name": "Acme"},
+				})
+			}))
+			defer srv.Close()
+			stateDir := t.TempDir()
+			if err := (&accountscli.AuthStore{Dir: stateDir}).Save(accountscli.Credentials{Origin: srv.URL, Token: "6nc_auth"}); err != nil {
+				t.Fatal(err)
+			}
+
+			prompt, want := "", c.want
+			if c.terminal {
+				prompt = before
+			}
+			if c.says {
+				want += after + srv.URL + "\n"
+			}
+			// What was said before the link is read is what the person had seen.
+			seen := ""
+			link := readerFunc(func(p []byte) (int, error) {
+				seen = stderr.String()
+				return copy(p, "https://login.6net.io/invites#t=6ni_invite\n"), io.EOF
+			})
+			var out bytes.Buffer
+			err := cmdAccept(t.Context(), sixnet.ProductConfig{StateDir: stateDir}, "", link, &out, &stderr,
+				accountDeps{IsTerminal: func(io.Reader) bool { return c.terminal }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if seen != prompt || stderr.String() != prompt {
+				t.Errorf("before the link was pasted the person was told %q, and in all %q, want %q", seen, stderr.String(), prompt)
+			}
+			if out.String() != want {
+				t.Errorf("the person was told %q, want %q", out.String(), want)
+			}
+		})
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
 func TestCLIShareAndUnshareExactMessagesAndValidation(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

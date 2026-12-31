@@ -706,7 +706,11 @@ func cmdAccept(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		return exitcodes.Wrap(exitcodes.Usage, errors.New("no invite link or token provided"))
 	}
 	if deps.IsTerminal != nil && deps.IsTerminal(in) {
-		fmt.Fprint(stderr, "Paste invite link or token: ")
+		// The page asks which devices come in. A CLI login may speak for its
+		// own device alone, so here the person is told and not asked.
+		fmt.Fprint(stderr, "All your devices join the organization with you, except any you keep out of it or that it has taken out.\n"+
+			"To leave one out first, open the invite link in a browser instead.\n"+
+			"Paste invite link or token: ")
 	}
 
 	reader := bufio.NewReader(io.LimitReader(in, 4096))
@@ -736,6 +740,10 @@ func cmdAccept(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 	} else {
 		fmt.Fprintf(out, "Joined %s (%s) (taking effect).\n", orgName, orgSlug)
 	}
+	// The answer does not say which devices are in, or whether owners let each
+	// one in there.
+	fmt.Fprintf(out, "All your devices come in with you, except any you keep out of %s or that %s has taken out. If its owners let devices in themselves, each of yours waits for that.\n"+
+		"You can keep a device out later, on the device's own page at %s\n", orgName, orgName, client.BaseURL)
 	return nil
 }
 
