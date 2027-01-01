@@ -1001,7 +1001,7 @@ func TestDaemon_TakenAndUnanswered_TheCommandSaysItMayBeSpent(t *testing.T) {
 		}
 	}()
 
-	_, err := Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: 300 * time.Millisecond}, Deps{Poll: 10 * time.Millisecond})
+	_, err := Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: 300 * time.Millisecond}, Deps{Poll: 10 * time.Millisecond, AnswerWait: 100 * time.Millisecond})
 	<-taken
 	if !errors.Is(err, ErrUnsettled) {
 		t.Fatalf("run = %v, want %v", err, ErrUnsettled)
@@ -1010,6 +1010,42 @@ func TestDaemon_TakenAndUnanswered_TheCommandSaysItMayBeSpent(t *testing.T) {
 		t.Fatalf("the timeout does not say the enrolment may be spent: %v", err)
 	}
 	noSecretOnDisk(t, store.Dir)
+}
+
+// A daemon whose node came up late in the command's wait is still presenting
+// the enrolment when that wait ends. The command waits for its answer, and
+// says what the control plane said: here that it was busy each time, which
+// spent nothing.
+func TestDaemon_TakenLateInTheWait_TheCommandIsToldTheAnswer(t *testing.T) {
+	c := newControl(t)
+	c.status, c.body = 503, `{"error":"retry"}`
+	store := joined(t)
+	hold(t, store.Dir)
+
+	const wait = time.Second
+	began := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, err := Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: wait},
+			Deps{Poll: 5 * time.Millisecond, AnswerWait: 30 * time.Second})
+		done <- err
+	}()
+	left(t, store.Dir)
+	// The node is up, and the daemon takes it. The control plane is asked four
+	// times with a second between, which outlasts the wait.
+	Watcher{Store: store, HTTP: c.Client(), BaseURL: c.URL}.Once(t.Context())
+	if elapsed := time.Since(began); elapsed < wait {
+		t.Fatalf("the daemon had its answer after %s, inside the command's wait of %s", elapsed, wait)
+	}
+
+	err := <-done
+	var refused *enroll.AttachError
+	if errors.Is(err, ErrUnsettled) || !errors.As(err, &refused) || !refused.Busy() {
+		t.Fatalf("run = %v, want it said that 6net was busy and the enrolment was not used", err)
+	}
+	if code, _ := exitcodes.Of(err); code != exitcodes.Temporary {
+		t.Fatalf("exit = %d, want %d", code, exitcodes.Temporary)
+	}
 }
 
 func TestDaemon_TheCommandIsInterrupted_TheEnrolmentIsWithdrawn(t *testing.T) {
