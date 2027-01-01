@@ -1906,9 +1906,12 @@ An enrollment that waits there with no more than a minute left is refused as one
 that has run out is, before anything is stopped: a daemon would not join with it in
 time.
 
-An enrollment beside an identity is not kept and is no reason to refuse, but for
-an install that is told to replace the identity
-(`supervise.Options.ReplaceIdentity`), which reads it.
+An enrollment beside an identity is not kept, whatever it is. It is a reason to
+refuse in two cases. One that can be read, has not run out and is in the directory
+the install takes an enrollment from, which for `6net install` is the state
+directory, is refused as on any machine: an install does not choose between the
+two. And an install that is told to replace the identity
+(`supervise.Options.ReplaceIdentity`) reads it.
 
 A program that embeds the client names the address in
 `supervise.Options.ExpectHeadURL`, and tells the two refusals by

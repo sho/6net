@@ -239,3 +239,72 @@ func TestALeasedIdentityIsOne(t *testing.T) {
 	m.finished(t)
 	whole(t, m.opts.StateDir, m.node)
 }
+
+// The lock file is opened to be written once the daemon is stopped, which a lease to
+// read stands in the way of too. It is waited for before that.
+func TestALeaseOnTheLockFileIsWaitedForFirst(t *testing.T) {
+	patience(t, 10*time.Second)
+	m := changes(t)
+	at := filepath.Join(m.opts.StateDir, state.LockFile)
+	must(t, os.WriteFile(at, nil, 0o600))
+	belongs(serviceUID, at)
+	f, err := os.Open(at)
+	must(t, err)
+	t.Cleanup(func() { f.Close() })
+	_, err = unix.FcntlInt(f.Fd(), unix.F_SETLEASE, unix.F_RDLCK)
+	must(t, err)
+	time.AfterFunc(300*time.Millisecond, func() { f.Close() })
+	must(t, Install(t.Context(), m.opts, m.runner))
+	m.finished(t)
+	if !strings.Contains(m.said.String(), "waiting for .lock in "+m.opts.StateDir+leased) {
+		t.Errorf("it said\n%s", m.said)
+	}
+}
+
+// The two looks with the service stopped have one limit between them, and a caller
+// who ends the install ends the wait at either.
+func TestTheWaitsWithTheServiceStoppedHaveOneLimit(t *testing.T) {
+	const wait, first = 2 * time.Second, 1500 * time.Millisecond
+	patience(t, wait)
+	for name, called := range map[string]bool{"not let go": false, "called off": true} {
+		t.Run(name, func(t *testing.T) {
+			m := changes(t)
+			m.lived(t)
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			m.runner.before = func(line string) error {
+				if line == m.c.stop && !called {
+					swapped(t, m, []string{"node.json"})
+					f := lease(t, filepath.Join(m.opts.StateDir, "node.json"))
+					time.AfterFunc(first, func() { f.Close() })
+				}
+				return nil
+			}
+			give, done := m.opts.look.give, false
+			m.opts.look.give = func(f *os.File, uid, gid int) error {
+				if !done {
+					done = true
+					swapped(t, m, []string{"claims.json"})
+					lease(t, filepath.Join(m.opts.StateDir, "claims.json"))
+					if called {
+						time.AfterFunc(100*time.Millisecond, stop)
+					}
+				}
+				return give(f, uid, gid)
+			}
+			want, limit := error(unix.EAGAIN), first+wait
+			if called {
+				want, limit = context.Canceled, wait
+			}
+			began := time.Now()
+			err := Install(ctx, m.opts, m.runner)
+			if took := time.Since(began); took >= limit {
+				t.Errorf("it waited %v", took)
+			}
+			if !errors.Is(err, want) || ranLast(m.runner) != m.c.resume {
+				t.Errorf("Install = %v, and ran %q", err, m.runner.argv())
+			}
+			m.asItWas(t)
+		})
+	}
+}

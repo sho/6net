@@ -3561,13 +3561,18 @@ func settleRestage(opts Options, staged state.Enrollment) (*staging, error) {
 		if opts.passesOver(staged, opts.StateDir) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf(
+		return nil, &ranOutError{fmt.Errorf(
 			"supervise: the staged enrollment in %s expired at %s and %s holds no fresh one — %s",
-			opts.StateDir, terminal.Text(staged.ExpiresAt), source, joinAgain(opts.Product))
+			opts.StateDir, terminal.Text(staged.ExpiresAt), source, joinAgain(opts.Product))}
 	}
 
 	return &staging{offer: *offered, over: true, discard: opts.ReplaceIdentity}, nil
 }
+
+// ranOutError is state.ErrNoEnrollment where there is one that has run out.
+type ranOutError struct{ error }
+
+func (e *ranOutError) Is(target error) bool { return target == state.ErrNoEnrollment }
 
 // passesOver reports whether an enrollment for a machine with no identity is
 // nothing to this install, because it has run out or has less than offerMargin

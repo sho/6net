@@ -57,7 +57,14 @@ func (o Options) unleased(ctx context.Context, dir *os.File, l *leases, late boo
 	for {
 		var leased []string
 		for _, name := range names {
-			f, err := openPlain(dir, name)
+			flags := 0
+			if name == state.LockFile {
+				// It is opened to be written once the daemon is stopped (state.OccupyNamed).
+				// An open to read leaves a lease that is not let go as one to read, which
+				// that open would be refused for.
+				flags = unix.O_RDWR
+			}
+			f, err := openPlain(dir, name, flags)
 			if errors.Is(err, unix.EAGAIN) {
 				leased = append(leased, name)
 			} else if err == nil {
@@ -86,8 +93,8 @@ func (o Options) unleased(ctx context.Context, dir *os.File, l *leases, late boo
 }
 
 // openPlain opens the plain file by name, which may be one in a directory there, in
-// the open directory in.
-func openPlain(in *os.File, name string) (*os.File, error) {
+// the open directory in, with flags besides what openToLook has.
+func openPlain(in *os.File, name string, flags int) (*os.File, error) {
 	if above, below, nested := strings.Cut(name, "/"); nested {
 		dir, err := openToLook(in, above, unix.O_DIRECTORY)
 		if err != nil {
@@ -103,5 +110,5 @@ func openPlain(in *os.File, name string) (*os.File, error) {
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return nil, fmt.Errorf("%s is not a plain file", path.Join(in.Name(), name))
 	}
-	return openToLook(in, name, 0)
+	return openToLook(in, name, flags)
 }

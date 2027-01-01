@@ -1105,6 +1105,8 @@ func TestHowRootsDaemonRanIsKept(t *testing.T) {
 		"root's record in root's directory":     {nil, true},
 		"the service user's record":             {[]string{"mode.json"}, false},
 		"root's record in the user's directory": {[]string{"."}, false},
+		// As an install that was ended leaves it.
+		"root's record beside the user's identity": {[]string{"node.json"}, false},
 	} {
 		for _, filter := range []bool{true, false} {
 			m := changes(t)

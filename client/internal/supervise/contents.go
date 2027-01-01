@@ -312,14 +312,18 @@ func (o Options) readKept(d *daemonsAccount, dir *os.File, staged *staging, user
 }
 
 // rootsMode is the record of how node last came up, in the open state directory
-// dir, which is not the service user's: where the record is root's own file it is
-// the word of a daemon of root's, and is believed although something else there is
-// the service user's. Nil is any other.
+// dir, which is not the service user's: where the record and the identity are
+// root's own files it is the word of a daemon of root's, and is believed although
+// something else there is the service user's. Nil is any other: an install that was
+// ended leaves root's directory with that account's identity in it until the last
+// (taking.anew), and whatever else that account had there.
 func (o Options) rootsMode(dir *os.File, node string) *state.Mode {
-	var st unix.Stat_t
-	if err := lookAt(dir, "mode.json", &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 ||
-		o.looks().owner(path.Join(dir.Name(), "mode.json"), st.Uid) != 0 {
-		return nil
+	for _, name := range []string{"node.json", "mode.json"} {
+		var st unix.Stat_t
+		if err := lookAt(dir, name, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 ||
+			o.looks().owner(path.Join(dir.Name(), name), st.Uid) != 0 {
+			return nil
+		}
 	}
 	mode, err := state.Opened(dir, o.StateDir).ToRewrite().LoadMode()
 	if err != nil || mode.NodeID != node {

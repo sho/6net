@@ -206,7 +206,10 @@ type stagedDone struct {
 
 // stagedRun is one install's staging, from the stop to the start.
 type stagedRun struct {
-	ctx    context.Context
+	ctx context.Context
+	// caller is the context the install was called with, which ends a wait for a
+	// lease also where ctx is the install's own by then (ownTime).
+	caller context.Context
 	opts   Options
 	runner Runner
 	p      platform
@@ -297,7 +300,7 @@ const finishTime = 2 * time.Minute
 // enrollment. The error beside that is the one thing that can be wrong by
 // then, a copy of the enrollment left where it came from.
 func installStaged(ctx context.Context, opts Options, runner Runner, p platform, s staging, w written) (*stagedDone, error) {
-	r := &stagedRun{ctx: ctx, opts: opts, runner: runner, p: p, w: w, s: s, done: &stagedDone{}}
+	r := &stagedRun{ctx: ctx, caller: ctx, opts: opts, runner: runner, p: p, w: w, s: s, done: &stagedDone{}}
 
 	occupied, free, err := r.occupy()
 	if err != nil {
@@ -555,7 +558,7 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 // directory, and the next install goes on from there. What the service user was
 // given is not given back to root: that account could have written in it since.
 func installChanged(ctx context.Context, opts Options, runner Runner, p platform, w written) (*stagedDone, error) {
-	r := &stagedRun{ctx: ctx, opts: opts, runner: runner, p: p, w: w, done: &stagedDone{}}
+	r := &stagedRun{ctx: ctx, caller: ctx, opts: opts, runner: runner, p: p, w: w, done: &stagedDone{}}
 	occupied, free, err := r.occupy()
 	if err != nil {
 		return nil, err
@@ -631,8 +634,10 @@ func (r *stagedRun) startUp(leadsThere func() error, failed func(error) error) e
 		if err != nil {
 			return r.notBefore(err)
 		}
-		defer r.ownTime()()
 	}
+	// So has the start: what was removed of the service user's may have taken as
+	// long as that account made it take.
+	defer r.ownTime()()
 	if err := r.writeLate(); err != nil {
 		return failed(err)
 	}
@@ -807,7 +812,7 @@ func (r *stagedRun) noLeases(dir *os.File) error {
 	if r.waits == nil {
 		r.waits = newLeases()
 	}
-	err := r.opts.unleased(r.ctx, dir, r.waits, true)
+	err := r.opts.unleased(r.caller, dir, r.waits, true)
 	var unfit *unfitError
 	if errors.As(err, &unfit) {
 		return r.unchanged(err, unfit.remedy()+".")
