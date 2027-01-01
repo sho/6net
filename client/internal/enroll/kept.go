@@ -133,7 +133,7 @@ func sameHead(head string) string {
 	if err != nil || u.User != nil || u.Hostname() == "" || u.Scheme != "http" && u.Scheme != "https" {
 		return head
 	}
-	u.Host = strings.ToLower(u.Host)
+	u.Host = strings.TrimSuffix(strings.ToLower(u.Host), ":")
 	if port := u.Port(); u.Scheme == "http" && port == "80" || u.Scheme == "https" && port == "443" {
 		u.Host = strings.TrimSuffix(u.Host, ":"+port)
 	}
@@ -151,6 +151,9 @@ func plain(s string, max int) bool {
 	return s != "" && len(s) <= max && !strings.ContainsFunc(s, func(r rune) bool { return r == unicode.ReplacementChar || !unicode.IsPrint(r) })
 }
 
+// keptHead is head written the one way there is for the control server it names
+// (sameHead). The engine does not take every other: with "HTTP:" it registers
+// outside the encrypted channel, and never comes up.
 func keptHead(head string) (string, error) {
 	head = canonical(head)
 	at, err := url.Parse(head)
@@ -158,7 +161,7 @@ func keptHead(head string) (string, error) {
 		at.Hostname() == "" || at.User != nil || strings.ContainsAny(head, "?#") {
 		return "", &UnfitError{"head_url"}
 	}
-	return head, nil
+	return sameHead(head), nil
 }
 
 // keptGateway is where the gateway is, both halves or neither, in the range a

@@ -121,6 +121,9 @@ func TestNoOtherFieldOfTheEnginesStateIsKept(t *testing.T) {
 			"the name in the list": func(s engineKeys) {
 				in(s, ipn.KnownProfilesStateKey, func(v map[string]any) { v["0a9f"].(map[string]any)["Name"] = "planted" })
 			},
+			"the machine's key in capitals": func(s engineKeys) {
+				s[ipn.MachineKeyStateKey] = []byte("privkey:" + strings.ToUpper(strings.TrimPrefix(string(s[ipn.MachineKeyStateKey]), "privkey:")))
+			},
 			"another name":    func(s engineKeys) { s["_planted"] = []byte("planted") },
 			"another profile": func(s engineKeys) { s["profile-ffff"] = []byte(`{"Planted": 1}`) },
 			// Each of these is well formed, and the engine's.
@@ -237,7 +240,7 @@ func TestAnInstallKeepsOnlyAStateWithAnIdentity(t *testing.T) {
 		"not JSON":         {raw: []byte("{"), whole: true},
 		"another shape":    {raw: []byte(`{"_machinekey": 7}`), whole: true},
 		"half an identity": {raw: asJSON(t, half), whole: true},
-		"too large":        {raw: bytes.Repeat([]byte(" "), maxEngineState+1), whole: true},
+		"too large":        {raw: append([]byte("{}"), bytes.Repeat([]byte(" "), maxEngineState)...), whole: true},
 	} {
 		if kept, err := KeptEngineState(c.raw, Options{}); !errors.Is(err, ErrEngineState) || kept != nil {
 			t.Errorf("%s: with no key KeptEngineState = %d bytes, %v, want ErrEngineState", name, len(kept), err)

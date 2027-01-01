@@ -928,6 +928,22 @@ func TestTheOriginIsTakenFromTheConfiguration(t *testing.T) {
 	}
 }
 
+// An enrollment that is root's own, in root's directory, names the origin still: it is
+// something else there that is the service user's.
+func TestTheOriginOfRootsOwnEnrollmentIsKept(t *testing.T) {
+	m := changes(t)
+	must(t, os.Remove(filepath.Join(m.opts.StateDir, "node.json")))
+	e := mintedEnrollment()
+	e.Origin = "https://control.example"
+	save(t, m.opts.StateDir, e)
+	belongs(0, m.opts.StateDir, filepath.Join(m.opts.StateDir, "enrollment.json"))
+	m.opts.ExpectHeadURL = ""
+	must(t, Install(t.Context(), m.opts, m.runner))
+	if got := loadEnrollment(t, m.opts.StateDir); got != e {
+		t.Errorf("the enrollment is %v with the origin %q, want %v with %q", got, got.Origin, e, e.Origin)
+	}
+}
+
 // What is by a removed name may be deeper than the install can go. It is stopped with
 // the service then, and says what is left and to remove it by hand.
 func TestWhatCannotBeRemovedIsLeftToAPerson(t *testing.T) {

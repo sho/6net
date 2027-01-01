@@ -281,6 +281,7 @@ func (o Options) readKept(d *daemonsAccount, dir *os.File, staged *staging, user
 		if !o.AllowUnenrolled && !unexpired(waiting, o.Now().Add(offerMargin)) {
 			break // The daemon would not have joined with it by then.
 		}
+		named := waiting.Origin
 		if waiting, err = enroll.KeptEnrollment(waiting); err != nil {
 			return nil, unfit("the enrollment", err)
 		}
@@ -291,6 +292,8 @@ func (o Options) readKept(d *daemonsAccount, dir *os.File, staged *staging, user
 		}
 		if theirs {
 			c.head = &UnconfirmedHeadError{HeadURL: waiting.HeadURL}
+		} else {
+			waiting.Origin = named // Root's own word, in root's directory.
 		}
 		if c.engine, err = o.engine(dir, nil, &waiting); err != nil {
 			return nil, unfit("the enrollment", err)
