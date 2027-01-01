@@ -86,10 +86,28 @@ Accounts origin defaults to https://login.6net.io. Override with SIXNET_ACCOUNTS
 `
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), callsOff(os.Args[1:])...)
 	code := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
+}
+
+// callsOff is what calls a command off: Ctrl-C, a SIGTERM, and the hangup its
+// terminal sends as it closes. A program started with hangups ignored, as nohup
+// starts one, goes on ignoring them: to ask to be told of one would undo that.
+//
+// An install and an uninstall ignore them from here, before anything is told of
+// one. Told first, a hangup that came just before they did would call them off a
+// moment later, wherever they had got to: a binary placed, and no unit.
+func callsOff(args []string) []os.Signal {
+	if len(args) > 0 && (args[0] == "install" || args[0] == "uninstall") {
+		signal.Ignore(syscall.SIGHUP)
+	}
+	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) {
+		signals = append(signals, syscall.SIGHUP)
+	}
+	return signals
 }
 
 // What a join asks of the machine before it writes anything, held in
@@ -343,7 +361,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		if deps.Departing != nil {
 			deps.Departing()
 		}
-		if err := confirmLeave(departure.Store(), yes, in, stderr, deps); err != nil {
+		if err := confirmLeave(ctx, departure.Store(), yes, in, stderr, deps); err != nil {
 			return err
 		}
 		// The installed service goes only when it runs this state directory.
@@ -409,7 +427,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 			defer file.Close()
 			in = file
 		}
-		e, err := sixnet.DecodeEnrollment(in, origin)
+		e, err := sixnet.DecodeEnrollment(until(ctx, in), origin)
 		if err != nil {
 			return err
 		}
@@ -499,7 +517,7 @@ func joinAttach(ctx context.Context, p sixnet.ProductConfig, node state.Node, pa
 			asked, prompt = tty, tty
 		}
 	}
-	e, err := sixnet.DecodeEnrollment(in, origin)
+	e, err := sixnet.DecodeEnrollment(until(ctx, in), origin)
 	if err != nil {
 		return err
 	}
@@ -515,7 +533,7 @@ func joinAttach(ctx context.Context, p sixnet.ProductConfig, node state.Node, pa
 	// to ask 6net what the enrollment is for.
 	if !yes && (asked == nil || deps.IsTerminal == nil || !deps.IsTerminal(asked)) {
 		return fmt.Errorf("this machine is on 6net already, and adding it to another organization %w",
-			deps.consent(asked, stderr, false, ""))
+			deps.consent(ctx, asked, stderr, false, ""))
 	}
 
 	// Asked once 6net itself has said what the enrollment is for, and before
@@ -527,7 +545,7 @@ func joinAttach(ctx context.Context, p sixnet.ProductConfig, node state.Node, pa
 			fmt.Fprintln(stderr, what)
 			return nil
 		}
-		return deps.consent(asked, prompt, false, what+"\nAdd this machine to it?")
+		return deps.consent(ctx, asked, prompt, false, what+"\nAdd this machine to it?")
 	}
 
 	logger := log.New(stderr, "6net: ", log.LstdFlags)
@@ -647,7 +665,7 @@ func networkLabel(n attach.Network) string {
 // or holds a claim that was never confirmed. An organization holds the device
 // while its sign-in there has lapsed and while the device has no place: both
 // take the device off the network and remove nothing (state.Status.Holders).
-func confirmLeave(store *state.Store, yes bool, in io.Reader, stderr io.Writer, deps accountDeps) error {
+func confirmLeave(ctx context.Context, store *state.Store, yes bool, in io.Reader, stderr io.Writer, deps accountDeps) error {
 	node, err := store.LoadNode()
 	if err != nil {
 		// Nothing exchanged, or nothing readable: leave says what it always has.
@@ -720,7 +738,7 @@ func confirmLeave(store *state.Store, yes bool, in io.Reader, stderr io.Writer, 
 	if in == nil || deps.IsTerminal == nil || !deps.IsTerminal(in) {
 		return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf("%s\nNothing was removed: there is no terminal to ask on. Pass --yes to remove it everywhere", what))
 	}
-	if err := deps.consent(in, stderr, false, what+"\nRemove this machine from 6net everywhere?"); err != nil {
+	if err := deps.consent(ctx, in, stderr, false, what+"\nRemove this machine from 6net everywhere?"); err != nil {
 		return errors.New("nothing was removed")
 	}
 	return nil
