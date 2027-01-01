@@ -45,4 +45,4 @@ func WatchClosing(look func(srv *tsnet.Server, closes func())) (restore func()) 
 }
 
 // ShutDown closes an engine as interface mode does.
-func ShutDown(lb *ipnlocal.LocalBackend) { shutDown(lb, false) }
+func ShutDown(lb *ipnlocal.LocalBackend, ephemeral bool) { shutDown(lb, ephemeral) }
