@@ -52,6 +52,36 @@ func TestWhatCannotBeInspectedIsNotNothingToWithdraw(t *testing.T) {
 	}
 }
 
+// holds is a state directory with a node in it.
+type holds struct{ node state.Node }
+
+func (h holds) LoadNode() (state.Node, error) { return h.node, nil }
+func (holds) Has(string) (bool, error)        { return true, nil }
+
+// A device that has had no configuration may hold no origin yet, which is nothing
+// wrong with what is saved: the daemon is told one. An identity that names no node is
+// incomplete, whatever else it has.
+func TestWhereToLeaveIsToldWithTheFirstConfiguration(t *testing.T) {
+	const incomplete = "saved connection details are incomplete. Nothing was removed."
+	for name, c := range map[string]struct {
+		node state.Node
+		says string
+	}{
+		"no origin": {state.Node{NodeID: "device"}, "This machine has not been told yet where to leave. It is told with its first configuration. Nothing was removed. " +
+			"Start the 6net service if it is not running, and run leave again in a minute. If it says this again, ask an admin to remove this machine in control."},
+		"no node":    {state.Node{Origin: "https://control.example"}, incomplete},
+		"neither":    {state.Node{}, incomplete},
+		"no address": {state.Node{NodeID: "device", Origin: "control"}, "saved control address is invalid. Nothing was removed."},
+	} {
+		if w, err := withdrawalOf(holds{c.node}); w != nil || err == nil || !strings.Contains(err.Error(), c.says) {
+			t.Errorf("%s: withdrawalOf = %v, %v, want a refusal that says %q", name, w, err, c.says)
+		}
+	}
+	if w, err := withdrawalOf(holds{state.Node{NodeID: "device", Origin: "https://control.example"}}); err != nil || w == nil {
+		t.Errorf("both: withdrawalOf = %v, %v", w, err)
+	}
+}
+
 // The node a caller checks is the node that is withdrawn: one reading of
 // node.json serves both, and a refusal sends nothing.
 func TestTheNodeThatIsCheckedIsTheNodeThatIsWithdrawn(t *testing.T) {

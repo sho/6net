@@ -242,8 +242,9 @@ type Supervisor interface {
 //
 // The same goes for an identity the withdrawal would refuse before it sent
 // anything: a node.json that is not one, or that names no control origin
-// (enroll.Withdrawable). Running leave again would not get past either, so
-// neither is found after the service is gone.
+// (enroll.Withdrawable). With the service gone, running leave again would not get
+// past either: it is the daemon that is told an origin. So neither is found after
+// that.
 //
 // What cannot be asked beforehand is whether the directory is free. The
 // service's own daemon holds it until the service is stopped.
