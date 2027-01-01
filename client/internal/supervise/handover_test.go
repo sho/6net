@@ -448,6 +448,73 @@ func TestWhatIsLeftIsSaidOnce(t *testing.T) {
 	}
 }
 
+// However many things are left, a fixed number of them is named, and one line
+// after those says how many more there are: once, though the directory is given
+// twice.
+func TestWhatIsLeftIsNamedUpToANumber(t *testing.T) {
+	const more = "left the same way, and not named here: "
+	for name, c := range map[string]struct {
+		links int
+		last  string
+	}{
+		"as many as are named": {links: mostLeft},
+		"one more":             {links: mostLeft + 1, last: more + "1 more"},
+		"many more":            {links: mostLeft + 300, last: more + "300 more"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts, runner, _ := replacing(t, "linux")
+			for i := range c.links {
+				must(t, os.Symlink("anywhere", filepath.Join(opts.StateDir, fmt.Sprintf("link-%d", i))))
+			}
+			out := &strings.Builder{}
+			opts.Out = out
+			if err := Install(t.Context(), opts, runner); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Count(strings.Join(runner.argv(), "\n"), "give 6net "); got != 2 {
+				t.Fatalf("the directory was given %d times, and the test wants two", got)
+			}
+			if got := len(sortedLines(out.String())); got != mostLeft {
+				t.Errorf("it named %d, want %d:\n%s", got, mostLeft, out)
+			}
+			var left []string
+			for line := range strings.Lines(out.String()) {
+				if strings.HasPrefix(line, "left ") {
+					left = append(left, strings.TrimSuffix(line, "\n"))
+				}
+			}
+			if last := left[len(left)-1]; c.last != "" && (last != c.last || strings.Count(out.String(), more) != 1) {
+				t.Errorf("it ended with %q, want %q, once:\n%s", last, c.last, out)
+			} else if c.last == "" && strings.Contains(out.String(), more) {
+				t.Errorf("it said there are more:\n%s", out)
+			}
+		})
+	}
+}
+
+// How many more were left is said too where the giving then fails.
+func TestWhatIsLeftIsCountedWhereTheGivingFails(t *testing.T) {
+	opts, _ := onLinux(t, false)
+	for i := range mostLeft + 2 {
+		must(t, os.Symlink("anywhere", filepath.Join(opts.StateDir, fmt.Sprintf("link-%d", i))))
+	}
+	out := &strings.Builder{}
+	opts.Out = out
+	// The directory goes last.
+	opts.look.give = func(f *os.File, uid, gid int) error {
+		if f.Name() == opts.StateDir {
+			return unix.EIO
+		}
+		return nil
+	}
+	if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); !errors.Is(err, unix.EIO) {
+		t.Fatalf("PrepareDirectories = %v, want EIO", err)
+	}
+	if !strings.HasSuffix(out.String(), "\nleft the same way, and not named here: 2 more\n") {
+		t.Errorf("it said:\n%s", out)
+	}
+}
+
 // A directory this program knows nothing of is gone down into and given with
 // everything in it, to either account, and its modes stay.
 func TestADirectoryOfAnotherProgramsIsGivenWithEverythingInIt(t *testing.T) {
@@ -1018,6 +1085,69 @@ func TestWhatCouldNotBeGivenIsAnError(t *testing.T) {
 		}
 		opts.look.give = give
 		must(t, PrepareDirectories(t.Context(), opts, &fakeRunner{}))
+	}
+}
+
+// An error that comes up once something was given says that it was, and what to
+// do. One that comes before, one that refuses a path, and one after which the
+// directory could not be given back do not: to run install again is no answer
+// to those.
+func TestAGivingThatFailsPartWaySaysSo(t *testing.T) {
+	const partWay = ". Part of the directory may have been given by then: run install again"
+	fails := func(at func(name string, uid int) bool) func(*testing.T, *Options) {
+		return func(t *testing.T, o *Options) {
+			give := o.look.give
+			o.look.give = func(f *os.File, uid, gid int) error {
+				if at(filepath.Base(f.Name()), uid) {
+					return &os.PathError{Op: "chown", Path: f.Name(), Err: unix.EIO}
+				}
+				return give(f, uid, gid)
+			}
+		}
+	}
+	inside := fails(func(name string, _ int) bool { return name == "some" })
+	first := ""
+	for name, c := range map[string]struct {
+		iface, roots bool
+		how          func(*testing.T, *Options)
+		want         bool
+	}{
+		"to the service user, something in it":      {how: inside, want: true},
+		"to the service user, the directory itself": {how: fails(func(name string, _ int) bool { return name == "6net" }), want: true},
+		"to the service user, the first thing": {how: fails(func(name string, _ int) bool {
+			if first == "" {
+				first = name
+			}
+			return name == first
+		})},
+		"to root, something in it":                        {iface: true, how: inside, want: true},
+		"to root, something in a directory that is its":   {iface: true, roots: true, how: inside, want: true},
+		"to root, the directory itself":                   {iface: true, how: fails(func(name string, _ int) bool { return name == "6net" })},
+		"to root, and the directory cannot be given back": {iface: true, how: fails(func(name string, uid int) bool { return name == "some" || name == "6net" && uid != 0 })},
+		"to root, and a path in it is refused": {iface: true, how: func(t *testing.T, o *Options) {
+			o.handing = func(context.Context, Runner, string, string) error {
+				belongs(person, filepath.Join(o.StateDir, "status.json"))
+				return nil
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts, _ := onLinux(t, c.iface)
+			if c.iface {
+				belongs(serviceUID, strings.Split(everything(t, opts.StateDir), "\n")...)
+				if c.roots {
+					belongs(0, opts.StateDir)
+				}
+			}
+			c.how(t, &opts)
+			err := PrepareDirectories(t.Context(), opts, &fakeRunner{})
+			if err == nil {
+				t.Fatal("PrepareDirectories passed")
+			}
+			if got := strings.Count(err.Error(), partWay) == 1; got != c.want {
+				t.Errorf("PrepareDirectories = %v; that it may be given in part: %t, want %t", err, got, c.want)
+			}
+		})
 	}
 }
 

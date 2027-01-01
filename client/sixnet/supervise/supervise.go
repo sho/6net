@@ -262,10 +262,14 @@ func CheckDirectories(opts Options) error { return internal.CheckDirectories(opt
 // What was left as it was, and is not the daemon's account's already, is said
 // on Options.Out, a line each: what is a third account's (a directory once, and
 // not what is in it), a symbolic link, a device, a file with another name as
-// well, and a log directory that was there. What is right already is not
-// touched, so it can be called again, beside a daemon that runs: a file that is
-// open or locked is given like any other, and a name that goes meanwhile is
-// skipped. On macOS the daemon is root, and nothing is given.
+// well, and a log directory that was there. In the state directory the first 20
+// are named, and one line after them says how many more there are.
+//
+// What is right already is not touched, so it can be called again, beside a
+// daemon that runs: a file that is open or locked is given like any other, and
+// a name that goes meanwhile is skipped. Where it fails part-way, other than by
+// refusing a path, the error says so, and it is to be called again. On macOS
+// the daemon is root, and nothing is given.
 func PrepareDirectories(ctx context.Context, opts Options, runner Runner) error {
 	return internal.PrepareDirectories(ctx, opts, runner)
 }

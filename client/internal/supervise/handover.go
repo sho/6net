@@ -406,9 +406,9 @@ func namesInside(dir *os.File) ([]string, error) {
 // daemon runs as: to root from the service user, or to the service user from
 // root. What is a third account's is left, and so are links, devices, and a
 // file with a second name. Each that is not the daemon's account's already is
-// said on Out. It is held to the rule again
-// as it goes (stateDirectory), and everything is changed by way of what was
-// opened, so a name that has come to lead elsewhere changes nothing there.
+// said on Out (giving.left). It is held to the rule again as it goes
+// (stateDirectory), and everything is changed by way of what was opened, so a
+// name that has come to lead elsewhere changes nothing there.
 //
 // An install does it before the daemon is stopped, where a machine that cannot
 // refuses with the daemon running, and again once it has staged an enrollment,
@@ -419,7 +419,7 @@ func (o Options) handOver(ctx context.Context, runner Runner, p platform, held *
 		return nil
 	}
 	l, d := o.looks(), o.daemonsAccount(ctx)
-	g := giving{l: l, d: d, to: d.name, out: o.Out, told: o.told}
+	g := giving{l: l, d: d, to: d.name, out: o.Out, told: o.told, so: &soFar{}}
 	giving := fmt.Sprintf("giving %s its directories", d.name)
 	if d.root {
 		g.to, giving = "root", "giving root the interface daemon's directories"
@@ -455,7 +455,9 @@ func (o Options) handOver(ctx context.Context, runner Runner, p platform, held *
 			return failed(err)
 		}
 	}
-	if err := g.directory(dir); err != nil {
+	err = g.directory(dir)
+	g.leftMore()
+	if err != nil {
 		return failed(d.sortedGiving(err))
 	}
 	return nil
@@ -480,6 +482,15 @@ type giving struct {
 	out      io.Writer
 	// told is every line said so far (left).
 	told map[string]bool
+	so   *soFar
+}
+
+// soFar is what a giving has come to.
+type soFar struct {
+	// given says that something was given.
+	given bool
+	// more is how many things were left and not named on Out.
+	more int
 }
 
 // directory gives the state directory.
@@ -494,7 +505,7 @@ func (g giving) directory(dir *os.File) error {
 			return err
 		}
 		if !taken {
-			return g.take(dir, false)
+			return g.partWay(g.take(dir, false))
 		}
 		if err := g.give(dir); err != nil {
 			return err
@@ -507,7 +518,7 @@ func (g giving) directory(dir *os.File) error {
 			if undone := back.give(dir); undone != nil {
 				return fmt.Errorf("%w. The directory is root's by now, and could not be given back: %w", err, undone)
 			}
-			return err
+			return g.partWay(err)
 		}
 		return nil
 	}
@@ -515,13 +526,23 @@ func (g giving) directory(dir *os.File) error {
 		return err
 	}
 	if err := g.below(dir); err != nil {
-		return err
+		return g.partWay(err)
 	}
 	changes, err := g.changes(dir)
-	if err != nil || !changes {
+	if err == nil && changes {
+		err = g.give(dir)
+	}
+	return g.partWay(err)
+}
+
+// partWay adds to an error that came up once something was given that it was,
+// and what to do. A path that is refused is said as it is: an install that is
+// run again refuses it too.
+func (g giving) partWay(err error) error {
+	if _, refused := err.(*notRoots); err == nil || refused || !g.so.given {
 		return err
 	}
-	return g.give(dir)
+	return fmt.Errorf("%w. Part of the directory may have been given by then: run install again", err)
 }
 
 // take gives root what is in the state directory, which is root's by now. taken
@@ -566,10 +587,15 @@ func (g giving) given(uid uint32) (bool, error) {
 }
 
 func (g giving) give(f *os.File) error {
+	give := giveOpen
 	if g.l.give != nil {
-		return g.l.give(f, g.uid, g.gid)
+		give = g.l.give
 	}
-	return giveOpen(f, g.uid, g.gid)
+	if err := give(f, g.uid, g.gid); err != nil {
+		return err
+	}
+	g.so.given = true
+	return nil
 }
 
 // below gives everything in the open directory dir.
@@ -686,15 +712,35 @@ func (g giving) neverGiven(at string, st *unix.Stat_t) bool {
 	return true
 }
 
+// mostLeft is how many things that were left are named on Out. The service user
+// can put any number of them in its directory.
+const mostLeft = 20
+
 // left says that what is at a path was not given, once for an install however
-// often it gives the directory. Who named it may be anybody, so the name is
-// made fit to print.
+// often it gives the directory, and counts it where enough are named. Who named
+// it may be anybody, so the name is made fit to print.
 func (g giving) left(at, why string) {
 	line := fmt.Sprintf("left %s as it is, and did not give it to %s: %s\n", terminal.Text(at), g.to, why)
-	if !g.told[line] {
-		g.told[line] = true
-		io.WriteString(g.out, line)
+	switch {
+	case g.told[line]:
+	case len(g.told) >= mostLeft:
+		g.so.more++
+	default:
+		g.say(line)
 	}
+}
+
+// leftMore says how many things were left and not named, where there are any.
+func (g giving) leftMore() {
+	line := fmt.Sprintf("left the same way, and not named here: %d more\n", g.so.more)
+	if g.so.more > 0 && !g.told[line] {
+		g.say(line)
+	}
+}
+
+func (g giving) say(line string) {
+	g.told[line] = true
+	io.WriteString(g.out, line)
 }
 
 // makeLogDir makes the log directory where there is none, and gives the one it
@@ -754,7 +800,7 @@ func (o Options) makeLogDir(ctx context.Context, p platform) error {
 			if err := dir.Chmod(0o755); err != nil {
 				return failed(err)
 			}
-			if err := (giving{l: l, d: d, uid: uid, gid: gid}).give(dir); err != nil {
+			if err := (giving{l: l, d: d, uid: uid, gid: gid, so: &soFar{}}).give(dir); err != nil {
 				return failed(err)
 			}
 			return nil
