@@ -2331,8 +2331,10 @@ The one given (https://control.example) is not used.`
   key. It also says when the command stops waiting. The daemon reads the file
   once and deletes it before using it, and does nothing with one it reads
   after that time, or with one that claims a longer wait than any command has
-  (five minutes). A daemon that starts and finds one waiting discards it
-  unused, and a command still waiting is told to try again. A daemon that is
+  (five minutes). A daemon that starts discards, unused, one that was left
+  for an earlier daemon, and a command still waiting is told to try again.
+  One left from then on, while the daemon's node is still coming up, it
+  presents once the node is up. A daemon that is
   [waiting for a place](#when-a-device-has-no-place-in-any-organization)
   discards each one as it finds it, within a second: the device has no
   address on 6net to present an enrollment from. The command says that the
