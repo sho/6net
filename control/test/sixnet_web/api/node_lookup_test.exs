@@ -386,7 +386,7 @@ defmodule SixnetWeb.Api.NodeLookupTest do
           :person_gone -> call!(ctx.owner, :delete, "/people/#{ctx.person}", 200)
         end
 
-        Oban.drain_queue(queue: :overlay, with_recursion: true)
+        Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
 
         assert ask(ctx.owner, "verify-released", node, %{credential: secret}) == released(node)
         assert statuses(ctx, node, secret) == @over
