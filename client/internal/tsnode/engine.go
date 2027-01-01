@@ -282,6 +282,11 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	sys.Set(dialer)
 	undo = append(undo, func() { dialer.Close() })
 
+	// Not tailscaled's: the router has a bus of its own, so that its Close waits
+	// for nothing (routerbus_linux.go).
+	routersBus, closeRoutersBus := routerBus(bus)
+	undo = append(undo, closeRoutersBus)
+
 	// tryEngine, for a named TUN.
 	engineAt := len(undo)
 	dev, devName, err := tstun.New(logf, tunName(runtime.GOOS, p))
@@ -297,7 +302,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 		return nil, fmt.Errorf("tsnode: keeping the overlay interface for the ingress filter: %w", err)
 	}
 
-	rtr, err := router.New(logf, dev, netMon, sys.HealthTracker.Get(), bus)
+	rtr, err := router.New(logf, dev, netMon, sys.HealthTracker.Get(), routersBus)
 	if err != nil {
 		return nil, fmt.Errorf("tsnode: the OS router: %w", err)
 	}
@@ -430,6 +435,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 			shutDown(lb, opts.Ephemeral)
 			netMon.Close()
 			dialer.Close()
+			closeRoutersBus()
 			bus.Close()
 		}, CloseLimit, node.tell)
 	})
