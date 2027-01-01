@@ -885,6 +885,18 @@ func TestARefusedRejoinIsEnrollRefused(t *testing.T) {
 	}
 }
 
+// An engine state with no identity to start on is the same remedy, so it is the
+// same code.
+func TestAnEngineStateWithNoIdentityIsEnrollRefused(t *testing.T) {
+	refused := upRefusal(fmt.Errorf("tsnode: %w: its current profile is another", tsnode.ErrEngineState))
+	if code, fatal := exitcodes.Of(refused); !fatal || code != exitcodes.EnrollRefused {
+		t.Fatalf("an engine state with no identity exits (%d, %v), want (%d, true)", code, fatal, exitcodes.EnrollRefused)
+	}
+	if !errors.Is(refused, tsnode.ErrEngineState) {
+		t.Errorf("the refusal is no longer an ErrEngineState: %v", refused)
+	}
+}
+
 // Interface mode without root is the command's fault, so it is Usage, which
 // the units forbid restarting into, and not Temporary, which they retry.
 func TestInterfaceModeWithoutRootIsUsage(t *testing.T) {

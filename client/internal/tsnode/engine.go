@@ -237,7 +237,9 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	if err := os.MkdirAll(opts.Dir, 0o700); err != nil {
 		return nil, fmt.Errorf("tsnode: state directory: %w", err)
 	}
-	if err := forgetNetmap(opts.Dir); err != nil {
+	// Not tailscaled's: the engine starts on the node's identity, and on nothing
+	// else it or anybody left in its directory (engine_state.go).
+	if err := identityOnly(opts.Dir, opts.AuthKey == "", warnTo(opts.Warnf)); err != nil {
 		return nil, err
 	}
 
@@ -284,6 +286,11 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	sys.Set(dialer)
 	undo = append(undo, func() { dialer.Close() })
 
+	// Not tailscaled's: the router has a bus of its own, so that its Close waits
+	// for nothing (routerbus_linux.go).
+	routersBus, closeRoutersBus := routerBus(bus)
+	undo = append(undo, closeRoutersBus)
+
 	// tryEngine, for a named TUN.
 	engineAt := len(undo)
 	dev, devName, err := tstun.New(logf, tunName(runtime.GOOS, p))
@@ -299,7 +306,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 		return nil, fmt.Errorf("tsnode: keeping the overlay interface for the ingress filter: %w", err)
 	}
 
-	rtr, err := router.New(logf, dev, netMon, sys.HealthTracker.Get(), bus)
+	rtr, err := router.New(logf, dev, netMon, sys.HealthTracker.Get(), routersBus)
 	if err != nil {
 		return nil, fmt.Errorf("tsnode: the OS router: %w", err)
 	}
@@ -402,7 +409,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	// tsnet Server.start: start with the prefs and the key, and log in when
 	// the backend comes up asking to. With a key that login presents it; on a
 	// rejoin the head has forgotten, it produces the URL the wait refuses.
-	if err := lb.Start(ipn.Options{UpdatePrefs: interfacePrefs(opts), AuthKey: opts.AuthKey}); err != nil {
+	if err := startBackend(lb, opts); err != nil {
 		return nil, fmt.Errorf("tsnode: starting the backend: %w", err)
 	}
 	if netDebugWanted(os.LookupEnv, opts.Product.Resolve().NetDebugEnv) {
@@ -432,6 +439,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 			shutDown(lb, opts.Ephemeral)
 			netMon.Close()
 			dialer.Close()
+			closeRoutersBus()
 			bus.Close()
 		}, CloseLimit, node.tell)
 	})

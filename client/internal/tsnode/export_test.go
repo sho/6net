@@ -46,3 +46,9 @@ func WatchClosing(look func(srv *tsnet.Server, closes func())) (restore func()) 
 
 // ShutDown closes an engine as interface mode does.
 func ShutDown(lb *ipnlocal.LocalBackend, ephemeral bool) { shutDown(lb, ephemeral) }
+
+// IdentityOnly does to the engine's directory what a start in interface mode
+// does before its engine reads it.
+func IdentityOnly(dir string, rejoin bool, warnf func(string, ...any)) error {
+	return identityOnly(dir, rejoin, warnf)
+}
