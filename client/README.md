@@ -1271,9 +1271,13 @@ The cleanup, and what `leave` and `logout` do with the state directory, come
 after the daemon and not beside it. systemd's `disable --now` returns with the
 daemon gone. launchd's `bootout` returns while it is on its way out, so on macOS
 the three commands then ask launchd until it has let go of the label, for up to
-30 seconds, which is longer than the plist gives the daemon to stop. What the
-`bootout` itself answered is a note: it can say that it failed while the daemon
-goes all the same, or because no daemon was loaded.
+30 seconds, which is longer than the plist gives the daemon to stop, and say that
+they wait. A `bootout` can answer that it failed while the daemon goes all the
+same, or because no daemon was loaded. One that failed is a stop only where
+launchd then says itself that it does not hold the label, and its answer is a
+note. A `launchctl` that cannot be run, or that is refused, has not said so, and
+the daemon counts as not stopped (`launchd did not say whether it still holds
+io.6net.connector`).
 
 Where the supervisor did not stop the daemon, or launchd still holds it after
 the 30 seconds, the unit is removed and the cleanup is not run. `uninstall` says

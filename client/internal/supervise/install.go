@@ -2149,6 +2149,7 @@ func Uninstall(ctx context.Context, opts Options, runner Runner) error {
 		}
 		fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
 	}
+	fmt.Fprintf(opts.Out, "waiting for the daemon to be gone, for up to %v\n", unloadGrace)
 	// Said and carried on from, whichever it is: the plist is removed all the
 	// same, and what a daemon that may still run means is the caller's to judge
 	// (StopError).
@@ -3358,18 +3359,33 @@ func awaitUnloaded(ctx context.Context, runner Runner, loaded []string) bool {
 // bootout returns while the job is still on its way out, and can answer with an
 // error while it goes ("Boot-out failed: 36: Operation now in progress"), or
 // because the job was not loaded. So what it said is a note, and what counts is
-// whether launchd holds the label once it has been waited for (awaitUnloaded).
+// whether launchd holds the label once it has been waited for (awaitUnloaded). A
+// bootout that failed is a stop only where launchd itself says that it does not
+// hold the label (saysNotHeld).
 //
 // The wait is not the caller's to call off. A bootout that was sent is on its way
 // whatever becomes of the caller, and the label goes when launchd is done with
 // it. So the wait has a context of its own, which the caller's ending does not
-// end, and unloadGrace is as long as it lasts. Nor does a Ctrl-C reach what it
-// asks launchd with: a question that was cut short would read as a label that is
-// gone.
+// end, and unloadGrace is as long as it lasts, with a question that gets no answer
+// too. Nor does a Ctrl-C reach what it asks launchd with: a question that was cut
+// short would read as a label that is gone.
 func awaitStopped(ctx context.Context, runner Runner, label string, loaded []string, said error) (note string, err error) {
-	wait, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishTime)
+	runner = inOwnSession(runner)
+	// A question has a second at least, where a test leaves the wait no time.
+	bounded := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.WithoutCancel(ctx), max(unloadGrace, time.Second))
+	}
+	wait, cancel := bounded()
 	defer cancel()
-	switch gone := awaitUnloaded(wait, inOwnSession(runner), loaded); {
+	gone := awaitUnloaded(wait, runner, loaded)
+	if gone && said != nil {
+		ask, cancel := bounded()
+		defer cancel()
+		if !saysNotHeld(ask, runner, loaded) {
+			return "", fmt.Errorf("%w, and launchd did not say whether it still holds %s", said, label)
+		}
+	}
+	switch {
 	case gone && said != nil:
 		return fmt.Sprintf("%v; the supervisor let go of %s all the same", said, label), nil
 	case gone:
@@ -3379,6 +3395,32 @@ func awaitStopped(ctx context.Context, runner Runner, label string, loaded []str
 	}
 	return "", fmt.Errorf("the supervisor still holds %s %v after it was told to let it go", label, unloadGrace)
 }
+
+// saysNotHeld asks launchd about a label it is not thought to hold, and is whether
+// it says so itself. A launchctl that cannot be run, or that is refused, fails as
+// well, and a bootout that failed for the same reason stopped nothing.
+//
+// The exit code and the words are both looked for, and either will do, since
+// either may change with a release of macOS.
+func saysNotHeld(ctx context.Context, runner Runner, loaded []string) bool {
+	var page string
+	var err error
+	if r, ok := runner.(outputRunner); ok {
+		page, err = r.Output(ctx, loaded[0], loaded[1:]...)
+	} else {
+		err = runner.Run(ctx, loaded[0], loaded[1:]...)
+	}
+	if err == nil {
+		return false
+	}
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == launchctlNotFound ||
+		strings.Contains(page+err.Error(), "Could not find")
+}
+
+// launchctlNotFound is what `launchctl print` exits with for a label launchd does
+// not hold (`Could not find service "io.6net.connector" in domain for system`).
+const launchctlNotFound = 113
 
 // activateUnit is shared by daemon and per-user installation. An unloaded
 // launchd label can race bootout; activation remains the authoritative result.
