@@ -13,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/sho/6net/client/internal/sysenv"
 )
 
 // A mount setting taken out of the unit and loaded while the service ran on
@@ -479,7 +481,7 @@ func TestCommandsRunInAnEnvironmentOfThisProgramsOwn(t *testing.T) {
 	t.Setenv("LC_ALL", "de_DE.UTF-8")
 	t.Setenv("PATH", t.TempDir())
 
-	want := []string{"LC_ALL=C", "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin"}
+	want := []string{"LC_ALL=C", "PATH=" + strings.Join(sysenv.Dirs, ":")}
 	printed, err := (Exec{}).Output(context.Background(), "env")
 	if err != nil {
 		t.Fatal(err)
@@ -522,7 +524,7 @@ func TestACommandThatIsNotInstalledSaysWhereItWasLookedFor(t *testing.T) {
 		if err == nil {
 			t.Fatal("found through PATH")
 		}
-		for _, piece := range []string{name + " was not found in", "/usr/bin, /bin, /usr/sbin, /sbin, /run/current-system/sw/bin", "never found through PATH"} {
+		for _, piece := range []string{name + " was not found in", strings.Join(sysenv.Dirs, ", "), "never found through PATH"} {
 			if !strings.Contains(err.Error(), piece) {
 				t.Errorf("the error has no %q:\n%v", piece, err)
 			}

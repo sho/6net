@@ -6,11 +6,13 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strings"
 	"testing"
 
 	"tailscale.com/envknob"
 
 	"github.com/sho/6net/client/internal/product"
+	"github.com/sho/6net/client/internal/sysenv"
 )
 
 // asAProgram names the variable that has this test's binary fix its environment
@@ -96,7 +98,7 @@ func TestADaemonKeepsTheVariablesItKnows(t *testing.T) {
 	// The values are what each may hold without the program ending on it.
 	values := map[string]string{"GODEBUG": "netdns=go", "GOGC": "100", "GOMAXPROCS": "2", "GOMEMLIMIT": "1GiB", "GOTRACEBACK": "all", "TS_DEBUG_USE_IP_COMMAND": "true", "TS_DEBUG_FIREWALL_MODE": "nftables", "LD_PRELOAD": "", "XPC_FLAGS": "0x2", "LD_LIBRARY_PATH": "/nowhere"}
 	var given []string
-	want := []string{"LC_ALL=C", "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin", asAProgram + "=fixed", "MINE=own"}
+	want := []string{"LC_ALL=C", "PATH=" + strings.Join(sysenv.Dirs, ":"), asAProgram + "=fixed", "MINE=own"}
 	for _, name := range slices.Concat(kept, goes) {
 		value, known := values[name]
 		if !known {
