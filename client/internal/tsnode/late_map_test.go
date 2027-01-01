@@ -45,7 +45,7 @@ func TestAClosedNodeTakesOnNothingMoreFromItsHead(t *testing.T) {
 	}{
 		"one that was up":          {false, func(_ *tsnet.Server, _ *ipnlocal.LocalBackend, closes func()) { closes() }},
 		"one that was given up on": {true, func(_ *tsnet.Server, _ *ipnlocal.LocalBackend, closes func()) { closes() }},
-		"interface mode's engine":  {false, func(srv *tsnet.Server, lb *ipnlocal.LocalBackend, _ func()) { tsnode.ShutDown(lb); srv.Close() }},
+		"interface mode's engine":  {false, func(srv *tsnet.Server, lb *ipnlocal.LocalBackend, _ func()) { tsnode.ShutDown(lb, false); srv.Close() }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
