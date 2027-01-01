@@ -254,7 +254,10 @@ const finishTime = 2 * time.Minute
 //     name is looked at again, and what is in the directory is given to the
 //     account the daemon runs as. To the service user the directory goes too,
 //     as the last of it: root does not write where that account can change
-//     things;
+//     things. And the enrollment goes with it under the name of an unfinished
+//     file, and has its own once the directory is that account's
+//     (state.Store.WriteEnrollment): until then root's old daemon may start on
+//     the directory, and is to find nothing to join with;
 //  6. the name is looked at once more, and the enrollment is cleared from
 //     where it came;
 //  7. the caller does what it has to before the service starts
@@ -396,7 +399,19 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	if beforeStaging != nil {
 		beforeStaging()
 	}
-	if err := occupied.StageEnrollment(s.offer.enrollment); err != nil {
+	// Root's old daemon could start on a directory that is root's still, and would
+	// join with what it found staged. So where the directory goes to the service
+	// user, the enrollment has an unfinished file's name until it is that
+	// account's.
+	last := p.needsServiceUser && !opts.Interface
+	written, err := occupied.WriteEnrollment(s.offer.enrollment)
+	if err == nil {
+		defer written.Remove()
+		if !last {
+			err = written.Stage()
+		}
+	}
+	if err != nil {
 		cause := fmt.Errorf("supervise: staging the enrollment in %s: %w", opts.StateDir, err)
 		if !s.discard {
 			advice := "Run install again once the directory can be written."
@@ -415,10 +430,18 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	// The directory that is held is given to the daemon's account, and the
 	// daemon is started on it by its name. So the name has to lead to what was
 	// staged, before the one and before the other.
+	notStaged := func(err error) error {
+		return fmt.Errorf("%w. The enrollment is not staged in %s%s, and %s is left stopped. "+
+			"The enrollment is still where it came from, %s, alive until %s: run the same command again before then. After that a new enrollment is needed.%s",
+			err, opts.StateDir, r.discarded(), opts.Label, s.offer.origin, s.offer.enrollment.ExpiresAt, w.stays(down))
+	}
 	leadsThere := func() error {
 		err := occupied.Held()
 		if err == nil {
 			return nil
+		}
+		if last {
+			return notStaged(fmt.Errorf("supervise: before the enrollment is staged in %s: %w. %s", opts.StateDir, err, strings.TrimSuffix(theDirectoryItself(opts), ".")))
 		}
 		return fmt.Errorf("supervise: before %s is started: %w. The enrollment was staged by then%s, and %s is left stopped. %s The enrollment runs out at %s.%s",
 			opts.Label, err, r.discarded(), opts.Label, theDirectoryItself(opts), s.offer.enrollment.ExpiresAt, r.w.stays(down))
@@ -434,6 +457,9 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 				return nil, elsewhere
 			}
 		}
+		if last {
+			return nil, notStaged(err)
+		}
 		return nil, fmt.Errorf("%w. The enrollment is staged in %s, where the daemon could not read it, so %s is left stopped%s. "+
 			"Run install again before the enrollment runs out at %s: it gives the directory to the daemon and starts it.%s",
 			err, opts.StateDir, opts.Label, r.discarded(), s.offer.enrollment.ExpiresAt, w.stays(down))
@@ -441,6 +467,15 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	// It is asked before the enrollment is cleared from where it came.
 	if err := leadsThere(); err != nil {
 		return nil, err
+	}
+	if last {
+		// The directory is the service user's. What that account can put by the
+		// file's name until then is read by its own daemon, and root gives
+		// nothing more.
+		if err := written.Stage(); err != nil {
+			return nil, notStaged(fmt.Errorf("supervise: staging the enrollment in %s: %w", opts.StateDir, err))
+		}
+		last = false
 	}
 	// Staged first and cleared second: material lost between the two steps
 	// is a re-login, material duplicated is a second copy of two secrets.

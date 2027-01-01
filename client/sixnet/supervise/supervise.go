@@ -85,10 +85,13 @@ var (
 	// unit after. Refused before it gives anything, it leaves the directory and
 	// the unit as they were, and starts the service again if it stopped it. From
 	// then on a failure leaves the service stopped and gives nothing back, and
-	// Install called again goes on from there. Until it has, the daemon that the
-	// old unit runs does not start on the directory, at a boot of the machine
-	// either: not on one that is the other account's, and not on one that is
-	// root's with something the daemon opens in it that is not.
+	// Install called again goes on from there. Until it has, the unit is the old
+	// one. The daemon it runs does not start on a directory that is the other
+	// account's, at a boot of the machine either, and root's does not start on
+	// one that is root's with something the daemon opens in it that is not. A
+	// directory that goes to the service user is root's until the client's files
+	// in it are given, and root's daemon starts on it until then. An enrollment
+	// that goes with it is not staged by then.
 	//
 	// Nothing is mended: a directory that is a third account's is refused and
 	// not taken over. No option turns it off. CheckDirectories asks the same
@@ -205,6 +208,10 @@ type (
 	//     drop-in of it is;
 	//   - To, where a daemon has left something there, or there is a unit file;
 	//   - "", where there is neither: no daemon has run on the directory.
+	//
+	// Those two are all it is read from: the files first, and then the unit
+	// file's own User=. Neither systemd nor a process is asked. Where a drop-in
+	// sets User=, the daemon may have run as another account than From says.
 	//
 	// An install that is run again after one that failed, or was killed, in the
 	// function is told the same From and To: the directory is To's by then, and

@@ -112,3 +112,61 @@ func TestStagingWritesThroughNoLinkAndLeavesNothingWhenRefused(t *testing.T) {
 		t.Error("staged by a store that holds no directory")
 	}
 }
+
+// An enrollment that is written and not staged is an unfinished file, which no
+// daemon reads. There is one at most, whoever left another, and none once an
+// enrollment is cleared.
+func TestAnEnrollmentThatIsNotStagedYetIsAnUnfinishedFile(t *testing.T) {
+	dir := t.TempDir()
+	must(t, os.Chmod(dir, 0o700)) // Whatever the umask.
+	held, err := Hold(dir)
+	must(t, err)
+	defer held.Close()
+	unfinished := func() (names []string) {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		must(t, err)
+		for _, entry := range entries {
+			if Unfinished(entry.Name()) {
+				names = append(names, entry.Name())
+			}
+		}
+		return names
+	}
+	leave := func() {
+		must(t, os.WriteFile(filepath.Join(dir, ".enrollment.json.77"), []byte("{}"), 0o600))
+		must(t, os.MkdirAll(filepath.Join(dir, ".enrollment.json.78", "in it"), 0o700))
+	}
+	other := filepath.Join(dir, ".status.json.77")
+	must(t, os.WriteFile(other, nil, 0o600))
+
+	leave()
+	u, err := held.WriteEnrollment(Enrollment{EnrollmentID: "enr", PreauthKey: "key"})
+	must(t, err)
+	if got := unfinished(); len(got) != 2 {
+		t.Errorf("unfinished files: %q, want the one written and %s", got, other)
+	}
+	if _, err := held.LoadEnrollment(); !IsNoEnrollment(err) {
+		t.Errorf("LoadEnrollment = %v before it is staged", err)
+	}
+	must(t, u.Stage())
+	u.Remove()
+	if got, err := held.LoadEnrollment(); err != nil || got.EnrollmentID != "enr" {
+		t.Errorf("LoadEnrollment = %v, %v once it is staged", got, err)
+	}
+
+	u, err = held.WriteEnrollment(Enrollment{EnrollmentID: "another", PreauthKey: "key"})
+	must(t, err)
+	u.Remove()
+	if got, err := held.LoadEnrollment(); err != nil || got.EnrollmentID != "enr" || len(unfinished()) != 1 {
+		t.Errorf("LoadEnrollment = %v, %v, with %q, once another is given up", got, err, unfinished())
+	}
+
+	for name, store := range map[string]*Store{"held": held, "by its path": {Dir: dir}} {
+		leave()
+		must(t, store.ClearEnrollment())
+		if got := unfinished(); len(got) != 1 {
+			t.Errorf("%s: %q are left, want only %s", name, got, other)
+		}
+	}
+}

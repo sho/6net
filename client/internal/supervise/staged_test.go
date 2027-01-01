@@ -1173,9 +1173,9 @@ func TestTheStateDirectoryIsMadeBeforeItIsGivenToTheDaemonsAccount(t *testing.T)
 	}
 }
 
-// The enrollment is staged as whoever runs the install, and the daemon may
-// be another account. When it cannot be handed over, the daemon is not
-// started on a file it cannot read.
+// The enrollment is written as whoever runs the install, and the daemon may
+// be another account. When it cannot be handed over, it is not staged, and the
+// daemon is not started.
 func TestAnEnrollmentThatCannotBeHandedOverLeavesTheServiceStopped(t *testing.T) {
 	opts, runner, _ := replacing(t, "linux")
 	runner.before = func(line string) error {
@@ -1185,8 +1185,11 @@ func TestAnEnrollmentThatCannotBeHandedOverLeavesTheServiceStopped(t *testing.T)
 		return nil
 	}
 	err := Install(context.Background(), opts, runner)
-	says(t, err, "giving 6net its directories", "The enrollment is staged in "+opts.StateDir+", where the daemon could not read it",
-		"io.6net.connector is left stopped and the identity of node node_01 has been discarded", "Run install again before the enrollment runs out at 2026-09-06T11:10:00Z")
+	says(t, err, "giving 6net its directories", "The enrollment is not staged in "+opts.StateDir+" and the identity of node node_01 has been discarded, and io.6net.connector is left stopped",
+		"The enrollment is still where it came from, ", ", alive until 2026-09-06T11:10:00Z: run the same command again before then")
+	if got := enrollmentsIn(t, opts.StateDir); len(got) != 0 {
+		t.Errorf("it left %q", got)
+	}
 	for _, never := range []string{"systemctl start 6net-connector", "systemctl enable --now 6net-connector"} {
 		if wasRun(runner, never) {
 			t.Errorf("ran %q:\n%v", never, runner.argv())

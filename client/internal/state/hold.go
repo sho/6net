@@ -81,30 +81,73 @@ func (s *Store) writes(what string) error {
 // once it holds that directory (OccupyNamed). A store that holds none is
 // SaveEnrollment's to write.
 func (s *Store) StageEnrollment(e Enrollment) error {
+	u, err := s.WriteEnrollment(e)
+	if err != nil {
+		return err
+	}
+	defer u.Remove()
+	return u.Stage()
+}
+
+// UnstagedEnrollment is an enrollment written in the directory a store holds,
+// under the name of an unfinished file (Unfinished), by which no daemon looks for
+// one.
+type UnstagedEnrollment struct {
+	s    *Store
+	name string
+}
+
+// WriteEnrollment is StageEnrollment up to where the file takes its name, which
+// is left to Stage: for an install that has the directory to give first. Another
+// that was left unfinished there is removed, so there is one at most. What the
+// file could not be staged over is an error here already.
+func (s *Store) WriteEnrollment(e Enrollment) (*UnstagedEnrollment, error) {
 	if s.held == nil {
-		return errors.New("the state directory is not held")
+		return nil, errors.New("the state directory is not held")
 	}
 	data, err := json.Marshal(e)
 	if err != nil {
-		return fmt.Errorf("encoding %s: %w", enrollmentFile, err)
+		return nil, fmt.Errorf("encoding %s: %w", enrollmentFile, err)
+	}
+	if err := s.clearUnfinishedEnrollments(); err != nil {
+		return nil, err
 	}
 	if err := s.held.Chmod(dirPerm); err != nil {
-		return fmt.Errorf("securing %s: %w", s.Dir, err)
+		return nil, fmt.Errorf("securing %s: %w", s.Dir, err)
 	}
-	dir := int(s.held.Fd())
-	tmp, name, err := createIn(dir, s.Dir, "."+enrollmentFile+".")
+	// The one thing by the name that a file cannot take the place of.
+	var st unix.Stat_t
+	if err := fstatat(int(s.held.Fd()), enrollmentFile, &st); err == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+		return nil, fmt.Errorf("installing %s: %w", enrollmentFile, unix.EISDIR)
+	}
+	tmp, name, err := createIn(int(s.held.Fd()), s.Dir, "."+enrollmentFile+".")
 	if err != nil {
-		return fmt.Errorf("creating a temp file in %s: %w", s.Dir, err)
+		return nil, fmt.Errorf("creating a temp file in %s: %w", s.Dir, err)
 	}
+	u := &UnstagedEnrollment{s: s, name: name}
 	if err := fill(tmp, data); err != nil {
-		unix.Unlinkat(dir, name, 0)
-		return err
+		u.Remove()
+		return nil, err
 	}
-	if err := unix.Renameat(dir, name, dir, enrollmentFile); err != nil {
-		unix.Unlinkat(dir, name, 0)
+	return u, nil
+}
+
+// Stage gives the file the name a daemon looks for.
+func (u *UnstagedEnrollment) Stage() error {
+	dir := int(u.s.held.Fd())
+	if err := unix.Renameat(dir, u.name, dir, enrollmentFile); err != nil {
 		return fmt.Errorf("installing %s: %w", enrollmentFile, err)
 	}
+	u.name = ""
 	return nil
+}
+
+// Remove removes the file, where it was not staged.
+func (u *UnstagedEnrollment) Remove() {
+	if u.name != "" {
+		unix.Unlinkat(int(u.s.held.Fd()), u.name, 0)
+		u.name = ""
+	}
 }
 
 // fill writes a new file whole, with the mode of the store's files, and

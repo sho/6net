@@ -182,7 +182,7 @@ func toldOfGiving(ctx context.Context, runner Runner, to, dir string) error {
 // the disk is changed for it.
 func ownDirectories(top string) *rootsLook {
 	return &rootsLook{top: top, owner: func(at string, uid uint32) uint32 {
-		if to, ok := given[fileAt(at)]; ok {
+		if to, ok := givenTo(at); ok {
 			return to
 		}
 		if int(uid) == os.Geteuid() {
@@ -197,6 +197,21 @@ func ownDirectories(top string) *rootsLook {
 
 // given is whose a file has become, by its path and its inode.
 var given = map[ownedFile]uint32{}
+
+// givenTo is whose what is at a path has become. An enrollment may have been
+// given by the name it had until it was whole.
+func givenTo(path string) (uid uint32, ok bool) {
+	is := fileAt(path)
+	if uid, ok = given[is]; ok || filepath.Base(path) != "enrollment.json" {
+		return uid, ok
+	}
+	for was, uid := range given {
+		if was.ino == is.ino && strings.HasPrefix(was.path, filepath.Join(filepath.Dir(is.path), ".enrollment.json.")) {
+			return uid, true
+		}
+	}
+	return 0, false
+}
 
 type ownedFile struct {
 	path string

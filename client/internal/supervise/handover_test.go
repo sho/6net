@@ -893,7 +893,7 @@ func TestAnInstallLooksAtAndGivesTheDirectoryItHolds(t *testing.T) {
 				t.Errorf("the other directory changed:\n%s\nwas:\n%s", got, other)
 			}
 			if staged {
-				says(t, err, "The enrollment was staged by then", "is left stopped")
+				says(t, err, "The enrollment is not staged in "+opts.StateDir, "is left stopped", "still where it came from")
 				return
 			}
 			says(t, err, "Nothing in "+opts.StateDir+" was changed")

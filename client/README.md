@@ -1691,9 +1691,12 @@ An install that is refused before any of it is given leaves the directory and
 the unit as they were, and starts the service again if it stopped it. One that
 fails after that leaves the service stopped and takes back nothing it gave, and
 the same install run again goes on from there. Until then the unit is the old
-one, and the daemon it runs does not start on the directory, at a boot of the
-machine either: not on one that is the other account's, and not on one that is
-root's with a file in it that the daemon opens and that is not.
+one. The daemon it runs does not start on a directory that is the other
+account's, at a boot of the machine either, and root's does not start on one that
+is root's with a file in it that the daemon opens and that is not. A directory
+that goes to the service user is root's until the client's files in it are given,
+and root's daemon starts on it until then. An enrollment that goes with it is not
+staged by then, so that daemon does not join with it.
 
 A state directory the install makes has mode 0711 whatever the umask. One that
 is there keeps its mode, except that an install that stages an enrollment in it
@@ -3669,7 +3672,10 @@ directory held:
 7. It stages the enrollment in the directory it holds, by what it opened and
    not by the name, and gives the directory and the client's own files in it to
    the account the daemon runs as ([the daemon's directories on
-   Linux](#the-daemons-directories-on-linux)).
+   Linux](#the-daemons-directories-on-linux)). For the service user it writes the
+   enrollment under a name no daemon reads (`.enrollment.json.<number>`) and
+   gives it with the rest, and the file takes its own name once the directory is
+   that account's.
 8. It clears the enrollment from where it came.
 9. It calls `Options.BeforeStart`, where the program that embeds the client set
    one.
@@ -4080,8 +4086,9 @@ daemon can come up on, and the error says what is left and what to run.
 | 6, part of the way | Part of the identity is gone. | Left stopped. | Plain. The same command again discards the rest and goes on. |
 | 7, staging, with nothing discarded | As it was. | Started again. | Plain. |
 | 7, staging, after a discard | No identity and no enrollment. The enrollment is still where it came from. | Left stopped. | Plain. The same command again stages it. |
-| 7, giving the directory to the daemon's account | The enrollment is staged. What was given by then stays given. | Left stopped. | Plain. Install again gives the rest and starts the service. |
-| 7 or 10, the directory's name leads anywhere else than to the one that is held | The enrollment is staged in it, and at step 7 is where it came from as well. | Left stopped. | `state.ErrReplaced`, plain. Install again once the name leads to it. |
+| 7, giving the directory to root's daemon | The enrollment is staged. | Left stopped. | Plain. Install again gives the rest and starts the service. |
+| 7, giving the directory to the service user's daemon, or staging after that | The enrollment is not staged, and is still where it came from. What was given by then stays given. | Left stopped. | Plain. The same command again gives the rest and stages it. |
+| 7 or 10, the directory's name leads anywhere else than to the one that is held | The enrollment is staged in it, and at step 7 is where it came from as well. At step 7 of an install for the service user's daemon it is not staged, and is only where it came from. | Left stopped. | `state.ErrReplaced`, plain. The same install again once the name leads to it. |
 | 8, clearing it from where it came | The enrollment is staged. | Started on it. | Plain, after the summary. It names the second copy, which is deleted by hand before any install is run again. |
 | 9, `BeforeStart` answers an error | The enrollment is staged, and the directory is the daemon's account's. | Left stopped, with the unit it had. | Plain, around the error it answered. Install again goes on from there, and calls it again. |
 | 10, the unit, systemd reading it, or the start | The enrollment is staged, with no identity. | Nothing is running. | Plain. Install again starts the service on what is staged. |
@@ -4184,12 +4191,14 @@ was killed:
 | The stop, before or with the lock | The identity, whole. | Stopped. Only a reboot starts it. | Runs on the identity. | The same command, or a plain install, starts it. |
 | Part of the discard | `node.json` without the rest. | Stopped. | Refused by the head. | The same command with `ReplaceIdentity` discards the rest and goes on. Without it, the refusal names a node that is half gone. |
 | The discard, before staging | Neither an identity nor an enrollment. | Stopped. | Ends at once with 2, and is not started again. | The same command stages. A plain install refuses a machine that is not enrolled. |
-| Staging, before the enrollment is given to the daemon's account | The enrollment, root's. | Stopped. | A daemon that is not root cannot read it, and is restarted every two seconds. | Any install hands it over and starts the service. |
+| Staging, for a daemon that runs as root | The enrollment, and its copy where it came from. | Stopped. | Joins, where the unit that was there runs it as root. The service user's cannot open the directory, and is restarted every two seconds. | Any install gives root the rest and starts the service. |
+| Writing the enrollment for the service user's daemon, before the directory is that account's | No identity, and the enrollment under a name no daemon reads. What was on offer is still where it came from. | Stopped. | Joins on nothing. | The same command removes that file, stages the enrollment and goes on. A plain install refuses a machine that is not enrolled. |
 | The hand-over, before the enrollment is cleared from where it came | The enrollment, and its copy where it came from. | Stopped. | Joins, by the unit that was there. | The same command stages the same one again, while no daemon has joined on it. After one has, the copy is spent: see above. |
 | The unit is written, before the start | The enrollment. | Stopped. | Joins, if in time. | A plain install starts the service. |
 
 Where the install changes the account the daemon runs as, the daemon of the unit
-that was there does not start on a directory that was given, in whole or in part
+that was there does not start on a directory that is the other account's, and
+root's does not start on one with a file of the client's in it that is not root's
 ([the daemon's directories on Linux](#the-daemons-directories-on-linux)). On a
 first install there is no unit until step 10, and so nothing to start.
 

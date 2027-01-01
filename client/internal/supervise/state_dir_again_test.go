@@ -160,11 +160,19 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 					}
 					says(t, err, "Run install again once "+opts.StateDir+" is the state directory itself")
 					if when.staged {
-						says(t, err, "The enrollment was staged by then", "is left stopped")
-						// It is in the directory that was held, whatever the
-						// name led to as it was written.
-						if got := loadEnrollment(t, e.was); got != mintedEnrollment() {
-							t.Errorf("the directory that was held has %+v staged, want %+v", got, mintedEnrollment())
+						// It is staged in the directory that was held, whatever the
+						// name led to as it was written, or not yet: for the
+						// service user that is once the directory is given.
+						if goos == "linux" && when.at == "" {
+							says(t, err, "The enrollment is not staged in "+opts.StateDir, "is left stopped", "still where it came from")
+							if got := enrollmentsIn(t, e.was); len(got) != 0 {
+								t.Errorf("the directory that was held has %q, want no enrollment", got)
+							}
+						} else {
+							says(t, err, "The enrollment was staged by then", "is left stopped")
+							if got := loadEnrollment(t, e.was); got != mintedEnrollment() {
+								t.Errorf("the directory that was held has %+v staged, want %+v", got, mintedEnrollment())
+							}
 						}
 						last := lines[len(lines)-1]
 						if when.staging {

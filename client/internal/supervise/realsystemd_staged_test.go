@@ -1272,10 +1272,11 @@ func TestRealSystemdInstallHandsTheStagedEnrollmentToTheServicesAccount(t *testi
 			return nil
 		}
 		if given++; given == 1 {
-			// Staged by root, and not yet the daemon's. What the daemon
+			// Written by root, and not yet the daemon's or staged. What the daemon
 			// that was stopped wrote is taken away, so that what is found
 			// later is the next one's.
-			rootsAtHandOver = uidOf(filepath.Join(m.dir, "enrollment.json")) == 0
+			names := enrollmentsIn(t, m.dir)
+			rootsAtHandOver = len(names) == 1 && names[0] != "enrollment.json" && uidOf(filepath.Join(m.dir, names[0])) == 0
 			if err := os.Remove(witness); err != nil {
 				t.Fatal(err)
 			}

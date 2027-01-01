@@ -370,6 +370,36 @@ func TestTheStepMayCloseTheDirectoryItIsGiven(t *testing.T) {
 	})
 }
 
+// It is the directory the install holds, and not the one its name leads to by
+// then.
+func TestTheStepIsGivenTheDirectoryThatIsHeld(t *testing.T) {
+	for _, link := range []bool{true, false} {
+		m := changes(t)
+		e := elsewhere(t, m.opts.StateDir, link)
+		held, err := os.Open(m.opts.StateDir)
+		must(t, err)
+		defer held.Close()
+		want, err := held.Stat()
+		must(t, err)
+		e.swap(t)
+		called := false
+		m.opts.BeforeStart = func(_ context.Context, at Starting) error {
+			called = true
+			if got, err := at.Dir.Stat(); err != nil || !os.SameFile(got, want) {
+				t.Errorf("a link: %t: the step was given another directory than the one that is held (%v)", link, err)
+			}
+			return nil
+		}
+		opts := m.opts.withDefaults()
+		p, err := platformFor(opts)
+		must(t, err)
+		must(t, opts.beforeStart(t.Context(), p, change{to: rootsName}, held))
+		if !called {
+			t.Error("the step was not called")
+		}
+	}
+}
+
 // In an install that stops nothing, the service is as it was found, and the unit
 // is not written.
 func TestAStepThatFailsInAnInstallThatStopsNothingLeavesTheService(t *testing.T) {
