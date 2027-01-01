@@ -96,11 +96,14 @@ func cut(t *testing.T, w http.ResponseWriter) {
 	_ = conn.Close()
 }
 
-// hold keeps a request unanswered until whoever sent it goes away. The server
-// only notices that once the request's body has been read.
+// hold keeps a request unanswered until whoever sent it goes away, which the
+// server only notices once the request's body has been read, and then ends it
+// with no answer. A handler that returned would answer, and a caller that has
+// given up can still be given an answer for as long as its connection is open.
 func hold(r *http.Request) {
 	_, _ = io.Copy(io.Discard, r.Body)
 	<-r.Context().Done()
+	panic(http.ErrAbortHandler)
 }
 
 func TestAReportCutOnAKeptConnectionSaysTheGatewayDroppedItsConnections(t *testing.T) {
