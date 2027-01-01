@@ -1273,12 +1273,43 @@ the caller's: `PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin`
 and `LC_ALL=C`. `cleanup --interface` run by hand makes its own environment
 that one before it looks for anything. The daemon does not come through
 this: at its start it runs the same restoring itself, and its stop is the
-engine closing. In interface mode `6net serve`, `6net daemon` and a `6net join`
-that goes on to run set `PATH` to those same five directories first, whatever
-the supervisor or a shell gave them, and find every command they run there. The
-rest of the daemon's environment is what it was started with. A program that
-embeds the client does the same with `sixnet.UseSystemPath()`, before it runs
-one in interface mode.
+engine closing.
+
+In interface mode `6net serve`, `6net daemon` and a `6net join` that goes on to
+run settle their own environment before the node starts, whatever the supervisor
+or a shell gave them. `PATH` is those same five directories, and every command
+they run is found there. `LC_ALL` is `C`. Of the rest they keep these. The
+commands are given no others but two the daemon sets itself:
+`TS_NO_LOGS_NO_SUPPORT`, which keeps the engine's logs on the machine, and, until
+the node is up, `TS_LOGS_DIR`, which is its state directory:
+
+| Variable | What it is for |
+|---|---|
+| `SIXNET_STATE_DIR`, `SIXNET_NET_DEBUG`, `SIXNET_REQUIRE_INGRESS_FILTER`, `SIXNET_ALLOW_UNFILTERED_INTERFACE`, `OVERLAY_LEAVE_WITHDRAWN_OPEN` | this program's own settings |
+| `OVERLAY_PROXY_PORT` | the port of the proxy that a program embeds (`egress.RunProxy`) |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `ALL_PROXY`, and the same in small letters | the proxy the overlay's control and relay connections go through |
+| `SSL_CERT_FILE`, `SSL_CERT_DIR` | where the certificates it trusts are |
+| `TZ` | the time zone of its log |
+| `GODEBUG`, `GOGC`, `GOMAXPROCS`, `GOMEMLIMIT`, `GOTRACEBACK` | Go's own settings |
+| `USER`, `INVOCATION_ID`, `JOURNAL_STREAM`, `SYSTEMD_EXEC_PID`, `MEMORY_PRESSURE_WATCH`, `MEMORY_PRESSURE_WRITE`, `XPC_SERVICE_NAME`, `XPC_FLAGS` | what systemd or launchd sets for every service |
+
+The log names the variables that were there and are not kept, once, without what
+they held. The engine's own (`TS_*`) are among them, and are taken back in the
+engine too, but for a few that it has read before the program begins. Those only
+change what it logs and keeps for debugging, and (`TS_DEBUG_CONTROL_FLAGS`) the
+debugging words it sends the control plane. In userspace mode the environment is
+what the daemon was started with.
+
+A program that embeds the client does the same for its own process with
+`sixnet.SettleEnvironment(product)`, before it runs a node in interface mode, and
+names after the product whatever else it reads from then on.
+`sixnet.KeptVariables(product)` is the list, which for a product of its own has
+the debug variable that product names and none of `6net`'s settings. The call
+answers the names it dropped, and logs nothing. It changes the environment of the
+whole process for good, so what the program starts later has no `HOME` unless it
+is given one, and it is called before anything else in the process reads the
+environment and after a join's `OVERLAY_*` variables are read.
+`sixnet.UseSystemPath()` sets `PATH` alone.
 
 The program that is started is the build that is running, and no other. On
 Linux that is `/proc/self/exe`, which is the program itself and not a path to
@@ -3606,8 +3637,9 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   `GatewayTLS`/`NewGatewayHTTPClient`, `SanitizeTerminal`, version stamping
   (`SetVersion`, `VersionString`, `NodeCapver`, `GenscaleVersion`), and overlay
   range helpers (`OverlayRange`, `OrgPrefix`, `ReservedSubnets`,
-  `HintDefaultRoute`, `CleanUpInterface`), and `UseSystemPath`, which a program
-  calls before it runs a node in interface mode.
+  `HintDefaultRoute`, `CleanUpInterface`), and `SettleEnvironment` (with
+  `KeptVariables`) and `UseSystemPath`, one of which a program calls before it
+  runs a node in interface mode.
 - `sixnet/join` — headless foreground `OVERLAY_*` runner (`Run`, `Read`,
   `ReadOrRejoin`, `EnvFromEnrollment`, `EnvFromNode`, optional `Forward`). `Run`
   ends with `sixnet.ErrNodeRevoked` on a revocation, and with

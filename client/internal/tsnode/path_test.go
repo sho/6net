@@ -15,7 +15,7 @@ func TestAPathWithOtherDirectoriesIsSaid(t *testing.T) {
 	var said []string
 	say := func(format string, args ...any) { said = append(said, fmt.Sprintf(format, args...)) }
 	sayPath(say)
-	if len(said) != 1 || !strings.Contains(said[0], `["/somebody/elses"]`) || !strings.Contains(said[0], "sixnet.UseSystemPath") {
+	if len(said) != 1 || !strings.Contains(said[0], `["/somebody/elses"]`) || !strings.Contains(said[0], "sixnet.SettleEnvironment") {
 		t.Fatalf("with another directory in PATH it said %q", said)
 	}
 	said = nil

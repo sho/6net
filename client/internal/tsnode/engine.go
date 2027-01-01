@@ -122,9 +122,9 @@ var ErrNeedsRoot = errors.New("interface mode needs root")
 // It makes this process's environment the program's own and leaves it so
 // (sysenv.Fix): it is the whole of a command, and is not for a program that
 // has more to do afterwards in the environment it was started in. The
-// daemon does not come through here. Its start runs cleanUp below in its own
-// environment, with the PATH `6net` has set by then (sysenv.FixPath), and its
-// stop is the engine closing.
+// daemon does not come through here. Its start runs cleanUp below in the
+// environment `6net` has made by then (SettleEnvironment), and its stop is the
+// engine closing.
 func CleanUp(logf logger.Logf, p product.ProductConfig) error {
 	if os.Geteuid() != 0 {
 		return fmt.Errorf("tsnode: %w: the system resolver is root's", ErrNeedsRoot)
@@ -456,7 +456,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 func sayPath(warnf func(string, ...any)) {
 	if elsewhere := sysenv.Elsewhere(); len(elsewhere) != 0 {
 		warnf("in interface mode the system's commands are run as root from this process's PATH, and it has directories besides the system's own: %q. "+
-			"A program that runs a node in interface mode calls sixnet.UseSystemPath first", elsewhere)
+			"A program that runs a node in interface mode calls sixnet.SettleEnvironment first", elsewhere)
 	}
 }
 
