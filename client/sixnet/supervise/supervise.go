@@ -90,9 +90,11 @@ var (
 	// who the device was given to, the keys it joined with, that it was changed
 	// from userspace mode, and where a release is told of. The daemon is sent its
 	// configuration again, and takes from it the origin, where a device that leaves
-	// says so: what the identity or the enrollment had for one is not kept, and
-	// until the first configuration the device cannot leave. Everything else of the client's there is removed: a
-	// login too, which is the service user's and not root's to act as, and
+	// says so. What the identity or the enrollment had for one is not kept, so the
+	// origin of the first configuration is adopted unchecked: there is nothing to
+	// compare it with, and a configuration that names another is refused only from
+	// then on. Until the first the device cannot leave. Everything else of the
+	// client's there is removed: a login too, which is the service user's and not root's to act as, and
 	// Options.Out says so, and names what was dropped. ErrUnfitIdentity is an
 	// Install refused for what it was to keep, and UnconfirmedHeadError one that
 	// was not told which control server to expect.

@@ -1856,7 +1856,7 @@ it in new files of root's. What it does not know is not carried over.
 
 | Name | What the install does |
 | --- | --- |
-| `node.json` | Keeps the identity, its keys, its addresses and the control server. The network's configuration is sent to the daemon again, and [the origin](#the-origin-must-match) is taken from it: the one that was there is not kept. `6net leave` needs it, and is refused until then |
+| `node.json` | Keeps the identity, its keys, its addresses and the control server. The network's configuration is sent to the daemon again, and [the origin](#the-origin-must-match) is taken from the first one, unchecked: the one that was there is not kept, so there is nothing to compare it with. `6net leave` needs it, and is refused until then |
 | `enrollment.json` | Keeps an enrollment that waits for a daemon, where there is no identity. Its origin is not kept either. Removes one that has run out, and says so. Beside an identity whatever has the name is removed |
 | `claims.json` | Keeps the record of who the device was given to |
 | `mode.json` | Records that the node ran in userspace mode until now. A record that is root's own, in a directory that is root's, is kept |
@@ -2640,8 +2640,11 @@ device first joined: one given to a later `6net join` that [adds the device to
 another organization](#one-device-more-than-one-organization) is not kept. A
 device that joined with `6net login` is given none, and holds the one in the
 first config it receives. So does one that an install [changed to run as
-root](#what-root-keeps-of-the-service-users-directory), however it joined. `6net leave` sends the device's credential there, so
-nothing a device is told later may change it. For a device that joined with
+root](#what-root-keeps-of-the-service-users-directory), however it joined. The
+origin of that first config is adopted unchecked: there is nothing kept to
+compare it with, and a config that names another is refused only from then on.
+`6net leave` sends the device's credential there, so nothing a device is told
+later may change it. For a device that joined with
 `6net login` that origin is the accounts service, which passes the request on
 to the control plane and keeps nothing of it (`accounts/README.md`, "A device
 that leaves").
