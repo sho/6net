@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"tailscale.com/ipn"
@@ -618,6 +620,107 @@ func TestAPipeIsNotWaitedOn(t *testing.T) {
 		if !errors.Is(err, ErrUntrustedDirectory) && !errors.Is(err, ErrUnfitIdentity) || ranLast(m.runner) != m.c.resume {
 			t.Errorf("%s: Install = %v, and ran %q", name, err, m.runner.argv())
 		}
+		m.asItWas(t)
+	}
+}
+
+// What the install found can be gone once the daemon is stopped: an enrollment that
+// ran out, an identity the daemon gave up. There is nothing to run on then, and the
+// install is refused as one that found nothing is, with the directory as it was. A
+// machine that may be unenrolled is installed.
+func TestNothingLeftToKeepIsRefused(t *testing.T) {
+	for _, unenrolled := range []bool{false, true} {
+		for name, waiting := range map[string]bool{"an enrollment that runs out": true, "an identity that goes": false} {
+			t.Run(fmt.Sprintf("%s, %t", name, unenrolled), func(t *testing.T) {
+				m := changes(t)
+				m.opts.SourceStateDir, m.opts.AllowUnenrolled = m.opts.StateDir, unenrolled
+				node, at := filepath.Join(m.opts.StateDir, "node.json"), now
+				if waiting {
+					must(t, os.Remove(node))
+					save(t, m.opts.StateDir, mintedEnrollment())
+					belongs(serviceUID, filepath.Join(m.opts.StateDir, "enrollment.json"))
+				}
+				m.opts.Now = func() time.Time { return at }
+				m.runner.before = func(line string) error {
+					if line == m.c.stop {
+						at = now.Add(time.Hour)
+						os.Remove(node)
+					}
+					return nil
+				}
+				err := Install(t.Context(), m.opts, m.runner)
+				if unenrolled {
+					must(t, err)
+					m.finished(t)
+					return
+				}
+				if !errors.Is(err, state.ErrNoEnrollment) || ranLast(m.runner) != m.c.resume {
+					t.Fatalf("Install = %v, and ran %q", err, m.runner.argv())
+				}
+				says(t, err, "Nothing in "+m.opts.StateDir+" was changed.", "was started again by the unit it had.")
+				m.asItWas(t)
+				if _, err := os.Lstat(filepath.Join(m.opts.StateDir, state.TSNetDir, "tailscaled.state")); err != nil {
+					t.Errorf("the key it had begun to join with: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// Beside an identity an enrollment is not kept, and one that cannot be read does not
+// stop the install.
+func TestAnEnrollmentThatCannotBeReadBesideAnIdentityIsDropped(t *testing.T) {
+	m := changes(t)
+	m.opts.SourceStateDir = m.opts.StateDir
+	at := filepath.Join(m.opts.StateDir, "enrollment.json")
+	must(t, os.WriteFile(at, []byte("{"), 0o600))
+	belongs(serviceUID, at)
+	must(t, Install(t.Context(), m.opts, m.runner))
+	m.finished(t)
+	whole(t, m.opts.StateDir, m.node)
+	if _, err := os.Lstat(at); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the enrollment: %v, want it gone", err)
+	}
+}
+
+// What another account named, or wrote, is made fit to print in a refusal.
+func TestARefusalShowsNoControls(t *testing.T) {
+	m := changes(t)
+	at := filepath.Join(m.opts.StateDir, state.TSNetDir, "a\x1b[2Jb")
+	must(t, os.WriteFile(at, nil, 0o600))
+	belongs(65534, at)
+	err := Install(t.Context(), m.opts, m.runner)
+	if !errors.Is(err, ErrUntrustedDirectory) || strings.Contains(err.Error(), "\x1b") {
+		t.Errorf("Install = %q", err)
+	}
+	m = changes(t)
+	must(t, os.Remove(filepath.Join(m.opts.StateDir, "node.json")))
+	e := mintedEnrollment()
+	e.ExpiresAt = "\x1b[2J"
+	save(t, m.opts.StateDir, e)
+	belongs(serviceUID, filepath.Join(m.opts.StateDir, "enrollment.json"))
+	if err := Install(t.Context(), m.opts, m.runner); err == nil || strings.Contains(err.Error(), "\x1b") {
+		t.Errorf("Install = %q", err)
+	}
+}
+
+// What an install to root reads, or gives as it is, is the service user's alone to
+// have written: a file that others may write is refused before anything is stopped.
+func TestWhatOthersMayWriteIsNotRead(t *testing.T) {
+	for _, name := range []string{"node.json", "claims.json", "enrollment.json", ".watch.lock"} {
+		m := changes(t)
+		at := filepath.Join(m.opts.StateDir, name)
+		if name != "node.json" {
+			must(t, os.WriteFile(at, []byte("{}"), 0o600))
+			belongs(serviceUID, at)
+		}
+		must(t, os.Chmod(at, 0o666))
+		err := Install(t.Context(), m.opts, m.runner)
+		if !errors.Is(err, ErrUntrustedDirectory) || len(m.runner.calls) != 0 {
+			t.Errorf("%s: Install = %v, and ran %q", name, err, m.runner.argv())
+			continue
+		}
+		says(t, err, at+": it is -rw-rw-rw-, writable by accounts other than root")
 		m.asItWas(t)
 	}
 }

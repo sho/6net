@@ -3452,6 +3452,9 @@ func offeredEnrollment(opts Options, fromEnv *offer) (*offer, error) {
 		// directory nobody is asking after.
 		return nil, nil
 	}
+	if opts.rewrites && filepath.Clean(source) == filepath.Clean(opts.StateDir) {
+		return opts.offeredInPlace()
+	}
 
 	enrolling, dir, err := loadSourceEnrollment(opts, source)
 	switch {
@@ -3473,6 +3476,24 @@ func offeredEnrollment(opts Options, fromEnv *offer) (*offer, error) {
 		closeDir(dir)
 	}
 	return &offered, nil
+}
+
+// offeredInPlace is offeredEnrollment of a state directory that comes to root from
+// the service user. It is read as what is staged there is, and not as a person's
+// directory: an install that was ended part of the way leaves the directory root's
+// with that account's file in it. One that cannot be read is no offer and goes with
+// the rest, but for an install that was told to replace the identity with it.
+func (o Options) offeredInPlace() (*offer, error) {
+	staged, err := o.daemons().LoadStagedEnrollment()
+	switch {
+	case state.IsNoEnrollment(err), err != nil && !o.ReplaceIdentity:
+		return nil, nil
+	case err != nil:
+		return nil, err
+	case !unexpired(staged, o.Now()):
+		return nil, nil
+	}
+	return &offer{enrollment: staged, origin: o.StateDir}, nil
 }
 
 // settleRestage decides what to do about material already sitting in the
@@ -3525,7 +3546,7 @@ func settleRestage(opts Options, staged state.Enrollment) (*staging, error) {
 		}
 		return nil, fmt.Errorf(
 			"supervise: the staged enrollment in %s expired at %s and %s holds no fresh one — %s",
-			opts.StateDir, staged.ExpiresAt, source, joinAgain(opts.Product))
+			opts.StateDir, terminal.Text(staged.ExpiresAt), source, joinAgain(opts.Product))
 	}
 
 	return &staging{offer: *offered, over: true, discard: opts.ReplaceIdentity}, nil

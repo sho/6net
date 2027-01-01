@@ -192,3 +192,20 @@ func TestTheEnginesStateIsKeptForTheIdentity(t *testing.T) {
 		t.Error("an identity with no keys was kept")
 	}
 }
+
+// The address of the control server is shown to a person, who is asked whether it is
+// the right one. One that reads as another than a client goes to is not kept.
+func TestAnAddressThatReadsAsAnotherIsNotKept(t *testing.T) {
+	for _, head := range []string{"https://head.example@other.example", "https://h\u0435ad.example/?", "http://h\u0435ad.example",
+		"https://other.example/ (the right one)", "https://other.example#https://head.example", "ftp://head.example", "head.example", "https:head.example"} {
+		if kept, err := keptHead(head); Unfit(err) != "head_url" {
+			t.Errorf("%q is kept as %q, %v", head, kept, err)
+		}
+	}
+	for head, want := range map[string]string{"https://HEAD.example:443/": "https://head.example", "http://10.0.0.1:8080/": "http://10.0.0.1:8080",
+		"https://head.example/net": "https://head.example/net", "http://[fd00::1]:8080": "http://[fd00::1]:8080"} {
+		if kept, err := keptHead(head); err != nil || kept != want {
+			t.Errorf("%q is kept as %q, %v, want %q", head, kept, err, want)
+		}
+	}
+}

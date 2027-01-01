@@ -4,6 +4,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"net/url"
 	"regexp"
 	"strings"
 	"unicode"
@@ -16,9 +17,9 @@ import (
 // had in its hands, before root's daemon runs on it: the fields this program
 // writes there, each as this program writes it, and nothing else.
 //
-// The address of the control server is held to no more than a first join holds
-// it to, which is that it is there. Whether it is the one a person means is not
-// to be told from the address (SameHead).
+// The address of the control server is one that a person can be shown, since one is
+// asked whether it is the right one (SameHead): a scheme, a host and no more than a
+// path after it, in plain ASCII.
 
 // UnfitError is a field that is not as this program writes it.
 type UnfitError struct {
@@ -116,7 +117,9 @@ func plain(s string, max int) bool {
 
 func keptHead(head string) (string, error) {
 	head = canonical(head)
-	if !plain(head, maxHeadURL) {
+	at, err := url.Parse(head)
+	if err != nil || !opaque(head, maxHeadURL) || at.Scheme != "https" && at.Scheme != "http" ||
+		at.Hostname() == "" || at.User != nil || strings.ContainsAny(head, "?#") {
 		return "", &UnfitError{"head_url"}
 	}
 	return head, nil

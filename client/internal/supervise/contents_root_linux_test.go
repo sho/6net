@@ -173,3 +173,21 @@ func TestRootsDaemonStartsOnWhatTheInstallLeaves(t *testing.T) {
 		t.Errorf("the login: %v, want it gone", err)
 	}
 }
+
+// An install that was killed once root had the directory leaves the service user's
+// files in root's directory, an enrollment that has run out among them. The next
+// one, by `6net install`, which has nowhere else to look for one, goes on with it.
+func TestRootFinishesAKilledInstallBesideAnOldEnrollment(t *testing.T) {
+	m := rootsChange(t, changes)
+	m.opts.SourceStateDir = m.opts.StateDir
+	old := mintedEnrollment()
+	old.ExpiresAt = "2026-01-01T00:00:00Z"
+	save(t, m.opts.StateDir, old)
+	must(t, os.Lchown(filepath.Join(m.opts.StateDir, "enrollment.json"), serviceUID, serviceGID))
+	must(t, os.Lchown(m.opts.StateDir, 0, 0))
+	m.next(t)
+	whole(t, m.opts.StateDir, m.node)
+	if _, err := os.Lstat(filepath.Join(m.opts.StateDir, "enrollment.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the enrollment: %v, want it gone", err)
+	}
+}
