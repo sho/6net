@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/enroll"
-	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/state"
 )
 
@@ -86,9 +85,9 @@ func TestAnEnrolmentBroughtWithAnotherOriginIsPresented(t *testing.T) {
 		want := attached
 		want.Daemon = true
 		result, err := Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: broughtWith(broughtOrigin), Via: state.ViaEnrollment, Wait: 20 * time.Second},
-			Deps{Poll: 5 * time.Millisecond, Session: func(context.Context, enroll.Env, state.Node) (string, overlayhttp.Client, func(), error) {
+			Deps{Poll: 5 * time.Millisecond, Session: func(context.Context, enroll.Env, state.Node) (Session, error) {
 				t.Error("a second session was brought up beside the daemon's")
-				return "", nil, nil, errors.New("no")
+				return Session{}, errors.New("no")
 			}})
 		if err != nil || result != want {
 			t.Fatalf("run = %+v, %v", result, err)

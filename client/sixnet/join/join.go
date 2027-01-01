@@ -179,6 +179,9 @@ func Run(ctx context.Context, opts Options) error {
 		if errors.Is(err, tsnode.ErrNodeRevoked) {
 			enroll.MarkRevoked(store, say)
 		}
+		// The engine of a join that failed may still be closing too.
+		free := release
+		release = func() { tsnode.AfterFailed(err, free) }
 		return err
 	}
 	node.SayClosed(say)

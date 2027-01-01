@@ -35,6 +35,7 @@ import (
 	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/terminal"
+	"github.com/sho/6net/client/internal/tsnode"
 )
 
 // DefaultWait is how long a running daemon is given to take an enrolment and
@@ -110,11 +111,24 @@ type Result struct {
 	Daemon bool
 }
 
+// Session is a node that was brought up for one Run, and its hop to the gateway.
+type Session struct {
+	Base   string
+	Client overlayhttp.Client
+	// Close ends it, and the node with it.
+	Close func()
+	// AfterClose runs f once the engine that Close closes is down
+	// (tsnode.Node.AfterClose). Nil is an engine that is down when Close returns.
+	AfterClose func(f func())
+}
+
 // Deps is the network and the clock, behind func fields.
 type Deps struct {
 	// Session brings the node up on its stored identity and answers its hop to
-	// the gateway. Only the path with no daemon reaches it.
-	Session func(ctx context.Context, env enroll.Env, identity state.Node) (base string, client overlayhttp.Client, closeSession func(), err error)
+	// the gateway. Only the path with no daemon reaches it. Where it fails while
+	// the engine of that node is still closing, its error is one that
+	// tsnode.AfterFailed knows that by.
+	Session func(ctx context.Context, env enroll.Env, identity state.Node) (Session, error)
 	// Now is the clock. Nil is time.Now.
 	Now func() time.Time
 	// Poll is how often the daemon's answer is looked for. Zero is 250ms.
@@ -128,26 +142,29 @@ type Deps struct {
 	WatcherWait time.Duration
 }
 
+// join is enroll.Join, where a test can stand in for it.
+var join = enroll.Join
+
 // Default is the real network.
 func Default(logf func(string, ...any)) Deps {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
 	return Deps{
-		Session: func(ctx context.Context, env enroll.Env, identity state.Node) (string, overlayhttp.Client, func(), error) {
-			node, addresses, err := enroll.Join(ctx, env, logf)
+		Session: func(ctx context.Context, env enroll.Env, identity state.Node) (Session, error) {
+			node, addresses, err := join(ctx, env, logf)
 			if err != nil {
-				return "", nil, nil, err
+				return Session{}, err
 			}
 			base, client, err := enroll.Mothership(env, identity, node, addresses)
 			if err != nil {
 				node.Close()
-				return "", nil, nil, err
+				return Session{}, node.WhileClosing(err)
 			}
-			return base, client, func() {
+			return Session{Base: base, Client: client, Close: func() {
 				client.CloseIdleConnections()
 				node.Close()
-			}, nil
+			}, AfterClose: node.AfterClose}, nil
 		},
 	}
 }
@@ -246,10 +263,9 @@ func Run(ctx context.Context, opts Options, deps Deps) (Result, error) {
 	}
 	for began := time.Now(); ; {
 		var result Result
-		err = state.Exclusive(opts.Dir, func(store *state.Store) error {
-			var err error
-			result, err = inline(ctx, store, opts, deps)
-			return err
+		err = state.ExclusiveUntil(opts.Dir, func(store *state.Store) (after func(func()), err error) {
+			result, after, err = inline(ctx, store, opts, deps)
+			return after, err
 		})
 		if !errors.Is(err, state.ErrBusy) {
 			return result, err
@@ -312,43 +328,54 @@ func (e *unwatched) Error() string {
 func (e *unwatched) Is(target error) bool { return target == ErrNoWatcher }
 func (e *unwatched) Unwrap() error        { return e.held }
 
-// inline is the path with no daemon: this process holds the state directory.
-func inline(ctx context.Context, store *state.Store, opts Options, deps Deps) (Result, error) {
+// inline is the path with no daemon: this process holds the state directory. The
+// engine of the node it brings up may still be closing when it returns, whether or
+// not that node came up, and the directory is its own until it is down: after is
+// what the directory is let go with (state.ExclusiveUntil).
+func inline(ctx context.Context, store *state.Store, opts Options, deps Deps) (_ Result, after func(letGo func()), _ error) {
 	identity, err := store.LoadNode()
 	if state.IsNotEnrolled(err) {
-		return Result{}, exitcodes.Wrap(exitcodes.Usage, errNotOnNet)
+		return Result{}, nil, exitcodes.Wrap(exitcodes.Usage, errNotOnNet)
 	}
 	if err != nil {
-		return Result{}, err
+		return Result{}, nil, err
 	}
 	// Before the node is brought up for it: none of these needs the network.
 	if identity.NodeID != opts.NodeID {
-		return Result{}, exitcodes.Wrap(exitcodes.Usage, enroll.ErrOtherIdentity)
+		return Result{}, nil, exitcodes.Wrap(exitcodes.Usage, enroll.ErrOtherIdentity)
 	}
 	if err := enroll.SameInstallation(identity, opts.Enrollment); err != nil {
-		return Result{}, exitcodes.Wrap(exitcodes.Usage, err)
+		return Result{}, nil, exitcodes.Wrap(exitcodes.Usage, err)
 	}
 
 	env, err := enroll.EnvFromNode(identity, enroll.EnrollmentOptions{StateDir: store.Dir})
 	if err != nil {
-		return Result{}, err
+		return Result{}, nil, err
 	}
 	if !env.GatewayAddr.IsValid() {
-		return Result{}, exitcodes.Wrap(exitcodes.Usage, errors.New("this machine has no gateway on record to reach 6net through; start it once (`6net serve`) and try again"))
+		return Result{}, nil, exitcodes.Wrap(exitcodes.Usage, errors.New("this machine has no gateway on record to reach 6net through; start it once (`6net serve`) and try again"))
 	}
 	env.Product = opts.Product
 
 	if deps.Session == nil {
-		return Result{}, errors.New("attach: no way to bring the node up")
+		return Result{}, nil, errors.New("attach: no way to bring the node up")
 	}
-	base, client, closeSession, err := deps.Session(ctx, env, identity)
+	session, err := deps.Session(ctx, env, identity)
 	if err != nil {
-		return Result{}, fmt.Errorf("bringing this machine up on 6net to add the organisation: %w", err)
+		return Result{}, func(letGo func()) { tsnode.AfterFailed(err, letGo) },
+			fmt.Errorf("bringing this machine up on 6net to add the organisation: %w", err)
 	}
-	defer closeSession()
+	defer session.Close()
 
+	result, err := present(ctx, session, store, identity, opts, deps)
+	return result, session.AfterClose, err
+}
+
+// present presents the enrolment over session, asking first what it is for where
+// there is somebody to ask.
+func present(ctx context.Context, session Session, store *state.Store, identity state.Node, opts Options, deps Deps) (Result, error) {
 	if opts.Confirm != nil {
-		described, err := enroll.Describe(ctx, client, base, identity, opts.Enrollment)
+		described, err := enroll.Describe(ctx, session.Client, session.Base, identity, opts.Enrollment)
 		switch {
 		case errors.Is(err, enroll.ErrNoDescription):
 			// Nothing to put to a person, so nothing is put to them.
@@ -368,7 +395,7 @@ func inline(ctx context.Context, store *state.Store, opts Options, deps Deps) (R
 		}
 	}
 
-	attached, err := enroll.Spend(ctx, client, base, store, identity, opts.NodeID, opts.Enrollment, opts.Via, deps.now())
+	attached, err := enroll.Spend(ctx, session.Client, session.Base, store, identity, opts.NodeID, opts.Enrollment, opts.Via, deps.now())
 	if err != nil {
 		return Result{}, err
 	}

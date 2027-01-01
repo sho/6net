@@ -639,8 +639,9 @@ func (n *Node) selfStatus(ctx context.Context) (*ipnstate.Status, error) {
 }
 
 // CloseLimit is how long Close waits for the engine of a node in userspace mode,
-// and for the netstack that answers names in interface mode. Neither sets a limit
-// itself to how long it takes to close.
+// and Up for that of one it gives up on, and how long interface mode waits for the
+// netstack that answers names. None of them sets a limit itself to how long it takes
+// to close.
 const CloseLimit = 5 * time.Second
 
 // Close releases every explicit listener, and the engine too where this Node
@@ -699,15 +700,7 @@ func (n *Node) Close() {
 		n.closeErr = err
 		n.mu.Unlock()
 	}()
-	var late <-chan time.Time
-	if n.closeWithin > 0 {
-		late = time.After(n.closeWithin)
-	}
-	select {
-	case <-down:
-	case <-late:
-		n.tell("tsnode: the overlay engine had not closed after %s, and is not waited for any longer", n.closeWithin)
-	}
+	awaitDown(down, n.closeWithin, n.tell)
 }
 
 // CloseErr is what Close could not undo: the overlay ingress filter left in
@@ -741,15 +734,7 @@ func (n *Node) AfterClose(f func()) {
 		f()
 		return
 	}
-	select {
-	case <-down:
-		f()
-	default:
-		go func() {
-			<-down
-			f()
-		}()
-	}
+	afterDown(down, f)
 }
 
 // GatewayCandidates discovers gateways and refreshes missing dial sources

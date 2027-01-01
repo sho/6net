@@ -45,6 +45,12 @@ func SeamedClosing(closeEngine func(), within time.Duration) *Node {
 	return n
 }
 
+// SeamedGivenUp is the error of a join that ended with err, whose engine takes
+// closeEngine to close and was waited for no longer than within.
+func SeamedGivenUp(err error, closeEngine func(), within time.Duration) error {
+	return whileClosing(err, giveUpOn(closeEngine, within, nil))
+}
+
 // SeamedRule is one rule a SeamedRuled node is given: TCP from the one
 // address to the one port of the other. It is this package's own, so that a
 // test elsewhere says a rule without the engine's types.

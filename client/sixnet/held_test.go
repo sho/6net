@@ -16,7 +16,6 @@ import (
 	"github.com/sho/6net/client/internal/attach"
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
-	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/serve"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
@@ -154,9 +153,9 @@ func TestWhateverRunsANodeHoldsItsStateDirectory(t *testing.T) {
 			attachCtx, stopAttach := context.WithTimeout(ctx, 2*time.Second)
 			_, err = (Client{Dir: store.Dir}).attach(attachCtx, nodeID, e, attach.Deps{
 				Poll: 10 * time.Millisecond, WatcherWait: 300 * time.Millisecond,
-				Session: func(context.Context, enroll.Env, state.Node) (string, overlayhttp.Client, func(), error) {
+				Session: func(context.Context, enroll.Env, state.Node) (attach.Session, error) {
 					sessions.Add(1)
-					return "", nil, nil, errors.New("this is where a second engine is brought up")
+					return attach.Session{}, errors.New("this is where a second engine is brought up")
 				},
 			})
 			stopAttach()
@@ -228,4 +227,45 @@ func TestTheDaemonHoldsItsStateDirectoryUntilItsEngineIsDown(t *testing.T) {
 			t.Errorf("run again beside its own engine it ended with %v, want state.ErrBusy, saying whose the engine is", err)
 		}
 	})
+}
+
+// So it does where its node did not come up, and where it was stopped while its
+// node was coming up, which is no error of the daemon's.
+func TestTheDaemonHoldsItsStateDirectoryUntilTheEngineOfAFailedJoinIsDown(t *testing.T) {
+	unjoined := errors.New("the node did not come up")
+	for name, c := range map[string]struct {
+		joining, want error
+		stopped       bool
+	}{
+		"a join that failed":       {joining: unjoined, want: unjoined},
+		"a join that a stop ended": {joining: context.Canceled, stopped: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := &state.Store{Dir: dir}
+			if err := store.SaveNode(state.Node{
+				NodeID: "6f1c2d3e-4a5b-4c6d-8e7f-a1b2c3d4e5f6", NodeCredential: "secret", HeadURL: "https://head.example", Hostname: "device",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			client := Client{Dir: dir}
+			deps := attending(t, func(context.Context, *state.Store) error { return nil })
+			tsnodetest.HeldAfterFailing(t, dir, c.joining, func(failed error) {
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				deps.Join = func(context.Context, enroll.Env, func(context.Context) bool) (serve.Session, error) {
+					if c.stopped {
+						stop()
+					}
+					return serve.Session{}, failed
+				}
+				if err := client.run(ctx, deps); !errors.Is(err, c.want) {
+					t.Fatalf("the daemon ended with %v, want %v", err, c.want)
+				}
+			})
+		})
+	}
 }

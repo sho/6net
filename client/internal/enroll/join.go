@@ -60,6 +60,10 @@ func JoinOrWait(
 // JoinWith is JoinOrWait with somewhere for the node to say what an operator
 // has to read (tsnode.Options.Warnf): logf is the library's chatter, which
 // callers drop, and warnf is not. Nil is the process's standard logger.
+//
+// The engine of a join that failed may still be closing when this returns. What
+// must not be given to another node before it is down is let go with
+// tsnode.AfterFailed.
 func JoinWith(
 	ctx context.Context, env Env, logf, warnf func(string, ...any), noAddress func(context.Context) bool,
 ) (*tsnode.Node, []netip.Addr, error) {
@@ -78,7 +82,7 @@ func JoinWith(
 	}
 	if err != nil {
 		node.Close()
-		return nil, nil, err
+		return nil, nil, node.WhileClosing(err)
 	}
 
 	return node, addresses, nil

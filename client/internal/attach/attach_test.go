@@ -27,7 +27,6 @@ import (
 
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
-	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/state"
 	"golang.org/x/sys/unix"
 )
@@ -160,10 +159,10 @@ func occupy(t *testing.T, dir string) (release func()) {
 	return func() { d.Close() }
 }
 
-func sessionAt(c *control, opened *atomic.Int32) func(context.Context, enroll.Env, state.Node) (string, overlayhttp.Client, func(), error) {
-	return func(context.Context, enroll.Env, state.Node) (string, overlayhttp.Client, func(), error) {
+func sessionAt(c *control, opened *atomic.Int32) func(context.Context, enroll.Env, state.Node) (Session, error) {
+	return func(context.Context, enroll.Env, state.Node) (Session, error) {
 		opened.Add(1)
-		return c.URL, c.Client(), func() { opened.Add(-1) }, nil
+		return Session{Base: c.URL, Client: c.Client(), Close: func() { opened.Add(-1) }}, nil
 	}
 }
 
@@ -349,9 +348,9 @@ func TestDaemon_TheEnrolmentIsHandedOverSpentOnceAndAnswered(t *testing.T) {
 	}()
 
 	result, err := Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: 20 * time.Second},
-		Deps{Poll: 5 * time.Millisecond, Session: func(context.Context, enroll.Env, state.Node) (string, overlayhttp.Client, func(), error) {
+		Deps{Poll: 5 * time.Millisecond, Session: func(context.Context, enroll.Env, state.Node) (Session, error) {
 			t.Error("a second session was brought up beside the daemon's")
-			return "", nil, nil, errors.New("no")
+			return Session{}, errors.New("no")
 		}})
 	if err != nil {
 		t.Fatal(err)

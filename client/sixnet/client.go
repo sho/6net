@@ -24,6 +24,7 @@ import (
 	"github.com/sho/6net/client/internal/socks"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/status"
+	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/version"
 )
 
@@ -437,7 +438,9 @@ func (c Client) daemon(ctx context.Context, deps serve.Deps, said *bool) error {
 		join := deps.Join
 		deps.Join = func(ctx context.Context, env enroll.Env, noAddress func(context.Context) bool) (serve.Session, error) {
 			session, err := join(ctx, env, noAddress)
-			if err == nil && session.Node != nil {
+			if err != nil {
+				after = func(letGo func()) { tsnode.AfterFailed(err, letGo) }
+			} else if session.Node != nil {
 				after = session.Node.AfterClose
 			}
 			return session, err

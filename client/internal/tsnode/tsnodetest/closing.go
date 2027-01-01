@@ -23,6 +23,23 @@ func HeldWhileClosing(t *testing.T, dir string, run func(node *tsnode.Node)) {
 		close(down)
 		t.Fatal("it returned without closing its node")
 	}
+	heldUntil(t, dir, down)
+}
+
+// HeldAfterFailing is HeldWhileClosing for something whose join ends with an error
+// and gives no node. It is given such an error, which is joining to errors.Is, of a
+// join whose engine is still closing.
+func HeldAfterFailing(t *testing.T, dir string, joining error, run func(failed error)) {
+	t.Helper()
+	down := make(chan struct{})
+	run(tsnode.SeamedGivenUp(joining, func() { <-down }, 10*time.Millisecond))
+	heldUntil(t, dir, down)
+}
+
+// heldUntil has dir held until it closes down, which ends an engine's close, and
+// free after that.
+func heldUntil(t *testing.T, dir string, down chan struct{}) {
+	t.Helper()
 	take := func() error { return state.Exclusive(dir, func(*state.Store) error { return nil }) }
 	if err := take(); !errors.Is(err, state.ErrBusy) {
 		t.Errorf("while the engine was closing the directory was free to take: %v, want state.ErrBusy", err)

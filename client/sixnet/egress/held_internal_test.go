@@ -177,3 +177,26 @@ func TestTheModesHoldTheirStateDirectoryUntilTheirEngineIsDown(t *testing.T) {
 		})
 	}
 }
+
+// So they do where their node did not come up.
+func TestTheModesHoldTheirStateDirectoryUntilTheEngineOfAFailedJoinIsDown(t *testing.T) {
+	for name, run := range modes(t) {
+		t.Run(name, func(t *testing.T) {
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			join := joinOverlay
+			t.Cleanup(func() { joinOverlay = join })
+			unjoined := errors.New("the node did not come up")
+			tsnodetest.HeldAfterFailing(t, dir, unjoined, func(failed error) {
+				joinOverlay = func(context.Context, enroll.Env, func(string, ...any), func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+					return nil, nil, failed
+				}
+				if err := run(dir); !errors.Is(err, unjoined) {
+					t.Fatalf("%s = %v", name, err)
+				}
+			})
+		})
+	}
+}

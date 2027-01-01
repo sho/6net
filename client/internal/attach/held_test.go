@@ -3,6 +3,7 @@ package attach
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,8 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 )
 
 // nothingLeft fails the test when a handoff, or any part of one, is in dir.
@@ -199,4 +203,59 @@ func TestALockFileADaemonLeftBehindIsNotADaemon(t *testing.T) {
 		t.Fatalf("run = %v, want %v", err, ErrNoWatcher)
 	}
 	nothingLeft(t, store.Dir)
+}
+
+// An attach keeps the directory until the engine of the node it brought up is down,
+// for a program that goes on after Run. Here the node did not come up.
+func TestAnAttachHoldsTheDirectoryUntilTheEngineOfAFailedJoinIsDown(t *testing.T) {
+	store := joined(t)
+	unjoined := errors.New("the node did not come up")
+	tsnodetest.HeldAfterFailing(t, store.Dir, unjoined, func(failed error) {
+		_, err := Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment},
+			Deps{Session: func(context.Context, enroll.Env, state.Node) (Session, error) {
+				return Session{}, failed
+			}})
+		if !errors.Is(err, unjoined) {
+			t.Fatalf("Run = %v", err)
+		}
+	})
+}
+
+// Here it came up, and the way to the gateway could not be made.
+func TestAnAttachWithNoWayToTheGatewayHoldsTheDirectoryUntilItsEngineIsDown(t *testing.T) {
+	store := joined(t)
+	// There is no way to a gateway on this machine for a node that has no address.
+	here, brought := identity(), enrollment()
+	here.GatewayAddr, brought.GatewayAddr = "::1", "::1"
+	if err := store.SaveNode(here); err != nil {
+		t.Fatal(err)
+	}
+	real := join
+	t.Cleanup(func() { join = real })
+	tsnodetest.HeldWhileClosing(t, store.Dir, func(node *tsnode.Node) {
+		join = func(context.Context, enroll.Env, func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+			return node, nil, nil
+		}
+		_, err := Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: brought, Via: state.ViaEnrollment}, Default(nil))
+		if err == nil || !strings.Contains(err.Error(), "bringing this machine up") {
+			t.Fatalf("Run = %v, want no way to the gateway", err)
+		}
+	})
+}
+
+// And here it came up, and Run has its answer.
+func TestAnAttachHoldsTheDirectoryUntilTheEngineOfItsNodeIsDown(t *testing.T) {
+	store := joined(t)
+	real := join
+	t.Cleanup(func() { join = real })
+	tsnodetest.HeldWhileClosing(t, store.Dir, func(node *tsnode.Node) {
+		join = func(context.Context, enroll.Env, func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+			return node, []netip.Addr{netip.MustParseAddr("fd06:6e7:0:1::2")}, nil
+		}
+		// The node reaches nobody, so the enrolment is not presented.
+		_, err := Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment}, Default(nil))
+		if err == nil || strings.Contains(err.Error(), "bringing this machine up") {
+			t.Fatalf("Run = %v, want an enrolment that reached nobody", err)
+		}
+	})
 }
