@@ -25,6 +25,41 @@ var (
 	// Options.PlaceBinary. A binary that is missing, or cannot be read, is
 	// refused too, with the system's own error and not this one.
 	ErrUntrustedBinary = internal.ErrUntrustedBinary
+	// ErrUntrustedDirectory is an Install by root refused, before anything is
+	// written or stopped, because the daemon would run as root and another
+	// account could change its state or its log directory. The error names
+	// the path that is wrong and says what is wrong with it. What is asked:
+	//
+	//   - every directory on the way to the two, from / down, and the two
+	//     themselves, are owned by root and writable by nobody else, by their
+	//     mode or by an access list, on a volume that holds to ownership. What
+	//     is missing at the end of a path is made by the install. A symbolic
+	//     link on the way is followed when root owns it. The state directory
+	//     itself may be no link, and an error that is neither of these two
+	//     says so;
+	//   - in them, the service's two log files, the names this library keeps
+	//     its state by, and everything under the engine's directory
+	//     (`tailscale`) are missing, or are files that root owns and nobody
+	//     else can write, with one name, and no links.
+	//
+	// Any other name in them is not looked at, and is the caller's to answer
+	// for. Nobody but root can add a name to a directory that has passed, or
+	// put another thing in a name's place.
+	//
+	// Nothing is mended: a directory that is another account's is refused and
+	// not taken over. It is asked of every Install on macOS, where the daemon
+	// runs as root and has no service user, with Options.Interface or without.
+	// An Install on Linux does not ask it. No option turns it off.
+	// CheckDirectories asks the same beforehand.
+	ErrUntrustedDirectory = internal.ErrUntrustedDirectory
+	// ErrDirectoryUnread is the same Install refused, before anything is
+	// written or stopped, because something on the way to one of the two
+	// directories, or in it, could not be looked at, because a symbolic link
+	// on the way leads nowhere, or because the system takes the path to
+	// another place than its names lead to one by one. From CheckDirectories it
+	// is no answer, and not a pass: an account that is not root cannot look
+	// into a directory that is root's alone.
+	ErrDirectoryUnread = internal.ErrDirectoryUnread
 	// ErrUnconfirmed is an Install with Options.PlaceBinary refused, with
 	// nothing placed and nothing stopped, because the copy made of this
 	// program could not be confirmed as the build that is running: its file is
@@ -160,3 +195,21 @@ func NoUnitElsewhere(opts Options) error { return internal.NoUnitElsewhere(opts)
 // CheckPlacement verifies that every directory above path is safe for root to
 // place a supervised binary under.
 func CheckPlacement(path string) error { return internal.CheckPlacement(path) }
+
+// CheckDirectories says whether Install, run by root with these options, would
+// take the state and log directories they name. It is the check Install makes
+// itself, so a program may ask it before it fetches an enrollment that would
+// run out, and need not ask it at all. It reads what is there and changes
+// nothing, and anybody may ask. Options.StateDir, LogDir, Label, Product and
+// GOOS are what it goes by, with the defaults Install has for them.
+//
+// ErrUntrustedDirectory is a directory Install would refuse, and says why.
+// ErrDirectoryUnread is no answer: something could not be looked at, and
+// nothing that could be was wrong. Install asks again, as root. Nil is an
+// answer about the directories as they are now.
+//
+// It goes by the rule of ErrUntrustedDirectory, which is for an install whose
+// daemon runs as root and has no service user: every install on macOS. For an
+// install on Linux it is nil and has looked at nothing, which does not say that
+// the directories are safe.
+func CheckDirectories(opts Options) error { return internal.CheckDirectories(opts) }

@@ -394,6 +394,16 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 		free()
 		return nil, r.elsewhere(err)
 	}
+	// And the directories are still ones only root can change, as they were
+	// when the install began. This is the last look at them. What is staged
+	// is written by root in the directory that is held, so it is root's, and
+	// there is nothing to hand over where the daemon is root too (handOver).
+	if opts.Euid() == 0 {
+		if err := opts.directories(p); err != nil {
+			free()
+			return nil, r.unchanged(err, "Run install again once only root can change it.")
+		}
+	}
 	// From here the install goes to its end whatever becomes of the caller.
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishTime)
 	defer cancel()
@@ -761,6 +771,11 @@ func holds(daemon *state.Store) (string, error) {
 // one of them, to the account the daemon runs as. It is the second time an
 // install does: the first is before the daemon is stopped, where a machine
 // that cannot make the account refuses with nothing changed.
+//
+// On macOS there is no such account. The daemon is root, and so is everything
+// here: the directories were held to being root's before anything was written
+// and again once the state directory was held (Options.directories), and root
+// staged what is new.
 func handOver(ctx context.Context, opts Options, runner Runner, p platform) error {
 	if !p.needsServiceUser {
 		return nil

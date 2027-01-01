@@ -1575,6 +1575,60 @@ revocation: the account has removed the device, nothing here says so, and
 `logout` run again does not finish by itself. It offers the same two ways
 on.
 
+### The daemon's directories on macOS
+
+The daemon on macOS runs as root, with an interface or without, so root's
+install takes its state directory and its log directory only where root alone
+can change them. It looks before it writes or stops anything, and again before
+it changes anything in a state directory that is there already.
+
+- Every directory on the way to the two, from `/` down, and the two
+  themselves, belong to root and can be written by nobody else, by their mode
+  or by an access list (`ls -lde` shows one). An access list that denies, or
+  that lets an account only read, is no reason to refuse.
+- They are not on a volume that ignores ownership, as a disk image or an
+  external disk may be.
+- A symbolic link on the way is followed when root owns it, as `/var` is, and
+  has to lead to a directory that is there. The state directory itself may not
+  be a link.
+- The two log files, the files `6net` keeps its state in, and everything under
+  `tailscale` in the state directory are missing, or are files that belong to
+  root, can be written by nobody else, have one name, and are no links.
+  Nothing else in the two directories is looked at.
+
+What is missing is made by the install. The defaults, `/var/lib/6net` and
+`/var/log/6net`, are such directories. One under a home directory, `/tmp` or
+`/Users/Shared` is not, so `sudo 6net install --state-dir` with one is refused,
+and an enrollment staged there is not used and still runs out. A service that
+is installed already is left as it is, and runs on, until it is installed
+again.
+
+The refusal names the path and what is wrong with it, and nothing is mended:
+what belongs to another account is not taken over. To put it right:
+
+- A log directory: move it out of the way, and the install makes a new one. A
+  program that embeds the client may name another.
+- A state directory with nothing to keep: leave `--state-dir` out, or name a
+  directory in one that only root can change, and stage the enrollment there.
+- A log file its group can write, as the system may make one where its umask
+  lets a group write: `sudo chmod go-w` on it.
+- `attach.json` in the state directory, where it has another name as well: a
+  command that was leaving an enrollment for the daemon was cut off. With no
+  daemon running, remove `attach.json`, install, and run that command again.
+- A state directory that holds this machine's identity: with the daemon
+  stopped, have root copy it into a new directory in one that only root can
+  change, and install with that one:
+
+  ```sh
+  sudo mkdir -p /var/lib
+  sudo cp -R /path/to/old /var/lib/6net
+  sudo 6net install
+  ```
+
+  The copies are new files that belong to root. Changing the owner of the old
+  ones instead leaves their access lists and their other names, and whatever
+  has them open.
+
 ### One program on a state directory
 
 A state directory holds one device, and one program at a time runs it or
@@ -3397,19 +3451,25 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   identity, staged enrollments, status snapshots, and net-check observations
   only; consuming applications keep their own login/OAuth auth store separately.
 - `sixnet/supervise` — launchd/systemd installer (`Install`, `Uninstall`,
-  `UnitInstalled`, `UnitIsInterface`, `CheckPlacement`) plus companion unit
-  activation (`Activation`, `Activate`). An `Install` by root whose daemon will
-  run as root takes only a binary that root owns and nobody else can write, in
-  directories of which the same is true all the way up, and is refused with
-  `ErrUntrustedBinary` otherwise. That is every `Install` on macOS, with
-  `Options.Interface` or without, and one with `Options.Interface` on Linux. A
-  binary that is missing, or cannot be read, is refused with the system's own
-  error instead. `Options.PlaceBinary` has the daemon run a copy at such a
-  path. On macOS, what `Options.PlaceBinary` places, and what an uninstall of a
-  `sixnet.Service` starts to clean up, is held to the running program's code
-  signature, which works for a program built for one architecture that is not
-  the main executable of an app bundle. A program of another kind is refused
-  with `ErrUnconfirmed`, and its uninstall ends with a `sixnet.ResolverError`,
+  `UnitInstalled`, `UnitIsInterface`, `CheckPlacement`, `CheckDirectories`)
+  plus companion unit activation (`Activation`, `Activate`). An `Install` by
+  root whose daemon will run as root takes only a binary that root owns and
+  nobody else can write, in directories of which the same is true all the way
+  up, and is refused with `ErrUntrustedBinary` otherwise. That is every
+  `Install` on macOS, with `Options.Interface` or without, and one with
+  `Options.Interface` on Linux. A binary that is missing, or cannot be read, is
+  refused with the system's own error instead. `Options.PlaceBinary` has the
+  daemon run a copy at such a path. On macOS an `Install` by root also takes the
+  state and log directories only where root alone can change them, and is
+  refused with `ErrUntrustedDirectory` otherwise ([the daemon's directories on
+  macOS](#the-daemons-directories-on-macos)). `CheckDirectories` asks the same
+  beforehand. On Linux it asks nothing and answers nil, which does not say that
+  the directories are safe. On macOS, what `Options.PlaceBinary` places, and
+  what an uninstall of a `sixnet.Service` starts to clean up, is held to the
+  running program's code signature, which works for a program built for one
+  architecture that is not the main executable of an app bundle. A program of
+  another kind is refused with `ErrUnconfirmed`, and its uninstall ends with a
+  `sixnet.ResolverError`,
   unless it names its file: with `Options.Executable` for `Install`, and with
   `Service.Executable` for `Service.Install` and for the cleanup of an
   uninstall, a leave or a logout. A file that is named must be a regular file

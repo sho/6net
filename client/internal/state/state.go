@@ -32,6 +32,16 @@ const (
 	publicFilePerm = 0o644
 )
 
+// Names is every name a store keeps something by in its directory, the locks
+// included. What the engine keeps is under TSNetDir, and is not among them.
+func Names() []string {
+	return []string{
+		nodeFile, enrollmentFile, statusFile, modeFile, ingressFile, claimsFile, netCheckFile,
+		attachFile, attachTakenFile, attachOutcomeFile,
+		lockFile, attachLockFile, watchLockFile,
+	}
+}
+
 // Store is one state directory.
 type Store struct {
 	Dir               string

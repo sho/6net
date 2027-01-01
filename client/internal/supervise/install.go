@@ -193,6 +193,9 @@ type Options struct {
 	Executable func() (string, error)
 	// thisBuild stands in for the build that is running (thisbuild.Running).
 	thisBuild func() (*thisbuild.Build, error)
+	// look stands in for where the look at the daemon's directories starts and
+	// whose what it finds is (directories).
+	look *rootsLook
 	// Euid answers who is running the install. Empty means os.Geteuid, which
 	// is the only thing a real install ever wants; naming it is how a test
 	// asks what root's install would refuse without being root.
@@ -342,6 +345,9 @@ func (o Options) withDefaults() Options {
 	if o.LogDir == "" {
 		o.LogDir = o.Product.LogDir
 	}
+	// Plain too: the files in it are named by a plain path (Unit.stdoutPath),
+	// and it is that path's directory that has to be made and looked at.
+	o.LogDir = filepath.Clean(o.LogDir)
 	if o.LookupUser == nil {
 		o.LookupUser = user.Lookup
 	}
@@ -1008,6 +1014,14 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	if p.daemonIsRoot(opts.Interface) && opts.PlaceBinary == "" && opts.Euid() == 0 {
 		if err := ownedByRoot(opts.Product, unit.BinaryPath); err != nil {
 			return err
+		}
+	}
+
+	// The same is asked of the directories root's daemon keeps its state and
+	// its logs in, before anything in them is read.
+	if opts.Euid() == 0 {
+		if err := opts.directories(p); err != nil {
+			return fmt.Errorf("%w. Nothing was written, and nothing was stopped", err)
 		}
 	}
 
