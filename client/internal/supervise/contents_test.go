@@ -882,8 +882,8 @@ func TestWhateverIsBesideAnIdentityForAnEnrollmentIsDropped(t *testing.T) {
 	}
 }
 
-// The origin is not read from what the service user kept, so none is a reason to
-// refuse, none is written, and none is said. The daemon takes the one its first
+// Whatever text the service user's file holds for the origin is not read for keeping:
+// it is not checked, not written, and not said. The daemon takes the one its first
 // configuration names, whatever there was before.
 func TestTheOriginIsTakenFromTheConfiguration(t *testing.T) {
 	const names = "https://control.example"

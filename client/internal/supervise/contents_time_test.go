@@ -24,9 +24,8 @@ func (r *timed) Run(ctx context.Context, name string, args ...string) error {
 	return r.Runner.Run(ctx, name, args...)
 }
 
-// What the service user had there takes as long to take away as that account made
-// it take: many files, or a delegation on each (F_SETDELEG), which the system waits
-// for. The service is stopped by then, so the start has the whole time all the same.
+// To take away what is not kept may take long, and the start has its whole time all
+// the same.
 func TestTheStartHasItsOwnTime(t *testing.T) {
 	const slow = 300 * time.Millisecond
 	for name, stages := range map[string]bool{"what is kept": false, "an enrollment that is staged": true} {

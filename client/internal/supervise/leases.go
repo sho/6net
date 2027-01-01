@@ -59,9 +59,8 @@ func (o Options) unleased(ctx context.Context, dir *os.File, l *leases, late boo
 		for _, name := range names {
 			flags := 0
 			if name == state.LockFile {
-				// It is opened to be written once the daemon is stopped (state.OccupyNamed).
-				// An open to read leaves a lease that is not let go as one to read, which
-				// that open would be refused for.
+				// It is opened as it will be once the daemon is stopped
+				// (state.OccupyNamed).
 				flags = unix.O_RDWR
 			}
 			f, err := openPlain(dir, name, flags)

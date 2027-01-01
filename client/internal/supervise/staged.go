@@ -635,8 +635,7 @@ func (r *stagedRun) startUp(leadsThere func() error, failed func(error) error) e
 			return r.notBefore(err)
 		}
 	}
-	// So has the start: what was removed of the service user's may have taken as
-	// long as that account made it take.
+	// So has the start: to take away what is not kept may have taken long.
 	defer r.ownTime()()
 	if err := r.writeLate(); err != nil {
 		return failed(err)

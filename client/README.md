@@ -1856,8 +1856,8 @@ it in new files of root's. What it does not know is not carried over.
 
 | Name | What the install does |
 | --- | --- |
-| `node.json` | Keeps the identity, its keys, its addresses and the control server. The network's configuration is sent to the daemon again, and [the origin](#the-origin-must-match) is taken from the first one, unchecked: the one that was there is not kept, so there is nothing to compare it with. `6net leave` needs it, and is refused until then |
-| `enrollment.json` | Keeps an enrollment that waits for a daemon, where there is no identity. Its origin is not kept either, but for an enrollment that is root's own in a directory that is root's. Removes one that has run out, and says so. Beside an identity whatever has the name is removed |
+| `node.json` | Keeps the identity, its keys, its addresses and the control server. The network's configuration is sent to the daemon again, and [the origin](#the-origin-must-match) is taken from the first one, unchecked: whatever text the file holds for one is not read for keeping, so there is nothing to compare it with. `6net leave` needs it, and is refused until then |
+| `enrollment.json` | Keeps an enrollment that waits for a daemon, where there is no identity. Its origin is not kept either, but for an enrollment that is root's own in a directory that is root's. Removes one that has run out, and says so. Beside an identity whatever has the name is removed, where the install is not refused for it (below) |
 | `claims.json` | Keeps the record of who the device was given to |
 | `mode.json` | Records that the node ran in userspace mode until now. A record that is root's own, in a directory that is root's, is kept |
 | `status.json` | Keeps the address a release is told of, and nothing of how the daemon was. `6net status` says that the daemon has not written a status yet until root's has |
