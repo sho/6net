@@ -229,7 +229,9 @@ type (
 	// the directory's lock. It is so wherever From is the other account, wherever
 	// Install stages an enrollment, and wherever it gives To the directory or
 	// something in it that the daemon opens, as one that root made for the
-	// service user. Otherwise the service is as it was found, and a daemon of
+	// service user. One that was missing, and that Install makes with nothing to
+	// stage, is given with nothing stopped, unless From is the other account.
+	// Otherwise the service is as it was found, and a daemon of
 	// To's may be running on the directory: it is restarted after, if the unit or
 	// the binary changed.
 	//
@@ -270,8 +272,10 @@ type (
 // is written or stopped, as the daemon refuses one. The directory is looked at
 // again once it is locked, and before the service is started.
 //
-// An install that stages an enrollment, or that changes the account the daemon
-// runs as (ErrUntrustedDirectory), stops the service and has it to start again.
+// An install that stages an enrollment, that changes the account the daemon runs
+// as (ErrUntrustedDirectory), or that gives that account something in the
+// directory that the daemon opens (Starting.Stopped), stops the service and has
+// it to start again.
 // The session the program runs in may arrive by way of that service, and end with
 // it, so a program that calls this from a terminal ignores a hangup and a closed
 // pipe first (SIGHUP and SIGPIPE), as `6net install` does.

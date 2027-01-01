@@ -139,6 +139,29 @@ func TestWhatIsOnOfferIsNoDifferentWhereAnUnenrolledMachineIsAllowed(t *testing.
 		"an identity that cannot be read": {refusal: "node.json", has: func(t *testing.T, opts *Options) {
 			must(t, os.WriteFile(filepath.Join(opts.StateDir, "node.json"), []byte("{"), 0o600))
 		}},
+		"an enrollment staged that cannot be read": {refusal: "enrollment.json", has: func(t *testing.T, opts *Options) {
+			must(t, os.WriteFile(filepath.Join(opts.StateDir, "enrollment.json"), []byte("{"), 0o600))
+		}},
+		"an enrollment staged that is a link": {refusal: "enrollment.json", has: func(t *testing.T, opts *Options) {
+			must(t, os.Symlink("elsewhere", filepath.Join(opts.StateDir, "enrollment.json")))
+		}},
+		"one in a person's directory that cannot be read": {refusal: "enrollment.json", has: unreadableOffer},
+		"the same, beside one that is staged": {refusal: "enrollment.json", has: func(t *testing.T, opts *Options) {
+			must(t, (&state.Store{Dir: opts.StateDir}).SaveEnrollment(mintedEnrollment()))
+			unreadableOffer(t, opts)
+		}},
+		"one in a person's directory, and one in the environment that has run out": {staged: true, has: func(t *testing.T, opts *Options) {
+			must(t, (&state.Store{Dir: opts.SourceStateDir}).SaveEnrollment(mintedEnrollment()))
+			vars := minted(t)
+			vars["OVERLAY_EXPIRES_AT"] = "2026-01-01T00:00:00Z"
+			opts.LookupEnv = environment(vars)
+		}},
+		"an identity, and an enrollment about to run out": {refusal: "node_01", has: func(t *testing.T, opts *Options) {
+			exchanged(t, opts.StateDir)
+			offered := mintedEnrollment()
+			offered.ExpiresAt = now.Add(offerMargin - time.Second).Format(time.RFC3339)
+			must(t, (&state.Store{Dir: opts.SourceStateDir}).SaveEnrollment(offered))
+		}},
 		"an identity that is a link": {refusal: "node.json", has: func(t *testing.T, opts *Options) {
 			must(t, os.Symlink("elsewhere", filepath.Join(opts.StateDir, "node.json")))
 		}},
@@ -271,5 +294,85 @@ func TestPrepareDirectoriesGivesADirectoryWithAnEnrollmentThatHasRunOut(t *testi
 	must(t, PrepareDirectories(t.Context(), s.opts, s.runner))
 	if at := (&changing{opts: s.opts}).firstNot(t, serviceUID); at != "" {
 		t.Errorf("%s was not given", at)
+	}
+}
+
+// unreadableOffer puts an enrollment that does not parse in the person's directory.
+func unreadableOffer(t *testing.T, opts *Options) {
+	t.Helper()
+	must(t, os.MkdirAll(opts.SourceStateDir, 0o711))
+	must(t, os.WriteFile(filepath.Join(opts.SourceStateDir, "enrollment.json"), []byte("{"), 0o600))
+}
+
+// A machine that is not enrolled may have no state directory either. The install
+// makes it, as it does for an enrollment, and gives it to the daemon's account
+// before the caller's step.
+func TestAMachineThatIsNotEnrolledGetsItsStateDirectory(t *testing.T) {
+	first := func(goos string, iface bool) func(*testing.T) *starts {
+		return func(t *testing.T) *starts { return firstInstall(t, goos, iface).root() }
+	}
+	for name, of := range map[string]func(*testing.T) *starts{
+		"root's":             first("linux", true),
+		"the service user's": first("linux", false),
+		"on macOS":           first("darwin", true),
+		"the service user's, after root's unit": func(t *testing.T) *starts {
+			m := changesBack(t)
+			return startsOf(t, m.opts, m.runner)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := of(t)
+			unenrolled(t, &s.opts)
+			must(t, os.RemoveAll(s.opts.StateDir))
+			must(t, Install(t.Context(), s.opts, s.runner))
+			made, err := os.Lstat(s.opts.StateDir)
+			must(t, err)
+			if !made.IsDir() || made.Mode().Perm() != 0o711 {
+				t.Errorf("the state directory is %v", made.Mode())
+			}
+			if len(s.calls) != 1 || s.found.given != "" {
+				t.Errorf("the step was told %+v, with %q not given", s.calls, s.found.given)
+			}
+			if s.opts.GOOS == "linux" {
+				if got, want := whose(t, s.opts, s.opts.StateDir), uint32(s.calls[0].UID); got != want {
+					t.Errorf("the state directory is uid %d's, want %d's", got, want)
+				}
+			}
+		})
+	}
+}
+
+// What an enrollment has left decides at a minute, and the line is said of one
+// that has run out beside one that is staged too.
+func TestAnEnrollmentWithAMinuteLeftIsPassedOverAndNoOther(t *testing.T) {
+	for left, c := range map[time.Duration]struct {
+		staged bool
+		why    string
+	}{
+		offerMargin + time.Second: {staged: true},
+		offerMargin:               {why: "is about to run out"},
+		time.Second:               {why: "is about to run out"},
+		0:                         {why: "has run out"},
+	} {
+		for _, beside := range []bool{false, true} {
+			s, out := firstInstall(t, "linux", true), &strings.Builder{}
+			unenrolled(t, &s.opts)
+			s.opts.Out = out
+			offered, there := mintedEnrollment(), mintedEnrollment()
+			offered.EnrollmentID, there.EnrollmentID = "enr_offered", "enr_staged"
+			offered.ExpiresAt = now.Add(left).Format(time.RFC3339)
+			must(t, (&state.Store{Dir: s.opts.SourceStateDir}).SaveEnrollment(offered))
+			if beside {
+				must(t, (&state.Store{Dir: s.opts.StateDir}).SaveEnrollment(there))
+			}
+			must(t, Install(t.Context(), s.opts, s.runner))
+			got, err := (&state.Store{Dir: s.opts.StateDir}).LoadEnrollment()
+			if (err == nil && got.EnrollmentID == offered.EnrollmentID) != c.staged || (err == nil) != (c.staged || beside) {
+				t.Errorf("%v left, beside one staged %t: the daemon has %q, %v", left, beside, got.EnrollmentID, err)
+			}
+			if said := strings.Count(out.String(), "did not use it"); (said == 1) == c.staged || !strings.Contains(out.String(), c.why) {
+				t.Errorf("%v left, beside one staged %t: it said\n%s", left, beside, out)
+			}
+		}
 	}
 }

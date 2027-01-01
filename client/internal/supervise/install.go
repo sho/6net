@@ -1193,12 +1193,16 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	//
 	// With no daemon to stop there is nothing to give of what the daemon opens,
 	// and what else is the client's own is given here.
+	//
+	// Where nothing is staged the directory is there already, since what was
+	// read was read in it, but for a machine that may be unenrolled.
+	makeState := staged != nil || opts.AllowUnenrolled
 	if stops {
-		if err = opts.makeStateDir(ctx, runner, p, staged != nil); err == nil {
+		if err = opts.makeStateDir(ctx, runner, p, makeState); err == nil {
 			err = opts.makeLogDir(ctx, p)
 		}
 	} else {
-		err = opts.makeDirectories(ctx, runner, p, false)
+		err = opts.makeDirectories(ctx, runner, p, makeState)
 	}
 	if err != nil {
 		return err
@@ -3476,7 +3480,7 @@ func settleRestage(opts Options, staged state.Enrollment) (*staging, error) {
 		if err != nil && !state.IsNoEnrollment(err) {
 			return nil, err
 		}
-		if err == nil && unexpired(fresher, opts.Now()) && !opts.passesOver(fresher, source) {
+		if err == nil && !opts.passesOver(fresher, source) && unexpired(fresher, opts.Now()) {
 			offered = &offer{enrollment: fresher, from: source, origin: source, dir: dir}
 		} else {
 			closeDir(dir)
