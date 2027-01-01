@@ -178,6 +178,17 @@ func TestWhatWasTypedOnATerminalThatIsGoneIsNotAnAnswer(t *testing.T) {
 	}
 }
 
+// A terminal that is given by name does not become the terminal of a program that
+// leads a session and has none: the read says that it is gone, and the program goes on.
+func TestATerminalGivenByNameIsNotTheProgramsOwn(t *testing.T) {
+	program := exec.Command(os.Args[0], "-test.run=^TestWhatWasTypedOnATerminalThatIsGoneIsNotAnAnswer$", "-test.v", "-test.timeout=30s")
+	program.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	out, err := program.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "--- PASS: TestWhatWasTypedOnATerminalThatIsGoneIsNotAnAnswer") {
+		t.Errorf("in a session of its own: %v\n%s", err, out)
+	}
+}
+
 // justCalledOff is a command called off at the moment a read of its ends, which
 // saw the read first.
 type justCalledOff struct{ context.Context }

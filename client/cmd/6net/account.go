@@ -1433,8 +1433,9 @@ func cmdLink(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag str
 
 // namedReader is a file that its first read opens, for until: the name may be a
 // pipe's, as a shell's <(command) is, and to open one waits for its writer. Or it
-// is a terminal's, as /dev/stdin may be, and that may be gone. The file is closed
-// at its end, or with the program.
+// is a terminal's, as /dev/stdin may be, and that may be gone. It is read and no
+// more: it does not become the program's own terminal, whose closing ends it. The
+// file is closed at its end, or with the program.
 type namedReader struct {
 	path     string
 	file     *os.File
@@ -1443,7 +1444,7 @@ type namedReader struct {
 
 func (n *namedReader) Read(p []byte) (int, error) {
 	if n.file == nil {
-		file, err := os.Open(n.path)
+		file, err := os.OpenFile(n.path, os.O_RDONLY|unix.O_NOCTTY, 0)
 		if err != nil {
 			return 0, err
 		}
