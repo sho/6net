@@ -283,9 +283,8 @@ func (h *Head) Enroll(t *testing.T, ctx context.Context, dir string) {
 	}
 	node := h.Up(t, ctx, dir, nil)
 	cached()
-	node.Close()
-	// Close does not wait for a netmap the library is still taking on, and that
-	// one empties the cache's files before it writes them.
+	Close(t, node)
+	// The last netmap may have been taken on since, and has to be whole.
 	cached()
 }
 
@@ -312,6 +311,6 @@ func (h *Head) Up(t *testing.T, ctx context.Context, dir string, logf func(strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(node.Close)
+	t.Cleanup(func() { Close(t, node) })
 	return node
 }
