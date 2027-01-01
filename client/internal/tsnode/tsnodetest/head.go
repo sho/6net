@@ -186,6 +186,10 @@ func (h *Head) Resolves() {
 	h.control.DNSConfig = &tailcfg.DNSConfig{Proxied: true, Domains: []string{"overlay.example"}}
 }
 
+// RequiresKey makes the head refuse a node that registers without the key that
+// Up joins with. Call it before a node joins.
+func (h *Head) RequiresKey() { h.control.RequireAuthKey = "test" }
+
 // NoAddress makes every netmap the head sends its node from now on give the
 // node no address, which is what the real head sends a node that is in no
 // organization. The node is still the head's, and its poll is answered.

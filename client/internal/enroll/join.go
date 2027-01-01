@@ -157,6 +157,9 @@ func options(env Env, logf func(string, ...any), noAddress func(context.Context)
 // A head that answers the first poll with "node not found" is the same fact
 // found a moment later, and the same code.
 //
+// An engine state that holds no identity to start on in interface mode is the
+// same remedy, and the same code.
+//
 // Everything else Up can fail with stays retryable and comes back as Temporary,
 // because everything else — a head that is down, a network that is not up yet —
 // is fixed by starting again.
@@ -167,7 +170,7 @@ func upRefusal(err error) error {
 	if errors.Is(err, tsnode.ErrNeedsRoot) || errors.Is(err, tsnode.ErrNoIngressFilter) {
 		return exitcodes.Wrap(exitcodes.Usage, err)
 	}
-	if errors.Is(err, tsnode.ErrRejoinRefused) || errors.Is(err, tsnode.ErrNodeRevoked) {
+	if errors.Is(err, tsnode.ErrRejoinRefused) || errors.Is(err, tsnode.ErrNodeRevoked) || errors.Is(err, tsnode.ErrEngineState) {
 		return exitcodes.Wrap(exitcodes.EnrollRefused, err)
 	}
 	return err
