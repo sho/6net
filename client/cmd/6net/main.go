@@ -20,6 +20,7 @@ import (
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/terminal"
+	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/version"
 	"github.com/sho/6net/client/sixnet"
 	"golang.org/x/sys/unix"
@@ -446,11 +447,19 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 			logger.Printf(format, args...)
 		}
 	}
-	// As root, the engine runs the system's commands by name from here on.
+	// As root, the engine runs the system's commands from here on, by name and
+	// with this process's environment.
 	if c.Interface {
-		sixnet.UseSystemPath()
+		if dropped := tsnode.FixEnvironment(ownVariable); len(dropped) != 0 {
+			logger.Printf("with an interface the system's commands run as root, so the daemon keeps no variable it does not know. Not kept: %q", dropped)
+		}
 	}
 	return runClient(ctx, c)
+}
+
+// ownVariable says whether a variable is one this program reads.
+func ownVariable(name string) bool {
+	return strings.HasPrefix(name, "SIXNET_") || name == enroll.VarLeaveWithdrawnOpen
 }
 
 // joinAttach is `6net join` on a device that has its identity already.

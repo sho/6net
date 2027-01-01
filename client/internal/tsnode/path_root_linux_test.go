@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -103,5 +104,91 @@ func TestAFailedStartRanTheSystemsCommandsAlone(t *testing.T) {
 	}
 	if strings.Contains(said, "UseSystemPath") {
 		t.Errorf("with the system's PATH a start said %q", said)
+	}
+}
+
+// What the engine's commands are given, in a start that fails: the environment
+// FixEnvironment made and nothing else, and none of them chosen by a variable of
+// the engine's that the process was started with.
+func TestAFailedStartGivesItsCommandsNothingElse(t *testing.T) {
+	if os.Geteuid() != 0 || !JoinAsked {
+		t.Skip("needs root, and OVERLAY_INGRESS_JOIN=1 on a machine that is thrown away")
+	}
+	given := []string{
+		"PATH=" + os.Getenv("PATH"), "OVERLAY_INGRESS_JOIN=1", "HTTPS_PROXY=http://127.0.0.1:1", "TZ=UTC", "LANG=de_DE.UTF-8",
+		"XTABLES_LIBDIR=/nowhere", "BASH_ENV=/nowhere", "TS_DEBUG_FIREWALL_MODE=nftables", "TS_DEBUG_USE_IP_COMMAND=true",
+	}
+	for how, want := range map[string]struct{ ran, not string }{
+		// As the process was started: routes are set by a command, and the
+		// firewall is the one that runs none.
+		"as it is": {"ip", "iptables"},
+		"fixed":    {"iptables", "ip"},
+	} {
+		ran := t.TempDir()
+		cmd := exec.Command(os.Args[0], "-test.run", "^TestAStartAsAProgram$", "-test.v")
+		cmd.Env = append(slices.Clone(given), asAProgram+"="+how, ranIn+"="+ran)
+		if said, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v: %s", how, err, said)
+		}
+		entries, err := os.ReadDir(ran)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+			if how != "fixed" {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(ran, entry.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+				name, _, _ := strings.Cut(line, "=")
+				// One the node sets itself (quietLibrary), and the last three are of
+				// the shell that runs the stand-in.
+				if !slices.Contains([]string{"PATH", "LC_ALL", "HTTPS_PROXY", "TZ", asAProgram, ranIn, "TS_NO_LOGS_NO_SUPPORT", "PWD", "SHLVL", "_"}, name) {
+					t.Errorf("%s was given %q", entry.Name(), line)
+				}
+			}
+		}
+		if !slices.Contains(names, want.ran) || slices.Contains(names, want.not) {
+			t.Errorf("%s the start ran %q, want %s and not %s", how, names, want.ran, want.not)
+		}
+	}
+}
+
+// ranIn names the variable that says where the stand-ins of TestAStartAsAProgram
+// write what they were given.
+const ranIn = "SIXNET_TEST_RAN_IN"
+
+func TestAStartAsAProgram(t *testing.T) {
+	ran := os.Getenv(ranIn)
+	if ran == "" {
+		t.Skip("run by TestAFailedStartGivesItsCommandsNothingElse")
+	}
+	planted := t.TempDir()
+	for _, name := range []string{"iptables", "ip6tables", "ip", "modprobe", "systemctl", "getenforce"} {
+		script := "#!/bin/sh\n/usr/bin/env > '" + filepath.Join(ran, name) + "'\n"
+		if err := os.WriteFile(filepath.Join(planted, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The stand-ins are the system's commands here.
+	sysenv.Dirs = []string{planted}
+	sysenv.FixPath()
+	if os.Getenv(asAProgram) == "fixed" {
+		FixEnvironment(func(name string) bool { return strings.HasPrefix(name, "SIXNET_TEST_") })
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	node, err := Up(ctx, Options{
+		ControlURL: "http://127.0.0.1:1", AuthKey: "test", Hostname: "node", Dir: t.TempDir(), Interface: true,
+		Warnf: t.Logf, RanOnInterface: NoTablesHere,
+	})
+	if err == nil {
+		node.Close()
+		t.Fatal("the start did not fail")
 	}
 }

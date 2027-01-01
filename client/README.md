@@ -1264,12 +1264,31 @@ the caller's: `PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin`
 and `LC_ALL=C`. `cleanup --interface` run by hand makes its own environment
 that one before it looks for anything. The daemon does not come through
 this: at its start it runs the same restoring itself, and its stop is the
-engine closing. In interface mode `6net serve`, `6net daemon` and a `6net join`
-that goes on to run set `PATH` to those same five directories first, whatever
-the supervisor or a shell gave them, and find every command they run there. The
-rest of the daemon's environment is what it was started with. A program that
-embeds the client does the same with `sixnet.UseSystemPath()`, before it runs
-one in interface mode.
+engine closing.
+
+In interface mode `6net serve`, `6net daemon` and a `6net join` that goes on to
+run settle their own environment before the node starts, whatever the supervisor
+or a shell gave them. `PATH` is those same five directories, and every command
+they run is found there. `LC_ALL` is `C`. Of the rest they keep these. The
+commands are given no others but `TS_NO_LOGS_NO_SUPPORT`, by which the daemon
+itself keeps the engine's logs on the machine:
+
+| Variable | What it is for |
+|---|---|
+| `SIXNET_*`, `OVERLAY_LEAVE_WITHDRAWN_OPEN` | this program's own settings |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `ALL_PROXY`, and the same in small letters | the proxy the overlay's control and relay connections go through |
+| `SSL_CERT_FILE`, `SSL_CERT_DIR` | where the certificates it trusts are |
+| `TZ` | the time zone of its log |
+| `GODEBUG`, `GOGC`, `GOMAXPROCS`, `GOMEMLIMIT`, `GOTRACEBACK` | Go's own settings |
+| `USER`, `INVOCATION_ID`, `JOURNAL_STREAM`, `SYSTEMD_EXEC_PID`, `MEMORY_PRESSURE_WATCH`, `MEMORY_PRESSURE_WRITE`, `XPC_SERVICE_NAME`, `XPC_FLAGS` | what systemd or launchd sets for every service |
+
+The log names the variables that were there and are not kept, once, without what
+they held. The engine's own (`TS_*`) are among them, and are taken back in the
+engine too, but for a few that it has read before the program begins and that only
+change what it logs and keeps for debugging. In userspace mode the environment is
+what the daemon was started with. A program that embeds the client sets `PATH` with
+`sixnet.UseSystemPath()` before it runs a node in interface mode, and what else
+is in its environment is its own to see to.
 
 The program that is started is the build that is running, and no other. On
 Linux that is `/proc/self/exe`, which is the program itself and not a path to
