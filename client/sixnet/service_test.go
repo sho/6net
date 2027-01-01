@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/supervise"
@@ -455,10 +456,19 @@ func TestUnfinishedSaysWhatIsLeftAfterTheServiceWasRemoved(t *testing.T) {
 	}
 }
 
+// ranCommands is a supervisor that does what it is told. launchd has let go of
+// a label once it was told to boot it out.
 type ranCommands struct{ ran [][]string }
 
 func (r *ranCommands) Run(_ context.Context, name string, args ...string) error {
 	r.ran = append(r.ran, append([]string{name}, args...))
+	if name == "launchctl" && args[0] == "print" {
+		for _, argv := range r.ran {
+			if argv[0] == "launchctl" && argv[1] == "bootout" {
+				return errors.New("Could not find service in domain for port")
+			}
+		}
+	}
 	return nil
 }
 
@@ -677,33 +687,39 @@ func TestReleaseSaysWhatAnUninstallThatFailedHadDone(t *testing.T) {
 // the daemon, the unit is removed all the same, and that is what is said.
 func TestReleaseOfAServiceTheSupervisorWouldNotStop(t *testing.T) {
 	for _, goos := range []string{"linux", "darwin"} {
-		dir := t.TempDir()
-		root := t.TempDir()
-		path := unitFor(t, goos, root, dir)
-		// Without an interface, so that nothing of the machine's is cleaned up.
-		text, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, arg := range []string{" --interface", "\t\t<string>--interface</string>\n"} {
-			text = []byte(strings.ReplaceAll(string(text), arg, ""))
-		}
-		if err := os.WriteFile(path, text, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		service := &refusesToStop{onDisk: onDisk{Service: serviceOn(dir).loaded(root), goos: goos, root: root}}
-		uninstalled, err := releaseOf(t, dir, service, nil)
-		var stop *supervise.StopError
-		if !uninstalled || !errors.As(err, &stop) || !strings.Contains(err.Error(), "may still be running") {
-			t.Errorf("%s: uninstalled %t, %v", goos, uninstalled, err)
-		}
-		if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
-			t.Errorf("%s: the unit is still there: %v", goos, statErr)
-		}
+		t.Run(goos, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { releaseTheSupervisorWouldNotStop(t, goos) })
+		})
 	}
 }
 
-// refusesToStop is a service on disk whose supervisor fails every command.
+func releaseTheSupervisorWouldNotStop(t *testing.T, goos string) {
+	dir := t.TempDir()
+	root := t.TempDir()
+	path := unitFor(t, goos, root, dir)
+	// Without an interface, so that nothing of the machine's is cleaned up.
+	text, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, arg := range []string{" --interface", "\t\t<string>--interface</string>\n"} {
+		text = []byte(strings.ReplaceAll(string(text), arg, ""))
+	}
+	if err := os.WriteFile(path, text, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	service := &refusesToStop{onDisk: onDisk{Service: serviceOn(dir).loaded(root), goos: goos, root: root}}
+	uninstalled, err := releaseOf(t, dir, service, nil)
+	var stop *supervise.StopError
+	if !uninstalled || !errors.As(err, &stop) || !strings.Contains(err.Error(), "may still be running") {
+		t.Errorf("%s: uninstalled %t, %v", goos, uninstalled, err)
+	}
+	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("%s: the unit is still there: %v", goos, statErr)
+	}
+}
+
+// refusesToStop is a service on disk whose supervisor stops nothing.
 type refusesToStop struct{ onDisk }
 
 func (s *refusesToStop) Uninstall(ctx context.Context) error {
@@ -712,9 +728,14 @@ func (s *refusesToStop) Uninstall(ctx context.Context) error {
 	return s.uninstall(ctx, s.goos, s.root, 0, failingRunner{})
 }
 
+// failingRunner is a supervisor that fails every command, and a launchd that
+// holds the label after it.
 type failingRunner struct{}
 
 func (failingRunner) Run(_ context.Context, name string, args ...string) error {
+	if name == "launchctl" && args[0] == "print" {
+		return nil
+	}
 	return errors.New(name + " " + strings.Join(args, " ") + ": exit status 1")
 }
 

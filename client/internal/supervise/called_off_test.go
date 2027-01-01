@@ -108,11 +108,17 @@ func TestAnUninstallThatHasBegunGoesToItsEnd(t *testing.T) {
 
 // A Ctrl-C goes to the process group of the program that uninstalls, as a
 // terminal sends it, while the supervisor's command runs: the command is in a
-// session of its own, is not reached, and the uninstall goes to its end.
+// session of its own, is not reached, and the uninstall goes to its end. On
+// macOS the same is so of the question whether launchd has let go of the label.
 func TestACtrlCDoesNotReachTheCommandsOfAnUninstall(t *testing.T) {
 	const uninstalls = "SIXNET_TEST_UNINSTALLS_WITH"
-	for goos, tool := range map[string]string{"linux": "systemctl", "darwin": "launchctl"} {
-		t.Run(goos, func(t *testing.T) {
+	for name, tc := range map[string]struct{ goos, tool, atOnce string }{
+		"linux":                     {goos: "linux", tool: "systemctl"},
+		"darwin":                    {goos: "darwin", tool: "launchctl", atOnce: "[ \"$1\" = print ] && exit 113\n"},
+		"darwin,_while_it_is_asked": {goos: "darwin", tool: "launchctl", atOnce: "[ \"$1\" = bootout ] && exit 0\n[ -e \"$0.asked\" ] && exit 113\n: > \"$0.asked\"\n"},
+	} {
+		goos, tool := tc.goos, tc.tool
+		t.Run(name, func(t *testing.T) {
 			if tools := os.Getenv(uninstalls); tools != "" {
 				// The program that uninstalls, in a process group of its own.
 				ctx, stop := signal.NotifyContext(t.Context(), os.Interrupt)
@@ -130,11 +136,11 @@ func TestACtrlCDoesNotReachTheCommandsOfAnUninstall(t *testing.T) {
 
 			tools := t.TempDir()
 			in := func(name string) string { return filepath.Join(tools, name) }
-			script := fmt.Sprintf("#!/bin/sh\necho $$ >> %s\nwhile [ ! -e %s ]; do sleep 0.02; done\necho $$ >> %s\n", in("began"), in("go"), in("ended"))
+			script := fmt.Sprintf("#!/bin/sh\n"+tc.atOnce+"echo $$ >> %s\nwhile [ ! -e %s ]; do sleep 0.02; done\necho $$ >> %s\n", in("began"), in("go"), in("ended"))
 			if err := os.WriteFile(in(tool), []byte(script), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			program := exec.Command(os.Args[0], "-test.run=^TestACtrlCDoesNotReachTheCommandsOfAnUninstall$/^"+goos+"$", "-test.timeout=30s")
+			program := exec.Command(os.Args[0], "-test.run=^TestACtrlCDoesNotReachTheCommandsOfAnUninstall$/^"+name+"$", "-test.timeout=30s")
 			program.Env = append(os.Environ(), uninstalls+"="+tools)
 			program.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			var said strings.Builder
