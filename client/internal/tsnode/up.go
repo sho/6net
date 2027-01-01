@@ -103,6 +103,9 @@ type Options struct {
 	// must not be dropped with the chatter: today, the overlay ingress
 	// filter missing, found changed, or put back (ingress.go). Nil is the
 	// process's standard logger, not silence.
+	//
+	// Up also says here that it no longer waits for the engine of a node it gave
+	// up on. Where this is nil, that one sentence goes to Logf instead.
 	Warnf func(format string, args ...any)
 
 	// RanOnInterface says this node last came up in interface mode, so it
@@ -306,7 +309,8 @@ func up(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	}
 
 	// Said where an operator reads it, as a node that came up has it said
-	// (SayClosed), where the caller gave such a place.
+	// (SayClosed), where the caller gave such a place, and otherwise where the
+	// node would have said it of its own close.
 	say := opts.Warnf
 	if say == nil {
 		say = opts.Logf

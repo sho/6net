@@ -16,7 +16,6 @@ import (
 	"github.com/sho/6net/client/internal/attach"
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
-	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/serve"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
@@ -154,9 +153,9 @@ func TestWhateverRunsANodeHoldsItsStateDirectory(t *testing.T) {
 			attachCtx, stopAttach := context.WithTimeout(ctx, 2*time.Second)
 			_, err = (Client{Dir: store.Dir}).attach(attachCtx, nodeID, e, attach.Deps{
 				Poll: 10 * time.Millisecond, WatcherWait: 300 * time.Millisecond,
-				Session: func(context.Context, enroll.Env, state.Node) (string, overlayhttp.Client, func(), error) {
+				Session: func(context.Context, enroll.Env, state.Node) (attach.Session, error) {
 					sessions.Add(1)
-					return "", nil, nil, errors.New("this is where a second engine is brought up")
+					return attach.Session{}, errors.New("this is where a second engine is brought up")
 				},
 			})
 			stopAttach()

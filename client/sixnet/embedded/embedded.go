@@ -226,8 +226,8 @@ func bring(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool
 
 // bringHeld is bring with the state directory held. A node it answers lets
 // the directory go when it is closed, after its engine is down (release). On
-// an error it is let go here: at once where no node came up, and otherwise
-// after the engine of the one that did is down.
+// an error it is let go here, once the engine is down, whether or not the node
+// came up.
 func bringHeld(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool, opts Options, logf func(string, ...any), readyTimeout time.Duration, release func()) (_ *Node, _ JoinMetrics, reterr error) {
 	letGo := release
 	defer func() {

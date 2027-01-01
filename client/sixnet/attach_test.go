@@ -15,7 +15,6 @@ import (
 	"github.com/sho/6net/client/internal/attach"
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
-	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/serve"
 	"github.com/sho/6net/client/internal/state"
 )
@@ -52,8 +51,8 @@ func TestAttachIsTheOnlyWayAJoinedDeviceGainsAnOrganization(t *testing.T) {
 		io.WriteString(w, `{"node_id":"`+nodeID+`","network_id":"`+networkID+`"}`)
 	}))
 	defer control.Close()
-	deps := attach.Deps{Session: func(context.Context, enroll.Env, state.Node) (string, overlayhttp.Client, func(), error) {
-		return control.URL, control.Client(), func() {}, nil
+	deps := attach.Deps{Session: func(context.Context, enroll.Env, state.Node) (attach.Session, error) {
+		return attach.Session{Base: control.URL, Client: control.Client(), Close: func() {}}, nil
 	}}
 
 	t.Run("staging an enrollment on a joined device is refused", func(t *testing.T) {

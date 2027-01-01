@@ -3254,7 +3254,9 @@ keeps the directory until it is down, or until the program ends. In userspace
 mode a join that fails, or is ended while it is under way, closes its engine and
 waits for it in the same way before it returns its error, and the directory is
 kept in the same way: until the engine is down the next join on it ends with
-`state.ErrBusy`, and says that this same program holds it.
+`state.ErrBusy`, and says that this same program holds it. `client.Attach`, where
+it brings a node up itself, keeps the directory until the engine of that node is
+down too.
 
 A device that is already joined is given to a second organization with
 `client.Attach(ctx, nodeID, enrollment)`. It keeps its key and its addresses.

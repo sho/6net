@@ -10,7 +10,6 @@ import (
 	"github.com/sho/6net/client/internal/attach"
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
-	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/serve"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
@@ -124,9 +123,9 @@ func TestAnAttachToADeviceWhoseDaemonWaitsForAPlaceIsToldSoAtOnce(t *testing.T) 
 				Wait: 15 * time.Second,
 			}, attach.Deps{
 				Poll: 10 * time.Millisecond,
-				Session: func(context.Context, enroll.Env, state.Node) (string, overlayhttp.Client, func(), error) {
+				Session: func(context.Context, enroll.Env, state.Node) (attach.Session, error) {
 					t.Error("the command brought the node up itself in a directory a daemon holds")
-					return "", nil, nil, errors.New("not reached")
+					return attach.Session{}, errors.New("not reached")
 				},
 			})
 			took := time.Since(began)

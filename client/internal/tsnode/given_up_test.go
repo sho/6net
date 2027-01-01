@@ -23,20 +23,21 @@ func TestUpDoesNotWaitForAnEngineThatDoesNotEnd(t *testing.T) {
 	for name, c := range map[string]struct {
 		opts func(t *testing.T, ctx context.Context) tsnode.Options
 		want func(err error) bool
+		logf bool // the caller gives no Warnf
 	}{
 		"a node that the head gives no address": {func(t *testing.T, ctx context.Context) tsnode.Options {
 			head, dir := tsnodetest.NewHead(t), t.TempDir()
 			head.Enroll(t, ctx, dir)
 			head.NoAddress()
 			return tsnode.Options{ControlURL: head.URL, Dir: dir, NoAddress: func(context.Context) bool { return false }}
-		}, func(err error) bool { return errors.Is(err, tsnode.ErrNoAddress) }},
+		}, func(err error) bool { return errors.Is(err, tsnode.ErrNoAddress) }, false},
 		"a node that does not start": {func(t *testing.T, _ context.Context) tsnode.Options {
 			dir := t.TempDir()
 			if err := os.WriteFile(filepath.Join(dir, "tailscaled.state"), []byte("no state"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			return tsnode.Options{ControlURL: "http://127.0.0.1:1", AuthKey: "test", Dir: dir}
-		}, func(err error) bool { return strings.Contains(err.Error(), "starting the node") }},
+		}, func(err error) bool { return strings.Contains(err.Error(), "starting the node") }, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
@@ -45,10 +46,17 @@ func TestUpDoesNotWaitForAnEngineThatDoesNotEnd(t *testing.T) {
 			opts.Hostname = "device"
 			var mu sync.Mutex
 			var said []string
-			opts.Warnf = func(format string, args ...any) {
+			say := func(format string, args ...any) {
 				mu.Lock()
 				defer mu.Unlock()
-				said = append(said, fmt.Sprintf(format, args...))
+				if line := fmt.Sprintf(format, args...); !c.logf || strings.HasPrefix(line, "tsnode: ") {
+					said = append(said, line)
+				}
+			}
+			if c.logf {
+				opts.Logf = say // with the library's own lines
+			} else {
+				opts.Warnf = say
 			}
 
 			closing, ending, ended := make(chan time.Time, 1), make(chan struct{}), make(chan struct{})
