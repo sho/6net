@@ -218,6 +218,30 @@ defmodule Sixnet.Overlay.NodeClaims do
     do: node_id |> live() |> Enum.find(&(&1.tenant_id == tenant_id))
 
   @doc """
+  The network a claim is told of in where its node has no place: its machine's
+  or runtime's own, or its enrollment's for a person's. The import moves a
+  machine and not its enrollment, so the machine's own comes first. Nil for a
+  person's claim that names no enrollment, since a person belongs to no one
+  network.
+  """
+  @spec home(NodeClaim.t()) :: Ecto.UUID.t() | nil
+  def home(%NodeClaim{id: id}) do
+    Repo.one(
+      from(claim in NodeClaim,
+        left_join: enrollment in assoc(claim, :enrollment),
+        left_join: machine in assoc(claim, :machine),
+        left_join: runtime in assoc(claim, :case_runtime),
+        where: claim.id == ^id,
+        select:
+          coalesce(
+            coalesce(machine.organization_id, runtime.organization_id),
+            enrollment.organization_id
+          )
+      )
+    )
+  end
+
+  @doc """
   The tenant that enrolled the node, as `{:ok, tenant_id}`, or `:none` for a
   node nobody claimed. Its claim may have ended.
   """

@@ -191,15 +191,15 @@ defmodule Sixnet.Overlay.Roster do
   defp held_networks(%Subject{organization_id: home}, nodes),
     do: Enum.uniq([home | Enum.flat_map(nodes, &Overlay.node_revocation_org_ids(&1.id))])
 
-  # The end of a node is an event in each network it has a place in. A device
-  # that has only just registered has none yet, and its end is one all the same.
-  # The caller holds the lock a place is given under.
+  # The end of a node the subject had is always an event at home, also of one that
+  # has its only places elsewhere: home is where the subject was. The caller holds
+  # the lock a place is given under.
   defp release(actor, node, %Subject{organization_id: home} = removed, reason, locked) do
-    placed = home in Grants.active_organization_ids(node.id)
+    told = told_at_home?(node.id, removed)
 
     with {:ok, _released} <-
            Overlay.release_node_under_locks(actor, node, removed.tenant_id, reason, locked) do
-      if placed, do: :ok, else: ResourceChanges.announce(home, "nodes", node.id)
+      if told, do: :ok, else: ResourceChanges.announce(home, "nodes", node.id)
     else
       # Found by its live claim, so this is no absence, and is not answered as one.
       {:error, :node_not_claimed} ->
@@ -213,6 +213,17 @@ defmodule Sixnet.Overlay.Roster do
       {:error, reason} ->
         {:error, reason}
     end
+  end
+
+  # Whether the release tells of the node at home: by the end of its place there,
+  # or because it has none in the tenant's networks
+  # (`Sixnet.Overlay.Nodes.release/5`). The platform's own subject has no tenant.
+  defp told_at_home?(node_id, %Subject{organization_id: home, tenant_id: nil}),
+    do: home in Grants.active_organization_ids(node_id)
+
+  defp told_at_home?(node_id, %Subject{organization_id: home, tenant_id: tenant_id}) do
+    places = Grants.active_organization_ids(node_id, tenant_id)
+    places == [] or home in places
   end
 
   @doc "Takes, now, the network locks `remove_machine/2` will take for `machine`."
