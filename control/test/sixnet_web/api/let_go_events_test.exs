@@ -11,6 +11,7 @@ defmodule SixnetWeb.Api.LetGoEventsTest do
   use Oban.Testing, repo: Sixnet.Repo
 
   import Ecto.Query
+  import Sixnet.OverlayFixtures, only: [enrollment_fixture: 2]
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Actor
@@ -212,6 +213,57 @@ defmodule SixnetWeb.Api.LetGoEventsTest do
              %{}
 
     assert_read_as_revoked(ctx, node)
+  end
+
+  # As the import leaves a runner's host: the machine was moved to the tenant's
+  # network, and its enrolment is still the platform's.
+  for call <- ["DELETE /nodes/:node_id", "DELETE /networks/:network_id/subjects/:subject_id"] do
+    test "#{call} tells in the machine's own network, wherever its enrolment was", ctx do
+      platform = Actor.system(:test, network_id: Network.platform_id())
+      id = UUIDv7.generate()
+      made = %Subject{id: id, kind: "machine", label: "host"}
+      Repo.insert!(%{made | organization_id: Network.platform_id()})
+      enrollment = enrollment_fixture(platform, %{machine_id: id, state: :issued})
+      %{tenant_id: tenant} = Repo.get!(Network, ctx.network)
+      moved = [organization_id: ctx.network, tenant_id: tenant]
+      Repo.update_all(from(s in Subject, where: s.id == ^id), set: moved)
+      attrs = %{machine_id: id, name: "host", head_node_id: "hn-h", enrollment_id: enrollment.id}
+      actor = Actor.system(:test, network_id: ctx.network)
+      {:ok, %{id: node}} = Overlay.enroll_node(actor, attrs)
+
+      path =
+        if unquote(call) == "DELETE /nodes/:node_id",
+          do: "/nodes/#{node}",
+          else: "#{ctx.base}/subjects/#{id}"
+
+      let_go = fn -> call!(ctx.owner, :delete, path, 200) end
+      assert told(ctx.owner, let_go) == %{{ctx.network, node} => 1}
+      assert_read_as_revoked(ctx, node)
+    end
+  end
+
+  test "a node whose only address was ended before is told of once when it is let go", ctx do
+    %{node: node} = made = joined!(ctx, :person)
+    run_jobs()
+    body = %{enrollment_id: made.enrollment}
+    call!(ctx.owner, :delete, "#{ctx.base}/nodes/#{node}/place", 200, body)
+    assert places(node) == []
+
+    assert told(ctx.owner, fn -> let_go!(ctx, "DELETE /nodes/:node_id", made) end) ==
+             %{{ctx.network, node} => 1}
+  end
+
+  test "a removal tells at home once of a node whose only address is another tenant's", ctx do
+    %{node: node, machine: machine} = joined!(ctx, :machine)
+    stranger = credential!()
+    theirs = network!(stranger)
+    actor = Actor.system(:test, network_id: theirs)
+    claim = %{machine_id: machine!(stranger, theirs), name: "box"}
+    {:ok, claimed} = Nodes.claim(actor, Repo.get!(Node, node), claim)
+    {:ok, _place} = Grants.ensure(actor, claimed, Repo.get!(Network, theirs))
+    remove = fn -> call!(ctx.owner, :delete, "#{ctx.base}/subjects/#{machine}", 200) end
+
+    assert told(ctx.owner, remove) == %{{ctx.network, node} => 1}
   end
 
   test "DELETE /computers/:computer_id/nodes tells of each of several", ctx do

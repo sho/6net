@@ -485,36 +485,59 @@ defmodule Sixnet.Overlay.NodeClaimsTest do
     end
   end
 
-  describe "the network a claim was made in" do
+  describe "the network a claim is told of in" do
+    setup do
+      platform!()
+      owner = credential!()
+      %{owner: owner, home: network!(owner), other: network!(owner)}
+    end
+
+    # The claim of a node that joined with this enrolment.
+    defp joined(network, attrs) do
+      actor = Actor.system(:test, network_id: network)
+
+      attrs =
+        Map.merge(attrs, %{name: "one", head_node_id: "hn-#{System.unique_integer([:positive])}"})
+
+      {:ok, node} = Overlay.enroll_node(actor, attrs)
+      assert [%NodeClaim{} = claim] = NodeClaims.live(node.id)
+      claim
+    end
+
+    defp enrolment(network, owner) do
+      actor = Actor.system(:test, network_id: network)
+      enrollment_fixture(actor, Map.put(owner, :state, :issued)).id
+    end
+
     for {kind, key} <- [{"machine", :machine_id}, {"runtime", :case_runtime_id}] do
-      test "by an enrolment is its #{kind}'s own, and no other network enrols the #{kind}" do
-        platform!()
-        owner = credential!()
-        [home, other] = [network!(owner), network!(owner)]
-        id = UUIDv7.generate()
-        made = %{kind: unquote(kind), label: "one"}
-        call!(owner, :put, "/networks/#{home}/subjects/#{id}", 200, made)
-        enrolled = Actor.system(:test, network_id: home)
+      test "is a #{kind}'s own, wherever its enrolment is", %{home: home} = ctx do
+        for enrolled_in <- [home, ctx.other] do
+          id = UUIDv7.generate()
+          made = %{kind: unquote(kind), label: "one"}
+          call!(ctx.owner, :put, "/networks/#{enrolled_in}/subjects/#{id}", 200, made)
+          owner = %{unquote(key) => id}
+          enrollment = enrolment(enrolled_in, owner)
 
-        enrollment = enrollment_fixture(enrolled, %{unquote(key) => id, state: :issued})
-        key = Repo.reload!(enrollment).preauth_key_id
-        joins = %{head_node_id: "hn-#{id}", machine_key: "mkey:1", node_key: "nodekey:1"}
-        registration = Map.put(joins, :preauth_key_id, key)
-        %{"node_id" => node} = as_head(:post, "/register", registration)
+          Subjects.Subject
+          |> Repo.get!(id)
+          |> Ecto.Changeset.change(organization_id: home)
+          |> Repo.update!()
 
-        assert [%NodeClaim{enrollment_id: enrollment_id} = claim] = NodeClaims.live(node)
-        assert enrollment_id == enrollment.id
-        assert NodeClaims.home(claim) == home
-        assert Repo.get!(Subjects.Subject, id).organization_id == home
-
-        # What keeps the two the same: no other network may enrol the subject,
-        # and the subject never moves.
-        elsewhere = Actor.system(:test, network_id: other)
-        attrs = %{unquote(key) => id, nonce_hash: "sha256:x"}
-        refused = {:error, :subject_not_in_organization}
-        assert Overlay.mint_enrollment(elsewhere, attrs) == refused
-        call!(owner, :put, "/networks/#{other}/subjects/#{id}", 404, made)
+          claim = joined(home, Map.put(owner, :enrollment_id, enrollment))
+          assert claim.enrollment_id == enrollment
+          assert NodeClaims.home(claim) == home
+        end
       end
+    end
+
+    test "is a person's enrolment's, and none without one", %{home: home} = ctx do
+      person = member!(ctx.owner, home)
+      call!(ctx.owner, :put, "/networks/#{ctx.other}/members/#{person}", 200)
+      enrollment = enrolment(home, %{user_id: person})
+      claim = joined(home, %{user_id: person, enrollment_id: enrollment})
+      assert NodeClaims.home(claim) == home
+
+      assert is_nil(NodeClaims.home(joined(home, %{user_id: person})))
     end
   end
 

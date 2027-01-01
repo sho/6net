@@ -723,8 +723,8 @@ defmodule Sixnet.Overlay.Nodes do
   organization set. Every release of a tenant's comes through here.
 
   The tenant is told of each node it lets go of, in this transaction: in each
-  of its networks the node has a place in, and where it has none, in the one
-  the claim was made in (`NodeClaims.home/1`).
+  of its networks the node has a place in, and where it has none, at home
+  (`NodeClaims.home/1`).
   """
   @spec release(term(), Node.t(), NodeClaims.tenant_id(), String.t(), MapSet.t()) ::
           {:ok, Node.t()} | {:error, term()}
