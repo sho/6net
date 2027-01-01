@@ -2219,6 +2219,98 @@ func TestInstallAsRootWithPlaceBinaryDoesNotAskAfterTheSourceBinary(t *testing.T
 	}
 }
 
+// With no path named, the binary is the program itself, and where it is, with
+// its links followed, is what is asked about and what the plist names.
+func TestInstallAsRootAsksAboutThisBinaryWhenNoneIsNamed(t *testing.T) {
+	for _, tc := range asRoots {
+		t.Run(tc.name, func(t *testing.T) {
+			link := filepath.Join(t.TempDir(), "link")
+			for _, at := range []struct {
+				binary  string
+				refused bool
+			}{{personsBinary(t), true}, {rootsBinary(t), false}} {
+				if err := os.Symlink(at.binary, link); err != nil {
+					t.Fatal(err)
+				}
+				opts := options(t, tc.goos)
+				opts.Interface, opts.BinaryPath = tc.iface, ""
+				opts.Executable = func() (string, error) { return link, nil }
+				opts.Euid = func() int { return 0 }
+				opts.CheckIngress = func(string) error { return nil }
+				seedEnrollment(t, opts.SourceStateDir)
+				runner := &fakeRunner{}
+				err := Install(t.Context(), opts, runner)
+				if got := errors.Is(err, ErrUntrustedBinary); got != at.refused || !at.refused && err != nil {
+					t.Errorf("Install of %s = %v, want refused %t", at.binary, err, at.refused)
+				}
+				if at.refused && err != nil && (!strings.Contains(err.Error(), at.binary) || len(runner.calls) != 0) {
+					t.Errorf("the refusal is %v, after %v, want it to name %s and run nothing", err, runner.argv(), at.binary)
+				}
+				if err := os.Remove(link); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// With a copy to place, no binary is asked about where it stands: neither the
+// program that is copied nor what is at the path the copy goes to, which on a
+// first install is nothing. What is asked is who can change the directories
+// above that path. Here they pass, and the install gets as far as the copy.
+func TestInstallAsRootWithPlaceBinaryGoesOnToTheCopy(t *testing.T) {
+	// Not there, so what is asked is the directory it would be made in: /.
+	const nowhere = "/6net-test-of-a-root-that-is-not-there"
+	if _, err := os.Lstat(nowhere); !os.IsNotExist(err) {
+		t.Fatalf("%s is there (%v)", nowhere, err)
+	}
+	noCopy := errors.New("the program is not handed over")
+	for _, tc := range asRoots {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := options(t, tc.goos)
+			opts.Root, opts.BinaryPath, opts.PlaceBinary = nowhere, "", "/usr/local/bin/6net-that-is-not-there"
+			opts.Interface = tc.iface
+			opts.Euid = func() int { return 0 }
+			opts.CheckIngress = func(string) error { return nil }
+			opts.Executable = func() (string, error) { return "", noCopy }
+			seedEnrollment(t, opts.SourceStateDir)
+			if err := Install(t.Context(), opts, &fakeRunner{}); !errors.Is(err, noCopy) {
+				t.Errorf("Install = %v, want it to end at the copy", err)
+			}
+		})
+	}
+}
+
+// The file may be root's alone and still be reached through a directory that
+// is not to be trusted. The one every test can find is a link: /bin on a Linux
+// that keeps its programs in /usr/bin, and /etc on macOS.
+func TestInstallAsRootAsksAboutTheDirectoriesAboveTheBinary(t *testing.T) {
+	binary, dir := "", ""
+	for _, path := range []string{"/bin/bash", "/bin/dash", "/etc/hosts"} {
+		info, err := os.Lstat(path)
+		if err == nil && info.Mode().IsRegular() && isLink(filepath.Dir(path)) {
+			binary, dir = path, filepath.Dir(path)
+			break
+		}
+	}
+	if binary == "" {
+		t.Skip("no file of root's behind a linked directory here")
+	}
+	for _, tc := range asRoots {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := options(t, tc.goos)
+			opts.Interface, opts.BinaryPath = tc.iface, binary
+			opts.Euid = func() int { return 0 }
+			seedEnrollment(t, opts.SourceStateDir)
+			runner := &fakeRunner{}
+			err := Install(t.Context(), opts, runner)
+			if !errors.Is(err, ErrUntrustedBinary) || !strings.Contains(err.Error(), dir+": it is a symlink") || len(runner.calls) != 0 {
+				t.Errorf("Install of %s = %v, after %v, want %s refused and nothing run", binary, err, runner.argv(), dir)
+			}
+		})
+	}
+}
+
 // Root reads the person's staged material only out of a real directory only
 // its owner can write, only when it is a regular file that same account owns,
 // and never through a symlink: a link there would have root read, and then

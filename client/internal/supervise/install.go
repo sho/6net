@@ -174,7 +174,8 @@ type Options struct {
 	// with ErrUntrustedBinary unless the binary is a regular file that root
 	// owns and nobody else can write, in directories of which the same is
 	// true all the way up. That is every install on macOS, with Interface or
-	// without, and an install with Interface on Linux.
+	// without, and an install with Interface on Linux. A binary that is
+	// missing, or cannot be read, is refused with the system's own error.
 	//
 	// What is placed is the build that is running, or nothing: an install
 	// whose copy is not confirmed as that build is refused with

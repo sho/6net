@@ -22,7 +22,8 @@ var (
 	// root, which is every Install on macOS, with Options.Interface or
 	// without, and an Install with Options.Interface on Linux. Install from a
 	// path that only root can change, or have a copy placed at one with
-	// Options.PlaceBinary.
+	// Options.PlaceBinary. A binary that is missing, or cannot be read, is
+	// refused too, with the system's own error and not this one.
 	ErrUntrustedBinary = internal.ErrUntrustedBinary
 	// ErrUnconfirmed is an Install with Options.PlaceBinary refused, with
 	// nothing placed and nothing stopped, because the copy made of this
