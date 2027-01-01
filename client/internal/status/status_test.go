@@ -168,6 +168,46 @@ func TestLoadSaysSoWhenThereIsAnIdentityButNoSnapshot(t *testing.T) {
 	}
 }
 
+// An install that gave root the directory has kept where a release is told of, and
+// nothing else of what the daemon before had written. That is all that is read of
+// its file: the daemon has written no status yet.
+func TestLoadReadsWhatAnInstallKeptOfTheStatus(t *testing.T) {
+	store := &state.Store{Dir: t.TempDir()}
+	if err := store.SaveNode(state.Node{NodeID: "node-1", NodeCredential: "cred", LastRevision: state.NoRevision, HeadURL: "https://head.example", Hostname: "relay-1"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := Load(store, now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	keeps := func(address string) {
+		t.Helper()
+		dir, err := os.Open(store.Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dir.Close()
+		if err := state.Opened(dir, store.Dir).UpdateAnew(state.UpdateStatus{ManifestURL: address}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keeps("https://releases.example/manifest.json")
+	got, err := Load(store, now())
+	if err != nil || got.Update == nil || *got.Update != (state.UpdateStatus{ManifestURL: "https://releases.example/manifest.json"}) {
+		t.Fatalf("Load = %+v, %v, want the manifest's address", got, err)
+	}
+	if Render(got) != Render(before) {
+		t.Errorf("it is rendered as\n%s\nwant\n%s", Render(got), Render(before))
+	}
+	if got.Update = nil; !reflect.DeepEqual(got, before) {
+		t.Errorf("Load = %+v\nwant %+v, and the address", got, before)
+	}
+	keeps("ftp://releases.example/manifest.json")
+	if got, err := Load(store, now()); err != nil || got.Update != nil {
+		t.Errorf("an address that is none: %+v, %v", got.Update, err)
+	}
+}
+
 // The live door: identity and snapshot both, and the age measured against the
 // clock the caller passed rather than the one on the wall.
 func TestLoadComposesTheLiveSnapshot(t *testing.T) {

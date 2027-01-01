@@ -283,6 +283,9 @@ func (s *Store) at() (fd int, ok bool) {
 
 // readFile is the whole of a file of the store's.
 func (s *Store) readFile(name string) ([]byte, error) {
+	if s.rewrites {
+		return s.readRegular(name, maxStatus)
+	}
 	dir, ok := s.at()
 	if !ok {
 		return os.ReadFile(filepath.Join(s.Dir, name))
@@ -343,7 +346,12 @@ func (s *Store) Has(name string) (bool, error) {
 
 // remove deletes a file of the store's. One that is not there is
 // os.ErrNotExist.
+//
+// Of a store that is read to be written anew (ToRewrite) it may be a directory.
 func (s *Store) remove(name string) error {
+	if s.rewrites {
+		return s.removeAll(name)
+	}
 	dir, ok := s.at()
 	if !ok {
 		return os.Remove(filepath.Join(s.Dir, name))

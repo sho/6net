@@ -30,6 +30,10 @@ type Mode struct {
 	// not this node's.
 	NodeID string    `json:"node_id"`
 	At     time.Time `json:"at"`
+	// Changed is when an install had the node, which ran in userspace mode until
+	// then, run in interface mode, and zero once the node has come up since. An
+	// install writes it with no Interface: in that mode the node has not run.
+	Changed time.Time `json:"changed,omitzero"`
 }
 
 // SaveMode writes how this node came up.
@@ -84,6 +88,9 @@ func (s *Store) RanOnInterface() (ran bool, evidence string) {
 	}
 	switch mode, err := s.LoadMode(); {
 	case err == nil && mode.NodeID == node.NodeID:
+		if mode.Interface == "" && !mode.Changed.IsZero() {
+			return false, "it was changed from userspace mode on " + mode.Changed.UTC().Format(time.RFC3339) + ", and has not come up in interface mode since"
+		}
 		if mode.Interface == "" {
 			return false, "it last came up in userspace mode, on " + mode.At.UTC().Format(time.RFC3339)
 		}
