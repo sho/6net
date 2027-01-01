@@ -429,7 +429,7 @@ func TestAHeldStoreRefusesToWrite(t *testing.T) {
 // directory put in place keeps its own.
 func TestAHeldStoreDeletesAHandoffInTheDirectoryThatWasOpened(t *testing.T) {
 	held, other, aside, swap := twoDirectories(t)
-	leftovers := []string{attachFile, attachOutcomeFile, attachTakenFile, ".attach.offer", attachOfferPrefix + "abc", "..attach.offer.123"}
+	leftovers := []string{attachFile, attachOutcomeFile, attachTakenFile, ".attach.offer", attachOfferPrefix + "7", "..attach.offer.123"}
 	for _, dir := range []string{held, other} {
 		for _, name := range leftovers {
 			if err := os.WriteFile(filepath.Join(dir, name), []byte("{}"), 0o600); err != nil {

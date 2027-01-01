@@ -540,27 +540,36 @@ func TestWhatIsLeftIsNamedUpToANumber(t *testing.T) {
 	}
 }
 
-// How many more were left is said too where the giving then fails.
+// How many more were left is said too where the giving then fails, to either
+// account.
 func TestWhatIsLeftIsCountedWhereTheGivingFails(t *testing.T) {
-	opts, _ := onLinux(t, false)
-	must(t, os.Mkdir(filepath.Join(opts.StateDir, state.LoginDir), 0o700))
-	for i := range mostLeft + 2 {
-		must(t, os.Symlink("anywhere", filepath.Join(opts.StateDir, state.LoginDir, fmt.Sprintf("link-%d", i))))
-	}
-	out := &strings.Builder{}
-	opts.Out = out
-	// The directory goes last.
-	opts.look.give = func(f *os.File, uid, gid int) error {
-		if f.Name() == opts.StateDir {
-			return unix.EIO
+	for _, iface := range []bool{true, false} {
+		opts, _ := onLinux(t, iface)
+		must(t, os.Mkdir(filepath.Join(opts.StateDir, state.LoginDir), 0o700))
+		for i := range mostLeft + 2 {
+			must(t, os.Symlink("anywhere", filepath.Join(opts.StateDir, state.LoginDir, fmt.Sprintf("link-%d", i))))
 		}
-		return nil
-	}
-	if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); !errors.Is(err, unix.EIO) {
-		t.Fatalf("PrepareDirectories = %v, want EIO", err)
-	}
-	if !strings.HasSuffix(out.String(), "\nleft the same way, and not named here: 2 more\n") {
-		t.Errorf("it said:\n%s", out)
+		// To the service user the directory goes last, and to root a state file
+		// goes after the login.
+		last := opts.StateDir
+		if iface {
+			last = filepath.Join(opts.StateDir, "status.json")
+			belongs(serviceUID, append(strings.Split(everything(t, opts.StateDir), "\n"), opts.StateDir)...)
+		}
+		out := &strings.Builder{}
+		opts.Out = out
+		opts.look.give = func(f *os.File, uid, gid int) error {
+			if f.Name() == last {
+				return unix.EIO
+			}
+			return nil
+		}
+		if err := handsOver(t.Context(), opts, &fakeRunner{}); !errors.Is(err, unix.EIO) {
+			t.Fatalf("interface %t: handsOver = %v, want EIO", iface, err)
+		}
+		if !strings.HasSuffix(out.String(), "\nleft the same way, and not named here: 2 more\n") {
+			t.Errorf("interface %t: it said:\n%s", iface, out)
+		}
 	}
 }
 
@@ -688,15 +697,31 @@ func TestAnotherProgramsNamesAreLeftAsTheyAre(t *testing.T) {
 	}
 }
 
-// A directory by the name of a file of this program's is given, and what is in
-// it is not.
-func TestADirectoryInTheNameOfAFileIsGivenAlone(t *testing.T) {
+// A directory whose names cannot be listed is an error, and not one with
+// nothing in it: what it holds would be left with nothing said.
+func TestADirectoryThatCannotBeListedIsNotGivenAsEmpty(t *testing.T) {
 	opts, _ := onLinux(t, false)
-	at := filepath.Join(opts.StateDir, "mode.json")
-	must(t, os.MkdirAll(filepath.Join(at, "deep"), 0o700))
-	must(t, handsOver(t.Context(), opts, &fakeRunner{}))
-	if it, in := whose(t, opts, at), whose(t, opts, filepath.Join(at, "deep")); it != serviceUID || in != 0 {
-		t.Errorf("the directory is uid %d's and what is in it uid %d's, want %d and 0", it, in, serviceUID)
+	g, dir, err := opts.withDefaults().toGive(t.Context(), &fakeRunner{}, nil)
+	must(t, err)
+	must(t, dir.Close())
+	for name, give := range map[string]func(*os.File) error{"the state directory": g.clients, "one in it": g.below} {
+		if err := give(dir); err == nil {
+			t.Errorf("%s was given as one with nothing in it", name)
+		}
+	}
+}
+
+// A directory by the name of a file of this program's, or of one it had not
+// finished, is given, and what is in it is not.
+func TestADirectoryInTheNameOfAFileIsGivenAlone(t *testing.T) {
+	for _, name := range []string{"mode.json", unfinished} {
+		opts, _ := onLinux(t, false)
+		at := filepath.Join(opts.StateDir, name)
+		must(t, os.MkdirAll(filepath.Join(at, "deep"), 0o700))
+		must(t, handsOver(t.Context(), opts, &fakeRunner{}))
+		if it, in := whose(t, opts, at), whose(t, opts, filepath.Join(at, "deep")); it != serviceUID || in != 0 {
+			t.Errorf("%s is uid %d's and what is in it uid %d's, want %d and 0", name, it, in, serviceUID)
+		}
 	}
 }
 

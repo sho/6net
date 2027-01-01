@@ -1682,6 +1682,10 @@ the unit as they were, and starts the service again if it stopped it. One that
 fails after that leaves the service stopped, and the same install run again goes
 on from there.
 
+A state directory the install makes has mode 0711 whatever the umask. One that
+is there keeps its mode, except that an install that stages an enrollment in it
+sets it to 0711, as the client does whenever it writes there.
+
 The log directory is never refused, since the daemon's output goes to the
 journal. One that is there is left as it is. One the install makes belongs to
 the account the daemon runs as, and one made for the service user has mode 0755

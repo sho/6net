@@ -348,20 +348,30 @@ func (s *Store) names() ([]string, error) {
 	return again.Readdirnames(-1)
 }
 
-// Under is every name under a store's directory, those in the directories
-// in it included, as paths from it and in one order. A link is a name, and
-// what it leads to is not looked at. In a held store it is read as
-// removeAllAt deletes: each directory is opened in the one above it, so
-// every name is of the directory that is held.
+// Under is every name the daemon's state has under a store's directory, those
+// in the directories in it included, as paths from it and in one order: the
+// store's own (Names), what it had not finished writing (Unfinished) and the
+// engine's directory. Any other name in the directory is another program's or
+// the command's, and is not answered, looked at or gone into.
+//
+// A link is a name, and what it leads to is not looked at. In a held store it
+// is read as removeAllAt deletes: each directory is opened in the one above it,
+// so every name is of the directory that is held.
 func Under(s *Store) ([]string, error) {
 	var all []string
 	dir, ok := s.at()
 	if !ok {
-		err := filepath.WalkDir(s.Dir, func(path string, _ fs.DirEntry, err error) error {
+		err := filepath.WalkDir(s.Dir, func(path string, entry fs.DirEntry, err error) error {
 			if err != nil || path == s.Dir {
 				return err
 			}
 			name, err := filepath.Rel(s.Dir, path)
+			if filepath.Dir(path) == s.Dir && !daemons(name) {
+				if entry.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
 			all = append(all, name)
 			return err
 		})
@@ -373,10 +383,16 @@ func Under(s *Store) ([]string, error) {
 	return all, err
 }
 
+// daemons reports whether name, in a state directory, is one of the daemon's
+// state.
+func daemons(name string) bool {
+	return name == TSNetDir || slices.Contains(Names(), name) || Unfinished(name)
+}
+
 // namesUnder adds to all what is under the directory name in the open
 // directory dir, each with within before it. A name that is gone by the time
 // it is looked at is an error: the listing is of a directory that changed as
-// it was read.
+// it was read. At the top, where within is "", it is of the daemon's state alone.
 func namesUnder(dir int, name, within string, all *[]string) error {
 	fd, err := openat(dir, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW)
 	if err != nil {
@@ -389,6 +405,9 @@ func namesUnder(dir int, name, within string, all *[]string) error {
 		return err
 	}
 	for _, entry := range names {
+		if within == "" && !daemons(entry) {
+			continue
+		}
 		path := filepath.Join(within, entry)
 		*all = append(*all, path)
 		var st unix.Stat_t

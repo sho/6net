@@ -728,6 +728,32 @@ func TestADiscardThatStopsPartWayIsFinishedByTheSameCommand(t *testing.T) {
 	}
 }
 
+// Another program at work in the same directory is no sign that a discard
+// removed anything: what it writes between the two listings is not in them, and
+// a directory of its that cannot be read is not opened.
+func TestADiscardIsNotToldByAnotherProgramsFiles(t *testing.T) {
+	opts, runner, _ := replacing(t, "linux")
+	must(t, os.RemoveAll(filepath.Join(opts.StateDir, state.TSNetDir)))
+	inTheWayOfTheDiscard(t, opts.StateDir)
+	jobs := filepath.Join(opts.StateDir, "jobs")
+	must(t, os.Mkdir(jobs, 0o700))
+	store := &state.Store{Dir: opts.StateDir}
+	before, err := holds(store)
+	must(t, err)
+	must(t, os.WriteFile(filepath.Join(jobs, "43"), nil, 0o600))
+	if after, err := holds(store); err != nil || after != before {
+		t.Errorf("the listing is\n%s (%v)\nand was\n%s", after, err, before)
+	}
+
+	must(t, os.Chmod(jobs, 0))
+	t.Cleanup(func() { os.Chmod(jobs, 0o700) })
+	err = Install(t.Context(), opts, runner)
+	says(t, err, "Nothing in "+opts.StateDir+" was changed", "was started again on the identity it had")
+	if got := ranLast(runner); got != "systemctl start 6net-connector" {
+		t.Errorf("the last command was %q, want the service started again", got)
+	}
+}
+
 // A discard refused at the first thing it would remove, for root as for
 // anybody: nothing is gone, so the service is started again, on a directory
 // that has been let go, and the refusal says nothing was changed.

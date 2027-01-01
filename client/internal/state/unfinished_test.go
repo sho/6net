@@ -30,7 +30,7 @@ func TestUnfinishedIsAFileTheStoreWasWriting(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"", ".", "..", "...", ".1", "..1", "node.json.1", ".node.json", ".node.json.", ".node.json.tmp", ".node.json.1a", ".node.json.-1",
-		".node.json.1.2", ".node.json/1", ".machine.json.1", ".tailscale.1", "...attach.offer.1", ".attach.offer.", ".attach.offer.x", ".attach.offers.1", "attach.offer.1", "..node.json.1"} {
+		".node.json.1.2", ".node.json.007", ".node.json.4294967296", ".node.json.+1", "node.json.7", "xnode.json.7", ".node.json/1", ".machine.json.1", ".tailscale.1", "...attach.offer.1", ".attach.offer.", ".attach.offer.x", ".attach.offers.1", "attach.offer.1", "..node.json.1"} {
 		if Unfinished(name) {
 			t.Errorf("%q is one", name)
 		}
@@ -129,5 +129,80 @@ func TestTheStoreWritesByUnfinishedNames(t *testing.T) {
 	slices.Sort(ways)
 	if want := []string{`"." + enrollmentFile + "."`, `"." + name + ".*"`, `attachOfferPrefix + "*"`}; !slices.Equal(ways, want) {
 		t.Errorf("the store makes files by %q, want %q", ways, want)
+	}
+}
+
+// What is deleted as an offer a command left is what this program names one by,
+// and no other program's name that begins as one does.
+func TestOnlyAnOfferIsDiscardedAsOne(t *testing.T) {
+	s := &Store{Dir: t.TempDir()}
+	theirs := []string{"..attach.offer.old", ".attach.offer.", ".attach.offer.7.bak", ".attach.offer.notes", ".attach.offers"}
+	for _, name := range append(staleNames(), theirs...) {
+		must(t, os.WriteFile(filepath.Join(s.Dir, name), nil, 0o600))
+	}
+	must(t, s.PurgeAttach())
+	names, err := s.names()
+	must(t, err)
+	slices.Sort(names)
+	if !slices.Equal(names, theirs) {
+		t.Errorf("left %q, want %q", names, theirs)
+	}
+}
+
+// Under is of the daemon's state, and another program's directory in the same
+// place is not opened: one that cannot be read is no error.
+func TestUnderIsOfTheDaemonsStateAlone(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	want := []string{".node.json.7", nodeFile, TSNetDir, filepath.Join(TSNetDir, "jobs"), filepath.Join(TSNetDir, "jobs", "file")}
+	must(t, os.MkdirAll(filepath.Join(dir, TSNetDir, "jobs"), 0o700))
+	for _, name := range []string{"jobs", LoginDir} {
+		must(t, os.Mkdir(filepath.Join(dir, name), 0o700))
+		must(t, os.WriteFile(filepath.Join(dir, name, "file"), nil, 0o600))
+		must(t, os.Chmod(filepath.Join(dir, name), 0))
+		t.Cleanup(func() { os.Chmod(filepath.Join(dir, name), 0o700) })
+	}
+	for _, name := range []string{".node.json.7", nodeFile, "machine.json", filepath.Join(TSNetDir, "jobs", "file")} {
+		must(t, os.WriteFile(filepath.Join(dir, name), nil, 0o600))
+	}
+	held, err := Hold(dir)
+	must(t, err)
+	defer held.Close()
+	for name, s := range map[string]*Store{"held": held, "by its name": {Dir: dir}} {
+		if got, err := Under(s); err != nil || !slices.Equal(got, want) {
+			t.Errorf("%s: Under = %q, %v, want %q", name, got, err, want)
+		}
+	}
+}
+
+// Every name the store writes a file by is a constant named as one, which is
+// what Names is held to (supervise's TestTheLookKnowsEveryNameOfTheStateStore).
+func TestTheStoreWritesByTheNamesItHas(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	must(t, err)
+	wrote := 0
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		set := token.NewFileSet()
+		tree, err := parser.ParseFile(set, file, nil, parser.SkipObjectResolution)
+		must(t, err)
+		ast.Inspect(tree, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if f, ok := call.Fun.(*ast.SelectorExpr); !ok || f.Sel.Name != "writeJSON" && f.Sel.Name != "writeDurable" {
+				return true
+			}
+			wrote++
+			if name, ok := call.Args[0].(*ast.Ident); !ok || !strings.HasSuffix(name.Name, "File") {
+				t.Errorf("%s writes a file by something else than a constant of this package's named ...File", set.Position(call.Pos()))
+			}
+			return true
+		})
+	}
+	if wrote == 0 {
+		t.Error("found nothing that writes")
 	}
 }

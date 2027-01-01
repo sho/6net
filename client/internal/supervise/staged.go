@@ -959,7 +959,9 @@ func (r *stagedRun) unchanged(cause error, advice string) error {
 	return fmt.Errorf("%w. %s %s, which this install had stopped, was started again %s.%s%s", cause, kept, r.opts.Label, on, r.w.stays(startedAgain), advice)
 }
 
-// holds is every name under a store's directory, as one string. It is taken
+// holds is every name the daemon's state has under a store's directory, as one
+// string (state.Under). Another program's names are not among them: it may be at
+// work there, and its directories are not opened. It is taken
 // before a discard and after one that failed, to tell a discard that was
 // refused at the first thing it would have removed from one that stopped
 // part of the way.

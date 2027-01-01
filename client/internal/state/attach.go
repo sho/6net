@@ -53,12 +53,17 @@ const (
 	attachLockFile    = ".attach.lock"
 )
 
-// What an earlier version of this program could leave where a command stopped
-// between writing an offer and leaving it.
-var attachOfferLeftovers = []string{attachOfferOnce, "." + attachOfferOnce + ".*", attachOfferPrefix + "*"}
-
-// attachOfferOnce is the name an earlier version wrote every offer by.
+// attachOfferOnce is the name an earlier version left every offer by.
 const attachOfferOnce = ".attach.offer"
+
+// offered reports whether name is one an offer has, or had in an earlier version
+// of this program, until it is left: what stays where a command stopped between
+// writing an offer and leaving it. Any other name is not this program's to
+// delete.
+func offered(name string) bool {
+	of, ok := numbered(name)
+	return name == attachOfferOnce || ok && (of+"." == attachOfferPrefix || of == "."+attachOfferOnce)
+}
 
 // ErrAttachPending reports that a handoff is already waiting to be taken.
 var ErrAttachPending = errors.New("an enrolment is already waiting for the daemon")
@@ -407,13 +412,7 @@ func (s *Store) discardOffers(age time.Duration) error {
 		return fmt.Errorf("looking for stale enrolment files: %w", err)
 	}
 	for _, name := range names {
-		offer := false
-		for _, pattern := range attachOfferLeftovers {
-			if matched, _ := filepath.Match(pattern, name); matched {
-				offer = true
-			}
-		}
-		if !offer {
+		if !offered(name) {
 			continue
 		}
 		if age > 0 {

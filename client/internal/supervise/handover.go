@@ -99,7 +99,7 @@ func (o Options) makeDirectories(ctx context.Context, runner Runner, p platform,
 		}
 	}
 	if makeState {
-		if err := os.MkdirAll(o.StateDir, 0o711); err != nil {
+		if err := mkStateDir(o.StateDir); err != nil {
 			return fmt.Errorf("supervise: creating %s: %w", o.StateDir, err)
 		}
 	}
@@ -107,6 +107,31 @@ func (o Options) makeDirectories(ctx context.Context, runner Runner, p platform,
 		return err
 	}
 	return o.makeLogDir(ctx, p)
+}
+
+// mkStateDir makes the state directory where there is none, and the directories
+// above it that are missing. The one it makes has mode 0711 whatever the umask,
+// so that status.json in it can be opened by its name and nothing in it listed.
+// One that is there keeps the mode it has.
+func mkStateDir(dir string) error {
+	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+		return os.MkdirAll(dir, 0o711) // There, or why it cannot be.
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), 0o711); err != nil {
+		return err
+	}
+	switch err := os.Mkdir(dir, 0o711); {
+	case errors.Is(err, fs.ErrExist):
+		return os.MkdirAll(dir, 0o711) // Made by another since.
+	case err != nil:
+		return err
+	}
+	made, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer made.Close()
+	return made.Chmod(0o711)
 }
 
 // daemonsAccount is who the daemon on Linux runs as, and the service user's

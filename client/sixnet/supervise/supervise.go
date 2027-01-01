@@ -269,8 +269,8 @@ func CheckDirectories(opts Options) error { return internal.CheckDirectories(opt
 // looked at first, and one that CheckDirectories would refuse is refused with
 // the same error, with no account and no directory made and nothing given. Then:
 //
-//   - the state directory is made where there is none (mode 0711), and on
-//     Linux is given to the daemon's account with the client's own files in it,
+//   - the state directory is made where there is none, with mode 0711
+//     whatever the umask, and on Linux is given to the daemon's account with the client's own files in it,
 //     as ErrUntrustedDirectory says. One of those that the caller wrote there
 //     as root, an enrollment for one, is the daemon's from then on. A file by
 //     another name is left as it is. A mode is never changed. With

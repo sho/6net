@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/sho/6net/client/internal/product"
@@ -57,18 +58,22 @@ const LoginDir = "accounts"
 // for the daemon (OfferAttach). A program that is stopped as it writes leaves
 // one behind, and nothing opens it after.
 func Unfinished(name string) bool {
-	if name == attachOfferOnce {
+	if offered(name) {
 		return true
 	}
+	of, ok := numbered(name)
+	return ok && strings.HasPrefix(of, ".") && slices.Contains(Names(), of[1:])
+}
+
+// numbered is what comes before the last dot of name, where a number comes
+// after it as os.CreateTemp and createIn write one: 32 bits, in decimal.
+func numbered(name string) (of string, ok bool) {
 	dot := strings.LastIndexByte(name, '.')
-	if dot < 1 || name[0] != '.' {
-		return false
+	if dot < 0 {
+		return "", false
 	}
-	of, number := name[1:dot], name[dot+1:]
-	if number == "" || strings.Trim(number, "0123456789") != "" {
-		return false
-	}
-	return slices.Contains(Names(), of) || of == attachOfferOnce || "."+of == attachOfferOnce
+	n, err := strconv.ParseUint(name[dot+1:], 10, 32)
+	return name[:dot], err == nil && strconv.FormatUint(n, 10) == name[dot+1:]
 }
 
 // Store is one state directory.
