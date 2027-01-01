@@ -1978,11 +1978,40 @@ everywhere: an error that is `state.ErrBusy`
 | `6net join` and `6net login` adding a device that is on 6net already | The enrollment is left for the daemon that holds the directory. When what holds it takes none, exit 75 after about five seconds ([below](#one-device-more-than-one-organization)). |
 | `6net-gateway` | Exit 75. |
 | `supervise.Install` with an enrollment to stage | `state.ErrBusy`, 75, with nothing in the directory changed and the service started again if the install had stopped it ([below](#an-install-that-stages-an-enrollment)). |
+| The service that `6net install` has just started, on Linux | The install ends with exit code 6, with everything it does done ([below](#an-install-whose-daemon-is-kept-out)). |
 | `Client.Run`, `Client.Stage`, `Client.Leave`, `join.Run`, `egress.RunRelay`, `egress.RunProxy`, `embedded.Join`, `embedded.Rejoin` | An error for which `errors.Is(err, state.ErrBusy)` holds and `exitcodes.Of(err)` is 75. What to do with it is the caller's. |
 
 75 is none of the codes that mean do not start again (2, 3, 4 and 5), so a
 supervisor with `Restart=on-failure` starts the program again and finds the
 directory free once whatever held it is gone.
+
+#### An install whose daemon is kept out
+
+On Linux, an install that has started the service looks for a short while who has
+the lock on the state directory. Where another process has it, the install says
+which, and ends with exit code 6:
+
+```
+6net: supervise: io.6net.connector is installed and was started, and cannot run yet: process 4321 (name), of uid 998, holds the lock on its state directory, /var/lib/6net, and is no process of the service. Nothing was done to that process. End it, and the service runs: systemd starts it again every two seconds. Install need not be run again
+```
+
+The install is done by then, as the lines before that one say. The unit is
+written and the service is enabled and started. Stop the process it names, and the
+daemon comes up within a few seconds. Where that process has ended, another one
+has the directory open still, and the system does not say which: stop whatever
+was started from it.
+
+It is what the system's lock table says at the end of that while, and it may have
+changed by the time it is read. An install that ends with 0 has started the
+service, and whether the daemon runs is what `sudo 6net status` says. Where the table cannot be read, or
+whose a process is, a line that begins with `note:` says so, and the exit code is
+0. The install ends as soon as the daemon has its directory, and waits the whole
+of that while for a daemon that does not come up. It takes no lock itself. macOS
+has no such table, and an install there does not look.
+
+A program that embeds the client gets a `supervise.KeptOutError` from
+`supervise.Install` (`errors.As`), with the processes in `Holders`. It is not
+`state.ErrBusy`, which is an install that changed nothing.
 
 `logout` takes the lock before it asks the account, so one that ends busy
 has asked the account nothing and removed nothing, here or there: run it
@@ -3833,8 +3862,8 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   uninstall, a leave or a logout. A file that is named must be a regular file to
   be placed, is opened once, and is not held to anything.
 - `sixnet/exitcodes` — fatal vs retryable process exit vocabulary (`Wrap`, `Of`,
-  `OK`, `Usage`, `EnrollRefused`, `MaterialExpired`, `CapverTooOld`, `Restart`,
-  `Temporary`).
+  `OK`, `Usage`, `EnrollRefused`, `MaterialExpired`, `CapverTooOld`, `NotRunning`,
+  `Restart`, `Temporary`).
 
 Platform gateways should run the standalone `6net-gateway` binary / image
 (`cmd/6net-gateway`) rather than embedding a gateway subcommand.
@@ -3902,7 +3931,8 @@ directory held:
 9. It calls `Options.BeforeStart`, where the program that embeds the client set
    one.
 10. It writes the unit and has systemd read it, lets the lock go and starts the
-    service.
+    service. Then it looks who has the directory ([an install whose daemon is kept
+    out](#an-install-whose-daemon-is-kept-out)).
 
 The daemon is started on the directory's name, so the name is looked at again
 before and after the directory is given and before the start. Where it no longer

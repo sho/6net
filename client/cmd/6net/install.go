@@ -109,6 +109,11 @@ func installSays(err error) error {
 				"then enroll it again and run `sudo 6net install`.",
 			used.StateDir, terminal.Text(used.NodeID), beside, terminal.Text(used.EnrollmentID), used.Copy)}
 	}
+	// The install is done, and its daemon is not running: a code of its own.
+	var kept *supervise.KeptOutError
+	if errors.As(err, &kept) {
+		return exitcodes.Wrap(exitcodes.NotRunning, err)
+	}
 	if errors.Is(err, supervise.ErrUntrustedBinary) {
 		return &installRefused{cause: err, said: err.Error() + ", or use `6net join` instead"}
 	}

@@ -2,8 +2,12 @@ package state
 
 import (
 	"bufio"
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -49,11 +53,17 @@ type flockHeld struct {
 }
 
 // flocksHeld are the locks (flock) the system's lock table says are held, in
-// the table's order, and none when it cannot be read.
+// the table's order, and those that were read where it cannot be read to its end.
 func flocksHeld() []flockHeld {
+	all, _ := readFlocks()
+	return all
+}
+
+// readFlocks is flocksHeld with the error of a table that was not read whole.
+func readFlocks() ([]flockHeld, error) {
 	f, err := os.Open(procLocks)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer f.Close()
 	var all []flockHeld
@@ -83,7 +93,67 @@ func flocksHeld() []flockHeld {
 		}
 		all = append(all, flockHeld{pid: n, major: major, minor: minor, inode: inode})
 	}
-	return all
+	return all, lines.Err()
+}
+
+// lockedBy is LockedBy on Linux.
+func lockedBy(dir string) ([]LockHolder, error) {
+	fd, err := openat(unix.AT_FDCWD, dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW)
+	if err != nil {
+		return nil, fmt.Errorf("opening %s: %w", dir, err)
+	}
+	defer unix.Close(fd)
+	var d, file unix.Stat_t
+	if err := unix.Fstat(fd, &d); err != nil {
+		return nil, fmt.Errorf("looking at %s: %w", dir, err)
+	}
+	hasFile := true
+	if err := unix.Fstatat(fd, lockFile, &file, unix.AT_SYMLINK_NOFOLLOW); err == unix.ENOENT {
+		hasFile = false
+	} else if err != nil {
+		return nil, fmt.Errorf("looking at %s in %s: %w", lockFile, dir, err)
+	}
+	lines, err := readFlocks()
+	if err != nil {
+		return nil, fmt.Errorf("reading the system's lock table: %w", err)
+	}
+	var all []LockHolder
+	for _, line := range lines {
+		onDir := line.on(&d)
+		if !onDir && !(hasFile && line.on(&file)) {
+			continue
+		}
+		if i := slices.IndexFunc(all, func(h LockHolder) bool { return h.PID == line.pid }); i >= 0 {
+			all[i].Directory = all[i].Directory || onDir
+			continue
+		}
+		h := taker(line.pid)
+		h.Directory = onDir
+		all = append(all, h)
+	}
+	return all, nil
+}
+
+// taker is what any account may read of the process pid, which took a lock.
+func taker(pid int) LockHolder {
+	h := LockHolder{PID: pid, UID: -1}
+	of := filepath.Join(procDir, strconv.Itoa(pid))
+	status, err := os.ReadFile(filepath.Join(of, "status"))
+	h.Ended = errors.Is(err, fs.ErrNotExist)
+	for _, said := range strings.Split(string(status), "\n") {
+		// Uid: the real one, the effective, the saved and the file system's.
+		if fields := strings.Fields(said); len(fields) > 1 && fields[0] == "Uid:" {
+			if uid, err := strconv.Atoi(fields[1]); err == nil {
+				h.UID = uid
+			}
+		}
+	}
+	// The name is the process's own word for itself, and any account can give a
+	// process any name: the terminal's controls are taken out of it here, before it
+	// is anybody's to print.
+	name, _ := os.ReadFile(filepath.Join(of, "comm"))
+	h.Command = terminal.Text(strings.TrimSpace(string(name)))
+	return h
 }
 
 // on reports whether the line is about the file st is.
@@ -104,11 +174,7 @@ func holdersOf(d *os.File) []LockHolder {
 		if !line.on(&st) {
 			continue
 		}
-		// The name is the process's own word for itself, and any account
-		// can give a process any name: the terminal's controls are taken
-		// out of it here, before it is anybody's to print.
-		name, _ := os.ReadFile(filepath.Join(procDir, strconv.Itoa(line.pid), "comm"))
-		all = append(all, LockHolder{PID: line.pid, Command: terminal.Text(strings.TrimSpace(string(name)))})
+		all = append(all, taker(line.pid))
 	}
 	return all
 }

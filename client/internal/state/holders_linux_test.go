@@ -114,3 +114,60 @@ func TestHoldersNamesThisProcessOnceForADirectoryItHolds(t *testing.T) {
 		t.Fatalf("Holders = %v, want this process, %d, once", named, os.Getpid())
 	}
 }
+
+// LockedBy tells nobody from not knowing, and says of each process who runs it,
+// whether it has ended, and whether it has the directory itself.
+func TestLockedBySaysWhatIsKnownOfEach(t *testing.T) {
+	_, dir := stateDir(t)
+	file := filepath.Join(dir, lockFile)
+	must(t, os.WriteFile(file, nil, 0o600))
+	place := func(path string) string {
+		var st unix.Stat_t
+		must(t, unix.Lstat(path, &st))
+		return fmt.Sprintf("%02x:%02x:%d", unix.Major(uint64(st.Dev)), unix.Minor(uint64(st.Dev)), st.Ino)
+	}
+	wasLocks, wasDir := procLocks, procDir
+	defer func() { procLocks, procDir = wasLocks, wasDir }()
+	procDir = t.TempDir()
+	for pid, uids := range map[string]string{"21": "998\t0\t0\t0", "22": "0\t0\t0\t0"} {
+		must(t, os.Mkdir(filepath.Join(procDir, pid), 0o755))
+		must(t, os.WriteFile(filepath.Join(procDir, pid, "comm"), []byte("a\x1bb\n"), 0o644))
+		must(t, os.WriteFile(filepath.Join(procDir, pid, "status"), []byte("Name:\ta\nUid:\t"+uids+"\nGid:\t5\t5\t5\t5\n"), 0o644))
+	}
+	procLocks = filepath.Join(t.TempDir(), "locks")
+	must(t, os.WriteFile(procLocks, []byte(strings.Join([]string{
+		"1: FLOCK  ADVISORY  WRITE 21 " + place(file) + " 0 EOF",
+		"2: FLOCK  ADVISORY  WRITE 21 " + place(dir) + " 0 EOF",
+		"3: FLOCK  ADVISORY  WRITE 22 " + place(file) + " 0 EOF",
+		"4: POSIX  ADVISORY  WRITE 24 " + place(file) + " 0 EOF",
+		"5: FLOCK  ADVISORY  READ 23 " + place(dir) + " 0 EOF",
+		"5: -> FLOCK  ADVISORY  WRITE 25 " + place(dir) + " 0 EOF",
+	}, "\n")+"\n"), 0o644))
+	want := []LockHolder{
+		{PID: 21, Command: "a\uFFFDb", UID: 998, Directory: true},
+		{PID: 22, Command: "a\uFFFDb"},
+		{PID: 23, UID: -1, Ended: true, Directory: true},
+	}
+	if got, err := LockedBy(dir); err != nil || !slices.Equal(got, want) {
+		t.Errorf("LockedBy = %+v, %v, want %+v", got, err, want)
+	}
+
+	// A file by a link's name is not the directory's.
+	elsewhere := filepath.Join(t.TempDir(), "elsewhere")
+	must(t, os.Rename(file, elsewhere))
+	must(t, os.Symlink(elsewhere, file))
+	if got, err := LockedBy(dir); err != nil || len(got) != 2 || !got[0].Directory || !got[1].Directory {
+		t.Errorf("with a link for the lock file, LockedBy = %+v, %v", got, err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	must(t, os.Symlink(dir, link))
+	for name, at := range map[string]string{"a link": link, "nothing": dir + "-not"} {
+		if got, err := LockedBy(at); err == nil {
+			t.Errorf("for %s, LockedBy = %+v", name, got)
+		}
+	}
+	procLocks += "-not"
+	if got, err := LockedBy(dir); err == nil {
+		t.Errorf("with no table, LockedBy = %+v", got)
+	}
+}

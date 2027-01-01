@@ -1010,6 +1010,8 @@ func isLink(dir string) bool {
 // (Options.change) stops the daemon and holds the directory as well, with an
 // enrolment or without (installChanged): the service runs by the unit it has
 // until the directory is root's, and the unit is written after that.
+//
+// The last thing it does is to look who has the directory (keptOut).
 func Install(ctx context.Context, opts Options, runner Runner) error {
 	opts = opts.withDefaults()
 	if opts.BinaryPath != "" && opts.PlaceBinary != "" {
@@ -1305,6 +1307,9 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 			fmt.Fprintf(opts.Out, "stopped %s before anything in %s was changed and started it after, so it comes up on the enrollment just staged and nothing was changed under a daemon that was running\n", opts.Label, opts.StateDir)
 		}
 		fmt.Fprintf(opts.Out, "%s is now supervised and will come back after a reboot, a crash and a binary swap\n", opts.Label)
+		if kept := opts.keptOut(ctx, filepath.Base(p.unitPath)); kept != nil {
+			return errors.Join(kept, err)
+		}
 		return err
 	}
 
@@ -1346,7 +1351,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		fmt.Fprintf(opts.Out, "bootstrapped %s afresh, so the supervisor spawns it again rather than refusing every thirty seconds\n", opts.Label)
 	}
 	fmt.Fprintf(opts.Out, "%s is now supervised and will come back after a reboot, a crash and a binary swap\n", opts.Label)
-	return nil
+	return opts.keptOut(ctx, filepath.Base(p.unitPath))
 }
 
 // replaceUnit writes a unit whole or not at all. The service is stopped by then,
@@ -2267,7 +2272,7 @@ func (o Options) holders(dir string) []state.LockHolder {
 	}
 	var named []state.LockHolder
 	for _, pid := range o.Holders(dir) {
-		named = append(named, state.LockHolder{PID: pid})
+		named = append(named, state.LockHolder{PID: pid, UID: -1})
 	}
 	return named
 }
