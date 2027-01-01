@@ -677,42 +677,23 @@ type soFar struct {
 	// given says that something was given.
 	given bool
 	// left is everything that was left, whether or not it was named on Out.
-	left []leftThere
+	left []Left
 }
 
-// leftThere is one thing that was not given: where it is, by its path from the
-// state directory, and why.
-type leftThere struct {
-	path string
-	why  whyLeft
-	// uid is whose it is.
-	uid uint32
-	// dir says it is a directory. Nothing in it was given either.
-	dir bool
-}
-
-type whyLeft int
-
-const (
-	thirdAccounts whyLeft = iota
-	symbolicLink
-	device
-	otherName
-)
-
-func (l leftThere) says() string {
-	switch l.why {
-	case symbolicLink:
+// says is why it was left, as Out is told.
+func (l Left) says() string {
+	switch l.Why {
+	case LeftLink:
 		return "it is a symbolic link"
-	case device:
+	case LeftDevice:
 		return "it is a device"
-	case otherName:
+	case LeftSecondName:
 		return "it has another name as well"
 	}
-	if l.dir {
-		return fmt.Sprintf("it is a directory owned by uid %d, and nothing in it was given either", l.uid)
+	if l.Dir {
+		return fmt.Sprintf("it is a directory owned by uid %d, and nothing in it was given either", l.UID)
 	}
-	return fmt.Sprintf("it is owned by uid %d", l.uid)
+	return fmt.Sprintf("it is owned by uid %d", l.UID)
 }
 
 // toTheUser gives the service user the state directory: what is this program's
@@ -884,12 +865,12 @@ func (g giving) entry(in *os.File, name string, below bool) error {
 	case err != nil:
 		return err
 	case !changes && uid != uint32(g.uid):
-		g.left(at, leftThere{why: thirdAccounts, uid: uid})
+		g.left(at, Left{Why: LeftThirdAccount, UID: uid})
 		return nil
 	case !changes:
 		return nil
 	case st.Nlink > 1:
-		g.left(at, leftThere{why: otherName, uid: uid})
+		g.left(at, Left{Why: LeftSecondName, UID: uid})
 		return nil
 	}
 	return g.give(f)
@@ -913,7 +894,7 @@ func (g giving) under(in *os.File, name string, below bool) error {
 		return err
 	}
 	if !changes && uid != uint32(g.uid) {
-		g.left(dir.Name(), leftThere{why: thirdAccounts, uid: uid, dir: true})
+		g.left(dir.Name(), Left{Why: LeftThirdAccount, UID: uid, Dir: true})
 		return nil
 	}
 	if changes && g.d.root {
@@ -935,17 +916,17 @@ func (g giving) under(in *os.File, name string, below bool) error {
 // neverGiven reports whether st is of a thing that is given to nobody, a link
 // or a device, and says that it is left where it is not the account's already.
 func (g giving) neverGiven(at string, st *unix.Stat_t) bool {
-	var why whyLeft
+	var why LeftReason
 	switch st.Mode & unix.S_IFMT {
 	case unix.S_IFREG, unix.S_IFSOCK, unix.S_IFIFO:
 		return false
 	case unix.S_IFLNK:
-		why = symbolicLink
+		why = LeftLink
 	default:
-		why = device
+		why = LeftDevice
 	}
 	if uid := g.l.owner(at, st.Uid); uid != uint32(g.uid) {
-		g.left(at, leftThere{why: why, uid: uid})
+		g.left(at, Left{Why: why, UID: uid})
 	}
 	return true
 }
@@ -957,8 +938,8 @@ const mostLeft = 20
 // left keeps that what is at a path was not given, and says so: once for an
 // install, however often it gives the directory, and up to as many as are named
 // (leftMore).
-func (g giving) left(at string, l leftThere) {
-	l.path, _ = filepath.Rel(g.top, at)
+func (g giving) left(at string, l Left) {
+	l.Path, _ = filepath.Rel(g.top, at)
 	g.so.left = append(g.so.left, l)
 	if line := g.leftLine(l); !g.told[line] && len(g.told) < mostLeft {
 		g.say(line)
@@ -967,8 +948,8 @@ func (g giving) left(at string, l leftThere) {
 
 // leftLine is what is said of a thing that was left. Who named it may be
 // anybody, so the name is made fit to print.
-func (g giving) leftLine(l leftThere) string {
-	return fmt.Sprintf("left %s as it is, and did not give it to %s: %s\n", terminal.Text(path.Join(g.top, l.path)), g.to, l.says())
+func (g giving) leftLine(l Left) string {
+	return fmt.Sprintf("left %s as it is, and did not give it to %s: %s\n", terminal.Text(path.Join(g.top, l.Path)), g.to, l.says())
 }
 
 // leftMore says how many things were left and not named, where there are any.

@@ -576,23 +576,23 @@ func TestWhatIsLeftIsKept(t *testing.T) {
 			belongs(serviceUID, append(strings.Split(everything(t, opts.StateDir), "\n"), opts.StateDir)...)
 		}
 		belongs(person, in("accounts/person"), in("accounts/theirs"))
-		want := []leftThere{
-			{path: unfinished, why: otherName, uid: from},
-			{path: "accounts/link", why: symbolicLink, uid: from},
-			{path: "accounts/person", why: thirdAccounts, uid: person},
-			{path: "accounts/theirs", why: thirdAccounts, uid: person, dir: true},
+		want := []Left{
+			{Path: unfinished, Why: LeftSecondName, UID: from},
+			{Path: "accounts/link", Why: LeftLink, UID: from},
+			{Path: "accounts/person", Why: LeftThirdAccount, UID: person},
+			{Path: "accounts/theirs", Why: LeftThirdAccount, UID: person, Dir: true},
 		}
 		for i := range mostLeft {
 			name := fmt.Sprintf("accounts/z-%02d", i)
 			must(t, os.Symlink("anywhere", in(name)))
 			belongs(from, in(name))
-			want = append(want, leftThere{path: name, why: symbolicLink, uid: from})
+			want = append(want, Left{Path: name, Why: LeftLink, UID: from})
 		}
 		g, dir, err := opts.withDefaults().toGive(t.Context(), &fakeRunner{}, nil)
 		must(t, err)
 		defer dir.Close()
 		must(t, g.clients(dir))
-		slices.SortFunc(g.so.left, func(a, b leftThere) int { return strings.Compare(a.path, b.path) })
+		slices.SortFunc(g.so.left, func(a, b Left) int { return strings.Compare(a.Path, b.Path) })
 		if !slices.Equal(g.so.left, want) {
 			t.Errorf("interface %t: kept %+v\nwant %+v", iface, g.so.left, want)
 		}

@@ -144,6 +144,10 @@ var (
 	// while the install ran, with the daemon stopped and before the state
 	// directory is changed: the service is then started again.
 	ErrJoinBegun = internal.ErrJoinBegun
+	// ErrStateNotGiven is GiveNames refused, with nothing changed, because the
+	// state directory is missing or is not yet the account's that the daemon
+	// runs as.
+	ErrStateNotGiven = internal.ErrStateNotGiven
 )
 
 type (
@@ -175,6 +179,28 @@ type (
 	// before anything is written, and carries the node the machine is, if
 	// it is one (errors.As).
 	OutdatedEnrollmentError = internal.OutdatedEnrollmentError
+	// OwnName is one name in the state directory that GiveNames gives: one
+	// element of a path, and whether everything under it is given too.
+	OwnName = internal.OwnName
+	// Left is one thing GiveNames did not give: where it is, from the state
+	// directory, and why.
+	Left = internal.Left
+	// LeftReason is why a thing was not given.
+	LeftReason = internal.LeftReason
+)
+
+// Why GiveNames left a thing as it was.
+const (
+	// LeftThirdAccount is a thing that is neither root's nor the service
+	// user's. Left.UID says whose, and of a directory nothing in it was given
+	// either (Left.Dir).
+	LeftThirdAccount = internal.LeftThirdAccount
+	// LeftLink is a symbolic link. What it leads to was not looked at.
+	LeftLink = internal.LeftLink
+	// LeftDevice is a device.
+	LeftDevice = internal.LeftDevice
+	// LeftSecondName is a file that has a second name somewhere, a hard link.
+	LeftSecondName = internal.LeftSecondName
 )
 
 // Install installs and activates the connector's system service unit.
@@ -290,4 +316,40 @@ func CheckDirectories(opts Options) error { return internal.CheckDirectories(opt
 // the daemon is root, and nothing is given.
 func PrepareDirectories(ctx context.Context, opts Options, runner Runner) error {
 	return internal.PrepareDirectories(ctx, opts, runner)
+}
+
+// GiveNames gives the account the daemon runs as what the caller keeps in the
+// state directory by names of its own, which Install and PrepareDirectories
+// leave as they are. It is run by root, with the options of Install. Of those,
+// StateDir, Label, Product and GOOS are what it goes by, and on Linux Interface
+// and Account.
+//
+// It is called once the directory is that account's, and not before: after
+// Install, or after PrepareDirectories for a daemon that runs as the service
+// user. ErrStateNotGiven is a directory that is not, and ErrUntrustedDirectory
+// one that CheckDirectories would refuse for whose it is or where.
+//
+// Each name is one element of a path, and not one of the client's own. Where
+// any is not so, nothing is given. A name with Below is given with everything
+// under it, and a directory without it is given alone. A name that is missing
+// is skipped.
+//
+// It gives by the rule Install has for the client's files. What is root's or
+// the service user's is given, by way of what was opened and through no link.
+// What is a third account's is left, and so are a link, a device and a file
+// with a second name. A mode and what a file holds are never changed.
+//
+// It answers everything that was left and is not the daemon's account's
+// already, each with why, and the caller decides what that means to it. Out is
+// told the same, where the first 20 are named. An error is what could not be
+// read or changed: what was left until then is answered with it, some of the
+// names may have been given, and it can be called again.
+//
+// It is for names the caller owns, and it says nothing of what they hold. In a
+// directory that is the service user's, nothing of root's that the account must
+// not have belongs under a name that is listed.
+//
+// On macOS the daemon is root, and nothing is given or answered.
+func GiveNames(ctx context.Context, opts Options, names []OwnName) ([]Left, error) {
+	return internal.GiveNames(ctx, opts, names)
 }
