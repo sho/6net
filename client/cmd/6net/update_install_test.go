@@ -199,6 +199,34 @@ func TestUpdateInstallsTheSignedReleaseAndRestartsTheService(t *testing.T) {
 }
 
 // A service a person stopped is not started by an update.
+// Between an install that gave root the state directory and the first status its
+// daemon writes, a release is still found where the daemon before was told of one.
+func TestUpdateFindsAReleaseWhereAnInstallKeptItsAddress(t *testing.T) {
+	self, _ := updatable(t)
+	store := &state.Store{Dir: os.Getenv("SIXNET_STATE_DIR")}
+	last, err := store.LoadStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.Open(store.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	if err := state.Opened(dir, store.Dir).UpdateAnew(state.UpdateStatus{ManifestURL: last.Update.ManifestURL}); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := cli(t, "update", "--check"); code != 0 || !strings.HasPrefix(out, "0.4.0 is available and this is 0.3.4\nverified: ") {
+		t.Errorf("update --check exited %d:\n%s", code, out)
+	}
+	if out, code := cli(t, "update"); code != 0 {
+		t.Fatalf("update exited %d:\n%s", code, out)
+	}
+	if got := says(t, self); !strings.HasPrefix(got, "6net 0.4.0 ") {
+		t.Errorf("the installed binary says %q", got)
+	}
+}
+
 func TestUpdateLeavesAStoppedServiceStopped(t *testing.T) {
 	self, h := updatable(t)
 	service := &recorder{stopped: true}

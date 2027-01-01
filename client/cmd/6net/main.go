@@ -40,7 +40,7 @@ const usage = `6net login [--label NAME] [--accounts-origin URL] [--no-browser] 
 6net status [--json]
 6net update [--check] [--pre]
 6net net check [--json] [--endpoints]
-6net install [--place-binary /usr/local/bin/6net] [--require-ingress-filter | --allow-unfiltered-interface]
+6net install [--place-binary /usr/local/bin/6net] [--expect-head URL] [--require-ingress-filter | --allow-unfiltered-interface]
 6net uninstall
 6net leave [--yes]
 6net version
@@ -73,6 +73,9 @@ gateway is let in. It is the home organization's service unless
 KIND@ORG=/absolute/socket names another, by id or slug: a name of the form of
 an id is read as an id and never as a slug.
 
+On Linux install asks before it runs a device as root that the 6net account has
+kept until now: the device names its own control server. Off a terminal, pass the
+address this machine's network uses with --expect-head.
 On Linux a node in interface mode runs behind the overlay ingress filter.
 --require-ingress-filter (SIXNET_REQUIRE_INGRESS_FILTER) stops it wherever
 the filter is not in place. --allow-unfiltered-interface
@@ -171,7 +174,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	cmd := args[0]
 	f := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	f.SetOutput(io.Discard)
-	var path, origin, dir, place, proxy, proxyPassword, carries string
+	var path, origin, dir, place, head, proxy, proxyPassword, carries string
 	var stage, userspace, iface, asJSON, yes, check, pre, shares, forwards, requireFilter, allowUnfiltered bool
 	const requireFilterUse = "in interface mode, refuse to run without the overlay ingress filter, in every case"
 	const allowUnfilteredUse = "in interface mode, start a joined node without the overlay ingress filter where it cannot be installed, whatever is known of how it last ran"
@@ -211,6 +214,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		f.BoolVar(&pre, "pre", false, "install a pre-release too")
 	case "install":
 		f.StringVar(&place, "place-binary", "", "install a root-owned copy at this absolute path")
+		f.StringVar(&head, "expect-head", "", "the control server this device is to use, for a device the 6net account has kept until now")
 		f.BoolVar(&requireFilter, "require-ingress-filter", false, requireFilterUse)
 		f.BoolVar(&allowUnfiltered, "allow-unfiltered-interface", false, allowUnfilteredUse)
 	case "leave":
@@ -283,7 +287,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 			"--require-ingress-filter (%s) and --allow-unfiltered-interface (%s) are both set: a node runs only behind the overlay ingress filter, or is allowed to run without it, and not both",
 			p.RequireFilterEnv, p.AllowUnfilteredEnv))
 	}
-	svc := sixnet.Service{Product: p, Output: stderr, RequireIngressFilter: requireFilter, AllowUnfilteredInterface: allowUnfiltered}
+	svc := sixnet.Service{Product: p, Output: stderr, ExpectHeadURL: head, RequireIngressFilter: requireFilter, AllowUnfilteredInterface: allowUnfiltered}
 	c := sixnet.Client{Product: p, Interface: !userspace, Socks5: proxy, Socks5PasswordFile: proxyPassword, ForwardShares: shares,
 		RequireIngressFilter: requireFilter, AllowUnfilteredInterface: allowUnfiltered}
 	if forwards {
@@ -327,7 +331,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		}
 		return svc.Cleanup()
 	case "install":
-		return installSays(installService(ctx, svc, place))
+		return deps.install(ctx, in, stderr, svc, place)
 	case "uninstall":
 		return deps.uninstallService(ctx, svc)
 	case "leave":
