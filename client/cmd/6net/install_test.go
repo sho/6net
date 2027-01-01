@@ -256,3 +256,17 @@ func TestNothingTheClientSaysNamesAReplaceFlag(t *testing.T) {
 		t.Fatalf("the usage text names --replace, or is not the usage text:\n%s", usage)
 	}
 }
+
+// An install whose own copy was not confirmed says so in the library's words,
+// which are this command's too, and ends with status 1: it has no status of
+// its own.
+func TestInstallSaysThatItsCopyWasNotConfirmed(t *testing.T) {
+	refusal := fmt.Errorf("supervise: %w; nothing was placed", supervise.ErrUnconfirmed)
+	err := installSays(refusal)
+	if !errors.Is(err, supervise.ErrUnconfirmed) || !strings.Contains(err.Error(), "the copy made of this program could not be confirmed as the build that is running; nothing was placed") {
+		t.Errorf("installSays = %v", err)
+	}
+	if code, coded := exitcodes.Of(err); coded {
+		t.Errorf("the refusal carries exit code %d, want none", code)
+	}
+}

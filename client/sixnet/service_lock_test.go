@@ -188,7 +188,7 @@ func TestAServiceWhoseDaemonHoldsNoLockIsTheOpenDirectorysService(t *testing.T) 
 			if err := os.WriteFile(cleanup, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			svc.self = func() (string, error) { return cleanup, nil }
+			svc.Executable = func() (string, error) { return cleanup, nil }
 			departure := (Client{Dir: dir}).Depart()
 			defer departure.Close()
 			held, err := state.Hold(dir)

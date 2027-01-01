@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/sho/6net/client/internal/thisbuild"
 )
 
 // The program a cleanup is run as is the one this process is running, and
@@ -26,9 +28,9 @@ func TestTheProgramStartsItselfAgainAfterItsFileIsGone(t *testing.T) {
 			os.Stdout.WriteString("the file could not be removed: " + err.Error() + "\n")
 			os.Exit(1)
 		}
-		program, err := running()
+		program, _, err := thisbuild.Program(t.Context(), "6net", io.Discard)
 		if err != nil {
-			os.Stdout.WriteString("running: " + err.Error() + "\n")
+			os.Stdout.WriteString("finding itself: " + err.Error() + "\n")
 			os.Exit(1)
 		}
 		cmd := exec.Command(program, only)

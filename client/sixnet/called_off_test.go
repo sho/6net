@@ -41,7 +41,7 @@ func TestAnUninstallThatHasBegunRestoresTheResolver(t *testing.T) {
 				t.Fatal(err)
 			}
 			service := serviceOn(dir)
-			service.self = func() (string, error) { return program, nil }
+			service.Executable = func() (string, error) { return program, nil }
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			runner := &calledOff{cancel: cancel}
@@ -76,7 +76,7 @@ func TestTheResolverCleanupIsInASessionOfItsOwn(t *testing.T) {
 		t.Fatal(err)
 	}
 	service := serviceOn(t.TempDir())
-	service.self = func() (string, error) { return in("6net"), nil }
+	service.Executable = func() (string, error) { return in("6net"), nil }
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	cleaned := make(chan error, 1)
