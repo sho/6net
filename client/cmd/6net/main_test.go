@@ -616,7 +616,7 @@ func TestServeExitsThreeOnceRevokedAndStatusSaysSo(t *testing.T) {
 func TestARefusedDaemonSaysToStartItAgain(t *testing.T) {
 	was := runClient
 	t.Cleanup(func() { runClient = was })
-	t.Setenv("PATH", os.Getenv("PATH")) // A start in interface mode changes it.
+	putBackTheEnvironment(t) // A start in interface mode settles it.
 	const says = ". Where a service runs this daemon, start it again once that is mended by hand\n"
 	usage := func(err error) error { return exitcodes.Wrap(exitcodes.Usage, err) }
 	for what, tc := range map[string]struct {

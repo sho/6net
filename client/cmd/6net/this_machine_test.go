@@ -96,7 +96,7 @@ func TestACommandAsksTheMachineInOnePlace(t *testing.T) {
 	was := runClient
 	t.Cleanup(func() { runClient = was })
 	runClient = func(context.Context, sixnet.Client) error { return nil }
-	t.Setenv("PATH", os.Getenv("PATH")) // A start in interface mode changes it.
+	putBackTheEnvironment(t) // A start in interface mode settles it.
 
 	owner, cleanup := asked.owner.Load(), asked.cleanup.Load()
 	var out bytes.Buffer
