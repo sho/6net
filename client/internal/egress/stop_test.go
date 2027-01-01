@@ -48,6 +48,14 @@ func (c slow) Close() error {
 	return c.TCPConn.Close()
 }
 
+// slowly is a client whose connection is slow.
+func (d *door) slowly(from netip.Addr) *net.TCPConn {
+	d.t.Helper()
+	client, here := d.comes(from)
+	d.hands <- slow{here.(arrived), new(sync.Once), make(chan struct{})}
+	return client
+}
+
 // A request that has no answer when the relay leaves gets none, wherever it had
 // come to. The work for it ends at once. Its client is among those that are to
 // be told, and is reset when it is its turn and not before. Nothing closes the
@@ -97,8 +105,7 @@ func TestARequestWithNoAnswerIsResetInItsTurn(t *testing.T) {
 				reached, ended = c.hold(d)
 			}
 			go d.Serve(d.hands)
-			client, here := d.comes(clientAt(0))
-			d.hands <- slow{here.(arrived), new(sync.Once), make(chan struct{})}
+			client := d.slowly(clientAt(0))
 			say(t, client, c.says)
 			if reached != nil {
 				<-reached

@@ -543,7 +543,7 @@ func (r *Relay) refuse(c net.Conn, code int, reason string) {
 // is none for it. It looks and takes under one lock, so requests that arrive
 // together cannot pass the limit between them, and c is counted as one or the
 // other throughout. waits is false for a connection that has given way to
-// another: it is reset already, and is to have nothing.
+// another: it is to be reset, and is to have nothing.
 func (r *Relay) take(c net.Conn, client netip.Addr) (full string, waits bool) {
 	most, each := r.max, r.each
 	if most == 0 {
@@ -688,6 +688,8 @@ func (r *Relay) handle(client net.Conn) {
 	// read its refusal can ask again at once.
 	full, waits := r.take(client, src)
 	if !waits {
+		// Whoever had it give way resets it too, and may not have come to that.
+		carry.Reset(client)
 		return
 	}
 	if full != "" {
