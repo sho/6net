@@ -69,18 +69,34 @@ func TestAStateDirectoryPrepareDirectoriesMakesIs0711(t *testing.T) {
 	}
 }
 
-// It keeps that mode where it is given to root with what is in it.
-func TestAStateDirectoryIs0711AfterAChangeToRoot(t *testing.T) {
+// So have the directories above it that are made with it: the daemon's account
+// gets to its state directory through them.
+func TestTheDirectoriesMadeAboveAStateDirectoryAre0711(t *testing.T) {
+	underUmasks(t, "two", func(t *testing.T) {
+		top := t.TempDir()
+		opts := Options{StateDir: filepath.Join(top, "a", "b", "state")}
+		must(t, mkStateDir(opts.StateDir))
+		for opts.StateDir != top {
+			hasMode(t, opts, 0o711)
+			opts.StateDir = filepath.Dir(opts.StateDir)
+		}
+	})
+}
+
+// It keeps that mode where it is given to the other account with what is in it.
+func TestAStateDirectoryIs0711AfterAChange(t *testing.T) {
 	for name, stages := range map[string]bool{"nothing staged": false, "an enrollment staged": true} {
-		underUmasks(t, name, func(t *testing.T) {
-			m := changes(t)
-			must(t, os.Chmod(m.opts.StateDir, 0o711))
-			if stages {
-				m.stages(t)
-			}
-			must(t, Install(t.Context(), m.opts, m.runner))
-			m.finished(t)
-			hasMode(t, m.opts, 0o711)
+		bothWays(t, name, func(t *testing.T, changes func(*testing.T) *changing) {
+			underUmasks(t, name, func(t *testing.T) {
+				m := changes(t)
+				must(t, os.Chmod(m.opts.StateDir, 0o711))
+				if stages {
+					m.stages(t)
+				}
+				must(t, Install(t.Context(), m.opts, m.runner))
+				m.finished(t)
+				hasMode(t, m.opts, 0o711)
+			})
 		})
 	}
 }
@@ -119,12 +135,14 @@ func TestAnInstallWithNothingToStageLeavesTheModeOfAStateDirectoryThatIsThere(t 
 		}
 	}
 	for _, mode := range foundModes {
-		underUmasks(t, fmt.Sprintf("given to root, %04o", mode), func(t *testing.T) {
-			m := changes(t)
-			must(t, os.Chmod(m.opts.StateDir, mode))
-			must(t, Install(t.Context(), m.opts, m.runner))
-			m.finished(t)
-			hasMode(t, m.opts, mode)
+		bothWays(t, fmt.Sprintf("given, %04o", mode), func(t *testing.T, changes func(*testing.T) *changing) {
+			underUmasks(t, "given", func(t *testing.T) {
+				m := changes(t)
+				must(t, os.Chmod(m.opts.StateDir, mode))
+				must(t, Install(t.Context(), m.opts, m.runner))
+				m.finished(t)
+				hasMode(t, m.opts, mode)
+			})
 		})
 	}
 }

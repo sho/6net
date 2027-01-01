@@ -446,9 +446,12 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 			logger.Printf(format, args...)
 		}
 	}
-	// As root, the engine runs the system's commands by name from here on.
+	// As root, the engine runs the system's commands from here on, by name and
+	// with this process's environment.
 	if c.Interface {
-		sixnet.UseSystemPath()
+		if dropped := sixnet.SettleEnvironment(p, ownVariables(p)...); len(dropped) != 0 {
+			logger.Printf("with an interface the system's commands run as root, so the daemon keeps no variable it does not know. Not kept: %q", dropped)
+		}
 	}
 	return toStartAgain(runClient(ctx, c))
 }
@@ -463,6 +466,13 @@ func toStartAgain(err error) error {
 		return err
 	}
 	return fmt.Errorf("%w. Where a service runs this daemon, start it again once that is mended by hand", err)
+}
+
+// ownVariables are the variables `6net` has read for its daemon by the time it
+// settles the environment. They are kept, so that the log names none of them as
+// one that did nothing.
+func ownVariables(p sixnet.ProductConfig) []string {
+	return []string{p.StateDirEnv, p.RequireFilterEnv, p.AllowUnfilteredEnv, enroll.VarLeaveWithdrawnOpen}
 }
 
 // joinAttach is `6net join` on a device that has its identity already.

@@ -273,29 +273,23 @@ func TestRootRefusesALinkForTheEnginesDirectory(t *testing.T) {
 	}
 }
 
-// Root's install takes the service user's directory in fact, and gives it back
-// in fact where it is refused, with the lock file it made.
-func TestRootGivesItselfTheServiceUsersDirectoryAtAnInstall(t *testing.T) {
+// Root's install gives the directory in fact, either way, and leaves it whose it
+// was where it is refused, with the lock file it made.
+func TestRootGivesTheDirectoryAtAnInstall(t *testing.T) {
 	for _, refused := range []bool{false, true} {
-		t.Run(fmt.Sprintf("refused %t", refused), func(t *testing.T) {
-			if os.Geteuid() != 0 {
-				t.Fatal("this test takes root")
-			}
-			m := changes(t)
-			m.opts.look = &rootsLook{top: m.opts.look.top, owner: func(_ string, uid uint32) uint32 { return uid }}
+		bothWays(t, fmt.Sprintf("refused %t", refused), func(t *testing.T, changes func(*testing.T) *changing) {
+			m := rootsChange(t, changes)
 			inside := strings.Split(everything(t, m.opts.StateDir), "\n")
-			for _, path := range append(inside, m.opts.StateDir) {
-				must(t, os.Lchown(path, serviceUID, serviceGID))
-			}
 			if refused {
 				m.opts.handing = func(context.Context, Runner, string, string) error {
 					return os.Link(filepath.Join(m.opts.StateDir, "node.json"), filepath.Join(filepath.Dir(m.opts.StateDir), "second"))
 				}
 			}
-			want := [2]uint32{0, 0}
+			group := map[uint32]uint32{0: 0, serviceUID: serviceGID}
+			want, last := [2]uint32{m.to, group[m.to]}, m.c.start
 			err := Install(t.Context(), m.opts, m.runner)
 			if refused {
-				want = [2]uint32{serviceUID, serviceGID}
+				want, last = [2]uint32{m.from, group[m.from]}, m.c.resume
 				if !errors.Is(err, ErrUntrustedDirectory) {
 					t.Fatalf("Install = %v, want ErrUntrustedDirectory", err)
 				}
@@ -310,7 +304,7 @@ func TestRootGivesItselfTheServiceUsersDirectoryAtAnInstall(t *testing.T) {
 					t.Errorf("%s is %v's, want %v", path, got, want)
 				}
 			}
-			if last := map[bool]string{true: m.c.resume, false: m.c.start}[refused]; ranLast(m.runner) != last {
+			if ranLast(m.runner) != last {
 				t.Errorf("the last command was %q, want %q", ranLast(m.runner), last)
 			}
 		})

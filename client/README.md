@@ -1273,12 +1273,43 @@ the caller's: `PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin`
 and `LC_ALL=C`. `cleanup --interface` run by hand makes its own environment
 that one before it looks for anything. The daemon does not come through
 this: at its start it runs the same restoring itself, and its stop is the
-engine closing. In interface mode `6net serve`, `6net daemon` and a `6net join`
-that goes on to run set `PATH` to those same five directories first, whatever
-the supervisor or a shell gave them, and find every command they run there. The
-rest of the daemon's environment is what it was started with. A program that
-embeds the client does the same with `sixnet.UseSystemPath()`, before it runs
-one in interface mode.
+engine closing.
+
+In interface mode `6net serve`, `6net daemon` and a `6net join` that goes on to
+run settle their own environment before the node starts, whatever the supervisor
+or a shell gave them. `PATH` is those same five directories, and every command
+they run is found there. `LC_ALL` is `C`. Of the rest they keep these. The
+commands are given no others but two the daemon sets itself:
+`TS_NO_LOGS_NO_SUPPORT`, which keeps the engine's logs on the machine, and, until
+the node is up, `TS_LOGS_DIR`, which is its state directory:
+
+| Variable | What it is for |
+|---|---|
+| `SIXNET_STATE_DIR`, `SIXNET_NET_DEBUG`, `SIXNET_REQUIRE_INGRESS_FILTER`, `SIXNET_ALLOW_UNFILTERED_INTERFACE`, `OVERLAY_LEAVE_WITHDRAWN_OPEN` | this program's own settings |
+| `OVERLAY_PROXY_PORT` | the port of the proxy that a program embeds (`egress.RunProxy`) |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `ALL_PROXY`, and the same in small letters | the proxy the overlay's control and relay connections go through |
+| `SSL_CERT_FILE`, `SSL_CERT_DIR` | where the certificates it trusts are |
+| `TZ` | the time zone of its log |
+| `GODEBUG`, `GOGC`, `GOMAXPROCS`, `GOMEMLIMIT`, `GOTRACEBACK` | Go's own settings |
+| `USER`, `INVOCATION_ID`, `JOURNAL_STREAM`, `SYSTEMD_EXEC_PID`, `MEMORY_PRESSURE_WATCH`, `MEMORY_PRESSURE_WRITE`, `XPC_SERVICE_NAME`, `XPC_FLAGS` | what systemd or launchd sets for every service |
+
+The log names the variables that were there and are not kept, once, without what
+they held. The engine's own (`TS_*`) are among them, and are taken back in the
+engine too, but for a few that it has read before the program begins. Those only
+change what it logs and keeps for debugging, and (`TS_DEBUG_CONTROL_FLAGS`) the
+debugging words it sends the control plane. In userspace mode the environment is
+what the daemon was started with.
+
+A program that embeds the client does the same for its own process with
+`sixnet.SettleEnvironment(product)`, before it runs a node in interface mode, and
+names after the product whatever else it reads from then on.
+`sixnet.KeptVariables(product)` is the list, which for a product of its own has
+the debug variable that product names and none of `6net`'s settings. The call
+answers the names it dropped, and logs nothing. It changes the environment of the
+whole process for good, so what the program starts later has no `HOME` unless it
+is given one, and it is called before anything else in the process reads the
+environment and after a join's `OVERLAY_*` variables are read.
+`sixnet.UseSystemPath()` sets `PATH` alone.
 
 The program that is started is the build that is running, and no other. On
 Linux that is `/proc/self/exe`, which is the program itself and not a path to
@@ -1687,15 +1718,28 @@ Another program's files in the same directory are left as they are. The install
 does not look at them or print anything of them, and they keep their owner,
 their mode and their contents.
 
-An install that gives root a directory that belongs to the service user, or in
-which one of the files the daemon opens does (those with its state, and
-everything under `tailscale`), stops the service first and takes the directory's
-lock. Then root takes the directory, looks at it and at those files again, and
-takes the client's own. Only then is the unit written, and the service started.
-An install that is refused before root has the files leaves the directory and
+An install after which the daemon runs as the other account stops the service
+first and takes the directory's lock. Whose the directory is and the files the
+daemon opens in it (those with its state, and everything under `tailscale`) says
+whether it is one, and where they are all the account's already, the unit that
+is installed does. With the lock taken it looks at them again. Root takes the
+directory, looks once more, and then takes the client's own files in it. The
+service user is given the client's own files first and then the directory. Only
+after that is the unit written and the service started.
+
+An install that is refused before any of it is given leaves the directory and
 the unit as they were, and starts the service again if it stopped it. One that
-fails after that leaves the service stopped, and the same install run again goes
-on from there.
+fails after that leaves the service stopped and takes back nothing it gave, and
+the same install run again goes on from there. Until then the unit is the old
+one. The daemon it runs does not start on a directory that is the other
+account's, at a boot of the machine either. Root's does not start on one that is
+root's either, where one of the files `6net` keeps its state in, or anything
+under `tailscale`, is not: it asks that at its start, as said below. A directory
+that goes to the service user is root's until the client's files in it are given,
+and root's daemon starts on it until one of those is. An enrollment the install
+brings there is not staged by then, so that daemon does not join with it. One
+that is staged in the directory already keeps its name throughout, and that
+daemon can join with it.
 
 A state directory the install makes has mode 0711 whatever the umask. One that
 is there keeps its mode, except that an install that stages an enrollment in it
@@ -3605,8 +3649,9 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   `GatewayTLS`/`NewGatewayHTTPClient`, `SanitizeTerminal`, version stamping
   (`SetVersion`, `VersionString`, `NodeCapver`, `GenscaleVersion`), and overlay
   range helpers (`OverlayRange`, `OrgPrefix`, `ReservedSubnets`,
-  `HintDefaultRoute`, `CleanUpInterface`), and `UseSystemPath`, which a program
-  calls before it runs a node in interface mode.
+  `HintDefaultRoute`, `CleanUpInterface`), and `SettleEnvironment` (with
+  `KeptVariables`) and `UseSystemPath`, one of which a program calls before it
+  runs a node in interface mode.
 - `sixnet/join` — headless foreground `OVERLAY_*` runner (`Run`, `Read`,
   `ReadOrRejoin`, `EnvFromEnrollment`, `EnvFromNode`, optional `Forward`). `Run`
   ends with `sixnet.ErrNodeRevoked` on a revocation, and with
@@ -3672,16 +3717,17 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   Linux](#the-daemons-directories-on-linux)). `CheckDirectories` asks the same
   beforehand. `PrepareDirectories` makes the two directories and gives them to
   the daemon's account, as `Install` does, for a program that writes in them
-  before it can install, and leaves to `Install` what root is given with the
-  daemon stopped. On macOS, what `Options.PlaceBinary` places, and what
-  an uninstall of a `sixnet.Service` starts to clean up, is held to the running
-  program's code signature, which works for a program built for one architecture
-  that is not the main executable of an app bundle. A program of another kind is
-  refused with `ErrUnconfirmed`, and its uninstall ends with a
-  `sixnet.ResolverError`, unless it names its file: with `Options.Executable`
-  for `Install`, and with `Service.Executable` for `Service.Install` and for the
-  cleanup of an uninstall, a leave or a logout. A file that is named must be a
-  regular file to be placed, is opened once, and is not held to anything.
+  before it can install, and leaves to `Install` a directory that a daemon of
+  the other account has run on, which is given with that daemon stopped. On
+  macOS, what `Options.PlaceBinary` places, and what an uninstall of a
+  `sixnet.Service` starts to clean up, is held to the running program's code
+  signature, which works for a program built for one architecture that is not
+  the main executable of an app bundle. A program of another kind is refused
+  with `ErrUnconfirmed`, and its uninstall ends with a `sixnet.ResolverError`,
+  unless it names its file: with `Options.Executable` for `Install`, and with
+  `Service.Executable` for `Service.Install` and for the cleanup of an
+  uninstall, a leave or a logout. A file that is named must be a regular file to
+  be placed, is opened once, and is not held to anything.
 - `sixnet/exitcodes` — fatal vs retryable process exit vocabulary (`Wrap`, `Of`,
   `OK`, `Usage`, `EnrollRefused`, `MaterialExpired`, `CapverTooOld`, `Restart`,
   `Temporary`).
@@ -3722,12 +3768,8 @@ directory held:
    directory than its unit names, a state directory on a file system that
    takes no locks, and a state directory that something other than the
    service's own process holds. Nothing is written, and nothing is stopped.
-2. It places the binary, makes the directories and gives them to the account
-   the daemon runs as, writes the unit, and has systemd read it. Where it gives
-   root a directory that was the service user's, it only places the binary here:
-   the directory is given after step 5, before anything in it is changed, and the
-   unit is written once the directory is root's ([the daemon's directories on
-   Linux](#the-daemons-directories-on-linux)).
+2. It places the binary, and makes the directories that are missing and the
+   service user's account, where the daemon is to run as that.
 3. It stops the service, when the service has a daemon or is between two
    starts.
 4. It takes the state directory's lock. A stop that returned says less: the
@@ -3741,14 +3783,26 @@ directory held:
    and, without `ReplaceIdentity`, any other over an identity earned since
    then. Then it looks at the enrollment again, for the time the stop took,
    and wants a minute of life left. A name that does not lead to the
-   directory it holds is refused last, before anything there is changed.
+   directory it holds is refused, and so are directories that are not the
+   daemon's account's to have. On Linux root takes the directory here, for a
+   daemon that runs as root.
 6. It discards the identity, when it was told to.
 7. It stages the enrollment in the directory it holds, by what it opened and
-   not by the name, and gives it to the account the daemon runs as.
-8. It clears the enrollment from where it came, lets the lock go and starts
-   the service. The account and the daemon are given the directory's name, so
-   it looks at the name again before the one and before the other: where that
-   no longer leads to the directory it holds, the service is left stopped.
+   not by the name, and gives the directory and the client's own files in it to
+   the account the daemon runs as ([the daemon's directories on
+   Linux](#the-daemons-directories-on-linux)). For the service user it writes the
+   enrollment under a name no daemon reads (`.enrollment.json.<number>`) and
+   gives it with the rest, and the file takes its own name once the directory is
+   that account's.
+8. It clears the enrollment from where it came.
+9. It calls `Options.BeforeStart`, where the program that embeds the client set
+   one.
+10. It writes the unit and has systemd read it, lets the lock go and starts the
+    service.
+
+The daemon is started on the directory's name, so the name is looked at again
+before and after the directory is given and before the start. Where it no longer
+leads to the directory the install holds, the service is left stopped.
 
 Before, steps 6 and 7 were done under the daemon that was running, which was
 restarted after. That daemon went on as the node it had in memory over a
@@ -3761,8 +3815,17 @@ whether or not there is anything to stage. Name the directory the link leads
 to. A link earlier in the path is followed. It is asked at step 1, before
 anything is written, and again once the directory is locked and before the
 service is started. An install with nothing to stage asks again before it
-starts the service, and takes the lock only where it gives root a directory that
-was the service user's.
+starts the service. It stops the service and takes the lock only where the
+daemon's account changes, and then goes by the same steps, but for those that are
+about an enrollment.
+
+`Options.BeforeStart` is for a program that keeps files of its own beside the
+client's, which have to belong to the daemon's account before it starts. Every
+install that comes so far calls it once, at step 9 or, where it stops nothing,
+before it writes the unit, and tells it which account the daemon ran as, which
+it is to run as, and whether the service is stopped and the directory held, and
+hands it the directory open.
+`supervise.Starting` in the package's documentation says what it can count on.
 
 A state directory whose path goes through a link in `/proc` that leads each
 process to something of its own is refused on Linux at step 1, by every
@@ -4127,7 +4190,7 @@ daemon can come up on, and the error says what is left and what to run.
 | 1, the state directory is held and the service has no process: it is stopped, or between two starts. Or it is held and the supervisor cannot be asked whether the service has one. Or, on Linux, it is held and every process the lock table names for it is known to be no process of the service | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `state.ErrBusy`, 75. |
 | 1, on Linux, nothing holds the state directory and the lock table names a process of the service as holding another | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `supervise.ErrDaemonElsewhere`, plain. |
 | 1, on Linux, nothing holds the state directory and systemd cannot be asked whether the service has a process | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | Plain. |
-| 2, the binary, a directory, the unit, systemd reading it, or the supervisor not answering whether the service runs | As it was. | Never stopped. | Plain. |
+| 2, the binary, a directory, the account, or the supervisor not answering whether the service runs | As it was. | Never stopped. | Plain. |
 | 3, the stop is refused | As it was. | Told to start again, in case the stop ended its daemon. On macOS, where launchd still holds the label, nothing is asked of it: the daemon runs on as it was started, and the error says so and gives the command that loads it should launchd let go later. | Plain. |
 | 4, the directory is still held after the stop | As it was. | Told to start again if it was stopped. Its daemon cannot take the directory either: it ends, and the supervisor starts it again, until the directory is free. The error says that, and not that the service is back on anything. | `state.ErrBusy`, 75. Plain when the service could not be started again: the error then gives the command that starts it. |
 | 4 or 5, the directory's name is a link, or leads to another directory than the one that is held | As it was. | Told to start again if it was stopped. Its daemon starts on the directory the name leads to, and on none while it is a link. | `state.ErrLinkedDir` or `state.ErrReplaced`, plain. |
@@ -4140,17 +4203,18 @@ daemon can come up on, and the error says what is left and what to run.
 | 6, before anything was removed | As it was. | Started again. | Plain. |
 | 6, part of the way | Part of the identity is gone. | Left stopped. | Plain. The same command again discards the rest and goes on. |
 | 7, staging, with nothing discarded | As it was. | Started again. | Plain. |
-| 7, staging, after a discard | No identity and no enrollment. The enrollment is still where it came from. | Left stopped. | Plain. The same command again stages it. |
-| 7, giving it to the daemon's account | The enrollment is staged, and is root's. | Left stopped. | Plain. Install again hands it over and starts the service. |
-| 8, the directory's name leads anywhere else than to the one that is held | The enrollment is staged in it, and is where it came from as well. | Left stopped. | `state.ErrReplaced`, plain. Install again once the name leads to it. |
+| 7, staging, after a discard | No identity and no enrollment. The enrollment is still where it came from. One that was staged in the directory before the install is there as it was. | Left stopped. | Plain. The same command again stages it. |
+| 7, giving the directory to root's daemon | The enrollment is staged. | Left stopped. | Plain. Install again gives the rest and starts the service. |
+| 7, giving the directory to the service user's daemon, or staging after that | The enrollment is not staged, and is still where it came from. One that was staged in the directory before the install is there as it was. What was given by then stays given. | Left stopped. | Plain. The same command again gives the rest and stages it. |
+| 7 or 10, the directory's name leads anywhere else than to the one that is held | The enrollment is staged in it, and at step 7 is where it came from as well. At step 7 of an install for the service user's daemon it is not staged, and is only where it came from. | Left stopped. | `state.ErrReplaced`, plain. The same install again once the name leads to it. |
 | 8, clearing it from where it came | The enrollment is staged. | Started on it. | Plain, after the summary. It names the second copy, which is deleted by hand before any install is run again. |
-| 8, the start | The enrollment is staged, with no identity. | Nothing is running. | Plain. Install again starts the service on what is staged. |
+| 9, `BeforeStart` answers an error | The enrollment is staged, and the directory is the daemon's account's. | Left stopped, with the unit it had. | Plain, around the error it answered. Install again goes on from there, and calls it again. |
+| 10, the unit, systemd reading it, or the start | The enrollment is staged, with no identity. | Nothing is running. | Plain. Install again starts the service on what is staged. |
 
-"As it was" is about what the directory holds. Step 2 makes the directory
-when it is not there, and gives it and the log directory to the account the
-daemon is to run as, root for a daemon with an interface, as an install
-always has. Where neither the account nor the mode changes, that changes
-nothing.
+"As it was" is about what the directory holds and whose it is. Step 2 makes the
+state directory and the log directory where they are not there. Where root has
+taken the directory at step 5, a refusal gives it back before the service is
+started again.
 
 Plain is an error with no exit code of its own, which a command ends on as 1.
 Only the held directory is 75, the code for trying again: it is free once
@@ -4242,28 +4306,33 @@ was killed:
 
 | Killed after | The state directory | The service | The daemon's next start | The next install |
 | --- | --- | --- | --- | --- |
-| The unit is written, before systemd reads it | The identity, whole. | Running as it was started. | Takes the new unit, once systemd has read it. | The same command goes through. A plain install finds the unit unchanged and does not restart the daemon. |
 | The stop, before or with the lock | The identity, whole. | Stopped. Only a reboot starts it. | Runs on the identity. | The same command, or a plain install, starts it. |
 | Part of the discard | `node.json` without the rest. | Stopped. | Refused by the head. | The same command with `ReplaceIdentity` discards the rest and goes on. Without it, the refusal names a node that is half gone. |
 | The discard, before staging | Neither an identity nor an enrollment. | Stopped. | Ends at once with 2, and is not started again. | The same command stages. A plain install refuses a machine that is not enrolled. |
-| Staging, before the enrollment is given to the daemon's account | The enrollment, root's. | Stopped. | A daemon that is not root cannot read it, and is restarted every two seconds. | Any install hands it over and starts the service. |
-| The hand-over, before the enrollment is cleared from where it came | The enrollment, and its copy where it came from. | Stopped. | Joins. | The same command stages the same one again, while no daemon has joined on it. After one has, the copy is spent: see above. |
-| The lock is let go, before the start | The enrollment. | Stopped. | Joins, if in time. | A plain install starts the service. |
+| Staging, for a daemon that runs as root | The enrollment, and its copy where it came from. | Stopped. | Joins, where the unit that was there runs it as root. The service user's cannot open the directory, and is restarted every two seconds. | Any install gives root the rest and starts the service. |
+| Writing the enrollment for the service user's daemon, before it is staged | No identity, and the enrollment under a name no daemon reads. What was on offer is still where it came from. | Stopped. | Joins on nothing, or with an enrollment that was staged in that directory before the install. | The same command removes that file, stages the enrollment and goes on. A plain install refuses a machine that is not enrolled. |
+| The hand-over, before the enrollment is cleared from where it came | The enrollment, and its copy where it came from. | Stopped. | Joins, by the unit that was there. | The same command stages the same one again, while no daemon has joined on it. After one has, the copy is spent: see above. |
+| The unit is written, before the start | The enrollment. | Stopped. | Joins, if in time. | A plain install starts the service. |
+
+Where the install changes the account the daemon runs as, the daemon of the unit
+that was there does not start on a directory that is the other account's, and
+root's does not start on one where a file `6net` keeps its state in, or anything
+under `tailscale`, is not root's
+([the daemon's directories on Linux](#the-daemons-directories-on-linux)). On a
+first install there is no unit until step 10, and so nothing to start.
 
 A kill after the stop always leaves the daemon down, and nothing on the
 machine says that an install did it: `6net status` reads the daemon's last
 report, which is called stale once it is 90 seconds old. The lock goes with
 the process, so nothing is left held.
 
-The unit is written and read by systemd at step 2, before the stop. When the
-install then fails at steps 3 to 5, a service it stopped is started again
-and runs as the new unit says. A daemon that was never stopped runs on as it
-was started, under a unit file that has changed, and takes the new unit up
-the next time it is started, by a restart, a crash or a reboot. That is left
-as it is. The unit is what the install was asked to write, and the same
-install run again writes the same one. The identity is not in it. And a unit
-put back as it was would be a second write that can fail, after which nothing
-says which of the two the machine has.
+The unit is written at step 10, when nothing is left to refuse. So a service
+that an install stopped and starts again after a refusal runs by the unit it
+had, and so does a daemon that was never stopped. The unit is written whole or
+not at all. Once it is written it stays, whatever fails after: it is what the
+install was asked to write, and the same install run again writes the same one.
+Where launchd has a label loaded and its property list is gone, there is nothing
+to start the service by again, and the refusal says so.
 
 On macOS the stop is `launchctl bootout` and the start `launchctl
 bootstrap`, with the same order. That path is tested with a stand-in for

@@ -143,8 +143,8 @@ type RelayOptions struct {
 // The identity is kept.
 //
 // With Env.Interface the node runs the system's commands as root, by the
-// process's PATH: a program calls sixnet.UseSystemPath before it calls RunRelay
-// or RunProxy.
+// process's PATH and with its environment: a program calls
+// sixnet.SettleEnvironment before it calls RunRelay or RunProxy.
 func RunRelay(ctx context.Context, opts RelayOptions) error {
 	env := opts.Env
 	// What is named if the node is to leave withdrawn connections open: the

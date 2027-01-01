@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -137,15 +138,12 @@ type written struct {
 	// there before, and binary is where.
 	placed bool
 	binary string
-	// sameDir says the unit that was there read as one written for this
-	// state directory (unitRunsOn): the daemon it ran, ran on the directory
-	// this install holds. Without it, which directory that daemon ran on is
-	// not known, and nothing here says the service is back on what it had.
-	sameDir bool
-	// later writes the unit, where it is not written yet: in an install that
-	// gives root a directory that was the service user's (Options.change), the
-	// unit that was there is the service's until the directory is root's.
+	// later writes the unit, and is nil once it is written. An install that
+	// stops the service writes it last, so until then the service is what it
+	// was.
 	later func() error
+	// goes is whose the daemon was and whose it is to be.
+	goes change
 }
 
 // service is what became of the service by the time an install refuses, as
@@ -153,18 +151,12 @@ type written struct {
 type service int
 
 const (
-	// untouched is a service this install did not stop, or cannot say it
-	// stopped: a daemon that runs, runs as it was started.
+	// untouched is a service this install did not stop: a daemon that runs, runs
+	// as it was started.
 	untouched service = iota
-	// startedAgain is a service started after they were written.
-	startedAgain
 	// down is a service that has no daemon: this install stopped it and did
 	// not start it, or found none and started none.
 	down
-	// startedHeld is a service started after they were written whose daemon
-	// cannot stay up: its directory is held by another program, or is not
-	// what its name leads to.
-	startedHeld
 )
 
 // stays is the sentence a refusal ends on about the unit and the binary this
@@ -172,9 +164,8 @@ const (
 // there already. They are not taken back: they are what the operator asked
 // to have installed, and the identity is not in them.
 //
-// It says what the service makes of them, which depends on what became of the
-// service: one started after they were written runs them, one that was never
-// stopped runs what it was started from, and one that is down runs nothing.
+// It says what the service makes of them, which depends on whether the unit was
+// written, and on what became of the service.
 func (w written) stays(now service) string {
 	var what []string
 	if w.later == nil && (w.changed || !w.hadUnit) {
@@ -188,14 +179,10 @@ func (w written) stays(now service) string {
 	}
 	said := " What this install wrote before that is left in place: " + strings.Join(what, " and ") + "."
 	switch {
-	case w.later != nil && w.hadUnit:
-		return said + " The unit was not written: the service runs that binary only where the unit it had names it."
-	case now == startedAgain:
-		return said + " The daemon was started after that, and runs as they say."
-	case now == startedHeld:
-		return said + " Each start the supervisor makes is from them."
 	case !w.hadUnit:
 		return said + " Nothing has been enabled or started from them."
+	case w.later != nil:
+		return said + " The unit was not written: the service runs that binary only where the unit it had names it."
 	case now == down:
 		return said + " The service takes them up when it is next started."
 	default:
@@ -233,7 +220,8 @@ type stagedRun struct {
 	// took is the state directory once root has taken it from the service
 	// user, with what is this program's in it still to be given (Options.take).
 	took *taking
-	// free lets the state directory go (occupy).
+	// held is the state directory, and free lets it go (occupy).
+	held *os.File
 	free func()
 }
 
@@ -245,28 +233,38 @@ type stagedRun struct {
 const finishTime = 2 * time.Minute
 
 // installStaged is the rest of an install that has an enrollment to put in
-// the daemon's state directory, once the binary, the directories and the
-// unit are in place. In order:
+// the daemon's state directory, once the binary and the directories are in
+// place. In order:
 //
-//  1. the supervisor reads the unit just written, where it keeps one;
-//  2. the daemon is stopped, if the service has one;
-//  3. the state directory's lock is taken, which is the proof that the
+//  1. the daemon is stopped, if the service has one;
+//  2. the state directory's lock is taken, which is the proof that the
 //     daemon, and anything else that runs the device, has let go of it
 //     (state.OccupyNamed): a stop that returned says less. The directory is
 //     the one its name leads to, by no link, and that is looked at again
-//     before step 5;
-//  4. the caller's context, the identity and its record, and the enrollment
+//     before step 4;
+//  3. the caller's context, the identity and its record, and the enrollment
 //     are looked at again, for the time the stop took: the daemon may have
 //     joined with this enrollment since they were read (UsedEnrollmentError),
 //     or have begun to (ErrJoinBegun), or have joined with another that this
-//     install was not told to replace (WouldReplaceError);
-//  5. the identity is discarded, when Options.ReplaceIdentity said so;
-//  6. the enrollment is staged in the directory that is held, the directory's
-//     name is looked at again, and the directory is given to the account the
-//     daemon runs as;
-//  7. the name is looked at once more, and the enrollment is cleared from
+//     install was not told to replace (WouldReplaceError). Everything that may
+//     be refused for what is in the directory is looked at here (lookAgain),
+//     and a daemon that is root has the directory itself from here on (take);
+//  4. the identity is discarded, when Options.ReplaceIdentity said so;
+//  5. the enrollment is staged in the directory that is held, the directory's
+//     name is looked at again, and what is in the directory is given to the
+//     account the daemon runs as. To the service user the directory goes too,
+//     as the last of it: root does not write where that account can change
+//     things. And the enrollment goes with it under the name of an unfinished
+//     file, and has its own once the directory is that account's
+//     (state.Store.WriteEnrollment): until then root's old daemon may start on
+//     the directory, and is to find nothing to join with;
+//  6. the name is looked at once more, and the enrollment is cleared from
 //     where it came;
-//  8. the lock is let go and the service is started.
+//  7. the caller does what it has to before the service starts
+//     (Options.BeforeStart);
+//  8. the unit is written, the supervisor reads it, where it keeps one, and the
+//     name is looked at a last time;
+//  9. the lock is let go and the service is started.
 //
 // So nothing in the directory changes under a daemon that is running, which
 // would otherwise go on as the node it has in memory over a directory that
@@ -276,9 +274,10 @@ const finishTime = 2 * time.Minute
 // service is started again if this install stopped it (unchanged). From the
 // discard on, a failure leaves the service stopped, since what is in the
 // directory is no longer something a daemon can come up on, and the error
-// says what is left and how to go on.
+// says what is left and how to go on. So the service is never started, by this,
+// on a directory whose identity it discarded or whose enrollment it replaced.
 //
-// The caller's context ends an install at step 4 and before, and at no later
+// The caller's context ends an install at step 3 and before, and at no later
 // step. One that ended while the daemon was being stopped is a refusal with
 // nothing changed, and the service is started again on a context of its own
 // (unchanged): the caller gave up on the install and not on the device. Once
@@ -289,12 +288,8 @@ const finishTime = 2 * time.Minute
 // starts it: a daemon started while the install still held the directory
 // would find it busy and end, to be started again two seconds later.
 //
-// An install that gives root a directory that was the service user's
-// (Options.change) has not written the unit by then, and skips step 1. Root
-// takes the directory as the last of step 4, where a refusal gives it back and
-// the service is started by the unit it had, and has what is in it at step 6.
-// The unit is written and read after step 7, and a failure to is one of those
-// that leave the service stopped.
+// The unit is written after all that can leave the service as it was, so what
+// is started again is started by the unit it had.
 //
 // What it answers is non-nil once the daemon has been started on the
 // enrollment. The error beside that is the one thing that can be wrong by
@@ -302,12 +297,6 @@ const finishTime = 2 * time.Minute
 func installStaged(ctx context.Context, opts Options, runner Runner, p platform, s staging, w written) (*stagedDone, error) {
 	r := &stagedRun{ctx: ctx, opts: opts, runner: runner, p: p, w: w, s: s, done: &stagedDone{}}
 
-	if w.later == nil {
-		if err := r.reload(); err != nil {
-			return nil, fmt.Errorf("supervise: having the supervisor read %s: %w. Nothing in %s was changed, and %s was not stopped.%s",
-				p.unitPath, err, opts.StateDir, opts.Label, w.stays(untouched))
-		}
-	}
 	occupied, free, err := r.occupy()
 	if err != nil {
 		return nil, err
@@ -378,13 +367,9 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 		return nil, err
 	}
 	// From here the install goes to its end whatever becomes of the caller.
-	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishTime)
-	defer cancel()
-	r.ctx = finish
-	if w.later != nil {
-		if err := r.take(occupied); err != nil {
-			return nil, err
-		}
+	defer r.ownTime()()
+	if err := r.take(occupied); err != nil {
+		return nil, err
 	}
 
 	if s.discard {
@@ -414,7 +399,19 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	if beforeStaging != nil {
 		beforeStaging()
 	}
-	if err := occupied.StageEnrollment(s.offer.enrollment); err != nil {
+	// Root's old daemon could start on a directory that is root's still, and would
+	// join with what it found staged. So where the directory goes to the service
+	// user, the enrollment has an unfinished file's name until it is that
+	// account's.
+	last := p.needsServiceUser && !opts.Interface
+	written, err := occupied.WriteEnrollment(s.offer.enrollment)
+	if err == nil {
+		defer written.Remove()
+		if !last {
+			err = written.Stage()
+		}
+	}
+	if err != nil {
 		cause := fmt.Errorf("supervise: staging the enrollment in %s: %w", opts.StateDir, err)
 		if !s.discard {
 			advice := "Run install again once the directory can be written."
@@ -426,35 +423,46 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 			free()
 			return nil, r.unchanged(cause, advice)
 		}
-		return nil, fmt.Errorf("%w. %s has been discarded and nothing is staged in its place, so %s is left stopped. "+
-			"The enrollment is still where it came from, %s, alive until %s: run the same command again before then. After that a new enrollment is needed.%s",
-			cause, upperFirst(s.identity()), opts.Label, s.offer.origin, s.offer.enrollment.ExpiresAt, w.stays(down))
+		if s.offer.inPlace() {
+			return nil, fmt.Errorf("%w. %s has been discarded, and %s is left stopped. %s%s", cause, upperFirst(s.identity()), opts.Label, s.offer.stays(opts), w.stays(down))
+		}
+		return nil, fmt.Errorf("%w. %s has been discarded and nothing is staged in its place, so %s is left stopped. %s%s",
+			cause, upperFirst(s.identity()), opts.Label, s.offer.stays(opts), w.stays(down))
 	}
 	// The directory that is held is given to the daemon's account, and the
 	// daemon is started on it by its name. So the name has to lead to what was
 	// staged, before the one and before the other.
+	notStaged := func(err error) error {
+		if s.offer.inPlace() {
+			return fmt.Errorf("%w. %s is left stopped%s. %s%s", err, opts.Label, r.discarded(), s.offer.stays(opts), w.stays(down))
+		}
+		return fmt.Errorf("%w. The enrollment is not staged in %s%s, and %s is left stopped. %s%s",
+			err, opts.StateDir, r.discarded(), opts.Label, s.offer.stays(opts), w.stays(down))
+	}
 	leadsThere := func() error {
 		err := occupied.Held()
 		if err == nil {
 			return nil
 		}
+		if last {
+			return notStaged(fmt.Errorf("supervise: before the enrollment is staged in %s: %w. %s", opts.StateDir, err, strings.TrimSuffix(theDirectoryItself(opts), ".")))
+		}
 		return fmt.Errorf("supervise: before %s is started: %w. The enrollment was staged by then%s, and %s is left stopped. %s The enrollment runs out at %s.%s",
-			opts.Label, err, r.discarded(), opts.Label, theDirectoryItself(opts), s.offer.enrollment.ExpiresAt, w.stays(down))
+			opts.Label, err, r.discarded(), opts.Label, theDirectoryItself(opts), s.offer.enrollment.ExpiresAt, r.w.stays(down))
 	}
 	if err := leadsThere(); err != nil {
 		return nil, err
 	}
 	// What was staged is root's, and the daemon may not be: it is given to
 	// whoever the daemon runs as before the daemon is started on it.
-	giveIt := func() error { return opts.handOver(finish, runner, p, occupied.Directory()) }
-	if r.took != nil {
-		giveIt = r.took.finish
-	}
-	if err := giveIt(); err != nil {
+	if _, err := r.giveIt(occupied); err != nil {
 		if errors.Is(err, state.ErrReplaced) {
 			if elsewhere := leadsThere(); elsewhere != nil {
 				return nil, elsewhere
 			}
+		}
+		if last {
+			return nil, notStaged(err)
 		}
 		return nil, fmt.Errorf("%w. The enrollment is staged in %s, where the daemon could not read it, so %s is left stopped%s. "+
 			"Run install again before the enrollment runs out at %s: it gives the directory to the daemon and starts it.%s",
@@ -463,6 +471,15 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	// It is asked before the enrollment is cleared from where it came.
 	if err := leadsThere(); err != nil {
 		return nil, err
+	}
+	if last {
+		// The directory is the service user's. What that account can put by the
+		// file's name until then is read by its own daemon, and root gives
+		// nothing more.
+		if err := written.Stage(); err != nil {
+			return nil, notStaged(fmt.Errorf("supervise: staging the enrollment in %s: %w", opts.StateDir, err))
+		}
+		last = false
 	}
 	// Staged first and cleared second: material lost between the two steps
 	// is a re-login, material duplicated is a second copy of two secrets.
@@ -478,21 +495,11 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 			"Run install again before the enrollment runs out at %s: it starts the service on what is staged.%s",
 			err, opts.StateDir, r.discarded(), s.offer.enrollment.ExpiresAt, r.w.stays(down))
 	}
-	if err := r.writeLate(); err != nil {
-		return nil, notStarted(err)
+	if err := r.startUp(leadsThere, notStarted); err != nil {
+		return nil, err
 	}
 
-	// The daemon takes the directory itself, and finds it busy while it is
-	// held here.
-	free()
-
-	for _, argv := range p.start {
-		if err := r.run(argv); err != nil {
-			return nil, notStarted(fmt.Errorf("supervise: starting %s: %w", opts.Label, err))
-		}
-	}
-
-	r.done.lines = append(r.gaveRoot(), s.lines(opts)...)
+	r.done.lines = append(r.gave(), s.lines(opts)...)
 	if copyLeft != nil {
 		left := filepath.Join(s.offer.from, "enrollment.json")
 		again := "an install that found it there would take it for a fresh enrollment, and stage it over the one the daemon is joining on"
@@ -506,26 +513,32 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	return r.done, nil
 }
 
-// installChanged is the rest of an install that gives root a state directory
-// that was the service user's (Options.change) and has nothing to put in it,
-// once the binary and the log directory are in place. It is installStaged with
-// its order and without an enrollment:
+// installChanged is the rest of an install that gives the state directory from
+// one account to the other (change) and has nothing to put in it, once the
+// binary and the log directory are in place. It is installStaged with its order
+// and without an enrollment:
 //
 //  1. the daemon is stopped, if the service has one, and the directory's lock
 //     is taken;
 //  2. the caller's context, the directory's name and the directories are looked
 //     at again;
-//  3. root takes the directory, and looks at it and the daemon's names in it
-//     once nobody else can change them (Options.take);
-//  4. root is given what is this program's in it, and the name is looked at once more;
-//  5. the unit is written, and the supervisor reads it;
-//  6. the lock is let go and the service is started.
+//  3. to root, root takes the directory, and looks at it and the daemon's names
+//     in it once nobody else can change them (Options.take), and then has what is
+//     this program's in it. To the service user, that account is given what is
+//     this program's in it, and the directory last;
+//  4. the name is looked at once more;
+//  5. the caller does what it has to before the service starts
+//     (Options.BeforeStart);
+//  6. the unit is written, the supervisor reads it, and the name is looked at a
+//     last time;
+//  7. the lock is let go and the service is started.
 //
-// Up to step 3 a failure leaves the directory the service user's, and the
-// service is started again by the unit it had, if this install stopped it
-// (unchanged). From step 4 on it leaves the service stopped, since the daemon
-// that unit starts may not be able to read the directory, and the next install
-// goes on from there.
+// Up to where something in the directory has been given, a failure leaves the
+// directory whose it was, and the service is started again by the unit it had,
+// if this install stopped it (unchanged). From there on it leaves the service
+// stopped, since the daemon that unit starts may not be able to read the
+// directory, and the next install goes on from there. What the service user was
+// given is not given back to root: that account could have written in it since.
 func installChanged(ctx context.Context, opts Options, runner Runner, p platform, w written) (*stagedDone, error) {
 	r := &stagedRun{ctx: ctx, opts: opts, runner: runner, p: p, w: w, done: &stagedDone{}}
 	occupied, free, err := r.occupy()
@@ -542,9 +555,7 @@ func installChanged(ctx context.Context, opts Options, runner Runner, p platform
 		return nil, err
 	}
 	// From here the install goes to its end whatever becomes of the caller.
-	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishTime)
-	defer cancel()
-	r.ctx = finish
+	defer r.ownTime()()
 	if err := r.take(occupied); err != nil {
 		return nil, err
 	}
@@ -552,25 +563,85 @@ func installChanged(ctx context.Context, opts Options, runner Runner, p platform
 	leftDown := func(err error, advice string) error {
 		return fmt.Errorf("%w. %s is left stopped. %s%s", err, opts.Label, advice, r.w.stays(down))
 	}
-	if err := r.took.finish(); err != nil {
-		return nil, leftDown(err, "An install that is run again once that is put right gives root the rest and starts it.")
+	if given, err := r.giveIt(occupied); err != nil && !given {
+		free()
+		return nil, r.unchanged(err, "Run install again once that is put right.")
+	} else if err != nil {
+		return nil, leftDown(err, fmt.Sprintf("An install that is run again once that is put right gives %s the rest and starts it.", w.goes.account()))
 	}
-	if err := occupied.Held(); err != nil {
-		return nil, leftDown(fmt.Errorf("supervise: before %s is started: %w", opts.Label, err), theDirectoryItself(opts))
+	leadsThere := func() error {
+		if err := occupied.Held(); err != nil {
+			return leftDown(fmt.Errorf("supervise: before %s is started: %w", opts.Label, err), theDirectoryItself(opts))
+		}
+		return nil
 	}
-	const again = "Run install again: it starts the service."
+	if err := leadsThere(); err != nil {
+		return nil, err
+	}
+	if err := r.startUp(leadsThere, func(err error) error { return leftDown(err, "Run install again: it starts the service.") }); err != nil {
+		return nil, err
+	}
+	r.done.lines = r.gave()
+	return r.done, nil
+}
+
+// ownTime gives the steps that follow a context of their own, which the
+// caller's ending does not end, with finishTime to do them in.
+func (r *stagedRun) ownTime() context.CancelFunc {
+	var cancel context.CancelFunc
+	r.ctx, cancel = context.WithTimeout(context.WithoutCancel(r.ctx), finishTime)
+	return cancel
+}
+
+// startUp is the end of an install that stopped the service, once the directory
+// is the daemon's account's: the caller's step, the unit, and the start. The
+// name is looked at once more before the start (leadsThere), which may be a good
+// while after. failed says of any other error after the caller's step what is
+// left.
+func (r *stagedRun) startUp(leadsThere func() error, failed func(error) error) error {
+	if r.opts.BeforeStart != nil {
+		// The caller's step and those after it each have the whole time: one
+		// that is slow does not take it from the start.
+		cancel := r.ownTime()
+		err := r.opts.beforeStart(r.ctx, r.p, r.w.goes, r.held)
+		cancel()
+		if err != nil {
+			return r.notBefore(err)
+		}
+		defer r.ownTime()()
+	}
 	if err := r.writeLate(); err != nil {
-		return nil, leftDown(err, again)
+		return failed(err)
 	}
-	// The daemon takes the directory itself.
-	free()
-	for _, argv := range p.start {
+	if err := leadsThere(); err != nil {
+		return err
+	}
+	// The daemon takes the directory itself, and finds it busy while it is held
+	// here.
+	r.free()
+	for _, argv := range r.p.start {
 		if err := r.run(argv); err != nil {
-			return nil, leftDown(fmt.Errorf("supervise: starting %s: %w", opts.Label, err), again)
+			return failed(fmt.Errorf("supervise: starting %s: %w", r.opts.Label, err))
 		}
 	}
-	r.done.lines = r.gaveRoot()
-	return r.done, nil
+	return nil
+}
+
+// notBefore is what is left where the caller's step failed (beforeStart).
+// Nothing is given back and nothing started: the caller may have changed files
+// of its own for the account by then.
+func (r *stagedRun) notBefore(err error) error {
+	unit := ", with its unit as it was"
+	if !r.w.hadUnit {
+		unit = ", and has no unit yet"
+	}
+	in, until := "", ""
+	if r.s.offer.origin != "" {
+		in = ", the enrollment is staged in it" + r.discarded()
+		until = " before the enrollment runs out at " + r.s.offer.enrollment.ExpiresAt
+	}
+	return fmt.Errorf("%w. %s is %s's by now%s, and %s is left stopped%s. Run install again%s: it goes on from there, and does this step again.%s",
+		err, r.opts.StateDir, r.w.goes.account(), in, r.opts.Label, unit, until, r.w.stays(down))
 }
 
 // reload has the supervisor read the unit, where it keeps one.
@@ -623,7 +694,7 @@ func (r *stagedRun) occupy() (occupied *state.Store, free func(), err error) {
 		return nil, nil, r.unchanged(fmt.Errorf("supervise: taking the state directory before anything in it is changed: %w", err), "")
 	}
 	free = sync.OnceFunc(release)
-	r.free = free
+	r.free, r.held = free, occupied.Directory()
 	if r.ctx.Err() != nil {
 		free()
 		return nil, nil, r.unchanged(fmt.Errorf("supervise: the install was called off before anything in %s was changed (%w)", opts.StateDir, context.Cause(r.ctx)),
@@ -651,10 +722,13 @@ func (r *stagedRun) lookAgain(occupied *state.Store) error {
 	return r.unchanged(err, advice)
 }
 
-// take has root take the directory that is held (Options.take). An error is a
-// refusal, with the directory the service user's and the service started
-// again.
+// take has root take the directory that is held (Options.take), where the daemon
+// on Linux is to run as root. An error is a refusal, with the directory whose it
+// was and the service started again.
 func (r *stagedRun) take(occupied *state.Store) (err error) {
+	if !r.p.needsServiceUser || !r.opts.Interface {
+		return nil
+	}
 	if r.took, err = r.opts.take(r.ctx, r.runner, occupied.Directory()); err != nil {
 		r.free()
 		return r.unchanged(err, "Run install again once that is put right.")
@@ -664,6 +738,16 @@ func (r *stagedRun) take(occupied *state.Store) (err error) {
 		return r.elsewhere(fmt.Errorf("the state directory, %s, %w", r.opts.StateDir, state.ErrReplaced))
 	}
 	return nil
+}
+
+// giveIt gives what is in the directory that is held to the account the daemon
+// runs as, and to the service user the directory too. given says whether any of
+// it was, by the time of an error.
+func (r *stagedRun) giveIt(occupied *state.Store) (given bool, err error) {
+	if r.took != nil {
+		return true, r.took.finish()
+	}
+	return r.opts.handOver(r.ctx, r.runner, r.p, occupied.Directory())
 }
 
 // letGo closes what take opened.
@@ -689,12 +773,12 @@ func (r *stagedRun) writeLate() error {
 	return nil
 }
 
-// gaveRoot is what the summary says of a directory that was given to root.
-func (r *stagedRun) gaveRoot() []string {
-	if r.took == nil {
+// gave is what the summary says of a directory that was given.
+func (r *stagedRun) gave() []string {
+	if !r.w.goes.gives {
 		return nil
 	}
-	return []string{fmt.Sprintf("gave %s to root, with no daemon running on it", r.opts.StateDir)}
+	return []string{fmt.Sprintf("gave %s to %s, with no daemon running on it", r.opts.StateDir, r.w.goes.account())}
 }
 
 // beforeDiscard is told that an install is about to discard the identity, with
@@ -876,11 +960,8 @@ func (r *stagedRun) stop() error {
 // ask for the device to be left down.
 //
 // What it says of a service it started is what it knows. The start is by the
-// unit this install wrote, for this directory, in which nothing was changed, or
-// by the one it had, where this install had not written one yet (written.later):
-// so the service is back on what it had when the unit before it ran the
-// daemon on this directory too (written.sameDir), and that is said only
-// then. And it is not said at all when the cause is a directory another
+// unit it had, which this install had not written over yet (written.later). That
+// it was started is not said when the cause is a directory another
 // program holds: the daemon that was started cannot take the directory
 // either, and what is true is that it was told to start. The same is so of a
 // name that does not lead to the directory itself (notTheDirectory).
@@ -911,6 +992,10 @@ func (r *stagedRun) unchanged(cause error, advice string) error {
 			cause, r.opts.StateDir, r.opts.Label, r.w.stays(down), advice)
 	}
 
+	if r.stopped && !r.w.hadUnit {
+		return fmt.Errorf("%v. %s %s was stopped by this install, and has no unit file at %s to be started again by.%s%s",
+			cause, kept, r.opts.Label, r.w.unit, r.w.stays(down), advice)
+	}
 	if !r.stopped {
 		return fmt.Errorf("%w. %s %s was not running, and was not started.%s%s", cause, kept, r.opts.Label, r.w.stays(down), advice)
 	}
@@ -941,22 +1026,13 @@ func (r *stagedRun) unchanged(cause error, advice string) error {
 		// does anything else, finds it held, and ends as Temporary, which
 		// both supervisors start again.
 		return fmt.Errorf("%w. %s %s, which this install had stopped, was told to start again. Its daemon cannot take the directory while that program holds it: it ends, and the supervisor starts it again, until the directory is free.%s%s",
-			cause, kept, r.opts.Label, r.w.stays(startedHeld), advice)
+			cause, kept, r.opts.Label, r.w.stays(untouched), advice)
 	}
 	if notTheDirectory(cause) {
 		return fmt.Errorf("%w. %s %s, which this install had stopped, was told to start again. Its daemon starts on the directory that name leads to, and on none while it is a link.%s%s",
-			cause, kept, r.opts.Label, r.w.stays(startedHeld), advice)
+			cause, kept, r.opts.Label, r.w.stays(untouched), advice)
 	}
-	on := "on what the directory held"
-	switch {
-	case r.w.later != nil:
-		on = "by the unit it had"
-	case !r.w.sameDir:
-		on = fmt.Sprintf("by the unit this install wrote, which runs the daemon on %s. The unit before it was not one this program wrote, so which directory its daemon ran on is not known", r.opts.StateDir)
-	case r.s.node != nil:
-		on = "on the identity it had"
-	}
-	return fmt.Errorf("%w. %s %s, which this install had stopped, was started again %s.%s%s", cause, kept, r.opts.Label, on, r.w.stays(startedAgain), advice)
+	return fmt.Errorf("%w. %s %s, which this install had stopped, was started again by the unit it had.%s%s", cause, kept, r.opts.Label, r.w.stays(untouched), advice)
 }
 
 // holds is every name the daemon's state has under a store's directory, as one

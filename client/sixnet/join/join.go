@@ -125,7 +125,8 @@ type Options struct {
 // The identity is kept.
 //
 // With Env.Interface the node runs the system's commands as root, by the
-// process's PATH: a program calls sixnet.UseSystemPath before it calls Run.
+// process's PATH and with its environment: a program calls
+// sixnet.SettleEnvironment before it calls Run.
 //
 // With Env.Interface, an engine's state that holds no identity to start on ends
 // it with sixnet.ErrEngineState, also as exitcodes.EnrollRefused. By root on

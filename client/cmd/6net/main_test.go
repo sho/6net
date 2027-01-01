@@ -60,7 +60,7 @@ func TestCLIJoin(t *testing.T) {
 func TestTheFilterSwitchesAreFlagsAndVariables(t *testing.T) {
 	was := runClient
 	t.Cleanup(func() { runClient = was })
-	t.Setenv("PATH", os.Getenv("PATH")) // A start in interface mode changes it.
+	putBackTheEnvironment(t) // A start in interface mode settles it.
 	var ran []sixnet.Client
 	runClient = func(_ context.Context, c sixnet.Client) error { ran = append(ran, c); return nil }
 	owner := func(sixnet.Service) error { return nil }
@@ -199,10 +199,26 @@ func TestAStagedJoinRefusesTheStrictSwitch(t *testing.T) {
 	}
 }
 
+// putBackTheEnvironment has this process's environment be at the end of a test
+// what it is now.
+func putBackTheEnvironment(t *testing.T) {
+	was := os.Environ()
+	t.Cleanup(func() { setEnvironment(was) })
+}
+
+func setEnvironment(environment []string) {
+	os.Clearenv()
+	for _, entry := range environment {
+		name, value, _ := strings.Cut(entry, "=")
+		os.Setenv(name, value)
+	}
+}
+
 // A daemon in interface mode is run with a PATH of the system's directories,
-// whatever it was started with, and the rest of its environment as it was. One
-// in userspace mode, and a join that runs none, change nothing.
-func TestADaemonInInterfaceModeFindsTheSystemsCommandsAlone(t *testing.T) {
+// whatever it was started with, and with what it knows of the rest of its
+// environment. What it does not keep it names once, and not what that held. One
+// in userspace mode, and a join that runs none, change nothing and say nothing.
+func TestADaemonInInterfaceModeRunsInAnEnvironmentOfItsOwn(t *testing.T) {
 	server := httptest.NewTLSServer(nil)
 	defer server.Close()
 	raw, err := json.Marshal(map[string]any{"enrollment": state.Enrollment{
@@ -217,22 +233,32 @@ func TestADaemonInInterfaceModeFindsTheSystemsCommandsAlone(t *testing.T) {
 	t.Cleanup(func() { runClient, euid, checkIngress = wasRun, wasEuid, wasCheck })
 	euid = func() int { return 0 }
 	checkIngress = func(sixnet.ProductConfig) error { return nil }
-	rest := func() []string {
-		return slices.DeleteFunc(os.Environ(), func(entry string) bool { return strings.HasPrefix(entry, "PATH=") })
-	}
-	path, kept, ran := "", []string(nil), 0
+	environ := func() []string { return slices.Sorted(slices.Values(os.Environ())) }
+	var during []string
+	ran := 0
 	runClient = func(context.Context, sixnet.Client) error {
-		path, kept = os.Getenv("PATH"), rest()
+		during = environ()
 		ran++
 		return nil
 	}
+	// The environment of each run is this one, and the test's is put back.
+	given := []string{
+		"HTTPS_PROXY=http://proxy.example:3128", "IPTABLES_ANY=secret-value", "LANG=de_DE.UTF-8", "OVERLAY_LEAVE_WITHDRAWN_OPEN=0",
+		"OVERLAY_OTHER=1", "PATH=/somebody/elses:/usr/bin", "SIXNET_NET_DEBUG=0", "SIXNET_OTHER=1",
+		"SIXNET_REQUIRE_INGRESS_FILTER=0", "TS_DEBUG_USE_IP_COMMAND=true",
+	}
+	system := []string{
+		"HTTPS_PROXY=http://proxy.example:3128", "LC_ALL=C", "OVERLAY_LEAVE_WITHDRAWN_OPEN=0",
+		"PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin", "SIXNET_NET_DEBUG=0", "SIXNET_REQUIRE_INGRESS_FILTER=0",
+	}
+	const named = `Not kept: ["IPTABLES_ANY" "OVERLAY_OTHER" "SIXNET_OTHER" "TS_DEBUG_USE_IP_COMMAND"]`
+	putBackTheEnvironment(t)
 
-	const given, system = "/somebody/elses:/usr/bin", "/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin"
 	join := []string{"join", "--origin", "https://control.example", "-"}
 	for _, tc := range []struct {
 		args  []string
 		runs  int
-		after string
+		after []string
 	}{
 		{[]string{"serve"}, 1, system},
 		{[]string{"daemon"}, 1, system},
@@ -242,18 +268,35 @@ func TestADaemonInInterfaceModeFindsTheSystemsCommandsAlone(t *testing.T) {
 		{append([]string{"join", "--userspace"}, join[1:]...), 1, given},
 		{append([]string{"join", "--stage"}, join[1:]...), 0, given},
 	} {
-		t.Setenv("PATH", given)
-		was := rest()
-		path, kept, ran = given, was, 0
-		args := append([]string{tc.args[0], "--state-dir", filepath.Join(t.TempDir(), "state")}, tc.args[1:]...)
+		dir := filepath.Join(t.TempDir(), "state")
+		setEnvironment(given)
+		during, ran = given, 0
+		args := append([]string{tc.args[0], "--state-dir", dir}, tc.args[1:]...)
 		var output bytes.Buffer
 		if err := command(t.Context(), args, bytes.NewReader(raw), &output, &output, func(sixnet.Service) error { return nil }, defaultAccountDeps(&output)); err != nil {
 			t.Fatalf("%q: %v %s", args, err, &output)
 		}
-		if ran != tc.runs || path != tc.after || os.Getenv("PATH") != tc.after || !slices.Equal(kept, was) || !slices.Equal(rest(), was) {
-			t.Errorf("%q ran the daemon %d times, with PATH %q (and %q after), and the rest as it was: %t; want %d, %q and the rest as it was",
-				tc.args, ran, path, os.Getenv("PATH"), slices.Equal(kept, was) && slices.Equal(rest(), was), tc.runs, tc.after)
+		if after := environ(); ran != tc.runs || !slices.Equal(during, tc.after) || !slices.Equal(after, tc.after) {
+			t.Errorf("%q ran the daemon %d times, in %q (and %q after), want %d, in %q", tc.args, ran, during, after, tc.runs, tc.after)
 		}
+		wanted := 0
+		if slices.Equal(tc.after, system) {
+			wanted = 1
+		}
+		if said := output.String(); strings.Count(said, "Not kept") != wanted || strings.Count(said, named) != wanted || strings.Contains(said, "secret-value") {
+			t.Errorf("%q said %q, want %d lines with %s", tc.args, said, wanted, named)
+		}
+	}
+
+	// With nothing to drop there is nothing to say.
+	setEnvironment(system)
+	var output bytes.Buffer
+	args := []string{"serve", "--state-dir", filepath.Join(t.TempDir(), "state")}
+	if err := command(t.Context(), args, nil, &output, &output, func(sixnet.Service) error { return nil }, defaultAccountDeps(&output)); err != nil {
+		t.Fatalf("%q: %v %s", args, err, &output)
+	}
+	if said := output.String(); strings.Contains(said, "Not kept") {
+		t.Errorf("with nothing to drop it said %q", said)
 	}
 }
 
@@ -453,7 +496,7 @@ func TestServeUserspaceWithGentilityInstalled(t *testing.T) {
 // listens only on this machine. Each refusal is made before anything is
 // joined, and is a usage error: a supervisor does not start it again.
 func TestServeRefusesUserspaceTrafficItCannotCarry(t *testing.T) {
-	t.Setenv("PATH", os.Getenv("PATH")) // A start in interface mode changes it.
+	putBackTheEnvironment(t) // A start in interface mode settles it.
 	check := func(sixnet.Service) error { return nil }
 	t.Setenv("SIXNET_STATE_DIR", t.TempDir())
 	password := filepath.Join(t.TempDir(), "password")

@@ -131,10 +131,11 @@ var (
 // In interface mode the node runs the system's commands as root, and finds them
 // through the process's PATH. So a program whose Client has Interface set, or
 // that gives sixnet/join or sixnet/egress an Env with it, calls this once as it
-// starts, before it runs either. `6net` does so itself. The library does not:
-// the PATH is the whole process's, and every command the program runs by name
-// from then on is found there too. Nothing puts it back. It reads nothing, and
-// may be the first thing a program does. A node that comes up in interface mode
+// starts, before it runs either. The library does not: the PATH is the whole
+// process's, and every command the program runs by name from then on is found
+// there too. Nothing puts it back. The rest of the environment is left as it is,
+// and those commands are given all of it: SettleEnvironment sees to that as well.
+// It reads nothing, and may be the first thing a program does. A node that comes up in interface mode
 // with another directory in the PATH says so where it says what an operator has
 // to read.
 func UseSystemPath() { sysenv.FixPath() }
