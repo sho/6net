@@ -27,6 +27,7 @@ import (
 // code. See the public package for what it promises.
 func PrepareDirectories(ctx context.Context, opts Options, runner Runner) error {
 	opts = opts.withDefaults()
+	opts.prepares = true
 	if err := stateDirNoLink(opts.StateDir); err != nil {
 		return err
 	}
@@ -295,7 +296,7 @@ func (o Options) stateDirectory(ctx context.Context, held *os.File) error {
 		}
 		var gives bool
 		if gives, err = l.usersThing(dir); err == nil {
-			err = l.rootsNames(dir, d, gives)
+			err = l.rootsNames(dir, d, gives, o.readsEnrollment(dir))
 		}
 		if err == nil && !gives {
 			return o.starts()
@@ -454,9 +455,10 @@ func (l *rootsLook) usersNames(dir *os.File, d *daemonsAccount) error {
 // root's or the service user's. Where the directory comes from the service user
 // (gives), each has to be besides what the install does with it asks for
 // (treatments): a file it reads is a plain file, or is missing, and so is one it
-// gives, which has no other name. What it removes may be anything. Where nothing
-// of it is the service user's the daemon's own start says the rest (starts).
-func (l *rootsLook) rootsNames(dir *os.File, d *daemonsAccount, gives bool) error {
+// gives, which has no other name. What it removes may be anything, and so may an
+// enrollment that it does not read (readsEnrollment). Where nothing of it is the
+// service user's the daemon's own start says the rest (starts).
+func (l *rootsLook) rootsNames(dir *os.File, d *daemonsAccount, gives, enrollment bool) error {
 	var all []error
 	for _, name := range append(state.Names(), state.TSNetDir) {
 		engines := name == state.TSNetDir
@@ -465,6 +467,9 @@ func (l *rootsLook) rootsNames(dir *os.File, d *daemonsAccount, gives bool) erro
 				return err
 			}
 			does := treatments[name]
+			if name == "enrollment.json" && !enrollment {
+				does = removed
+			}
 			if top := at == path.Join(dir.Name(), name); !top || !gives || does != writtenAnew && does != handed {
 				return nil
 			}
@@ -486,6 +491,17 @@ func (l *rootsLook) rootsNames(dir *os.File, d *daemonsAccount, gives bool) erro
 		}))
 	}
 	return worst(all...)
+}
+
+// readsEnrollment says whether an install to root reads the enrollment in the open
+// state directory dir. Beside an identity none is kept, and what is by its name is
+// removed whatever it is, but for an install that was told to replace the identity.
+func (o Options) readsEnrollment(dir *os.File) bool {
+	if o.ReplaceIdentity {
+		return true
+	}
+	_, err := state.Opened(dir, dir.Name()).ToRewrite().LoadNodeInPlace()
+	return err != nil
 }
 
 // each asks is of what is by name in the open directory in, and where below says
@@ -639,6 +655,8 @@ type taking struct {
 	// lock is the directory's lock file, open, where that was the service user's
 	// too and was taken with it.
 	lock *os.File
+	// had is what was removed by the client's own names.
+	had []string
 }
 
 // take has root take the state directory and nothing in it, and looks at it
@@ -888,7 +906,7 @@ func (t *taking) looksAgain() error {
 	if err := fstat(t.dir, &st); err != nil {
 		return err
 	}
-	return worst(writableByOthers(t.dir.Name(), &st), t.g.l.access(t.dir, t.dir.Name()), t.g.l.rootsNames(t.dir, t.g.d, t.gives))
+	return worst(writableByOthers(t.dir.Name(), &st), t.g.l.access(t.dir, t.dir.Name()), t.g.l.rootsNames(t.dir, t.g.d, t.gives, t.o.readsEnrollment(t.dir)))
 }
 
 // changes reports whether what is open as f is given: it is root's or the

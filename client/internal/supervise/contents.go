@@ -374,29 +374,15 @@ func (o Options) engine(dir *os.File, node *state.Node, enrollment *state.Enroll
 }
 
 // anew has everything of the client's in the directory, which is root's by now,
-// be a file root made, or gone (treatments). The identity is the last of it: until
-// it is written, the next install finds what is left to do by whose the files are.
+// be a file root made, or gone (treatments). One that is ended part of the way is
+// finished by the next install, which reads what is there as this one did.
 func (t *taking) anew() error {
-	c, had, own, now := t.keeps, []string{}, state.Opened(t.dir, t.g.top).ToRewrite(), t.o.Now()
+	c, own, now := t.keeps, state.Opened(t.dir, t.g.top).ToRewrite(), t.o.Now()
 	t.g.so.given = true
-	remove := func(name string) error {
-		var st unix.Stat_t
-		err := lookAt(t.dir, name, &st)
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		if err == nil {
-			err = own.RemoveOwn(name)
-		}
-		if err == nil {
-			had = append(had, name)
-		}
-		return err
-	}
 	// write has name be a new file where there is something to write.
 	write := func(name string, some bool, write func() error) error {
 		if !some {
-			return remove(name)
+			return t.remove(name)
 		}
 		return write()
 	}
@@ -423,7 +409,7 @@ func (t *taking) anew() error {
 	}
 	for _, name := range state.Names() {
 		if treatments[name] == removed {
-			if err := remove(name); err != nil {
+			if err := t.remove(name); err != nil {
 				return err
 			}
 		}
@@ -432,7 +418,7 @@ func (t *taking) anew() error {
 		return err
 	}
 	if c.ranOut {
-		if err := own.RemoveOwn("enrollment.json"); err != nil {
+		if err := removeIn(t.dir, "enrollment.json"); err != nil {
 			return err
 		}
 		fmt.Fprintf(t.g.out, "removed an enrollment that had run out from %s\n", terminal.Text(t.g.top))
@@ -456,11 +442,47 @@ func (t *taking) anew() error {
 	if c.node != nil {
 		fmt.Fprintf(t.g.out, "kept node %s in %s, on %s\n", terminal.Text(c.node.NodeID), t.g.top, terminal.Text(c.node.HeadURL))
 	}
-	if len(had) != 0 {
-		slices.Sort(had)
-		fmt.Fprintf(t.g.out, "dropped what this program had kept there: %s\n", strings.Join(had, ", "))
+	if len(t.had) != 0 {
+		slices.Sort(t.had)
+		fmt.Fprintf(t.g.out, "dropped what this program had kept there: %s\n", strings.Join(t.had, ", "))
 	}
 	return nil
+}
+
+// remove removes one of the client's own names, where something is by it.
+func (t *taking) remove(name string) error {
+	var st unix.Stat_t
+	err := lookAt(t.dir, name, &st)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err == nil {
+		err = removeIn(t.dir, name)
+	}
+	if err == nil {
+		t.had = append(t.had, name)
+	}
+	return err
+}
+
+// removeIn is state.RemoveIn, and says what to do where it could not.
+func removeIn(in *os.File, name string) error {
+	if err := state.RemoveIn(in, name); err != nil {
+		return fmt.Errorf("%w. Remove what is left of it by hand", err)
+	}
+	return nil
+}
+
+// dropsKeys removes the engine's directory where nothing of it is kept, and says
+// whether there was one. It is done before an enrollment is staged: an install
+// that finds one staged takes the keys beside it for those of a join with it.
+func (t *taking) dropsKeys() (dropped bool, err error) {
+	if t == nil || t.keeps == nil || t.keeps.engine != nil {
+		return false, nil
+	}
+	had := len(t.had)
+	err = t.remove(state.TSNetDir)
+	return err != nil || len(t.had) != had, err
 }
 
 // engine has the engine's directory be root's alone, with its state file in it,
@@ -496,7 +518,7 @@ func (t *taking) engine() error {
 	}
 	for _, name := range names {
 		if name != tsnode.EngineStateFile {
-			if err := state.RemoveIn(in, name); err != nil {
+			if err := removeIn(in, name); err != nil {
 				return err
 			}
 		}
@@ -507,7 +529,7 @@ func (t *taking) engine() error {
 // spare removes what the daemon does not open and the service user had there:
 // files it had not finished writing, and its login, which is not root's to act
 // as. Of a directory that changes hands (all) every unfinished file goes. What is
-// a third account's is left, and said.
+// a third account's is left, and said. PrepareDirectories removes nothing.
 func (t *taking) spare(all bool) error {
 	listed, err := namesInside(t.dir)
 	if err != nil {
@@ -529,7 +551,12 @@ func (t *taking) spare(all bool) error {
 			}
 			continue
 		}
-		if err := state.RemoveIn(t.dir, name); err != nil {
+		if t.o.prepares {
+			fmt.Fprintf(t.g.out, "left %s to the install, which removes it: it is %s's\n",
+				terminal.Text(path.Join(t.g.top, name)), accountNamed(t.g.d.name))
+			continue
+		}
+		if err := removeIn(t.dir, name); err != nil {
 			return err
 		}
 		t.g.so.given = true

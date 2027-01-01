@@ -404,15 +404,28 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	// user, the enrollment has an unfinished file's name until it is that
 	// account's.
 	last := p.needsServiceUser && !opts.Interface
+	notStaged := func(err error) error {
+		if s.offer.inPlace() {
+			return fmt.Errorf("%w. %s is left stopped%s. %s%s", err, opts.Label, r.discarded(), s.offer.stays(opts), w.stays(down))
+		}
+		return fmt.Errorf("%w. The enrollment is not staged in %s%s, and %s is left stopped. %s%s",
+			err, opts.StateDir, r.discarded(), opts.Label, s.offer.stays(opts), w.stays(down))
+	}
 	written, err := occupied.WriteEnrollment(s.offer.enrollment)
+	dropped := false
 	if err == nil {
 		defer written.Remove()
 		if !last {
-			err = written.Stage()
+			if dropped, err = r.took.dropsKeys(); err == nil {
+				err = written.Stage()
+			}
 		}
 	}
 	if err != nil {
 		cause := fmt.Errorf("supervise: staging the enrollment in %s: %w", opts.StateDir, err)
+		if dropped {
+			return nil, notStaged(cause)
+		}
 		if !s.discard {
 			advice := "Run install again once the directory can be written."
 			if elsewhere := occupied.Held(); elsewhere != nil {
@@ -432,13 +445,6 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	// The directory that is held is given to the daemon's account, and the
 	// daemon is started on it by its name. So the name has to lead to what was
 	// staged, before the one and before the other.
-	notStaged := func(err error) error {
-		if s.offer.inPlace() {
-			return fmt.Errorf("%w. %s is left stopped%s. %s%s", err, opts.Label, r.discarded(), s.offer.stays(opts), w.stays(down))
-		}
-		return fmt.Errorf("%w. The enrollment is not staged in %s%s, and %s is left stopped. %s%s",
-			err, opts.StateDir, r.discarded(), opts.Label, s.offer.stays(opts), w.stays(down))
-	}
 	leadsThere := func() error {
 		err := occupied.Held()
 		if err == nil {
@@ -449,6 +455,9 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 		}
 		return fmt.Errorf("supervise: before %s is started: %w. The enrollment was staged by then%s, and %s is left stopped. %s The enrollment runs out at %s.%s",
 			opts.Label, err, r.discarded(), opts.Label, theDirectoryItself(opts), s.offer.enrollment.ExpiresAt, r.w.stays(down))
+	}
+	if afterStaging != nil {
+		afterStaging()
 	}
 	if err := leadsThere(); err != nil {
 		return nil, err
@@ -822,6 +831,10 @@ var beforeDiscard func()
 // discardFailed is told that a discard failed, with the directory listed again
 // and its name not looked at yet. Nothing sets it but a test, as beforeStaging.
 var discardFailed func()
+
+// afterStaging is told that an install to root has staged the enrollment, with what is in
+// the directory still to be given. Nothing sets it but a test, as beforeStaging.
+var afterStaging func()
 
 // beforeStaging is told that an install is about to stage the enrollment,
 // with everything asked that it asks before. Nothing sets it but a test, which

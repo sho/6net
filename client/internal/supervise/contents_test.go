@@ -614,7 +614,7 @@ func TestAnEnrollmentThatHasRunOutIsRemoved(t *testing.T) {
 // and some of it the service user's. The next one finds that, whatever part it is,
 // and ends as the first would have.
 func TestAnInstallThatWasKilledIsFinishedByTheNext(t *testing.T) {
-	// In the order they are written, the identity last.
+	// In the order they are written.
 	order := []string{"", state.TSNetDir, "claims.json", "mode.json", "status.json", "ingress.json", ".watch.lock"}
 	for i, last := range order {
 		t.Run("after "+last, func(t *testing.T) {
@@ -747,6 +747,147 @@ func TestNothingLeftToKeepIsRefused(t *testing.T) {
 	}
 }
 
+// Beside an identity an enrollment is not kept, whatever it is, and none stops the
+// install: not one that is no file, and not one that others may write, which is no
+// offer either. What a link leads to is as it was. An install that is told to replace
+// the identity reads it, and refuses what it may not read.
+func TestWhateverIsBesideAnIdentityForAnEnrollmentIsDropped(t *testing.T) {
+	text, err := json.Marshal(mintedEnrollment())
+	must(t, err)
+	for kind, put := range map[string]func(at, outside string) error{
+		"a pipe": func(at, _ string) error { return unix.Mkfifo(at, 0o600) },
+		"a link": func(at, outside string) error { return os.Symlink(filepath.Join(outside, "file"), at) },
+		"a directory": func(at, outside string) error {
+			return errors.Join(os.MkdirAll(filepath.Join(at, "more"), 0o700), os.Symlink(outside, filepath.Join(at, "more/link")))
+		},
+		"one that others may write": func(at, _ string) error {
+			return errors.Join(os.WriteFile(at, text, 0o600), os.Chmod(at, 0o666))
+		},
+	} {
+		for _, replace := range []bool{false, true} {
+			for _, inPlace := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s, told to replace %t, in place %t", kind, replace, inPlace), func(t *testing.T) {
+					m := changes(t)
+					m.opts.ReplaceIdentity = replace
+					if inPlace {
+						m.opts.SourceStateDir = m.opts.StateDir
+					}
+					outside, at := t.TempDir(), filepath.Join(m.opts.StateDir, "enrollment.json")
+					must(t, os.WriteFile(filepath.Join(outside, "file"), text, 0o600))
+					must(t, put(at, outside))
+					belongs(serviceUID, at)
+					err := Install(t.Context(), m.opts, m.runner)
+					if replace {
+						if !errors.Is(err, ErrUntrustedDirectory) || len(m.runner.calls) != 0 {
+							t.Errorf("Install = %v, and ran %q", err, m.runner.argv())
+						}
+						m.asItWas(t)
+						return
+					}
+					must(t, err)
+					m.finished(t)
+					must(t, state.CheckRootsStart(m.opts.StateDir, ""))
+					whole(t, m.opts.StateDir, m.node)
+					if _, err := os.Lstat(at); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("the enrollment: %v, want it gone", err)
+					}
+					if got := read(t, filepath.Join(outside, "file")); got != string(text) {
+						t.Errorf("what it led to is %q", got)
+					}
+				})
+			}
+		}
+	}
+}
+
+// What is by a removed name may be deeper than the install can go. It is stopped with
+// the service then, and says what is left and to remove it by hand.
+func TestWhatCannotBeRemovedIsLeftToAPerson(t *testing.T) {
+	m := changes(t)
+	at := filepath.Join(m.opts.StateDir, "net-check.json")
+	must(t, os.MkdirAll(filepath.Join(at, strings.Repeat("d/", 400)), 0o700))
+	belongs(serviceUID, at)
+	var had unix.Rlimit
+	must(t, unix.Getrlimit(unix.RLIMIT_NOFILE, &had))
+	t.Cleanup(func() { unix.Setrlimit(unix.RLIMIT_NOFILE, &had) })
+	m.opts.handing = func(context.Context, Runner, string, string) error {
+		// Room for more than an install has open, and for less than the depth.
+		next, err := os.Open(os.DevNull)
+		if err != nil {
+			return err
+		}
+		defer next.Close()
+		few := had
+		few.Cur = uint64(next.Fd()) + 200
+		return unix.Setrlimit(unix.RLIMIT_NOFILE, &few)
+	}
+	err := Install(t.Context(), m.opts, m.runner)
+	must(t, unix.Setrlimit(unix.RLIMIT_NOFILE, &had))
+	if err == nil {
+		t.Fatal("it was removed: the test set up something else")
+	}
+	says(t, err, "removing "+at+": ", "too many open files. Remove what is left of it by hand", m.opts.Label+" is left stopped", "run install again")
+	if last := ranLast(m.runner); last != m.c.stop {
+		t.Errorf("the last it ran is %q, want the stop", last)
+	}
+	m.opts.handing = nil
+	must(t, os.RemoveAll(at))
+	must(t, Install(t.Context(), m.opts, m.runner))
+	m.finished(t)
+	whole(t, m.opts.StateDir, m.node)
+}
+
+// An install that stages an enrollment of its own keeps no key of another join, and
+// one that is ended once it has staged leaves none for the next to take for this one's.
+func TestNoKeyOfAnotherJoinIsLeftBesideWhatIsStaged(t *testing.T) {
+	m := changes(t)
+	must(t, os.Remove(filepath.Join(m.opts.StateDir, "node.json")))
+	m.opts.LookupEnv = environment(minted(t))
+	afterStaging = func() { panic("ended here") }
+	t.Cleanup(func() { afterStaging = nil })
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("it did not come to stage anything")
+			}
+		}()
+		Install(t.Context(), m.opts, m.runner)
+	}()
+	afterStaging, m.opts.LookupEnv = nil, environment(nil)
+	must(t, Install(t.Context(), m.opts, m.runner))
+	m.finished(t)
+	if got := loadEnrollment(t, m.opts.StateDir); got != mintedEnrollment() {
+		t.Errorf("staged %+v", got)
+	}
+	if _, err := os.Lstat(filepath.Join(m.opts.StateDir, state.TSNetDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the keys of before: %v, want them gone", err)
+	}
+}
+
+// PrepareDirectories removes nothing: what an install removes of the service user's in
+// a directory of root's is left to it, and said.
+func TestPrepareDirectoriesRemovesNothing(t *testing.T) {
+	m := changes(t)
+	belongs(0, append(strings.Split(everything(t, m.opts.StateDir), "\n"), m.opts.StateDir)...)
+	login, unfinished := filepath.Join(m.opts.StateDir, state.LoginDir), filepath.Join(m.opts.StateDir, ".node.json.123")
+	must(t, os.MkdirAll(login, 0o700))
+	must(t, os.WriteFile(filepath.Join(login, "session"), []byte("{}"), 0o600))
+	must(t, os.WriteFile(unfinished, nil, 0o600))
+	belongs(serviceUID, login, filepath.Join(login, "session"), unfinished)
+	was := everything(t, m.opts.StateDir)
+	must(t, PrepareDirectories(t.Context(), m.opts, m.runner))
+	if got := everything(t, m.opts.StateDir); got != was {
+		t.Errorf("it holds\n%s\nand held\n%s", got, was)
+	}
+	want := "left " + unfinished + " to the install, which removes it: it is the 6net account's\nleft " + login + " to the install, which removes it: it is the 6net account's\n"
+	if m.said.String() != want {
+		t.Errorf("it said %q, want %q", m.said, want)
+	}
+	if whose(t, m.opts, login) != serviceUID {
+		t.Error("the login was given")
+	}
+}
+
 // Beside an identity an enrollment is not kept, and one that cannot be read does not
 // stop the install.
 func TestAnEnrollmentThatCannotBeReadBesideAnIdentityIsDropped(t *testing.T) {
@@ -793,6 +934,10 @@ func TestWhatOthersMayWriteIsNotRead(t *testing.T) {
 		if name != "node.json" {
 			must(t, os.WriteFile(at, []byte("{}"), 0o600))
 			belongs(serviceUID, at)
+		}
+		if name == "enrollment.json" { // It is read where there is no identity.
+			must(t, os.Remove(filepath.Join(m.opts.StateDir, "node.json")))
+			m.opts.AllowUnenrolled = true
 		}
 		must(t, os.Chmod(at, 0o666))
 		err := Install(t.Context(), m.opts, m.runner)

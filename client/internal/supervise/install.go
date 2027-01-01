@@ -196,6 +196,9 @@ type Options struct {
 	// rewrites says that the directory comes from the service user to root, so that
 	// what the install reads in it is written anew (readKept).
 	rewrites bool
+	// prepares says that no install is under way (PrepareDirectories), so that
+	// nothing is removed.
+	prepares bool
 	// Interface installs the daemon to run with a real network interface —
 	// `--interface`, for a person's machine. The daemon then runs as root on
 	// both platforms, so on Linux there is no service user to make. Without
@@ -3485,8 +3488,12 @@ func offeredEnrollment(opts Options, fromEnv *offer) (*offer, error) {
 // the service user. It is read as what is staged there is, and not as a person's
 // directory: an install that was ended part of the way leaves the directory root's
 // with that account's file in it. One that cannot be read is no offer and goes with
-// the rest, but for an install that was told to replace the identity with it.
+// the rest, but for an install that was told to replace the identity with it. So is
+// one that other accounts may have written.
 func (o Options) offeredInPlace() (*offer, error) {
+	if info, err := os.Lstat(filepath.Join(o.StateDir, "enrollment.json")); err == nil && info.Mode()&0o022 != 0 && !o.ReplaceIdentity {
+		return nil, nil
+	}
 	staged, err := o.daemons().LoadStagedEnrollment()
 	switch {
 	case state.IsNoEnrollment(err), err != nil && !o.ReplaceIdentity:

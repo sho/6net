@@ -552,8 +552,11 @@ func removeAllAt(dir int, name string) error {
 	if openErr == unix.ENOENT {
 		return nil
 	}
-	if openErr != nil {
+	if openErr == unix.ENOTDIR || openErr == unix.ELOOP {
 		return err
+	}
+	if openErr != nil {
+		return openErr
 	}
 	inside := os.NewFile(uintptr(fd), name)
 	names, readErr := inside.Readdirnames(-1)
