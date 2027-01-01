@@ -141,6 +141,10 @@ type RelayOptions struct {
 // A revoked node ends with sixnet.ErrNodeRevoked as exitcodes.EnrollRefused,
 // whether the head or the config channel said so, and status.json says it too.
 // The identity is kept.
+//
+// With Env.Interface the node runs the system's commands as root, by the
+// process's PATH: a program calls sixnet.UseSystemPath before it calls RunRelay
+// or RunProxy.
 func RunRelay(ctx context.Context, opts RelayOptions) error {
 	env := opts.Env
 	// What is named if the node is to leave withdrawn connections open: the

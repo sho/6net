@@ -24,7 +24,7 @@ import (
 
 // toolDirs are the directories a supervisor's or the system's own command is
 // run from, in the order they are looked in: sysenv.Dirs, which says why
-// each is one only root can put a program in.
+// each is one only root can put a program in on Linux.
 var toolDirs = sysenv.Dirs
 
 // findTool is the absolute path of a supervisor's or a package manager's

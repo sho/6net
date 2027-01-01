@@ -446,6 +446,10 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 			logger.Printf(format, args...)
 		}
 	}
+	// As root, the engine runs the system's commands by name from here on.
+	if c.Interface {
+		sixnet.UseSystemPath()
+	}
 	return runClient(ctx, c)
 }
 

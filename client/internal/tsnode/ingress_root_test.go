@@ -29,6 +29,7 @@ import (
 	"tailscale.com/tsnet"
 
 	"github.com/sho/6net/client/internal/product"
+	"github.com/sho/6net/client/internal/sysenv"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 )
@@ -296,7 +297,8 @@ func joinNamespaces(t *testing.T) {
 
 	cmd := exec.Command("ip", "netns", "exec", node, os.Args[0],
 		"-test.run", "^"+t.Name()+"$", "-test.v", "-test.count=1", "-test.timeout=4m")
-	cmd.Env = append(os.Environ(), joinNodeEnv+"="+neighbour, joinEnv+"=1")
+	// With the PATH `6net` runs a node in interface mode with.
+	cmd.Env = append(os.Environ(), sysenv.Env()[0], joinNodeEnv+"="+neighbour, joinEnv+"=1")
 	if tsnode.NoTablesHere {
 		cmd.Env = append(cmd.Env, noTablesEnv+"=1")
 	}

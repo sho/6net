@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -59,6 +60,7 @@ func TestCLIJoin(t *testing.T) {
 func TestTheFilterSwitchesAreFlagsAndVariables(t *testing.T) {
 	was := runClient
 	t.Cleanup(func() { runClient = was })
+	t.Setenv("PATH", os.Getenv("PATH")) // A start in interface mode changes it.
 	var ran []sixnet.Client
 	runClient = func(_ context.Context, c sixnet.Client) error { ran = append(ran, c); return nil }
 	owner := func(sixnet.Service) error { return nil }
@@ -194,6 +196,80 @@ func TestAStagedJoinRefusesTheStrictSwitch(t *testing.T) {
 	}
 	if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("a refused staged join left its state directory: %v", statErr)
+	}
+}
+
+// A daemon in interface mode is run with a PATH of the system's directories,
+// whatever it was started with, and the rest of its environment as it was. One
+// in userspace mode, and a join that runs none, change nothing.
+func TestADaemonInInterfaceModeFindsTheSystemsCommandsAlone(t *testing.T) {
+	server := httptest.NewTLSServer(nil)
+	defer server.Close()
+	raw, err := json.Marshal(map[string]any{"enrollment": state.Enrollment{
+		EnrollmentID: "id", PreauthKey: "secret-key", Nonce: "secret-nonce", Origin: "https://ignored.example",
+		ExpiresAt: time.Now().Add(time.Hour).Format(time.RFC3339), HeadURL: "https://head.example",
+		GatewayAddr: "fd06:6e7:0:1::1", GatewayPort: 443, GatewayCA: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})),
+	}, "replaced": []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wasRun, wasEuid, wasCheck := runClient, euid, checkIngress
+	t.Cleanup(func() { runClient, euid, checkIngress = wasRun, wasEuid, wasCheck })
+	euid = func() int { return 0 }
+	checkIngress = func(sixnet.ProductConfig) error { return nil }
+	rest := func() []string {
+		return slices.DeleteFunc(os.Environ(), func(entry string) bool { return strings.HasPrefix(entry, "PATH=") })
+	}
+	path, kept, ran := "", []string(nil), 0
+	runClient = func(context.Context, sixnet.Client) error {
+		path, kept = os.Getenv("PATH"), rest()
+		ran++
+		return nil
+	}
+
+	const given, system = "/somebody/elses:/usr/bin", "/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin"
+	join := []string{"join", "--origin", "https://control.example", "-"}
+	for _, tc := range []struct {
+		args  []string
+		runs  int
+		after string
+	}{
+		{[]string{"serve"}, 1, system},
+		{[]string{"daemon"}, 1, system},
+		{join, 1, system},
+		{[]string{"serve", "--userspace"}, 1, given},
+		{[]string{"daemon", "--userspace"}, 1, given},
+		{append([]string{"join", "--userspace"}, join[1:]...), 1, given},
+		{append([]string{"join", "--stage"}, join[1:]...), 0, given},
+	} {
+		t.Setenv("PATH", given)
+		was := rest()
+		path, kept, ran = given, was, 0
+		args := append([]string{tc.args[0], "--state-dir", filepath.Join(t.TempDir(), "state")}, tc.args[1:]...)
+		var output bytes.Buffer
+		if err := command(t.Context(), args, bytes.NewReader(raw), &output, &output, func(sixnet.Service) error { return nil }, defaultAccountDeps(&output)); err != nil {
+			t.Fatalf("%q: %v %s", args, err, &output)
+		}
+		if ran != tc.runs || path != tc.after || os.Getenv("PATH") != tc.after || !slices.Equal(kept, was) || !slices.Equal(rest(), was) {
+			t.Errorf("%q ran the daemon %d times, with PATH %q (and %q after), and the rest as it was: %t; want %d, %q and the rest as it was",
+				tc.args, ran, path, os.Getenv("PATH"), slices.Equal(kept, was) && slices.Equal(rest(), was), tc.runs, tc.after)
+		}
+	}
+}
+
+// A join on a device that is on 6net already runs no node, and changes nothing.
+func TestAJoinThatRunsNoNodeLeavesThePath(t *testing.T) {
+	dir, _, _ := onSixnet(t)
+	const given = "/somebody/elses:/usr/bin"
+	t.Setenv("PATH", given)
+	var output bytes.Buffer
+	err := command(t.Context(), []string{"join", "--state-dir", dir, "-"}, strings.NewReader(""), &output, &output,
+		func(sixnet.Service) error { return nil }, defaultAccountDeps(&output))
+	if err == nil || !strings.Contains(err.Error(), "join requires --origin") {
+		t.Fatalf("the join was not refused for want of an origin: %v %s", err, &output)
+	}
+	if got := os.Getenv("PATH"); got != given {
+		t.Errorf("a join that runs no node set PATH to %q", got)
 	}
 }
 
@@ -380,6 +456,7 @@ func TestServeUserspaceWithGentilityInstalled(t *testing.T) {
 // listens only on this machine. Each refusal is made before anything is
 // joined, and is a usage error: a supervisor does not start it again.
 func TestServeRefusesUserspaceTrafficItCannotCarry(t *testing.T) {
+	t.Setenv("PATH", os.Getenv("PATH")) // A start in interface mode changes it.
 	check := func(sixnet.Service) error { return nil }
 	t.Setenv("SIXNET_STATE_DIR", t.TempDir())
 	password := filepath.Join(t.TempDir(), "password")

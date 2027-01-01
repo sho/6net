@@ -52,6 +52,52 @@ func TestFixLeavesNothingOfTheCallersEnvironment(t *testing.T) {
 	}
 }
 
+// FixPath is for a program that goes on with what it was told.
+func TestFixPathChangesThePathAndNothingElse(t *testing.T) {
+	keepEnvironment(t)
+	planted := t.TempDir()
+	if err := os.WriteFile(filepath.Join(planted, "resolvconf"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.Setenv("PATH", planted)
+	os.Setenv("SOMEBODYS", "kept")
+	want := slices.DeleteFunc(os.Environ(), func(entry string) bool { return strings.HasPrefix(entry, "PATH=") })
+	want = append(want, Env()[0])
+	slices.Sort(want)
+
+	FixPath()
+
+	got := os.Environ()
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("after FixPath the environment is %q, want %q", got, want)
+	}
+	if found, err := exec.LookPath("resolvconf"); err == nil && filepath.Dir(found) == planted {
+		t.Fatalf("after FixPath resolvconf is still found in the caller's PATH, at %s", found)
+	}
+}
+
+func TestElsewhereIsWhatIsInThePathBesidesTheSystemsDirectories(t *testing.T) {
+	keepEnvironment(t)
+	for _, tc := range []struct {
+		path string
+		want []string
+	}{
+		{"/usr/bin:/sbin", nil},
+		{"", nil},
+		{"/usr/local/bin:/usr/bin::/opt/somebodys/bin", []string{"/usr/local/bin", "", "/opt/somebodys/bin"}},
+	} {
+		os.Setenv("PATH", tc.path)
+		if got := Elsewhere(); !slices.Equal(got, tc.want) {
+			t.Errorf("with PATH %q, elsewhere is %q, want %q", tc.path, got, tc.want)
+		}
+		FixPath()
+		if got := Elsewhere(); len(got) != 0 {
+			t.Errorf("after FixPath, elsewhere is %q", got)
+		}
+	}
+}
+
 func TestEnvIsAPathOfTheSystemsDirectoriesAndALocale(t *testing.T) {
 	want := []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin", "LC_ALL=C"}
 	if got := Env(); !slices.Equal(got, want) {
