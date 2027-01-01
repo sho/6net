@@ -3786,9 +3786,9 @@ hands it the directory open.
 An install over a directory with no identity, and with no enrollment on offer,
 is refused before anything is written. A program whose daemon comes by its
 identity in another way sets `Options.AllowUnenrolled`, and the install then
-does all it does elsewhere and stages nothing. An enrollment that has run out is
-then left where it is, with a line that says it was not used. `6net install`
-does not set the option.
+does all it does elsewhere and stages nothing. An enrollment that has run out,
+or one on offer with less than a minute left, is then left where it is, with a
+line that says it was not used. `6net install` does not set the option.
 
 A state directory whose path goes through a link in `/proc` that leads each
 process to something of its own is refused on Linux at step 1, by every

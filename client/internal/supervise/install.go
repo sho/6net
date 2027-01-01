@@ -172,10 +172,11 @@ type Options struct {
 	// before anything is written.
 	//
 	// It is for a program that embeds the client, and `6net install` does not
-	// set it. On such a machine an enrollment that has run out counts as none:
-	// it is left where it is, and a line on Out says that it was not used. One
-	// that has not is staged as in any install. An identity that cannot be read
-	// is refused with the option as without it.
+	// set it. On such a machine an enrollment that has run out counts as none, and
+	// so does one on offer that is about to, with less than a minute left: it is
+	// left where it is, and a line on Out says that it was not used. Any other is
+	// staged as in any install. An identity that cannot be read is refused with
+	// the option as without it.
 	//
 	// Install knows nothing of a credential that the program puts in the
 	// directory itself. Where it put a new one in, and BeforeStart was told that
@@ -3475,7 +3476,7 @@ func settleRestage(opts Options, staged state.Enrollment) (*staging, error) {
 		if err != nil && !state.IsNoEnrollment(err) {
 			return nil, err
 		}
-		if err == nil && unexpired(fresher, opts.Now()) {
+		if err == nil && unexpired(fresher, opts.Now()) && !opts.passesOver(fresher, source) {
 			offered = &offer{enrollment: fresher, from: source, origin: source, dir: dir}
 		} else {
 			closeDir(dir)
@@ -3498,13 +3499,18 @@ func settleRestage(opts Options, staged state.Enrollment) (*staging, error) {
 	return &staging{offer: *offered, over: true, discard: opts.ReplaceIdentity}, nil
 }
 
-// passesOver reports whether an enrollment for a machine with no identity has run
-// out and is nothing to this install (Options.AllowUnenrolled), and says so.
+// passesOver reports whether an enrollment for a machine with no identity is
+// nothing to this install, because it has run out or has less than offerMargin
+// left (Options.AllowUnenrolled), and says so.
 func (o Options) passesOver(e state.Enrollment, from string) bool {
-	if !o.AllowUnenrolled || unexpired(e, o.Now()) {
+	if !o.AllowUnenrolled || unexpired(e, o.Now().Add(offerMargin)) {
 		return false
 	}
-	fmt.Fprintf(o.Out, "found an enrollment in %s that has run out (%s), and did not use it\n", terminal.Text(from), terminal.Text(e.ExpiresAt))
+	why := "has run out"
+	if unexpired(e, o.Now()) {
+		why = "is about to run out"
+	}
+	fmt.Fprintf(o.Out, "found an enrollment in %s that %s (%s), and did not use it\n", terminal.Text(from), why, terminal.Text(e.ExpiresAt))
 	return true
 }
 

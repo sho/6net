@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/terminal"
@@ -167,11 +168,13 @@ func TestWhatIsOnOfferIsNoDifferentWhereAnUnenrolledMachineIsAllowed(t *testing.
 	}
 }
 
-// An enrollment that has run out is nothing to join on there: it stays where it
-// is, as it is, and the install says so and goes on. It makes no difference to
-// what the install takes the directory for. Without the option it is refused.
+// An enrollment that has run out, or is about to, is nothing to join on there: it
+// stays where it is, as it is, and the install says so and goes on. It makes no
+// difference to what the install takes the directory for. Without the option it is
+// refused.
 func TestAnEnrollmentThatHasRunOutIsPassedOverWhereAnUnenrolledMachineIsAllowed(t *testing.T) {
 	old := mintedEnrollment()
+	aboutTo := now.Add(offerMargin - time.Second).Format(time.RFC3339)
 	for name, c := range map[string]struct {
 		in   func(opts Options) string
 		date string
@@ -180,6 +183,8 @@ func TestAnEnrollmentThatHasRunOutIsPassedOverWhereAnUnenrolledMachineIsAllowed(
 		"in the daemon's":                      {func(opts Options) string { return opts.StateDir }, "2026-01-01T00:00:00Z"},
 		"with a date that cannot be read":      {func(opts Options) string { return opts.SourceStateDir }, "soon\x1b[2J"},
 		"in the environment, and nothing else": {nil, "2026-01-01T00:00:00Z"},
+		"about to, in a person's directory":    {func(opts Options) string { return opts.SourceStateDir }, aboutTo},
+		"about to, in the environment":         {nil, aboutTo},
 	} {
 		bothWays(t, name, func(t *testing.T, changes func(*testing.T) *changing) {
 			for _, same := range []bool{false, true} {
@@ -217,7 +222,7 @@ func TestAnEnrollmentThatHasRunOutIsPassedOverWhereAnUnenrolledMachineIsAllowed(
 				m.said.Reset()
 
 				must(t, Install(t.Context(), s.opts, s.runner))
-				if got, want := m.said.String(), "found an enrollment in "+from+" that has run out ("+terminal.Text(c.date)+"), and did not use it\n"; strings.Count(got, want) != 1 {
+				if got, want := m.said.String(), "found an enrollment in "+from+" that "+map[bool]string{true: "is about to run out", false: "has run out"}[c.date == aboutTo]+" ("+terminal.Text(c.date)+"), and did not use it\n"; strings.Count(got, want) != 1 {
 					t.Errorf("it said\n%s\nwant once\n%s", got, want)
 				}
 				if file != "" && read(t, file) != had {
@@ -233,6 +238,25 @@ func TestAnEnrollmentThatHasRunOutIsPassedOverWhereAnUnenrolledMachineIsAllowed(
 				}
 			}
 		})
+	}
+}
+
+// One that is about to run out does not take the place of one that is staged for
+// the daemon and is good for longer.
+func TestAnEnrollmentAboutToRunOutLeavesTheOneThatIsStaged(t *testing.T) {
+	s := firstInstall(t, "linux", true)
+	unenrolled(t, &s.opts)
+	staged, offered := mintedEnrollment(), mintedEnrollment()
+	staged.EnrollmentID, offered.ExpiresAt = "enr_staged", now.Add(offerMargin-time.Second).Format(time.RFC3339)
+	must(t, (&state.Store{Dir: s.opts.StateDir}).SaveEnrollment(staged))
+	must(t, (&state.Store{Dir: s.opts.SourceStateDir}).SaveEnrollment(offered))
+	had := read(t, filepath.Join(s.opts.SourceStateDir, "enrollment.json"))
+	must(t, Install(t.Context(), s.opts, s.runner))
+	if got := loadEnrollment(t, s.opts.StateDir); got.EnrollmentID != staged.EnrollmentID {
+		t.Errorf("staged %+v, want the one that was", got)
+	}
+	if read(t, filepath.Join(s.opts.SourceStateDir, "enrollment.json")) != had {
+		t.Error("the one on offer was changed")
 	}
 }
 
