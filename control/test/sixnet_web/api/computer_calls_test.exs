@@ -9,6 +9,7 @@ defmodule SixnetWeb.Api.ComputerCallsTest do
   # whole installation (see `SixnetWeb.Api.SharedDeviceTest`).
   use SixnetWeb.ConnCase, async: false
 
+  import Ecto.Query, only: [from: 2]
   import Sixnet.OverlayFixtures, only: [grant_address_string: 1]
   import SixnetWeb.ApiHelpers
 
@@ -17,6 +18,8 @@ defmodule SixnetWeb.Api.ComputerCallsTest do
   alias Sixnet.Overlay.EnrollmentEvent
   alias Sixnet.Overlay.Head.Client
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodePresence
@@ -306,7 +309,7 @@ defmodule SixnetWeb.Api.ComputerCallsTest do
   describe "DELETE /networks/:id/computers/:computer_id/nodes" do
     test "revokes its nodes, ends its open enrolments and keeps the subjects", ctx do
       %{computer: computer} = ctx
-      node = ctx |> enrol(201) |> join!()
+      %{id: id} = node = ctx |> enrol(201) |> join!()
       # A second machine of the same computer, still joining.
       waiting = machine_for!(ctx.credential, ctx.base, computer)
       material = enrol(%{ctx | machine: waiting}, 201)["enrollment"]
@@ -330,8 +333,162 @@ defmodule SixnetWeb.Api.ComputerCallsTest do
           do: assert(Repo.get!(Sixnet.Subjects.Subject, id).removed_at == nil)
 
       # Nothing is left to do, and the computer may join again.
-      assert %{"revoked" => []} = call!(ctx.credential, :delete, nodes(ctx), 200)
+      assert %{"revoked" => [^id]} = call!(ctx.credential, :delete, nodes(ctx), 200)
       assert %{"status" => "minted"} = enrol(ctx, 201)
+    end
+
+    test "answers every node let go, whichever call did it, and the same again", ctx do
+      %{computer: computer, network: network} = ctx
+      assert %{"revoked" => []} = call!(ctx.credential, :delete, nodes(ctx), 200)
+
+      other = machine_for!(ctx.credential, ctx.base, computer)
+      # In the order they were claimed, and not by machine.
+      [first, second, third] =
+        for machine <- [other, ctx.machine, other],
+            do: computer_node!(network, machine, computer).node.id
+
+      call!(ctx.credential, :delete, "/nodes/#{second}", 200)
+
+      for _ <- 1..2 do
+        assert %{"revoked" => [^first, ^second, ^third]} =
+                 call!(ctx.credential, :delete, nodes(ctx), 200)
+      end
+
+      # And so once the computer is removed, which lets go of the one it has now.
+      last = computer_node!(network, ctx.machine, computer).node.id
+      call!(ctx.credential, :delete, "#{ctx.base}/subjects/#{computer}", 200)
+
+      for _ <- 1..2 do
+        assert %{"revoked" => [^first, ^second, ^third, ^last]} =
+                 call!(ctx.credential, :delete, nodes(ctx), 200)
+      end
+    end
+
+    test "answers no node of another computer, network or tenant", ctx do
+      # A machine elsewhere may name this computer, and is not one of its.
+      for credential <- [ctx.credential, credential!()] do
+        network = network!(credential)
+        machine = machine_for!(credential, "/networks/#{network}", ctx.computer)
+        %{node: node} = computer_node!(network, machine, ctx.computer)
+        call!(credential, :delete, "/nodes/#{node.id}", 200)
+      end
+
+      beside = site_computer!(ctx.credential, ctx.network, purpose: nil)
+      call!(ctx.credential, :delete, "/nodes/#{beside.node.id}", 200)
+      assert %{"revoked" => []} = call!(ctx.credential, :delete, nodes(ctx), 200)
+    end
+
+    # What one tenant's claims say of a node, and another's.
+    test "answers a node that nothing gives the tenant again", ctx do
+      %{network: network, computer: computer} = ctx
+      material = enrol(ctx, 201)["enrollment"]
+      %{id: id} = join!(%{"enrollment" => material})
+      assert %{"revoked" => [^id]} = call!(ctx.credential, :delete, nodes(ctx), 200)
+
+      let_go = fn ->
+        assert NodeClaims.live(id) == []
+        assert status(%{id: id}) == :revoked
+        assert %{"revoked" => [^id | later]} = call!(ctx.credential, :delete, nodes(ctx), 200)
+        later
+      end
+
+      # The head presents the same key and the same device again.
+      "hskey-auth-" <> ordinal = material["preauth_key"]
+
+      registration = %{
+        preauth_key_id: "pak-" <> ordinal,
+        node_key: "nodekey:#{ordinal}",
+        machine_key: "mkey:#{ordinal}",
+        head_node_id: "hn-#{ordinal}"
+      }
+
+      assert Sixnet.Overlay.EnrollmentFlow.register(registration) == {:error, :refused}
+      assert let_go.() == []
+
+      # A claim is made on it for a machine, this one or another, or a person.
+      actor = Sixnet.Actor.system(:test, network_id: network)
+      node = Repo.get!(Node, id)
+      plain = machine!(ctx.credential, network)
+      person = member!(ctx.credential, network)
+
+      for owner <- [%{machine_id: ctx.machine}, %{machine_id: plain}, %{user_id: person}] do
+        attrs = Map.put(owner, :name, "again")
+        assert Sixnet.Overlay.Nodes.claim(actor, node, attrs) == {:error, :node_not_active}
+        assert let_go.() == []
+      end
+
+      # It is given an address.
+      place = Repo.get!(Sixnet.Overlay.Network, network)
+      assert {:error, _not_active} = Sixnet.Overlay.grant_address(actor, node, place)
+      assert let_go.() == []
+
+      # The computer joins again. Its old key is refused, and with a new one the
+      # same device is another node.
+      %{"preauth_key" => "hskey-auth-" <> newer} = enrol(ctx, 201)["enrollment"]
+      again = %{registration | preauth_key_id: "pak-" <> newer, head_node_id: "hn-" <> newer}
+      assert {:error, %Ecto.Changeset{}} = Sixnet.Overlay.EnrollmentFlow.register(again)
+      again = %{again | node_key: "nodekey:" <> newer}
+      assert {:ok, %{node_id: another}} = Sixnet.Overlay.EnrollmentFlow.register(again)
+      assert another != id
+      assert let_go(computer, Repo.get!(Sixnet.Overlay.Network, network).tenant_id) == [id]
+      assert let_go.() == [another]
+    end
+
+    test "answers by the tenant's own claims, and never a node it has, whatever was before",
+         ctx do
+      %{network: network, computer: computer} = ctx
+      tenant = Repo.get!(Sixnet.Overlay.Network, network).tenant_id
+      %{node: node} = computer_node!(network, ctx.machine, computer)
+      stranger = credential!()
+      abroad = network!(stranger)
+      their_machine = machine!(stranger, abroad)
+      their_tenant = Repo.get!(Sixnet.Overlay.Network, abroad).tenant_id
+
+      claim!(node, their_tenant, their_machine)
+      assert let_go(computer, tenant) == []
+
+      # Theirs ended is not ours let go.
+      end_claims!(node, their_tenant)
+      for id <- [tenant, their_tenant], do: assert(let_go(computer, id) == [])
+
+      # Ours ended is, whatever they have.
+      end_claims!(node, tenant)
+      claim!(node, their_tenant, their_machine)
+      assert let_go(computer, tenant) == [node.id]
+      assert let_go(computer, their_tenant) == []
+
+      # Until the tenant has it again, by this machine or by another of its.
+      for machine <- [ctx.machine, machine!(ctx.credential, network)] do
+        claim!(node, tenant, machine)
+        assert let_go(computer, tenant) == []
+        end_claims!(node, tenant)
+        assert let_go(computer, tenant) == [node.id]
+      end
+    end
+
+    defp let_go(computer, tenant) do
+      Sixnet.Subjects.Subject
+      |> Repo.get!(computer)
+      |> Sixnet.Subjects.machines_of()
+      |> NodeClaims.let_go(tenant)
+    end
+
+    defp claim!(node, tenant, machine) do
+      Repo.insert!(%NodeClaim{
+        id: UUIDv7.generate(),
+        node_id: node.id,
+        tenant_id: tenant,
+        machine_id: machine,
+        name: "guest",
+        claimed_at: DateTime.utc_now(:microsecond)
+      })
+    end
+
+    defp end_claims!(node, tenant) do
+      from(c in NodeClaim,
+        where: c.node_id == ^node.id and c.tenant_id == ^tenant and is_nil(c.ended_at)
+      )
+      |> Repo.update_all(set: [ended_at: DateTime.utc_now(:microsecond)])
     end
 
     test "works on a removed computer and in a closed network", ctx do
@@ -357,7 +514,12 @@ defmodule SixnetWeb.Api.ComputerCallsTest do
     end
 
     test "finds only a computer", ctx do
-      for id <- [ctx.machine, UUIDv7.generate(), "x"] do
+      # One that a machine names, and that there is not, among them.
+      absent = UUIDv7.generate()
+      machine = machine_for!(ctx.credential, ctx.base, absent)
+      computer_node!(ctx.network, machine, absent)
+
+      for id <- [ctx.machine, absent, "x"] do
         assert %{"error" => "not_found"} =
                  call!(ctx.credential, :delete, nodes(%{ctx | computer: id}), 404)
       end
