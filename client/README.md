@@ -1609,6 +1609,9 @@ what belongs to another account is not taken over. To put it right:
   program that embeds the client may name another.
 - A state directory with nothing to keep: leave `--state-dir` out, or name a
   directory in one that only root can change, and stage the enrollment there.
+- `attach.json` in the state directory, where it has another name as well: a
+  command that was leaving an enrollment for the daemon was cut off. With no
+  daemon running, remove `attach.json`, install, and run that command again.
 - A state directory that holds this machine's identity: with the daemon
   stopped, have root copy it into a new directory in one that only root can
   change, and install with that one:

@@ -319,6 +319,30 @@ func TestWhatCannotBeLookedAtIsNoPass(t *testing.T) {
 	}
 }
 
+// The first look is beside a daemon that runs, whose engine writes a file under
+// a name of its own and renames it over the old one. A name that goes between
+// the look at it and the open is a name that is missing.
+func TestAFileThatGoesWhileItIsLookedAtIsMissing(t *testing.T) {
+	for _, name := range []string{"tailscaled.state.tmp1", "profile-data"} {
+		opts, _ := rootsInstall(t)
+		going := filepath.Join(opts.StateDir, state.TSNetDir, name)
+		if name != "profile-data" {
+			must(t, os.WriteFile(going, nil, 0o600))
+		}
+		was, gone := opts.look.owner, false
+		opts.look.owner = func(at string, uid uint32) uint32 {
+			if at == going {
+				must(t, os.RemoveAll(going))
+				gone = true
+			}
+			return was(at, uid)
+		}
+		if err := CheckDirectories(opts); err != nil || !gone {
+			t.Errorf("CheckDirectories = %v with %s gone %t, want nil", err, name, gone)
+		}
+	}
+}
+
 // A volume that ignores ownership says of every owner that it is one it may
 // not be.
 func TestAVolumeThatIgnoresOwnershipIsRefused(t *testing.T) {

@@ -69,6 +69,7 @@ func TestAnAccessListThatLetsSomebodyChangeIsRefused(t *testing.T) {
 		"deletes from it":            {[]string{"everyone allow delete_child"}, true},
 		"deletes it":                 {[]string{"everyone allow delete"}, true},
 		"changes its attributes":     {[]string{"everyone allow writeattr"}, true},
+		"changes its extended ones":  {[]string{"everyone allow writeextattr"}, true},
 		"changes its list":           {[]string{"everyone allow writesecurity"}, true},
 		"takes it":                   {[]string{"everyone allow chown"}, true},
 		"for what is made in it":     {[]string{"everyone allow add_file,file_inherit,only_inherit"}, true},
@@ -100,4 +101,79 @@ func TestAnAccessListThatLetsSomebodyChangeIsRefused(t *testing.T) {
 			t.Errorf("CheckDirectories = %v, want ErrUntrustedDirectory", err)
 		}
 	})
+}
+
+func TestAnAccessListThatCannotBeReadIsAnError(t *testing.T) {
+	f, err := os.Open(t.TempDir())
+	must(t, err)
+	f.Close()
+	if allows, err := listAllowsChange(f); err == nil {
+		t.Errorf("listAllowsChange of a closed file = %t, nil", allows)
+	}
+}
+
+// A file or a directory that goes once it is open is still one that can be
+// asked about, and is no reason to refuse.
+func TestAFileThatGoesOnceItIsOpenIsNoReasonToRefuse(t *testing.T) {
+	was := ignoresOwners
+	t.Cleanup(func() { ignoresOwners = was })
+	for _, name := range []string{"tailscaled.state", "profile-data"} {
+		opts, _ := rootsInstall(t)
+		going, gone := filepath.Join(opts.StateDir, "tailscale", name), false
+		ignoresOwners = func(f *os.File) (bool, error) {
+			if f.Name() == going {
+				must(t, os.RemoveAll(going))
+				gone = true
+			}
+			return was(f)
+		}
+		if err := CheckDirectories(opts); err != nil || !gone {
+			t.Errorf("CheckDirectories = %v with %s gone %t, want nil", err, name, gone)
+		}
+	}
+}
+
+// Real volumes, from a disk image anybody may mount: one that holds to
+// ownership is taken, and one that does not is refused by the place it is
+// mounted at, also for a directory on it that is not there yet.
+func TestARealVolumeThatIgnoresOwnershipIsRefused(t *testing.T) {
+	if testing.Short() {
+		t.Skip("it makes a disk image and mounts it")
+	}
+	hdiutil := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("/usr/bin/hdiutil", args...).CombinedOutput(); err != nil {
+			t.Fatalf("hdiutil %v: %v %s", args, err, out)
+		}
+	}
+	image := filepath.Join(t.TempDir(), "image.dmg")
+	hdiutil("create", "-quiet", "-size", "4m", "-fs", "HFS+", "-volname", "sixnet-test", image)
+	for _, owners := range []string{"on", "off"} {
+		t.Run("owners "+owners, func(t *testing.T) {
+			opts, top := rootsInstall(t)
+			at := filepath.Join(top, "volume")
+			must(t, os.Mkdir(at, 0o755))
+			// Registered before the attach, which may mount it and still fail,
+			// and run before the directory it is in is removed.
+			t.Cleanup(func() {
+				out, err := exec.Command("/usr/bin/hdiutil", "detach", "-quiet", "-force", at).CombinedOutput()
+				if err != nil && !t.Failed() {
+					t.Errorf("hdiutil detach %s: %v %s", at, err, out)
+				}
+			})
+			hdiutil("attach", "-quiet", "-nobrowse", "-owners", owners, "-mountpoint", at, image)
+			opts.LogDir = filepath.Join(at, "not", "there")
+			err := CheckDirectories(opts)
+			if owners == "on" {
+				if err != nil {
+					t.Errorf("CheckDirectories on a volume that holds to ownership = %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrUntrustedDirectory) {
+				t.Fatalf("CheckDirectories on a volume that ignores ownership = %v, want ErrUntrustedDirectory", err)
+			}
+			says(t, err, at+": ", "ignores ownership")
+		})
+	}
 }

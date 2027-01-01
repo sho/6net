@@ -54,9 +54,9 @@ func CheckDirectories(opts Options) error {
 // engine's directory. Each is missing, or is root's own, writable by nobody
 // else, with no other name, and no link. Any other name is left alone, and may
 // be: nobody but root can add a name to a directory that has passed, or put
-// another thing in a name's place, and nothing of this program's opens it. It
-// belongs to whoever put it there, which may be the program that embeds this
-// one.
+// another thing in a name's place, and neither the daemon nor its supervisor
+// opens it. It belongs to whoever put it there: a command of 6net's own, as
+// the directory the account commands keep, or the program that embeds this one.
 //
 // For the same reason one look is enough, and looking is all this does. A
 // directory that is another account's is refused and not taken over: giving it
@@ -314,6 +314,11 @@ func (l *rootsLook) access(f *os.File, at string) error {
 }
 
 // file looks at a file root's daemon or its supervisor opens by name.
+//
+// The first look is beside a daemon that may be running, whose engine writes a
+// file under another name and renames it over the old one. So a name may go
+// between the look at it and the open. It is missing then, as it would be a
+// moment later: the directory has passed, and only root can have taken it out.
 func (l *rootsLook) file(dir *os.File, name string) error {
 	var st unix.Stat_t
 	at := path.Join(dir.Name(), name)
@@ -337,6 +342,9 @@ func (l *rootsLook) file(dir *os.File, name string) error {
 		return &notRoots{at, "the file has another name as well, in a place that is not known"}
 	}
 	f, err := openToLook(dir, name, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // Gone since, which is missing.
+	}
 	if err != nil {
 		return err
 	}
@@ -369,6 +377,9 @@ func (l *rootsLook) tree(in *os.File, name string, st *unix.Stat_t) error {
 		return &notRoots{path.Join(in.Name(), name), "it is not a directory, where there has to be one or nothing"}
 	}
 	dir, err := l.open(in, name, st)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // Gone since, which is missing.
+	}
 	if err != nil {
 		return err
 	}
