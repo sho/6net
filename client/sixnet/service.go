@@ -35,6 +35,12 @@ type Service struct {
 	// (Client.AllowUnfilteredInterface). With RequireIngressFilter the
 	// install is refused.
 	AllowUnfilteredInterface bool
+	// ExpectHeadURL is the control server that the device in the state directory
+	// is to name where the service user has kept it until now and the daemon is to
+	// run as root. Install refuses there with supervise.UnconfirmedHeadError where
+	// the device names another, and where this is empty. Any other install does not
+	// read it (supervise.Options.ExpectHeadURL).
+	ExpectHeadURL string
 	// Executable answers where the program is that Install places or names in
 	// the unit (supervise.Options.Executable), and whose `cleanup
 	// --interface` an uninstall of an interface service runs at its end. Empty
@@ -377,7 +383,7 @@ func (s Service) Install(ctx context.Context, placeBinary string) error {
 func (s Service) installing(p ProductConfig, placeBinary string) supervise.Options {
 	// Accept only the explicitly staged identity. Never import environment
 	// enrollment or the invoking user's files into a privileged daemon.
-	return supervise.Options{Product: p, Interface: true, PlaceBinary: placeBinary, SourceStateDir: p.StateDir, Out: s.Output, LookupEnv: func(string) (string, bool) { return "", false },
+	return supervise.Options{Product: p, Interface: true, PlaceBinary: placeBinary, ExpectHeadURL: s.ExpectHeadURL, SourceStateDir: p.StateDir, Out: s.Output, LookupEnv: func(string) (string, bool) { return "", false },
 		RequireIngressFilter: s.RequireIngressFilter, AllowUnfilteredInterface: s.AllowUnfilteredInterface, Executable: s.Executable}
 }
 

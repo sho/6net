@@ -141,6 +141,11 @@ func options(t *testing.T, goos string) Options {
 	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	look := ownDirectories(filepath.Dir(dir))
+	if goos == "linux" {
+		// What root's daemon would say of the directory at its start.
+		t.Cleanup(state.AsRootOnLinux(look.owner))
+	}
 	return Options{
 		// A machine systemd started: `install` writes a unit on no other.
 		Booted:         func() bool { return true },
@@ -159,7 +164,7 @@ func options(t *testing.T, goos string) Options {
 		// Not root, whoever runs the suite: what root's install refuses is
 		// asked for by name, by the tests that set Euid to 0.
 		Euid: func() int { return 1000 },
-		look: ownDirectories(filepath.Dir(dir)),
+		look: look,
 		// The service user, whom a test's commands make or find.
 		Account: func(context.Context, string) (int, int, error) { return serviceUID, serviceGID, nil },
 		handing: toldOfGiving,
@@ -190,7 +195,7 @@ func ownDirectories(top string) *rootsLook {
 		}
 		return uid
 	}, give: func(f *os.File, uid, gid int) error {
-		given[fileAt(f.Name())] = uint32(uid)
+		belongs(uint32(uid), f.Name())
 		return nil
 	}}
 }
@@ -237,7 +242,7 @@ func serviceUsers(t *testing.T, opts Options) {
 	if err := os.MkdirAll(opts.StateDir, 0o711); err != nil {
 		t.Fatal(err)
 	}
-	given[fileAt(opts.StateDir)] = serviceUID
+	belongs(serviceUID, opts.StateDir)
 }
 
 // homes is the passwd database standing still: a lookup that answers for the
@@ -305,11 +310,20 @@ func environment(vars map[string]string) func(string) (string, bool) {
 	}
 }
 
-// gatewayCA is the internal CA an operator hands over beside the trio. It is a
-// public certificate rather than a secret, and nothing in an install parses it
-// — OVERLAY_GATEWAY_CA names a file and the bytes are carried through — so
-// these are bytes and not a certificate.
-const gatewayCA = "-----BEGIN CERTIFICATE-----\nnot a certificate, only bytes\n-----END CERTIFICATE-----\n"
+// gatewayCA is the internal CA an operator hands over beside the trio: a
+// certificate, as an install that gives root what the service user has kept asks.
+// Nothing here uses it.
+const gatewayCA = `-----BEGIN CERTIFICATE-----
+MIIBaTCCARCgAwIBAgIUK5Ar6hZTY6TO89RY/3F2OpOfrKwwCgYIKoZIzj0EAwIw
+GjEYMBYGA1UEAwwPNm5ldCBnYXRld2F5IENBMCAXDTI3MDEwMTE5MDY0MVoYDzIx
+MjYxMjA4MTkwNjQxWjAaMRgwFgYDVQQDDA82bmV0IGdhdGV3YXkgQ0EwWTATBgcq
+hkjOPQIBBggqhkjOPQMBBwNCAATizYA31HsBpdjTKF0SvW9YQEwMIMJLjpkCB0hg
+26tVXwcJaYYECggIqxgBIYHZZmk1xwbyDW7Qq3rRI1g9iYtJozIwMDAdBgNVHQ4E
+FgQU97irkrPsEy2sDIXX6tHTyc4lNxQwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjO
+PQQDAgNHADBEAiBLPp+JkQrECjzsXQcF1SziVOgU0x+2+592PSm/LMQ5twIgfqCl
+iJoHqdhnrg+ZFn+WoMNUGipnTr5a3myofzxpoMg=
+-----END CERTIFICATE-----
+`
 
 // minted is what `net_machine_enroll` returns, as the unattended recipe
 // exports it: the mint's payload in OVERLAY_* variables, with the CA in a file

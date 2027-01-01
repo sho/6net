@@ -40,9 +40,11 @@ func changes(t *testing.T) *changing {
 	m := &changing{runner: runner, c: commandsOf(t, opts), said: &strings.Builder{}}
 	m.node = exchanged(t, opts.StateDir)
 	must(t, os.MkdirAll(filepath.Join(opts.StateDir, state.TSNetDir, "certs"), 0o700))
-	for _, name := range []string{"tailscaled.state", "certs/key"} {
-		must(t, os.WriteFile(filepath.Join(opts.StateDir, state.TSNetDir, name), []byte("{}"), 0o600))
-	}
+	must(t, os.WriteFile(filepath.Join(opts.StateDir, state.TSNetDir, "certs/key"), []byte("{}"), 0o600))
+	must(t, os.WriteFile(filepath.Join(opts.StateDir, state.TSNetDir, "tailscaled.state"), engineState(t), 0o600))
+	// An install to root keeps no revision, so that the node is the same after.
+	m.node.LastRevision, opts.ExpectHeadURL = state.NoRevision, m.node.HeadURL
+	must(t, (&state.Store{Dir: opts.StateDir}).SaveNode(m.node))
 	belongs(serviceUID, append(strings.Split(everything(t, opts.StateDir), "\n"), opts.StateDir)...)
 	p, err := platformFor(opts.withDefaults())
 	must(t, err)
@@ -243,8 +245,8 @@ func TestAnotherProgramsFilesAreNoReasonToStopTheDaemon(t *testing.T) {
 }
 
 // Nor is what this program owns in it and the daemon does not open: the
-// command's login, and a file that was not finished. Root is given them by the
-// install all the same.
+// command's login, and a file that was not finished. The install removes them all
+// the same: a login of the service user's is not root's to act as.
 func TestALoginIsNoReasonToStopTheDaemon(t *testing.T) {
 	m := changes(t)
 	belongs(0, append(strings.Split(everything(t, m.opts.StateDir), "\n"), m.opts.StateDir)...)
@@ -262,9 +264,12 @@ func TestALoginIsNoReasonToStopTheDaemon(t *testing.T) {
 	}
 	m.finished(t)
 	for _, name := range theirs {
-		if got := whose(t, m.opts, name); got != 0 {
-			t.Errorf("%s is uid %d's, want root's", name, got)
+		if _, err := os.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s: %v, want it removed", name, err)
 		}
+	}
+	if want := "removed the login in " + login + ", which was the 6net account's: log in again as root\n"; strings.Count(m.said.String(), want) != 1 {
+		t.Errorf("it said\n%s\nwant once\n%s", m.said, want)
 	}
 }
 
@@ -607,9 +612,12 @@ func TestAChangeThatIsRefusedStartsTheServiceByTheUnitItHad(t *testing.T) {
 			letGo := m.runner.letGo
 			m.runner.letGo = func() { letGo(); belongs(person, filepath.Join(m.opts.StateDir, "node.json")) }
 		}},
-		"a second name, as root takes it": {want: ErrUntrustedDirectory, how: func(t *testing.T, m *changing, _ func()) {
+		"a lock file with a second name, as root takes it": {want: ErrUntrustedDirectory, how: func(t *testing.T, m *changing, _ func()) {
+			at := filepath.Join(m.opts.StateDir, ".watch.lock")
+			must(t, os.WriteFile(at, nil, 0o600))
+			belongs(m.from, at)
 			m.opts.handing = func(context.Context, Runner, string, string) error {
-				must(t, os.Link(filepath.Join(m.opts.StateDir, "node.json"), filepath.Join(filepath.Dir(m.opts.StateDir), "second")))
+				must(t, os.Link(at, filepath.Join(filepath.Dir(m.opts.StateDir), "second")))
 				return nil
 			}
 		}},
@@ -742,7 +750,8 @@ func TestAServiceIsNotStartedOnADirectoryThatCouldNotBeGivenBack(t *testing.T) {
 		return give(f, uid, gid)
 	}
 	m.opts.handing = func(context.Context, Runner, string, string) error {
-		return os.Link(filepath.Join(m.opts.StateDir, "node.json"), filepath.Join(filepath.Dir(m.opts.StateDir), "second"))
+		replace(t, filepath.Join(m.opts.StateDir, "node.json"), "elsewhere")
+		return nil
 	}
 	err := Install(t.Context(), m.opts, m.runner)
 	if !errors.Is(err, ErrUntrustedDirectory) || !errors.Is(err, unix.EIO) {
@@ -769,12 +778,12 @@ func TestAChangeThatFailsPartWayIsFinishedByTheNextInstall(t *testing.T) {
 	}
 	for name, how := range map[string]func(*testing.T, *changing) (mend func()){
 		"something in it cannot be given": func(t *testing.T, m *changing) func() {
-			login := filepath.Join(m.opts.StateDir, state.LoginDir)
-			must(t, os.Mkdir(login, 0o700))
-			belongs(m.from, login)
+			lock := filepath.Join(m.opts.StateDir, ".watch.lock")
+			must(t, os.WriteFile(lock, nil, 0o600))
+			belongs(m.from, lock)
 			give := m.opts.look.give
 			m.opts.look.give = func(f *os.File, uid, gid int) error {
-				if f.Name() == login {
+				if f.Name() == lock {
 					return broken
 				}
 				return give(f, uid, gid)
@@ -1003,10 +1012,17 @@ func TestPrepareDirectoriesHoldsTheDirectoryItGives(t *testing.T) {
 func TestAChangeStartsNothingOnceTheIdentityIsBeingDiscarded(t *testing.T) {
 	for name, how := range map[string]func(t *testing.T, m *changing){
 		"part of it cannot be discarded": func(t *testing.T, m *changing) {
-			// The engine's directory goes before it.
-			beforeDiscard = func() {
-				must(t, os.MkdirAll(filepath.Join(m.opts.StateDir, "claims.json", "in the way"), 0o700))
+			if m.to == 0 && os.Geteuid() == 0 {
+				t.Skip("root removes whatever it likes")
 			}
+			// The engine's directory goes before it. To root a directory in the way
+			// goes too, but for one that cannot be changed.
+			at := filepath.Join(m.opts.StateDir, "claims.json")
+			beforeDiscard = func() {
+				must(t, os.MkdirAll(filepath.Join(at, "in the way"), 0o700))
+				must(t, os.Chmod(at, 0o500))
+			}
+			t.Cleanup(func() { os.Chmod(at, 0o700) })
 			t.Cleanup(func() { beforeDiscard = nil })
 		},
 		"the enrollment cannot be staged": func(t *testing.T, m *changing) {

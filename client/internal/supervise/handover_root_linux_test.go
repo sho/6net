@@ -35,6 +35,7 @@ func reallyOnLinux(t *testing.T, iface bool) (opts Options, top string) {
 	}
 	opts, top = onLinux(t, iface)
 	opts.look = &rootsLook{top: opts.look.top, owner: func(_ string, uid uint32) uint32 { return uid }}
+	t.Cleanup(state.AsRootOnLinux(opts.look.owner))
 	opts.handing = nil
 	mixed(t, opts, top)
 	in := func(name string) string { return filepath.Join(opts.StateDir, name) }
@@ -64,63 +65,56 @@ func owner(t *testing.T, path string) [2]uint32 {
 	return [2]uint32{st.Uid, st.Gid}
 }
 
-// The state directory is given in fact, and nothing outside it is: not where a
-// link leads, and not a file that has another name there.
+// The state directory is given to the service user in fact, and nothing outside it
+// is: not where a link leads, and not a file that has another name there.
 func TestRootGivesTheStateDirectory(t *testing.T) {
-	for _, iface := range []bool{true, false} {
-		t.Run(fmt.Sprintf("interface %t", iface), func(t *testing.T) {
-			opts, top := reallyOnLinux(t, iface)
-			in := func(name string) string { return filepath.Join(opts.StateDir, name) }
-			from, to := [2]uint32{0, 0}, [2]uint32{serviceUID, serviceGID}
-			if iface {
-				from, to = to, from
-			}
-			// One that a daemon has open, under a lock it does not let go.
-			held, err := os.OpenFile(in("accounts/held.lock"), os.O_CREATE|os.O_RDWR, 0o600)
-			must(t, err)
-			defer held.Close()
-			must(t, held.Chown(int(from[0]), int(from[1])))
-			must(t, unix.Flock(int(held.Fd()), unix.LOCK_EX|unix.LOCK_NB))
-			outside := owner(t, top)
-			out := &strings.Builder{}
-			opts.Out = out
+	opts, top := reallyOnLinux(t, false)
+	in := func(name string) string { return filepath.Join(opts.StateDir, name) }
+	from, to := [2]uint32{0, 0}, [2]uint32{serviceUID, serviceGID}
+	// One that a daemon has open, under a lock it does not let go.
+	held, err := os.OpenFile(in("accounts/held.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	must(t, err)
+	defer held.Close()
+	must(t, held.Chown(int(from[0]), int(from[1])))
+	must(t, unix.Flock(int(held.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+	outside := owner(t, top)
+	out := &strings.Builder{}
+	opts.Out = out
 
-			if err := handsOver(t.Context(), opts, &fakeRunner{}); err != nil {
-				t.Fatalf("handsOver = %v", err)
-			}
-			for name, want := range map[string][2]uint32{
-				".": to, "status.json": to, "tailscale": to, "tailscale/profile-data/1/some": to, "accounts": to, "accounts/deep/file": to,
-				"accounts/42": to, "accounts/42/spec.json": to, "accounts/device": from, ".status.json.77": to,
-				"accounts/pipe": to, "accounts/socket": to, "accounts/held.lock": to, "accounts/person": {person, person},
-				"accounts/theirs": {person, person}, "accounts/theirs/deep/file": from, "accounts/link": from, unfinished: from,
-			} {
-				if got := owner(t, in(name)); got != want {
-					t.Errorf("%s is %v's, want %v", name, got, want)
-				}
-			}
-			said := leftLines(opts, map[bool]string{true: "root", false: "6net"}[iface], map[string]string{
-				unfinished:        "it has another name as well",
-				"accounts/person": "it is owned by uid 65534",
-				"accounts/theirs": "it is a directory owned by uid 65534, and nothing in it was given either",
-				"accounts/link":   "it is a symbolic link",
-				"accounts/device": "it is a device",
-			})
-			if got := sortedLines(out.String()); !slices.Equal(got, said) {
-				t.Errorf("it said:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(said, "\n"))
-			}
-			if got := owner(t, top); got != outside {
-				t.Errorf("where a link leads is %v's, and was %v's", got, outside)
-			}
-			again, err := os.Open(in("accounts/held.lock"))
-			must(t, err)
-			defer again.Close()
-			if err := unix.Flock(int(again.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
-				t.Errorf("the lock on the file that was given = %v, want it held still", err)
-			}
-			if info, err := os.Stat(opts.StateDir); err != nil || info.Mode().Perm() != 0o711&^umask() {
-				t.Errorf("the state directory: %v, %v, want its mode left", info, err)
-			}
-		})
+	if err := handsOver(t.Context(), opts, &fakeRunner{}); err != nil {
+		t.Fatalf("handsOver = %v", err)
+	}
+	for name, want := range map[string][2]uint32{
+		".": to, "status.json": to, "tailscale": to, "tailscale/profile-data/1/some": to, "accounts": to, "accounts/deep/file": to,
+		"accounts/42": to, "accounts/42/spec.json": to, "accounts/device": from, ".status.json.77": to,
+		"accounts/pipe": to, "accounts/socket": to, "accounts/held.lock": to, "accounts/person": {person, person},
+		"accounts/theirs": {person, person}, "accounts/theirs/deep/file": from, "accounts/link": from, unfinished: from,
+	} {
+		if got := owner(t, in(name)); got != want {
+			t.Errorf("%s is %v's, want %v", name, got, want)
+		}
+	}
+	said := leftLines(opts, "6net", map[string]string{
+		unfinished:        "it has another name as well",
+		"accounts/person": "it is owned by uid 65534",
+		"accounts/theirs": "it is a directory owned by uid 65534, and nothing in it was given either",
+		"accounts/link":   "it is a symbolic link",
+		"accounts/device": "it is a device",
+	})
+	if got := sortedLines(out.String()); !slices.Equal(got, said) {
+		t.Errorf("it said:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(said, "\n"))
+	}
+	if got := owner(t, top); got != outside {
+		t.Errorf("where a link leads is %v's, and was %v's", got, outside)
+	}
+	again, err := os.Open(in("accounts/held.lock"))
+	must(t, err)
+	defer again.Close()
+	if err := unix.Flock(int(again.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+		t.Errorf("the lock on the file that was given = %v, want it held still", err)
+	}
+	if info, err := os.Stat(opts.StateDir); err != nil || info.Mode().Perm() != 0o711&^umask() {
+		t.Errorf("the state directory: %v, %v, want its mode left", info, err)
 	}
 }
 
@@ -279,10 +273,10 @@ func TestRootGivesTheDirectoryAtAnInstall(t *testing.T) {
 	for _, refused := range []bool{false, true} {
 		bothWays(t, fmt.Sprintf("refused %t", refused), func(t *testing.T, changes func(*testing.T) *changing) {
 			m := rootsChange(t, changes)
-			inside := strings.Split(everything(t, m.opts.StateDir), "\n")
+			lock := m.watched(t)
 			if refused {
 				m.opts.handing = func(context.Context, Runner, string, string) error {
-					return os.Link(filepath.Join(m.opts.StateDir, "node.json"), filepath.Join(filepath.Dir(m.opts.StateDir), "second"))
+					return os.Link(lock, filepath.Join(filepath.Dir(m.opts.StateDir), "second"))
 				}
 			}
 			group := map[uint32]uint32{0: 0, serviceUID: serviceGID}
@@ -299,7 +293,7 @@ func TestRootGivesTheDirectoryAtAnInstall(t *testing.T) {
 			} else {
 				m.finished(t)
 			}
-			for _, path := range append(inside, m.opts.StateDir, filepath.Join(m.opts.StateDir, lockFile)) {
+			for _, path := range append(strings.Split(everything(t, m.opts.StateDir), "\n"), m.opts.StateDir, filepath.Join(m.opts.StateDir, lockFile)) {
 				if got := owner(t, path); got != want {
 					t.Errorf("%s is %v's, want %v", path, got, want)
 				}

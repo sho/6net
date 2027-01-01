@@ -1,6 +1,7 @@
 package supervise
 
 import (
+	"errors"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -261,7 +262,12 @@ func TestAnEnrollmentThatHasRunOutIsPassedOverWhereAnUnenrolledMachineIsAllowed(
 				if got, want := m.said.String(), "found an enrollment in "+terminal.Text(from)+" that "+map[bool]string{true: "is about to run out", false: "has run out"}[c.date == aboutTo]+" ("+terminal.Text(c.date)+"), and did not use it\n"; strings.Count(got, want) != 1 {
 					t.Errorf("it said\n%s\nwant once\n%s", got, want)
 				}
-				if file != "" && read(t, file) != had {
+				if dropped := from == m.opts.StateDir && s.opts.Interface && !same; dropped {
+					// To root, what the service user had there and is not used is removed.
+					if _, err := os.Lstat(file); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("%s: %v, want it removed", file, err)
+					}
+				} else if file != "" && read(t, file) != had {
 					t.Errorf("%s was changed", file)
 				}
 				if file == "" || from != m.opts.StateDir {

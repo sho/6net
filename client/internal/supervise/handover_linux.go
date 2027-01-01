@@ -38,3 +38,17 @@ func giveOpen(f *os.File, uid, gid int) error {
 		}
 	}
 }
+
+// inheritsNothing takes from the open directory dir the access list that its owner
+// may have set for what is made in it from then on. Where there is none, or the
+// file system has none, there is nothing to take.
+func inheritsNothing(dir *os.File) error {
+	switch err := unix.Fremovexattr(int(dir.Fd()), defaultList); err {
+	case nil, unix.ENODATA, unix.ENOTSUP:
+		return nil
+	default:
+		return &os.PathError{Op: "removing the default access list of", Path: dir.Name(), Err: err}
+	}
+}
+
+const defaultList = "system.posix_acl_default"

@@ -235,6 +235,10 @@ func (d *daemonsAccount) whose(at string, uid uint32, remedy string) (root bool,
 // trusted.
 const copyIt = ". If you trust what it holds, have root copy it into a new directory (cp -R) and use that one"
 
+// thirdsInRoots is what to do with a third account's thing in a directory that root's
+// daemon is to run on.
+const thirdsInRoots = ". Remove it, or make it root's if you know what it holds"
+
 // says is what the refusal of a state directory on Linux begins with.
 func (d *daemonsAccount) says() string {
 	if d.root {
@@ -270,26 +274,31 @@ func (e *untrustedState) Unwrap() error { return e.not }
 //   - for a daemon that is root, every directory above it is root's and
 //     writable by nobody else, as on macOS, and the directory is missing, or
 //     is root's or the service user's and writable by nobody else. What the
-//     daemon opens in it is root's or the service user's too, and no link but
-//     root's in a directory that is not the service user's. The engine's
-//     directory is missing or is a directory, and no link at all;
+//     daemon opens in it is root's or the service user's too. Where any of it is
+//     the service user's, what the install reads or gives there is as rootsNames
+//     says, and where none is, the daemon starts on it (starts);
 //   - for a daemon that is the service user, the directory is that account's
 //     already, wherever it is, or it passes as it does for root's daemon.
 //     What the daemon opens in it is root's or that account's.
 //
 // The service user could have given a file another name, or another file a name
-// in its directory, and can move what is root's there to a name the daemon
-// opens. So a file the daemon opens that has a second name is refused where its
-// owner would change, and like a link where the directory it is in comes from
-// the service user to root.
+// in its directory. So a file that has a second name is refused where its owner
+// would change. Root's daemon is given the lock files alone: it runs on no other
+// file of that account's (treatments).
 func (o Options) stateDirectory(ctx context.Context, held *os.File) error {
 	l, d := o.looks(), o.daemonsAccount(ctx)
 	dir, err := l.daemonsDir(o.StateDir, d, held)
 	if err == nil && dir != nil {
 		defer dir.Close()
-		var st unix.Stat_t
-		if err = fstat(dir, &st); err == nil {
-			err = l.daemonsNames(dir, d, d.root && l.owner(dir.Name(), st.Uid) != 0)
+		if !d.root {
+			return d.sorted(l.usersNames(dir, d))
+		}
+		var gives bool
+		if gives, err = l.usersThing(dir); err == nil {
+			err = l.rootsNames(dir, d, gives)
+		}
+		if err == nil && !gives {
+			return o.starts()
 		}
 	}
 	return d.sorted(err)
@@ -420,46 +429,68 @@ func fstat(f *os.File, st *unix.Stat_t) error {
 	}
 }
 
-// daemonsNames looks at what the daemon opens in its state directory: the
-// names the state store uses, and everything under the engine's directory.
-// taken says the directory comes from the service user to root.
-func (l *rootsLook) daemonsNames(dir *os.File, d *daemonsAccount, taken bool) error {
+// usersNames looks at what the daemon opens in the state directory of a daemon
+// that runs as the service user: the names the state store uses, and everything
+// under the engine's directory.
+func (l *rootsLook) usersNames(dir *os.File, d *daemonsAccount) error {
 	var all []error
-	for _, name := range state.Names() {
-		all = append(all, l.daemonsOwn(dir, name, d, taken, false))
+	for _, name := range append(state.Names(), state.TSNetDir) {
+		all = append(all, l.each(dir, name, name == state.TSNetDir, func(at string, st *unix.Stat_t) error {
+			if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+				// Followed by the service user, and never by root here.
+				return nil
+			}
+			roots, err := d.whose(at, l.owner(at, st.Uid), "")
+			if err == nil && roots && st.Mode&unix.S_IFMT != unix.S_IFDIR && st.Nlink > 1 {
+				err = &notRoots{at, secondName}
+			}
+			return err
+		}))
 	}
-	all = append(all, l.enginesDir(dir, d), l.daemonsOwn(dir, state.TSNetDir, d, taken, true))
 	return worst(all...)
 }
 
-// enginesDir looks at what is by the name of the engine's directory in the
-// state directory of a daemon that is root, which starts on that directory
-// itself and on no link to one, whoever owns it. Any other name of the daemon's
-// may be a link of root's (daemonsOwn).
-func (l *rootsLook) enginesDir(in *os.File, d *daemonsAccount) error {
-	if !d.root {
-		return nil
+// rootsNames looks at the same of a daemon that runs as root. Each has to be
+// root's or the service user's. Where the directory comes from the service user
+// (gives), each has to be besides what the install does with it asks for
+// (treatments): a file it reads is a plain file, or is missing, and so is one it
+// gives, which has no other name. What it removes may be anything. Where nothing
+// of it is the service user's the daemon's own start says the rest (starts).
+func (l *rootsLook) rootsNames(dir *os.File, d *daemonsAccount, gives bool) error {
+	var all []error
+	for _, name := range append(state.Names(), state.TSNetDir) {
+		engines := name == state.TSNetDir
+		all = append(all, l.each(dir, name, engines, func(at string, st *unix.Stat_t) error {
+			if _, err := d.whose(at, l.owner(at, st.Uid), thirdsInRoots); err != nil {
+				return err
+			}
+			does := treatments[name]
+			if top := at == path.Join(dir.Name(), name); !top || !gives || does != writtenAnew && does != handed {
+				return nil
+			}
+			kind, wants := uint32(unix.S_IFREG), "file"
+			if engines {
+				kind, wants = unix.S_IFDIR, "directory"
+			}
+			switch is := uint32(st.Mode & unix.S_IFMT); {
+			case is == unix.S_IFLNK:
+				return &notRoots{at, fmt.Sprintf("it is a symbolic link, where there has to be a %s or nothing. Put the %s itself there", wants, wants)}
+			case is != kind && engines:
+				return &notRoots{at, "it is not a directory, where there has to be one or nothing"}
+			case is != kind:
+				return &notRoots{at, "it is not a regular file, where there has to be one or nothing"}
+			case does == handed && st.Nlink > 1:
+				return &notRoots{at, secondName + ". Remove it with no program running on the directory: each makes its own"}
+			}
+			return writableByOthers(at, st)
+		}))
 	}
-	var st unix.Stat_t
-	switch err := lookAt(in, state.TSNetDir, &st); {
-	case errors.Is(err, fs.ErrNotExist):
-		return nil
-	case err != nil:
-		return err
-	}
-	at := path.Join(in.Name(), state.TSNetDir)
-	switch st.Mode & unix.S_IFMT {
-	case unix.S_IFDIR:
-		return nil
-	case unix.S_IFLNK:
-		return &notRoots{at, "it is a symbolic link, where there has to be a directory or nothing. Put the directory itself there"}
-	}
-	return &notRoots{at, "it is not a directory, where there has to be one or nothing"}
+	return worst(all...)
 }
 
-// daemonsOwn looks at one thing the daemon opens, by name in the open
-// directory in, and at everything below it where it is the engine's.
-func (l *rootsLook) daemonsOwn(in *os.File, name string, d *daemonsAccount, taken, engines bool) error {
+// each asks is of what is by name in the open directory in, and where below says
+// so, of everything below it. What is missing is asked nothing.
+func (l *rootsLook) each(in *os.File, name string, below bool, is func(at string, st *unix.Stat_t) error) error {
 	var st unix.Stat_t
 	switch err := lookAt(in, name, &st); {
 	case errors.Is(err, fs.ErrNotExist):
@@ -467,39 +498,8 @@ func (l *rootsLook) daemonsOwn(in *os.File, name string, d *daemonsAccount, take
 	case err != nil:
 		return err
 	}
-	at, kind := path.Join(in.Name(), name), st.Mode&unix.S_IFMT
-	uid := l.owner(at, st.Uid)
-	if kind == unix.S_IFLNK {
-		switch {
-		case !d.root:
-			// Followed by the service user, and never by root here.
-			return nil
-		case uid != 0:
-			return &notRoots{at, fmt.Sprintf("it is a symbolic link owned by uid %d, not root, so that account could repoint it", uid)}
-		case taken:
-			return &notRoots{at, fmt.Sprintf("it is a symbolic link in a directory that is %s's, and that account may have put it there", d.name)}
-		}
-	}
-	roots, err := d.whose(at, uid, "")
-	if err != nil {
+	if err := is(path.Join(in.Name(), name), &st); err != nil || !below || st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return err
-	}
-	if kind != unix.S_IFDIR && st.Nlink > 1 && (roots != d.root || taken) {
-		return &notRoots{at, secondName}
-	}
-	if kind == unix.S_IFLNK {
-		return nil
-	}
-	if d.root {
-		if kind != unix.S_IFREG && !(engines && kind == unix.S_IFDIR) {
-			return &notRoots{at, "it is not a regular file, where there has to be one or nothing"}
-		}
-		if err := writableByOthers(at, &st); err != nil {
-			return err
-		}
-	}
-	if !engines || kind != unix.S_IFDIR {
-		return nil
 	}
 	dir, err := openToLook(in, name, unix.O_DIRECTORY)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -515,7 +515,7 @@ func (l *rootsLook) daemonsOwn(in *os.File, name string, d *daemonsAccount, take
 	}
 	var all []error
 	for _, name := range names {
-		all = append(all, l.daemonsOwn(dir, name, d, taken || d.root && !roots, true))
+		all = append(all, l.each(dir, name, true, is))
 	}
 	return worst(all...)
 }
@@ -530,9 +530,10 @@ func namesInside(dir *os.File) ([]string, error) {
 }
 
 // handOver gives the state directory, and what is this program's in it
-// (giving.clients), to the account the daemon runs as: to root from the service
-// user, or to the service user from root. Any other name in the directory is
-// another program's: nothing by it is looked at, opened, changed or spoken of.
+// (giving.clients), to the service user from root. To root it gives the
+// directory and the lock files, and the rest of what is this program's there is
+// made anew or removed (taking.anew). Any other name in the directory is another
+// program's: nothing by it is looked at, opened, changed or spoken of.
 //
 // Of what is given, what is a third account's is left, and so are links,
 // devices, and a file with a second name. Each that is not the daemon's
@@ -552,6 +553,8 @@ func (o Options) handOver(ctx context.Context, runner Runner, p platform, held *
 		return false, nil
 	}
 	if o.Interface {
+		// Of a directory that changes hands root takes what an install has read,
+		// with the daemon stopped (stagedRun.take).
 		t, err := o.take(ctx, runner, held)
 		if err != nil || t == nil {
 			return false, err
@@ -622,10 +625,15 @@ func (g giving) failed(err error) error {
 }
 
 // taking is a state directory that is root's by now, with what is in it still
-// to be given.
+// to be made anew.
 type taking struct {
+	o   Options
 	g   giving
 	dir *os.File
+	// gives says that something the daemon opens there was the service user's, and
+	// keeps is then what the install keeps of it, once it is read (readKept).
+	gives bool
+	keeps *whatIsKept
 	// from says the directory was the service user's until it was taken.
 	from bool
 	// lock is the directory's lock file, open, where that was the service user's
@@ -649,8 +657,11 @@ func (o Options) take(ctx context.Context, runner Runner, held *os.File) (*takin
 	if err != nil || dir == nil {
 		return nil, err
 	}
-	t := &taking{g: g, dir: dir}
-	if t.from, err = g.changes(dir); err == nil && t.from {
+	t := &taking{o: o, g: g, dir: dir}
+	if t.gives, err = g.l.usersThing(dir); err == nil {
+		t.from, err = g.changes(dir)
+	}
+	if err == nil && t.from {
 		if t.lock, err = g.lockFile(dir); err == nil && t.lock != nil {
 			if err = g.give(t.lock); err != nil {
 				t.lock.Close()
@@ -665,7 +676,7 @@ func (o Options) take(ctx context.Context, runner Runner, held *os.File) (*takin
 		}
 	}
 	if err == nil {
-		err = g.looksAgain(dir, t.from)
+		err = t.looksAgain()
 	}
 	if err != nil {
 		if undone := t.back(); undone != nil {
@@ -705,24 +716,25 @@ func (e *notGivenBack) Error() string {
 
 func (e *notGivenBack) Unwrap() error { return e.err }
 
-// finish gives root what is this program's in the directory. Where it cannot,
-// the directory goes back.
-//
-// A directory in it that was the service user's is root's once it is given, so
-// the daemon's names are looked at after as well. And all of them are root's by
-// then, or it is an error: a file that had a second name as it was given was
-// left, and may have one name by the time it is looked at.
+// finish has what is this program's in the directory be root's: written anew
+// where the directory changes hands (anew), and as it was where it does not.
+// Where it cannot, the directory goes back. Root's daemon starts on it then, or
+// it is an error.
 func (t *taking) finish() error {
-	err := t.g.clients(t.dir, false)
-	if err == nil {
-		err = t.g.l.daemonsNames(t.dir, t.g.d, t.from)
+	var err error
+	switch {
+	case !t.gives:
+		err = t.spare(false)
+	case t.keeps == nil:
+		// It has come to be since the install looked, and nothing was read.
+		if err = t.o.starts(); err == nil {
+			err = errors.New("something in it was another account's as it was looked at, and is root's now")
+		}
+	default:
+		err = t.anew()
 	}
 	if err == nil {
-		var at string
-		var uid uint32
-		if at, uid, err = state.NotRoots(t.dir, t.g.l.owner); err == nil && at != "" {
-			err = &notRoots{at, fmt.Sprintf("it is owned by uid %d still, and not by root", uid)}
-		}
+		err = t.o.starts()
 	}
 	t.g.leftMore()
 	if err == nil {
@@ -835,7 +847,7 @@ func (l leftThere) says() string {
 // way about, this would leave one of the service user's in root's directory, and
 // no install takes that (take).
 func (g giving) toTheUser(dir *os.File) error {
-	if err := g.l.daemonsNames(dir, g.d, false); err != nil {
+	if err := g.l.usersNames(dir, g.d); err != nil {
 		return err
 	}
 	lock, err := g.lockFile(dir)
@@ -869,14 +881,14 @@ func (g giving) partWay(err error) error {
 }
 
 // looksAgain holds the directory, which is root's by now, to what it was held
-// to before. taken says it was the service user's until then, and its mode was
-// that account's to change.
-func (g giving) looksAgain(dir *os.File, taken bool) error {
+// to before. Where it was the service user's until then, its mode was that
+// account's to change.
+func (t *taking) looksAgain() error {
 	var st unix.Stat_t
-	if err := fstat(dir, &st); err != nil {
+	if err := fstat(t.dir, &st); err != nil {
 		return err
 	}
-	return worst(writableByOthers(dir.Name(), &st), g.l.access(dir, dir.Name()), g.l.daemonsNames(dir, g.d, taken))
+	return worst(writableByOthers(t.dir.Name(), &st), t.g.l.access(t.dir, t.dir.Name()), t.g.l.rootsNames(t.dir, t.g.d, t.gives))
 }
 
 // changes reports whether what is open as f is given: it is root's or the
@@ -937,9 +949,9 @@ func (g giving) clients(dir *os.File, butTheLock bool) error {
 // makes there, whichever part of it does. listed is what the directory holds.
 //
 // It is more than what the daemon opens there, which is the store's names and
-// the engine's directory, and is what is looked at (daemonsNames) and says
-// whose the directory is (state.NotRoots). The rest is the command's login, and
-// what was being written as a program stopped.
+// the engine's directory, and is what is looked at (usersNames, rootsNames) and
+// says whose the directory is (state.NotRoots). The rest is the command's login,
+// and what was being written as a program stopped.
 func clientsOwn(listed []string) []toBeGiven {
 	own := []toBeGiven{{state.TSNetDir, true}, {state.LoginDir, true}}
 	for _, name := range state.Names() {
@@ -1046,17 +1058,12 @@ func (g giving) under(in *os.File, name string, below bool) error {
 		g.left(dir.Name(), leftThere{why: thirdAccounts, uid: uid, dir: true})
 		return nil
 	}
-	if changes && g.d.root {
-		if err := g.give(dir); err != nil {
-			return err
-		}
-	}
 	if below {
 		if err := g.below(dir); err != nil {
 			return err
 		}
 	}
-	if changes && !g.d.root {
+	if changes {
 		return g.give(dir)
 	}
 	return nil

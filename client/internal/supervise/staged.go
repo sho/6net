@@ -693,6 +693,9 @@ func (r *stagedRun) occupy() (occupied *state.Store, free func(), err error) {
 		}
 		return nil, nil, r.unchanged(fmt.Errorf("supervise: taking the state directory before anything in it is changed: %w", err), "")
 	}
+	if opts.rewrites {
+		occupied = occupied.ToRewrite()
+	}
 	free = sync.OnceFunc(release)
 	r.free, r.held = free, occupied.Directory()
 	if r.ctx.Err() != nil {
@@ -737,7 +740,30 @@ func (r *stagedRun) take(occupied *state.Store) (err error) {
 		r.free()
 		return r.elsewhere(fmt.Errorf("the state directory, %s, %w", r.opts.StateDir, state.ErrReplaced))
 	}
-	return nil
+	if !r.took.gives {
+		return nil
+	}
+	// Nobody but root changes what is read from here on, and it is this that is
+	// kept: the daemon may have written since the first look, and so may anything
+	// else of that account's.
+	var staged *staging
+	if r.s.offer.origin != "" {
+		staged = &r.s
+	}
+	r.took.keeps, err = r.opts.readKept(r.took.g.d, r.took.dir, staged, r.took.from, true)
+	if err == nil {
+		return nil
+	}
+	r.free()
+	var unfit *unfitError
+	var head *UnconfirmedHeadError
+	switch {
+	case errors.As(err, &unfit):
+		return r.unchanged(err, unfit.remedy()+".")
+	case errors.As(err, &head):
+		return r.unchanged(err, head.remedy()+".")
+	}
+	return r.unchanged(fmt.Errorf("supervise: reading what %s holds: %w", r.opts.StateDir, err), "Run install again once that is put right.")
 }
 
 // giveIt gives what is in the directory that is held to the account the daemon

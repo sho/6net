@@ -1,0 +1,623 @@
+package supervise
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/unix"
+	"tailscale.com/ipn"
+	"tailscale.com/tailcfg"
+	"tailscale.com/types/key"
+	"tailscale.com/types/persist"
+
+	"github.com/sho/6net/client/internal/state"
+)
+
+// engineState is the engine's state file for a node that has joined in userspace
+// mode: the machine's key, and a profile with the node's.
+func engineState(t *testing.T) []byte {
+	t.Helper()
+	machine, err := key.NewMachine().MarshalText()
+	must(t, err)
+	prefs := ipn.NewPrefs()
+	prefs.ControlURL = "https://elsewhere.example"
+	prefs.Persist = &persist.Persist{PrivateNodeKey: key.NewNode(), NodeID: "n1", UserProfile: tailcfg.UserProfile{LoginName: "node@example"}}
+	profiles, err := json.Marshal(map[string]ipn.LoginProfile{"ab12": {ID: "ab12", Key: "profile-ab12", Name: "node@example", NodeID: "n1"}})
+	must(t, err)
+	raw, err := json.Marshal(map[ipn.StateKey][]byte{
+		ipn.MachineKeyStateKey:     machine,
+		ipn.CurrentProfileStateKey: []byte("profile-ab12"),
+		ipn.KnownProfilesStateKey:  profiles,
+		"profile-ab12":             prefs.ToBytes(),
+		"_serve/old":               []byte("{}"),
+	})
+	must(t, err)
+	return raw
+}
+
+// Every name the client has in the state directory has one treatment, and nothing
+// else has: whoever adds a name says here what an install to root does with it.
+func TestEveryNameHasATreatment(t *testing.T) {
+	names := append(state.Names(), state.TSNetDir, state.LoginDir)
+	for _, name := range names {
+		if does := treatments[name]; does < writtenAnew || does > handed {
+			t.Errorf("%s has no treatment", name)
+		}
+	}
+	if len(treatments) != len(names) {
+		t.Errorf("there are %d treatments for %d names", len(treatments), len(names))
+	}
+}
+
+const manifest = "https://releases.example/manifest.json"
+
+// lived has the service user's directory hold everything the client ever leaves
+// in one, and answers its paths.
+func (m *changing) lived(t *testing.T) []string {
+	t.Helper()
+	in := func(name string) string { return filepath.Join(m.opts.StateDir, name) }
+	s := &state.Store{Dir: m.opts.StateDir}
+	node := m.node
+	node.RuntimeToken, node.LastRevision = "the tenant's", 41
+	must(t, s.SaveNode(node))
+	must(t, s.SaveMode(state.Mode{Interface: "6net0", NodeID: node.NodeID, At: now}))
+	must(t, s.SaveStatus(state.Status{WrittenAt: now, Revision: 41, Interface: "6net0", Connector: "0.3.4", Name: "cedar",
+		Update: &state.UpdateStatus{LatestVersion: "9.9.9", MinVersion: "9.9.9", ManifestURL: manifest}}))
+	must(t, os.WriteFile(in("claims.json"), []byte(`{"version": 1, "node_id": "node_01", "claims": [{"via": "login", "network_id": "net_01"}]}`), 0o600))
+	for _, name := range append(state.Names(), unfinished, state.TSNetDir+"/late") {
+		if _, err := os.Lstat(in(name)); errors.Is(err, os.ErrNotExist) && name != "enrollment.json" {
+			must(t, os.WriteFile(in(name), []byte("{}"), 0o600))
+		}
+	}
+	must(t, os.Chmod(in(state.TSNetDir), 0o755))
+	must(t, os.MkdirAll(in("accounts/42"), 0o700))
+	must(t, os.WriteFile(in("accounts/42/auth.json"), []byte("{}"), 0o600))
+	paths := append(strings.Split(everything(t, m.opts.StateDir), "\n"), in(state.LockFile))
+	belongs(serviceUID, paths...)
+	return paths
+}
+
+// Nothing of what the service user had is root's after: what is kept is in files
+// root made, and the rest is gone. So a handle that account has on a file, or
+// another name it has given one, reaches nothing that root's daemon reads.
+func TestRootsDaemonRunsOnNoFileOfTheServiceUsers(t *testing.T) {
+	m := changes(t)
+	in := func(name string) string { return filepath.Join(m.opts.StateDir, name) }
+	top := filepath.Dir(m.opts.StateDir)
+	handed := []string{in(state.LockFile), in(".attach.lock"), in(".watch.lock")}
+	var held []*os.File
+	was := map[uint64]string{}
+	for i, path := range m.lived(t) {
+		info, err := os.Lstat(path)
+		must(t, err)
+		if !info.Mode().IsRegular() || slices.Contains(handed, path) {
+			continue
+		}
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		must(t, err)
+		defer f.Close()
+		must(t, os.Link(path, filepath.Join(top, "second-"+string(rune('a'+i)))))
+		held, was[fileAt(path).ino] = append(held, f), path
+	}
+	if len(held) < 12 {
+		t.Fatalf("there are %d files: the test set up something else", len(held))
+	}
+
+	must(t, Install(t.Context(), m.opts, m.runner))
+	m.finished(t)
+	must(t, state.CheckRootsStart(m.opts.StateDir, ""))
+	for _, f := range held {
+		_, err := f.WriteAt(bytes.Repeat([]byte("theirs "), 400), 0)
+		must(t, err)
+	}
+	var names []string
+	for _, path := range append(strings.Split(everything(t, m.opts.StateDir), "\n"), in(state.LockFile)) {
+		name, err := filepath.Rel(m.opts.StateDir, path)
+		must(t, err)
+		if name != "." {
+			names = append(names, name)
+		}
+		if of := was[fileAt(path).ino]; of != "" {
+			t.Errorf("%s is the file that %s was", path, of)
+		}
+		if info, err := os.Lstat(path); err != nil || info.Mode().Perm()&0o022 != 0 || info.Mode().IsRegular() && read(t, path) != strings.ReplaceAll(read(t, path), "theirs ", "") {
+			t.Errorf("%s: %v, %v, and the old handle reaches it", path, info, err)
+		}
+	}
+	slices.Sort(names)
+	if want := []string{".attach.lock", ".lock", ".watch.lock", "claims.json", "mode.json", "node.json", "status.json", "tailscale", "tailscale/tailscaled.state"}; !slices.Equal(names, want) {
+		t.Errorf("there is %q\nwant %q", names, want)
+	}
+	if info, err := os.Lstat(in(state.TSNetDir)); err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("the engine's directory is %v, %v, want mode 0700", info, err)
+	}
+
+	// What is kept says what it said, and no more.
+	whole(t, m.opts.StateDir, m.node)
+	s := &state.Store{Dir: m.opts.StateDir}
+	if claims, err := s.LoadClaims(m.node.NodeID); err != nil || len(claims) != 1 || claims[0] != (state.Claim{Via: state.ViaLogin, NetworkID: "net_01"}) {
+		t.Errorf("the record of claims: %+v, %v", claims, err)
+	}
+	if got, err := s.LoadStatus(); !errors.Is(err, state.ErrNoStatus) {
+		t.Errorf("LoadStatus = %+v, %v, want ErrNoStatus: no daemon of root's has written", got, err)
+	}
+	if update, err := s.LoadUpdate(); err != nil || update == nil || *update != (state.UpdateStatus{ManifestURL: manifest}) {
+		t.Errorf("LoadUpdate = %+v, %v, want the manifest's address alone", update, err)
+	}
+	if ran, evidence := s.RanOnInterface(); ran || !strings.Contains(evidence, "it was changed from userspace mode on 2026-09-06T11:00:00Z") {
+		t.Errorf("RanOnInterface = %t, %s", ran, evidence)
+	}
+	for _, want := range []string{
+		"kept node node_01 in " + m.opts.StateDir + ", on https://head.example\n",
+		"dropped what this program had kept there: .attach.taken, attach-outcome.json, attach.json, ingress.json, net-check.json\n",
+		"removed the login in " + in(state.LoginDir) + ", which was the 6net account's: log in again as root\n",
+	} {
+		if strings.Count(m.said.String(), want) != 1 {
+			t.Errorf("it said\n%s\nwant once\n%s", m.said, want)
+		}
+	}
+
+	// The next install finds root's own files and writes none of them.
+	before := read(t, in("node.json"))
+	inodes := []ownedFile{fileAt(in("node.json")), fileAt(in("mode.json")), fileAt(in("tailscale/tailscaled.state"))}
+	m.opts.ExpectHeadURL = ""
+	must(t, Install(t.Context(), m.opts, m.runner))
+	if after := []ownedFile{fileAt(in("node.json")), fileAt(in("mode.json")), fileAt(in("tailscale/tailscaled.state"))}; !slices.Equal(inodes, after) || read(t, in("node.json")) != before {
+		t.Error("an install that changes nothing wrote the files again")
+	}
+}
+
+// What an install cannot keep is refused before anything is stopped, with the
+// field or the file that is at fault and what to do. What the service user changes
+// while the install runs is refused the same way, with the service started again.
+func TestAnIdentityThatCannotBeKeptIsRefused(t *testing.T) {
+	type faults struct {
+		how  func(t *testing.T, in func(string) string, s *state.Store, n state.Node)
+		says string
+		todo string
+	}
+	const again = "Enroll this machine again"
+	field := func(name string, how func(*state.Node)) faults {
+		return faults{func(t *testing.T, _ func(string) string, s *state.Store, n state.Node) {
+			how(&n)
+			must(t, s.SaveNode(n))
+		},
+			"supervise: the identity in %s cannot be kept: its " + name + " is not one this program writes", again}
+	}
+	writes := func(name, text, says, todo string) faults {
+		return faults{func(t *testing.T, in func(string) string, _ *state.Store, _ state.Node) {
+			must(t, os.WriteFile(in(name), []byte(text), 0o600))
+		}, says, todo}
+	}
+	for name, c := range map[string]faults{
+		"a credential with a line in it": field("node_credential", func(n *state.Node) { n.NodeCredential = "a\nb" }),
+		"a node that is a path":          field("node_id", func(n *state.Node) { n.NodeID = "../../etc" }),
+		"no name":                        field("hostname", func(n *state.Node) { n.Hostname = "" }),
+		"a gateway of another network":   field("gateway_addr", func(n *state.Node) { n.GatewayAddr, n.GatewayPort = "192.0.2.1", 443 }),
+		"a record that is none": writes("claims.json", "{", "supervise: the identity in %s cannot be kept: the record of who this device was given to cannot be read",
+			"Put the record's own file there in its place. Without one this device is taken for one that other people may have been given too: if that will do, remove it. Then run the install again"),
+		"an engine with no keys":  writes("tailscale/tailscaled.state", "{}", "supervise: the identity in %s cannot be kept: ", again),
+		"an engine's file of one": writes("tailscale/tailscaled.state", "words", "supervise: the identity in %s cannot be kept: ", again),
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := changes(t)
+			in := func(name string) string { return filepath.Join(m.opts.StateDir, name) }
+			c.how(t, in, &state.Store{Dir: m.opts.StateDir}, m.node)
+			belongs(serviceUID, strings.Split(everything(t, m.opts.StateDir), "\n")...)
+			before := everything(t, m.opts.StateDir)
+			err := Install(t.Context(), m.opts, m.runner)
+			if !errors.Is(err, ErrUnfitIdentity) || len(m.runner.calls) != 0 {
+				t.Fatalf("Install = %v, and ran %q", err, m.runner.argv())
+			}
+			if want := strings.Replace(c.says, "%s", m.opts.StateDir, 1); !strings.HasPrefix(err.Error(), want) || !strings.HasSuffix(err.Error(), ". Nothing was written, and nothing was stopped. "+c.todo) {
+				t.Errorf("it says\n%v\nwant\n%s…%s", err, want, c.todo)
+			}
+			if after := everything(t, m.opts.StateDir); after != before {
+				t.Errorf("there is\n%s\nwas\n%s", after, before)
+			}
+			m.asItWas(t)
+		})
+		t.Run(name+", as the daemon stops", func(t *testing.T) {
+			m := changes(t)
+			in := func(name string) string { return filepath.Join(m.opts.StateDir, name) }
+			m.runner.before = func(line string) error {
+				if line == m.c.stop {
+					c.how(t, in, &state.Store{Dir: m.opts.StateDir}, m.node)
+					belongs(serviceUID, strings.Split(everything(t, m.opts.StateDir), "\n")...)
+				}
+				return nil
+			}
+			err := Install(t.Context(), m.opts, m.runner)
+			if !errors.Is(err, ErrUnfitIdentity) || ranLast(m.runner) != m.c.resume {
+				t.Fatalf("Install = %v, and ran %q", err, m.runner.argv())
+			}
+			says(t, err, strings.Replace(c.says, "%s", m.opts.StateDir, 1), "was started again by the unit it had.", c.todo)
+			if strings.Contains(err.Error(), "nothing was stopped") {
+				t.Errorf("it says that nothing was stopped: %v", err)
+			}
+			m.asItWas(t)
+		})
+	}
+}
+
+// Root's daemon takes what the control server says of the network for true, and
+// the service user wrote which one that is. So the install is told which to expect,
+// and is refused where it was not, or where another is named, with what a person
+// has to be asked.
+func TestAnInstallToRootIsToldWhichControlServerToExpect(t *testing.T) {
+	const origin = "https://control.example"
+	for name, c := range map[string]struct {
+		expects, names string
+		refused        bool
+	}{
+		"the same":                     {"https://head.example", "https://head.example", false},
+		"the same, written otherwise":  {"HTTPS://HEAD.example:443/", "https://head.example", false},
+		"one on a private address":     {"http://10.0.0.1:8080", "http://10.0.0.1:8080/", false},
+		"nobody said":                  {"", "https://head.example", true},
+		"another":                      {"https://head.example", "https://other.example", true},
+		"another port":                 {"https://head.example", "https://head.example:8443", true},
+		"one a terminal would act on":  {"https://head.example", "https://head.example.\u202eelif", true},
+		"another, and nobody had said": {"", "https://other.example", true},
+	} {
+		for _, late := range []bool{false, true} {
+			t.Run(name+map[bool]string{true: ", changed as the daemon stops"}[late], func(t *testing.T) {
+				m := changes(t)
+				s, node := &state.Store{Dir: m.opts.StateDir}, m.node
+				rename := func() {
+					node.HeadURL, node.Origin = c.names, origin
+					must(t, s.SaveNode(node))
+					belongs(serviceUID, filepath.Join(m.opts.StateDir, "node.json"))
+				}
+				if late && c.expects == "" {
+					t.Skip("refused before the daemon is stopped")
+				}
+				m.opts.ExpectHeadURL = c.expects
+				if late {
+					node.HeadURL = c.expects
+					must(t, s.SaveNode(node))
+					belongs(serviceUID, filepath.Join(m.opts.StateDir, "node.json"))
+					m.runner.before = func(line string) error {
+						if line == m.c.stop {
+							rename()
+						}
+						return nil
+					}
+				} else {
+					rename()
+				}
+				err := Install(t.Context(), m.opts, m.runner)
+				if !c.refused {
+					must(t, err)
+					m.finished(t)
+					return
+				}
+				var head *UnconfirmedHeadError
+				if !errors.As(err, &head) {
+					t.Fatalf("Install = %v, want an UnconfirmedHeadError", err)
+				}
+				names := strings.ReplaceAll(c.names, "\u202e", "%E2%80%AE")
+				if want := (UnconfirmedHeadError{StateDir: m.opts.StateDir, NodeID: "node_01", HeadURL: names, Origin: origin, Expected: c.expects, Late: late, account: "6net"}); *head != want {
+					t.Errorf("it carries\n%+v\nwant\n%+v", *head, want)
+				}
+				told := "this install was not told which to expect"
+				if c.expects != "" {
+					told = "this install was told to expect " + c.expects
+				}
+				want := "supervise: the daemon is to run as root on the identity of node node_01 in " + m.opts.StateDir + ", which the 6net account has kept until now. It names " + names + " as its control server, and " + told
+				if late {
+					says(t, err, want, "was started again by the unit it had.", "Run the install again with the address this machine's network uses, or enroll the machine again.")
+					if ranLast(m.runner) != m.c.resume {
+						t.Errorf("ran %q", m.runner.argv())
+					}
+				} else if err.Error() != want+". Nothing was written, and nothing was stopped. Run the install again with the address this machine's network uses, or enroll the machine again" || len(m.runner.calls) != 0 {
+					t.Errorf("it says\n%v\nand ran %q", err, m.runner.argv())
+				}
+				m.asItWas(t)
+			})
+		}
+	}
+}
+
+// Only that install reads what is expected: not one whose files are root's
+// already, and not one that gives the directory to the service user.
+func TestWhatIsExpectedIsReadOnlyInAChangeToRoot(t *testing.T) {
+	m := changes(t)
+	belongs(0, append(strings.Split(everything(t, m.opts.StateDir), "\n"), m.opts.StateDir)...)
+	m.rootsUnit(t)
+	back := changesBack(t)
+	for name, m := range map[string]*changing{"root's already": m, "to the service user": back} {
+		m.opts.ExpectHeadURL = "https://other.example"
+		if err := Install(t.Context(), m.opts, m.runner); err != nil {
+			t.Errorf("%s: Install = %v", name, err)
+		}
+	}
+}
+
+// An enrollment vouches for the address in it where it comes from the environment
+// or from a directory that is not the service user's. One that account could have
+// written is checked and asked about as an identity is, and then root writes it.
+func TestAnEnrollmentOfTheServiceUsersIsAskedAbout(t *testing.T) {
+	for name, c := range map[string]struct {
+		// from puts the enrollment somewhere, and says where.
+		from  func(t *testing.T, m *changing, e state.Enrollment)
+		asked bool
+	}{
+		"out of the environment":      {func(t *testing.T, m *changing, _ state.Enrollment) { m.opts.LookupEnv = environment(minted(t)) }, false},
+		"out of a person's directory": {func(t *testing.T, m *changing, e state.Enrollment) { save(t, m.opts.SourceStateDir, e) }, false},
+		"out of a directory of the service user's": {func(t *testing.T, m *changing, e state.Enrollment) {
+			save(t, m.opts.SourceStateDir, e)
+			belongs(serviceUID, m.opts.SourceStateDir, filepath.Join(m.opts.SourceStateDir, "enrollment.json"))
+		}, true},
+		"out of the state directory": {func(t *testing.T, m *changing, e state.Enrollment) {
+			save(t, m.opts.StateDir, e)
+			belongs(serviceUID, filepath.Join(m.opts.StateDir, "enrollment.json"))
+			m.opts.SourceStateDir = m.opts.StateDir
+		}, true},
+		"root's, in the service user's directory": {func(t *testing.T, m *changing, e state.Enrollment) {
+			save(t, m.opts.StateDir, e)
+			m.opts.SourceStateDir = m.opts.StateDir
+		}, true},
+		"the service user's, in root's directory": {func(t *testing.T, m *changing, e state.Enrollment) {
+			save(t, m.opts.StateDir, e)
+			belongs(0, m.opts.StateDir)
+			belongs(serviceUID, filepath.Join(m.opts.StateDir, "enrollment.json"))
+			m.opts.SourceStateDir = m.opts.StateDir
+		}, true},
+		"waiting in the state directory": {func(t *testing.T, m *changing, e state.Enrollment) {
+			if m.opts.ReplaceIdentity {
+				t.Skip("it is no offer in place of an identity")
+			}
+			save(t, m.opts.StateDir, e)
+			belongs(serviceUID, filepath.Join(m.opts.StateDir, "enrollment.json"))
+		}, true},
+	} {
+		for _, replaces := range []bool{false, true} {
+			t.Run(name+map[bool]string{true: ", in place of an identity"}[replaces], func(t *testing.T) {
+				m := changes(t)
+				m.opts.ExpectHeadURL, m.opts.ReplaceIdentity = "", replaces
+				if !replaces {
+					must(t, os.Remove(filepath.Join(m.opts.StateDir, "node.json")))
+					must(t, os.RemoveAll(filepath.Join(m.opts.StateDir, state.TSNetDir)))
+				}
+				was := mintedEnrollment()
+				c.from(t, m, was)
+				at := filepath.Join(m.opts.StateDir, "enrollment.json")
+				keepInode(at)
+				had, hadNone := os.Lstat(at)
+				err := Install(t.Context(), m.opts, m.runner)
+				if c.asked {
+					var head *UnconfirmedHeadError
+					if !errors.As(err, &head) || head.NodeID != "" || head.HeadURL != was.HeadURL || len(m.runner.calls) != 0 {
+						t.Fatalf("Install = %v, and ran %q, want it asked", err, m.runner.argv())
+					}
+					says(t, err, "supervise: the daemon is to run as root on an enrollment in "+m.opts.StateDir+", which the 6net account has kept until now")
+					m.opts.ExpectHeadURL = was.HeadURL
+					err = Install(t.Context(), m.opts, m.runner)
+				}
+				must(t, err)
+				m.finished(t)
+				must(t, state.CheckRootsStart(m.opts.StateDir, ""))
+				if got := loadEnrollment(t, m.opts.StateDir); got != was {
+					t.Errorf("staged %+v\nwant %+v", got, was)
+				}
+				if has, err := os.Lstat(at); err != nil || hadNone == nil && os.SameFile(has, had) {
+					t.Errorf("the enrollment is in the file that account had (%v)", err)
+				}
+				for _, name := range []string{"node.json", "mode.json", "claims.json", "status.json", state.TSNetDir} {
+					if _, err := os.Lstat(filepath.Join(m.opts.StateDir, name)); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("%s: %v, want it gone", name, err)
+					}
+				}
+			})
+		}
+	}
+	// One that account wrote, with a field this program does not write.
+	m := changes(t)
+	bad := mintedEnrollment()
+	bad.Nonce = "a\nb"
+	save(t, m.opts.SourceStateDir, bad)
+	belongs(serviceUID, m.opts.SourceStateDir, filepath.Join(m.opts.SourceStateDir, "enrollment.json"))
+	m.opts.ReplaceIdentity = true
+	err := Install(t.Context(), m.opts, m.runner)
+	if !errors.Is(err, ErrUnfitIdentity) || len(m.runner.calls) != 0 {
+		t.Fatalf("Install = %v, and ran %q", err, m.runner.argv())
+	}
+	says(t, err, "supervise: the enrollment in "+m.opts.SourceStateDir+" cannot be kept: its nonce is not one this program writes")
+}
+
+// An address that the client would fetch no release from is not kept, and nothing of
+// the status is then.
+func TestAnAddressOfNoReleaseIsNotKept(t *testing.T) {
+	for _, address := range []string{"", "http://releases.example/manifest.json", "file:///etc/passwd", "https://releases.example/\nmanifest.json"} {
+		m := changes(t)
+		s := &state.Store{Dir: m.opts.StateDir}
+		must(t, s.SaveStatus(state.Status{WrittenAt: now, Update: &state.UpdateStatus{ManifestURL: address}}))
+		belongs(serviceUID, filepath.Join(m.opts.StateDir, "status.json"))
+		must(t, Install(t.Context(), m.opts, m.runner))
+		m.finished(t)
+		if update, err := s.LoadUpdate(); !errors.Is(err, state.ErrNoStatus) {
+			t.Errorf("%q: LoadUpdate = %+v, %v, want no file", address, update, err)
+		}
+	}
+}
+
+// How the node ran is not to be told from what the service user wrote: an install
+// to root without the overlay's filter is one for a node that has not run behind it.
+func TestTheServiceUsersWordIsNoneOnHowTheNodeRan(t *testing.T) {
+	m := changes(t)
+	m.lived(t)
+	m.opts.CheckIngress = func(string) error { return errors.New("operation not permitted") }
+	err := Install(t.Context(), m.opts, m.runner)
+	if !errors.Is(err, ErrNoIngressFilter) || len(m.runner.calls) != 0 {
+		t.Fatalf("Install = %v, and ran %q", err, m.runner.argv())
+	}
+	says(t, err, "last ran in interface mode: its state directory is the 6net account's, as a node in userspace mode has it. Nothing was installed")
+	m.asItWas(t)
+}
+
+// What comes to be the service user's once the install has looked was not read, so
+// nothing is kept of it, and the install ends there.
+func TestWhatWasNotReadIsNotPassedOver(t *testing.T) {
+	m := changes(t)
+	belongs(0, append(strings.Split(everything(t, m.opts.StateDir), "\n"), m.opts.StateDir)...)
+	m.rootsUnit(t)
+	owner, asked := m.opts.look.owner, false
+	m.opts.look.owner = func(path string, uid uint32) uint32 {
+		if asked && filepath.Base(path) == "claims.json" {
+			asked = false
+			return serviceUID
+		}
+		return owner(path, uid)
+	}
+	must(t, os.WriteFile(filepath.Join(m.opts.StateDir, "claims.json"), []byte("{}"), 0o600))
+	m.opts.handing = func(context.Context, Runner, string, string) error { asked = true; return nil }
+	err := Install(t.Context(), m.opts, m.runner)
+	if err == nil || asked {
+		t.Fatalf("Install = %v, and it was asked %t", err, !asked)
+	}
+	says(t, err, "something in it was another account's as it was looked at, and is root's now")
+}
+
+// A daemon that had begun to join has a key that the control server may know. Root's
+// goes on with it where the install stages the same enrollment, and not with another.
+func TestAJoinThatHadBegunGoesOnAsRoot(t *testing.T) {
+	for _, same := range []bool{true, false} {
+		m := changes(t)
+		must(t, os.Remove(filepath.Join(m.opts.StateDir, "node.json")))
+		waiting := mintedEnrollment()
+		if !same {
+			waiting.EnrollmentID = "enr_another"
+		}
+		save(t, m.opts.StateDir, waiting)
+		belongs(serviceUID, filepath.Join(m.opts.StateDir, "enrollment.json"))
+		m.opts.LookupEnv = environment(minted(t))
+		must(t, Install(t.Context(), m.opts, m.runner))
+		m.finished(t)
+		if got := loadEnrollment(t, m.opts.StateDir); got != mintedEnrollment() {
+			t.Errorf("the same %t: staged %+v", same, got)
+		}
+		if _, err := os.Lstat(filepath.Join(m.opts.StateDir, state.TSNetDir, "tailscaled.state")); (err == nil) != same {
+			t.Errorf("the same %t: the key it joined with: %v", same, err)
+		}
+	}
+}
+
+// Beside an identity that is kept, an enrollment that has run out is dropped with
+// the rest.
+func TestAnEnrollmentBesideAnIdentityIsDropped(t *testing.T) {
+	m := changes(t)
+	old := mintedEnrollment()
+	old.ExpiresAt = "2026-01-01T00:00:00Z"
+	save(t, m.opts.StateDir, old)
+	belongs(serviceUID, filepath.Join(m.opts.StateDir, "enrollment.json"))
+	must(t, Install(t.Context(), m.opts, m.runner))
+	m.finished(t)
+	whole(t, m.opts.StateDir, m.node)
+	if _, err := os.Lstat(filepath.Join(m.opts.StateDir, "enrollment.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the enrollment: %v, want it gone", err)
+	}
+	if want := "dropped what this program had kept there: enrollment.json, status.json\n"; !strings.Contains(m.said.String(), want) {
+		t.Errorf("it said\n%s\nwant\n%s", m.said, want)
+	}
+}
+
+// An install that was killed once root had the directory leaves some of it root's
+// and some of it the service user's. The next one finds that, whatever part it is,
+// and ends as the first would have.
+func TestAnInstallThatWasKilledIsFinishedByTheNext(t *testing.T) {
+	// In the order they are written, the identity last.
+	order := []string{"", state.TSNetDir, "claims.json", "mode.json", "status.json", "ingress.json", ".watch.lock"}
+	for i, last := range order {
+		t.Run("after "+last, func(t *testing.T) {
+			m := changes(t)
+			m.lived(t)
+			belongs(0, m.opts.StateDir, filepath.Join(m.opts.StateDir, state.LockFile))
+			for _, name := range order[1 : i+1] {
+				at := filepath.Join(m.opts.StateDir, name)
+				belongs(0, at)
+				if name == state.TSNetDir {
+					belongs(0, strings.Split(everything(t, at), "\n")...)
+				}
+			}
+			if m.notGiven(t) == "" {
+				t.Fatal("it is all root's: the test set up something else")
+			}
+			expects := m.opts.ExpectHeadURL
+			m.opts.ExpectHeadURL = ""
+			var head *UnconfirmedHeadError
+			if err := Install(t.Context(), m.opts, m.runner); !errors.As(err, &head) {
+				t.Errorf("Install = %v, want it asked again", err)
+			}
+			m.opts.ExpectHeadURL = expects
+			must(t, Install(t.Context(), m.opts, m.runner))
+			m.finished(t)
+			must(t, state.CheckRootsStart(m.opts.StateDir, ""))
+			whole(t, m.opts.StateDir, m.node)
+			if _, err := os.Lstat(filepath.Join(m.opts.StateDir, state.LoginDir)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the login: %v", err)
+			}
+		})
+	}
+}
+
+// What the service user puts by a name that is removed or written anew goes, and
+// stops nothing: a pipe, a link, a directory with more in it. What a link leads to
+// is as it was.
+func TestWhatIsNotReadMayBeAnything(t *testing.T) {
+	for name := range treatments {
+		if does := treatments[name]; does != replaced && does != removed {
+			continue
+		}
+		for kind, put := range map[string]func(at, outside string) error{
+			"a pipe": func(at, _ string) error { return unix.Mkfifo(at, 0o600) },
+			"a link": func(at, outside string) error { return os.Symlink(outside, at) },
+			"a directory": func(at, outside string) error {
+				return errors.Join(os.MkdirAll(at, 0o700), os.Symlink(outside, filepath.Join(at, "link")))
+			},
+		} {
+			m := changes(t)
+			outside, at := t.TempDir(), filepath.Join(m.opts.StateDir, name)
+			must(t, os.WriteFile(filepath.Join(outside, "file"), []byte("another's"), 0o600))
+			must(t, os.RemoveAll(at))
+			must(t, put(at, outside))
+			belongs(serviceUID, at)
+			if err := Install(t.Context(), m.opts, m.runner); err != nil {
+				t.Errorf("%s for %s: Install = %v", kind, name, err)
+				continue
+			}
+			m.finished(t)
+			must(t, state.CheckRootsStart(m.opts.StateDir, ""))
+			whole(t, m.opts.StateDir, m.node)
+			if got := read(t, filepath.Join(outside, "file")); got != "another's" {
+				t.Errorf("%s for %s: what it led to is %q", kind, name, got)
+			}
+		}
+	}
+}
+
+// What the install reads is opened only where it is a plain file, and a pipe that
+// comes in its place once the daemon is stopped holds nothing up.
+func TestAPipeIsNotWaitedOn(t *testing.T) {
+	for _, name := range []string{"node.json", "claims.json", state.TSNetDir + "/tailscaled.state"} {
+		m := changes(t)
+		m.opts.handing = func(context.Context, Runner, string, string) error {
+			at := filepath.Join(m.opts.StateDir, name)
+			os.Remove(at)
+			must(t, unix.Mkfifo(at, 0o600))
+			belongs(serviceUID, at)
+			return nil
+		}
+		err := Install(t.Context(), m.opts, m.runner)
+		if !errors.Is(err, ErrUntrustedDirectory) && !errors.Is(err, ErrUnfitIdentity) || ranLast(m.runner) != m.c.resume {
+			t.Errorf("%s: Install = %v, and ran %q", name, err, m.runner.argv())
+		}
+		m.asItWas(t)
+	}
+}
