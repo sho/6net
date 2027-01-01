@@ -304,6 +304,16 @@ func TestTheWaitsWithTheServiceStoppedHaveOneLimit(t *testing.T) {
 			if !errors.Is(err, want) || ranLast(m.runner) != m.c.resume {
 				t.Errorf("Install = %v, and ran %q", err, m.runner.argv())
 			}
+			// Each look says what it waits for, and of each file it is said once.
+			waited := []string{"claims.json"}
+			if !called {
+				waited = append(waited, "node.json")
+			}
+			for _, name := range waited {
+				if line := "waiting for " + name + " in " + m.opts.StateDir + leased; strings.Count(m.said.String(), line) != 1 {
+					t.Errorf("it said\n%s\nwant once\n%s", m.said, line)
+				}
+			}
 			m.asItWas(t)
 		})
 	}
