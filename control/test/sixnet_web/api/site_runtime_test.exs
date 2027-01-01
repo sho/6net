@@ -149,10 +149,19 @@ defmodule SixnetWeb.Api.SiteRuntimeTest do
       assert LeaseToken.verify(bearer, id) == {:ok, :lease}
     end
 
-    test "is refused once the computer is removed, though its node is not", ctx do
-      call!(ctx.credential, :delete, "#{ctx.base}/subjects/#{ctx.guest.computer}", 200)
+    test "is refused for a computer that is removed, whatever its service is", ctx do
+      # Marked and no more: removing it ends the service too.
+      mark_removed!(ctx.guest.computer)
 
       assert Repo.get!(NodeService, ctx.id).status == :approved
+      assert %{"error" => "not_leasable"} = call!(ctx.credential, :get, ctx.lease, 409)
+      assert %{"error" => "starting"} = call!(ctx.credential, :get, ctx.path, 409)
+    end
+
+    test "is refused once the computer is removed, and its service with it", ctx do
+      call!(ctx.credential, :delete, "#{ctx.base}/subjects/#{ctx.guest.computer}", 200)
+
+      assert Repo.get!(NodeService, ctx.id).status == :removed
       assert %{"error" => "not_leasable"} = call!(ctx.credential, :get, ctx.lease, 409)
       assert %{"error" => "starting"} = call!(ctx.credential, :get, ctx.path, 409)
     end

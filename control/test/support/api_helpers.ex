@@ -195,6 +195,14 @@ defmodule SixnetWeb.ApiHelpers do
     %{id: node, head_node_id: registration.head_node_id}
   end
 
+  @doc "Marks a subject removed, at `at`, and lets go of nothing that it holds."
+  def mark_removed!(id, at \\ DateTime.utc_now(:microsecond)) do
+    Sixnet.Subjects.Subject
+    |> Sixnet.Repo.get!(id)
+    |> Ecto.Changeset.change(removed_at: at)
+    |> Sixnet.Repo.update!()
+  end
+
   @doc "Places the gateway in the network, which its first enrolment does."
   def place_gateway!(credential, network) do
     machine = machine!(credential, network)

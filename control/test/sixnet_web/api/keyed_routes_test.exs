@@ -76,6 +76,7 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
       partner_slug: partner_slug,
       link_token: link_token,
       computer_machine: site.machine,
+      computer_node: site.node.id,
       ids: %{
         "network_id" => network,
         "person_id" => person,
@@ -290,6 +291,34 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
 
       assert Repo.get!(Node, ctx.from).status == :revoked
     end
+  end
+
+  # The one tried above is a machine of no computer's.
+  for kind <- ["computer", "computer's machine", "runtime"] do
+    test "a keyed DELETE of a #{kind} lets its node go", ctx do
+      {id, node} = held(ctx, unquote(kind))
+      route = {:delete, "/networks/:network_id/subjects/:subject_id"}
+      ids = %{ctx.ids | "subject_id" => id}
+
+      for {key, replayed} <- [{"one", false}, {"one", true}, {"two", false}] do
+        conn = send_keyed(ctx, route, %{}, key, ids)
+        assert %{"id" => ^id, "removed_at" => at} = json_response(conn, 200)
+        assert is_binary(at)
+        assert replayed?(conn) == replayed
+        assert Repo.get!(Node, node).status == :revoked
+      end
+    end
+  end
+
+  defp held(ctx, "computer"), do: {ctx.ids["computer_id"], ctx.computer_node}
+  defp held(ctx, "computer's machine"), do: {ctx.computer_machine, ctx.computer_node}
+
+  defp held(ctx, "runtime") do
+    %{"network_id" => network} = ctx.ids
+    id = UUIDv7.generate()
+    path = "/networks/#{network}/subjects/#{id}"
+    call!(ctx.credential, :put, path, 200, %{kind: "runtime", label: "run"})
+    {id, node!(network, %{case_runtime_id: id})}
   end
 
   test "a closed network is reopened under a key, and closed again", ctx do

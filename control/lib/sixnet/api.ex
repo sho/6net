@@ -19,6 +19,7 @@ defmodule Sixnet.Api do
   alias Sixnet.Api.Params
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Network
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Repo
   alias Sixnet.Subjects
   alias Sixnet.Subjects.Membership
@@ -256,8 +257,9 @@ defmodule Sixnet.Api do
   end
 
   @doc """
-  Removes a machine, runtime or computer. A machine's nodes are revoked and
-  its open enrolments refused, in one transaction with the removal.
+  Removes a machine, runtime or computer. Its nodes are revoked and its open
+  enrolments ended, in one transaction with the removal: a computer's are those
+  of every machine made for it. Removing one again answers the same.
   """
   @spec remove_subject(Tenant.t(), Actor.t(), term(), term()) :: {:ok, Subject.t()} | error()
   def remove_subject(%Tenant{} = tenant, %Actor{} = actor, network_id, id) do
@@ -268,7 +270,7 @@ defmodule Sixnet.Api do
           Overlay.remove_machine(%{actor | network_id: network.id}, subject)
 
         %Subject{} ->
-          Subjects.remove(subject)
+          Overlay.remove_subject(%{actor | network_id: network.id}, subject)
       end
     end
   end
@@ -374,8 +376,9 @@ defmodule Sixnet.Api do
   @doc """
   Revokes every live node of a computer and ends the enrolments nobody has used,
   and leaves the computer and its machine as they are. Answers the ids of the
-  nodes it revoked. A computer that has been removed, or whose network is
-  closed, is still retired by this.
+  nodes that its machines had and the tenant has no longer, whichever call let
+  them go, so the same call answers the same again. A computer that has been
+  removed, or whose network is closed, is still retired by this.
   """
   @spec revoke_computer_nodes(Tenant.t(), Actor.t(), term(), term(), map()) ::
           {:ok, [Ecto.UUID.t()]} | error()
@@ -385,17 +388,21 @@ defmodule Sixnet.Api do
     with {:ok, network} <- get_network(tenant, network_id),
          {:ok, computer} <- computer(tenant, network, id) do
       actor = %{actor | network_id: network.id}
+      machines = Subjects.machines_of(computer)
 
-      computer
-      |> Subjects.machines_of()
+      machines
       |> order_by([machine], machine.id)
       |> Repo.all()
-      |> Enum.reduce_while({:ok, []}, fn machine, {:ok, revoked} ->
+      |> Enum.reduce_while(:ok, fn machine, :ok ->
         case Overlay.revoke_computer_nodes(actor, network, machine, reason) do
-          {:ok, node_ids} -> {:cont, {:ok, revoked ++ node_ids}}
+          {:ok, _node_ids} -> {:cont, :ok}
           {:error, reason} -> {:halt, {:error, reason}}
         end
       end)
+      |> case do
+        :ok -> {:ok, NodeClaims.let_go(machines, tenant.id)}
+        {:error, reason} -> {:error, reason}
+      end
     end
   end
 

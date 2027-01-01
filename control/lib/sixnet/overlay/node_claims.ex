@@ -397,6 +397,32 @@ defmodule Sixnet.Overlay.NodeClaims do
     )
   end
 
+  @doc """
+  The ids of the nodes that a tenant has let go of, or that are gone, of those
+  these machines had claimed for it, in the order they were claimed. `machines`
+  is a query of subjects. A node the tenant still has, by one of these machines
+  or by any other subject of its, is not among them.
+  """
+  @spec let_go(Ecto.Query.t(), Ecto.UUID.t()) :: [Ecto.UUID.t()]
+  def let_go(machines, tenant_id) do
+    live =
+      from(claim in NodeClaim,
+        where: claim.node_id == parent_as(:claim).node_id,
+        where: claim.tenant_id == ^tenant_id and is_nil(claim.ended_at)
+      )
+
+    Repo.all(
+      from(claim in NodeClaim,
+        as: :claim,
+        where: claim.machine_id in subquery(select(machines, [machine], machine.id)),
+        where: claim.tenant_id == ^tenant_id and not exists(live),
+        group_by: claim.node_id,
+        order_by: [asc: min(claim.claimed_at), asc: claim.node_id],
+        select: claim.node_id
+      )
+    )
+  end
+
   @doc "A subject's live nodes, in the order they were claimed, as its tenant has them."
   @spec active_nodes(:machine_id | :user_id | :case_runtime_id, Ecto.UUID.t()) :: [Node.t()]
   def active_nodes(owner, subject_id)
