@@ -2090,6 +2090,15 @@ defmodule Sixnet.Overlay do
   defdelegate admit_node_credential(node, presented), to: Ingress, as: :admit_credential
 
   @doc """
+  Whether a presented bearer is the credential the node was issued, a revoked
+  node's included: its hash stays on the row. It admits nobody
+  (`Sixnet.Overlay.Credentials.confirms?/2`).
+  """
+  @spec confirms_node_credential?(Node.t(), term()) :: boolean()
+  def confirms_node_credential?(%Node{node_credential_hash: hash}, presented),
+    do: Credentials.confirms?(presented, hash)
+
+  @doc """
   The node's config document, unless `since` already names it. See
   `Sixnet.Overlay.Config.read/2`.
   """

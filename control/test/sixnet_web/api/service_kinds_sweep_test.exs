@@ -101,13 +101,20 @@ defmodule SixnetWeb.Api.ServiceKindsSweepTest do
         consumer_slug: Repo.get!(Network, network).slug
       })
 
+    # One the tenant has let go, for the call that asks whether it has.
+    gone = machine_node!(credential, network)
+    gone_credential = node_credential!(gone)
+    call!(credential, :delete, "/nodes/#{gone}", 200)
+
     %{
       credential: credential,
       person: person,
+      gone: gone,
       laptop: node!(network, %{user_id: person}),
       services: [live, waiting, withdrawn],
       body: %{
         credential: node_credential!(to),
+        gone_credential: gone_credential,
         reach: "this_machine",
         replace: true,
         name: "Renamed",
@@ -159,6 +166,9 @@ defmodule SixnetWeb.Api.ServiceKindsSweepTest do
   defp body(_verb, "/networks/:network_id/subjects/:subject_id", base, said),
     do: base |> Map.put(:kind, "machine") |> Map.merge(said)
 
+  defp body(_verb, "/nodes/:node_id/verify-released", base, said),
+    do: %{base | credential: base.gone_credential} |> Map.merge(said)
+
   defp body(_verb, _path, base, said), do: Map.merge(base, said)
 
   # A claim's expiry, a place and an absence are a person's device's. Every other call is a
@@ -169,6 +179,7 @@ defmodule SixnetWeb.Api.ServiceKindsSweepTest do
        when of in ["place", "absence"],
        do: %{ctx.ids | "node_id" => ctx.laptop}
 
+  defp ids(ctx, "/nodes/:node_id/verify-released"), do: %{ctx.ids | "node_id" => ctx.gone}
   defp ids(ctx, _path), do: ctx.ids
 
   # First no word at all, which is the call as its own tests make it. Then
@@ -202,7 +213,7 @@ defmodule SixnetWeb.Api.ServiceKindsSweepTest do
                |> Jason.decode!()
     end
 
-    assert length(@routes) == 71
+    assert length(@routes) == 72
   end
 
   for {verb, path} = route <- @routes do

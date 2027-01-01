@@ -90,5 +90,28 @@ defmodule Sixnet.Overlay.Credentials do
 
   def verify(presented, nil) when is_binary(presented), do: false
 
+  # What a presented credential is compared with where none is stored. Nothing
+  # anybody has hashes to it.
+  @dummy_hash String.duplicate("0", 64)
+
+  # A credential is 43 characters. One longer than any could be is not hashed.
+  @longest 512
+
+  @doc """
+  `verify/2` for whatever a caller sent, at one cost: one hash of at most 512
+  bytes and one comparison, with a dummy where no credential was ever issued.
+  What is not text, or is longer than a credential could be, is no credential
+  and is neither hashed nor compared.
+
+  It says whose the credential is and nothing else. Whether its holder may do
+  anything with it is the caller's question
+  (`Sixnet.Overlay.Ingress.admit_credential/2`).
+  """
+  @spec confirms?(term(), String.t() | nil) :: boolean()
+  def confirms?(presented, stored) when is_binary(presented) and byte_size(presented) <= @longest,
+    do: verify(presented, stored || @dummy_hash)
+
+  def confirms?(_presented, _stored), do: false
+
   defp secret, do: 32 |> :crypto.strong_rand_bytes() |> Base.url_encode64(padding: false)
 end

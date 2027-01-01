@@ -146,6 +146,20 @@ defmodule SixnetWeb.Api.ReplaceNodeTest do
     end
   end
 
+  test "a machine's older node is released once it is replaced, by its own credential", ctx do
+    secret = node_credential!(ctx.old)
+    path = "/nodes/#{ctx.old}/verify-released"
+    material = material!(ctx)
+    joined!(material)
+    assert call!(ctx.credential, :post, path, 401, %{credential: secret})
+
+    assert run(jobs()) == [:ok]
+    answer = %{"node_id" => ctx.old, "released" => true}
+    assert call!(ctx.credential, :post, path, 200, %{credential: secret}) == answer
+    path = "/nodes/#{ctx.old}/verify-credential"
+    assert call!(ctx.credential, :post, path, 401, %{credential: secret})
+  end
+
   describe "a machine keeps its node" do
     test "while nothing has joined, and when the enrolment is taken back", ctx do
       material = material!(ctx)

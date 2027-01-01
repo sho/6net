@@ -1823,6 +1823,74 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
       end
     end
 
+    defp verify_released(tenant, laptop, status) do
+      path = "/nodes/#{laptop.id}/verify-released"
+      ask(tenant, :post, path, status, %{credential: laptop.credential})
+    end
+
+    defp expire!(tenant, laptop, at) do
+      body = %{expires_at: DateTime.to_iso8601(at), shorten: true}
+      ask(tenant, :put, "/nodes/#{laptop.id}/claim-expiry", 200, body)
+      run_jobs()
+    end
+
+    test "each is told whether it is released of its own claim alone", ctx do
+      refused = %{"error" => "invalid_credential"}
+      released = %{"node_id" => ctx.laptop.id, "released" => true}
+
+      for {tenant, other} <- both_ways(ctx) do
+        for each <- [tenant, other], do: assert(verify_released(each, ctx.laptop, 401) == refused)
+
+        ask(tenant, :delete, "/nodes/#{ctx.laptop.id}", 200)
+        run_jobs()
+        assert verify_released(tenant, ctx.laptop, 200) == released
+        assert verify(tenant, ctx.laptop, 401) == refused
+        assert verify_released(other, ctx.laptop, 401) == refused
+        assert %{"ok" => true} = verify(other, ctx.laptop, 200)
+
+        # Claimed again, it is the tenant's, whatever ended before.
+        attach!(%{ctx | two: tenant})
+        assert verify_released(tenant, ctx.laptop, 401) == refused
+        assert %{"ok" => true} = verify(tenant, ctx.laptop, 200)
+      end
+    end
+
+    test "one that let it go is told the same whatever the other's claim does", ctx do
+      for {tenant, other} <- both_ways(ctx) do
+        laptop = join_laptop!(tenant)
+        attach!(%{ctx | two: other, laptop: laptop})
+        wrong = %{laptop | credential: laptop.credential <> "x"}
+        marks = marks(other)
+        ask(tenant, :delete, "/nodes/#{laptop.id}", 200)
+        run_jobs()
+
+        told = fn ->
+          yes = verify_released(tenant, laptop, 200)
+          refute_leaks(yes, marks)
+          {yes, verify_released(tenant, wrong, 401)}
+        end
+
+        before = told.()
+
+        # The other's claim lapses, is renewed and ends. Until it ends the
+        # other is refused, and no lapse of it is anybody's yes.
+        expire!(other, laptop, DateTime.add(DateTime.utc_now(), -60))
+        assert verify(other, laptop, 200)["claim_lapsed"]
+        assert told.() == before
+        verify_released(other, laptop, 401)
+
+        expire!(other, laptop, DateTime.add(DateTime.utc_now(), 3600))
+        assert told.() == before
+        verify_released(other, laptop, 401)
+
+        ask(other, :delete, "/nodes/#{laptop.id}", 200)
+        run_jobs()
+        assert status(laptop) == :revoked
+        assert told.() == before
+        assert verify_released(other, laptop, 200) == elem(before, 0)
+      end
+    end
+
     test "closed to one is not closed to the other, nor the other way", ctx do
       for network <- ctx.one.networks,
           do: ask(ctx.one, :put, "/networks/#{network}/closure", 200)
@@ -2257,6 +2325,7 @@ defmodule SixnetWeb.Api.SharedDeviceTest do
             {:get, "#{node}/world", [{404, "not_found"}]},
             {:get, "#{node}/world?revision=1", [{404, "not_found"}]},
             {:post, "/nodes/:node_id/verify-credential", [{401, "invalid_credential"}]},
+            {:post, "/nodes/:node_id/verify-released", [{200, nil}]},
             # Letting go again is as before, and nothing else is done.
             {:delete, node, [{200, nil}]},
             {:delete, "/enrollments/:enrollment_id", [{200, nil}]},

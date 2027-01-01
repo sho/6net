@@ -66,4 +66,66 @@ defmodule Sixnet.Overlay.CredentialsTest do
       refute Credentials.verify(credential, nil)
     end
   end
+
+  describe "confirms?/2" do
+    test "is the credential it was minted from, and no other, nor what is not text" do
+      {credential, hash} = Credentials.mint()
+      {other, _hash} = Credentials.mint()
+
+      assert Credentials.confirms?(credential, hash)
+
+      for presented <- [other, credential <> "x", "", nil, [credential], %{value: credential}, 7],
+          do: refute(Credentials.confirms?(presented, hash))
+
+      for presented <- [credential, nil], do: refute(Credentials.confirms?(presented, nil))
+    end
+
+    test "hashes and compares once whether or not one was issued, and not what is too long" do
+      {credential, hash} = Credentials.mint()
+      longest = String.duplicate("a", 512)
+
+      assert Credentials.confirms?(longest, Credentials.hash(longest))
+      refute Credentials.confirms?(longest <> "a", Credentials.hash(longest <> "a"))
+
+      for {presented, stored, times} <- [
+            {credential, hash, 1},
+            {"wrong", hash, 1},
+            {credential, nil, 1},
+            {longest, hash, 1},
+            {longest <> "a", hash, 0},
+            {longest <> "a", nil, 0},
+            {nil, hash, 0}
+          ] do
+        assert {times, times} == compared(fn -> Credentials.confirms?(presented, stored) end)
+      end
+    end
+
+    # How often `fun` hashes, and how often it compares in constant time.
+    defp compared(fun) do
+      hash = {Credentials, :hash, 1}
+      compare = {Plug.Crypto, :secure_compare, 2}
+      for mfa <- [hash, compare], do: :erlang.trace_pattern(mfa, true, [:local])
+
+      task =
+        Task.async(fn ->
+          receive do: (:go -> fun.())
+        end)
+
+      :erlang.trace(task.pid, true, [:call])
+      send(task.pid, :go)
+      Task.await(task)
+      delivered = :erlang.trace_delivered(task.pid)
+      assert_receive {:trace_delivered, _pid, ^delivered}
+      for mfa <- [hash, compare], do: :erlang.trace_pattern(mfa, false, [:local])
+      {calls(task.pid, hash), calls(task.pid, compare)}
+    end
+
+    defp calls(pid, {module, name, _arity} = mfa, count \\ 0) do
+      receive do
+        {:trace, ^pid, :call, {^module, ^name, _args}} -> calls(pid, mfa, count + 1)
+      after
+        0 -> count
+      end
+    end
+  end
 end

@@ -145,7 +145,7 @@ defmodule SixnetWeb.Api.IsolationTest do
   end
 
   test "the routes are all here" do
-    assert length(@routes) == 73
+    assert length(@routes) == 74
 
     assert Enum.all?(@routes, fn {_verb, path} ->
              path =~ ~r/\A\/(networks|people|nodes|enrollments|service-kinds)\/:/
