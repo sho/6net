@@ -1138,3 +1138,77 @@ func TestHowRootsDaemonRanIsKept(t *testing.T) {
 		}
 	}
 }
+
+// Whether a node has joined is read in the state directory itself, be it root's or
+// one that root takes over. An install without IPv6 goes ahead for an identity there,
+// and is refused as a first join where there is none. In a directory that is taken
+// over, another name of the identity's file is no reason against it. What comes by
+// the identity's name after the directory was looked at is not followed and not
+// waited on.
+func TestWhetherANodeHasJoinedIsReadInPlace(t *testing.T) {
+	link := func(path, other string) error { return errors.Join(os.Rename(path, other), os.Symlink(other, path)) }
+	pipe := func(path, other string) error {
+		return errors.Join(os.Rename(path, other), unix.Mkfifo(path, 0o600))
+	}
+	for name, c := range map[string]struct {
+		roots  bool                           // the directory is root's already
+		has    func(path, other string) error // what there is from the start, besides the identity
+		comes  func(path, other string) error // what comes once the directory was looked at
+		joined bool
+	}{
+		"its identity":                   {joined: true},
+		"its identity, with two names":   {has: os.Link, joined: true},
+		"no identity":                    {has: os.Rename},
+		"a link that comes late":         {comes: link},
+		"a pipe that comes late":         {comes: pipe},
+		"its identity, root's":           {roots: true, joined: true},
+		"no identity, root's":            {roots: true, has: os.Rename},
+		"a link that comes late, root's": {roots: true, comes: link},
+		"a pipe that comes late, root's": {roots: true, comes: pipe},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := changes(t)
+			if c.roots {
+				belongs(0, append(strings.Split(everything(t, m.opts.StateDir), "\n"), m.opts.StateDir)...)
+				m.rootsUnit(t)
+				m.had, m.from = read(t, m.unit), 0
+			}
+			path, other := filepath.Join(m.opts.StateDir, "node.json"), filepath.Join(filepath.Dir(m.opts.StateDir), "another.json")
+			if c.has != nil {
+				must(t, c.has(path, other))
+			}
+			m.opts.CheckIPv6 = func() error {
+				if c.comes != nil {
+					if err := c.comes(path, other); err != nil {
+						t.Error(err)
+					}
+					belongs(m.from, path)
+				}
+				return errors.New("disable_ipv6 is set")
+			}
+			answered := make(chan error, 1)
+			go func() { answered <- Install(t.Context(), m.opts, m.runner) }()
+			var err error
+			select {
+			case err = <-answered:
+			case <-time.After(30 * time.Second):
+				t.Fatal("Install did not answer: it waits on what is there")
+			}
+			if c.joined {
+				if err != nil {
+					t.Fatalf("Install = %v, want the node installed", err)
+				}
+				m.finished(t)
+				if node, err := (&state.Store{Dir: m.opts.StateDir}).LoadNode(); err != nil || node != m.node {
+					t.Errorf("the node is %v, %v, want %v", node, err, m.node)
+				}
+				return
+			}
+			if !errors.Is(err, ErrNoIPv6) {
+				t.Errorf("Install = %v, want ErrNoIPv6", err)
+			}
+			m.asItWas(t)
+			m.ran(t)
+		})
+	}
+}

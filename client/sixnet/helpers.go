@@ -114,6 +114,15 @@ var (
 	// through sixnet/join hears what the filter has to say on its Log, and on
 	// the standard logger if it gave none.
 	ErrNoIngressFilter = tsnode.ErrNoIngressFilter
+	// ErrNoIPv6 reports a first join in interface mode refused on a Linux system
+	// whose IPv6 cannot be used. The head was not asked, and the enrollment is
+	// unspent. Userspace mode needs no IPv6 of the system's.
+	ErrNoIPv6 = tsnode.ErrNoIPv6
+	// ErrNoOverlayAddress reports a start in interface mode that ended because the
+	// interface has not got the node's address, most often because the system's
+	// IPv6 is turned off. Nothing of the node is lost, and a later start comes up
+	// once the address can be there.
+	ErrNoOverlayAddress = tsnode.ErrNoOverlayAddress
 	// ErrIngressFilterLost reports a node stopped because its overlay
 	// ingress filter was lost while it ran, where it is set to run only
 	// behind the filter (Client.RequireIngressFilter, or the same in the

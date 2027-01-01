@@ -2951,6 +2951,58 @@ func TestInstallRefusesAnInterfaceDaemonThatWouldBeRefusedItsFirstJoin(t *testin
 	runner.wants(t)
 }
 
+// Nor is one installed for a machine that has yet to join and whose IPv6 cannot be
+// used: the install refuses before the filter is asked about and before anything is
+// written, and the enrollment is unspent where it was. A daemon that has its identity
+// is installed, and comes up once there is IPv6.
+func TestInstallRefusesAFirstJoinWithoutIPv6(t *testing.T) {
+	off := func() error { return errors.New("this system's IPv6 cannot be used: disable_ipv6 is set") }
+	opts := options(t, "linux")
+	opts.Interface, opts.CheckIPv6 = true, off
+	opts.CheckIngress = func(string) error { t.Error("the filter was asked about"); return nil }
+	seedEnrollment(t, opts.SourceStateDir)
+	runner := &fakeRunner{}
+
+	err := Install(t.Context(), opts, runner)
+	if code, _ := exitcodes.Of(err); !errors.Is(err, ErrNoIPv6) || code != exitcodes.Usage {
+		t.Fatalf("Install = %v (exit %d), want ErrNoIPv6 as a usage error", err, code)
+	}
+	for _, want := range []string{"disable_ipv6 is set", "Nothing was installed", "the enrollment is unspent", "turn this system's IPv6 on and install again", "`6net serve --userspace`"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not say %q: %v", want, err)
+		}
+	}
+	for _, path := range []string{filepath.Join(opts.Root, "etc", "systemd", "system", "6net-connector.service"), opts.StateDir} {
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("a refused install left %s: %v", path, err)
+		}
+	}
+	if got := loadEnrollment(t, opts.SourceStateDir); got != enrollment() {
+		t.Errorf("a refused install changed the staged enrollment: %+v", got)
+	}
+	runner.wants(t)
+
+	joined := options(t, "linux")
+	joined.Interface, joined.CheckIPv6 = true, off
+	joined.CheckIngress = func(string) error { return nil }
+	exchanged(t, joined.StateDir)
+	if err := Install(t.Context(), joined, &fakeRunner{}); err != nil {
+		t.Errorf("an install for a node that has joined = %v", err)
+	}
+	// One that is to join anew in its place has its first join before it.
+	joined.ReplaceIdentity = true
+	if err := Install(t.Context(), joined, &fakeRunner{}); !errors.Is(err, ErrNoIPv6) {
+		t.Errorf("an install that replaces the identity = %v, want ErrNoIPv6", err)
+	}
+	// Userspace mode asks nothing.
+	plain := options(t, "linux")
+	plain.CheckIPv6 = func() error { t.Error("IPv6 was asked about for userspace mode"); return nil }
+	seedEnrollment(t, plain.SourceStateDir)
+	if err := Install(t.Context(), plain, &fakeRunner{}); err != nil {
+		t.Errorf("an install in userspace mode = %v", err)
+	}
+}
+
 // A daemon that last ran in interface mode is not refused its start, so its
 // install is not refused either: it goes ahead and says the filter is
 // missing. What says it ran there is the mode the daemon wrote down, or, where

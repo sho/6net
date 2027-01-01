@@ -268,6 +268,12 @@ func CheckIngress(p ProductConfig) error {
 	return overlayingress.Check(p.Resolve().TunName)
 }
 
+// CheckIPv6 says whether the overlay's addresses can be on an interface of this
+// system: nil where they can, and on a system that is not asked, which is any but
+// Linux. A first join in interface mode is refused where they cannot (ErrNoIPv6);
+// this is how a caller finds out before it has written an enrollment for that join.
+func CheckIPv6() error { return tsnode.CheckIPv6() }
+
 // Stage saves enrollment for a later Run. A fresh join must never replace a
 // live identity or reuse a key left by an interrupted first exchange.
 func (c Client) Stage(e Enrollment) error {

@@ -140,7 +140,8 @@ func options(env Env, logf func(string, ...any), noAddress func(context.Context)
 // moment, and the units list Usage among the codes a supervisor must not
 // restart into. Left as Temporary it would be retried every two seconds. A
 // first join in interface mode on a system that cannot install the overlay
-// ingress filter is the same: the mode is wrong for this machine.
+// ingress filter is the same: the mode is wrong for this machine. So is one on a
+// system whose IPv6 cannot be used.
 //
 // A node that has joined and is set to run only behind that filter is
 // Temporary where the filter cannot be installed: the supervisor goes on
@@ -167,7 +168,7 @@ func upRefusal(err error) error {
 	if errors.Is(err, tsnode.ErrIngressFilterAwaited) {
 		return exitcodes.Wrap(exitcodes.Temporary, err)
 	}
-	if errors.Is(err, tsnode.ErrNeedsRoot) || errors.Is(err, tsnode.ErrNoIngressFilter) {
+	if errors.Is(err, tsnode.ErrNeedsRoot) || errors.Is(err, tsnode.ErrNoIngressFilter) || errors.Is(err, tsnode.ErrNoIPv6) {
 		return exitcodes.Wrap(exitcodes.Usage, err)
 	}
 	if errors.Is(err, tsnode.ErrRejoinRefused) || errors.Is(err, tsnode.ErrNodeRevoked) || errors.Is(err, tsnode.ErrEngineState) {

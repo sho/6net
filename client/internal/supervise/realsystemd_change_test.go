@@ -71,8 +71,8 @@ func TestRealSystemdInstallStopsTheDaemonBeforeItsDirectoryIsGiven(t *testing.T)
 				}
 				first := m.opts
 				first.Interface, first.LookupEnv, first.ReplaceIdentity = !root, environment(nil), false
-				first.CheckIngress = func(string) error { return nil }
-				m.opts.Interface, m.opts.CheckIngress = root, first.CheckIngress
+				first.CheckIngress, first.CheckIPv6 = func(string) error { return nil }, func() error { return nil }
+				m.opts.Interface, m.opts.CheckIngress, m.opts.CheckIPv6 = root, first.CheckIngress, first.CheckIPv6
 				if err := Install(t.Context(), first, Exec{Stderr: m.said}); err != nil {
 					t.Fatalf("the install that came first: %v\n%s", err, m.said)
 				}
@@ -207,7 +207,7 @@ func TestRealSystemdInstallMakesTheDirectoryOfAMachineThatIsNotEnrolled(t *testi
 				})
 			}
 			must(t, os.RemoveAll(m.dir))
-			m.opts.Interface, m.opts.CheckIngress = root, func(string) error { return nil }
+			m.opts.Interface, m.opts.CheckIngress, m.opts.CheckIPv6 = root, func(string) error { return nil }, func() error { return nil }
 			m.opts.LookupEnv, m.opts.ReplaceIdentity, m.opts.AllowUnenrolled = environment(nil), false, true
 			var told []Starting
 			m.opts.BeforeStart = func(_ context.Context, at Starting) error {

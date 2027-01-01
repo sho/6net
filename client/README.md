@@ -687,6 +687,13 @@ be told: most often the system's IPv6 is turned off. The service starts again,
 and comes up once the address can be there. On Linux neither `iptables` nor
 `ip6tables` has to be installed.
 
+A first join in this mode is refused on a Linux system whose IPv6 cannot be
+used, and both it and `6net install` refuse before they write anything, with
+the head not asked and the enrollment unspent. Turn the system's IPv6 on and
+join again, or run the node in userspace mode, which needs none: join with
+`--userspace`, and start it with `6net serve --userspace` every time after. A
+program asks beforehand with `sixnet.CheckIPv6`.
+
 On Linux the interface comes with a filter of its own: an nftables table
 `ip6 overlay_ingress_6net0`, which drops packets to or from the overlay's
 range that arrive on any interface but the overlay's and loopback, ICMPv6

@@ -219,6 +219,9 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	if err := checkJoin(opts); err != nil {
 		return nil, err
 	}
+	if err := needIPv6(opts); err != nil {
+		return nil, err
+	}
 	sayPath(warnTo(opts.Warnf))
 	// Not tailscaled's: overlay traffic is accepted only from the overlay
 	// interface (ingress.go). First, so that a join it refuses has made

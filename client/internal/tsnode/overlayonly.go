@@ -137,9 +137,9 @@ func (r *overlayRouter) missing(want []netip.Prefix, set error) error {
 		return nil
 	}
 	lacks := fmt.Errorf("%w %s", ErrNoOverlayAddress, strings.Join(not, ", "))
-	switch why := noIPv6(); {
+	switch why := CheckIPv6(); {
 	case why != nil:
-		return fmt.Errorf("%w: this system's IPv6 cannot be used: %w", lacks, why)
+		return fmt.Errorf("%w: %w", lacks, why)
 	case set != nil:
 		return fmt.Errorf("%w: %w", lacks, set)
 	}
