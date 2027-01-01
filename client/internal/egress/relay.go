@@ -308,16 +308,17 @@ func (r *Relay) leave(turns chan struct{}, told <-chan struct{}) []parting.Conn 
 }
 
 // cut ends one connection of a relay that is leaving. A tunnel resets its own
-// two ends.
+// two ends. A client whose request has no answer is reset here, and only then
+// does its ctx end: whoever waits for that closes the connection (ends).
 func (r *Relay) cut(l *life) {
 	r.mu.Lock()
 	_, unanswered := r.accepted[l.conn]
 	r.mu.Unlock()
-	l.cancel()
 	if unanswered {
 		carry.Reset(l.conn)
 		l.done()
 	}
+	l.cancel()
 }
 
 // ends closes a client's connection once its request is dealt with. One that got
