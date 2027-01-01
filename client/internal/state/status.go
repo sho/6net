@@ -66,7 +66,7 @@ type Stopped struct {
 
 const (
 	// StoppedAsked is a daemon that was told to stop: its supervisor's
-	// SIGTERM, or a person's interrupt.
+	// SIGTERM, a person's interrupt, or the terminal it ran in closing.
 	StoppedAsked = "asked"
 	// StoppedFailed is a daemon that ended with an error.
 	StoppedFailed = "failed"

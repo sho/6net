@@ -349,7 +349,10 @@ manager that cannot answer, both mean the client may be a package's:
 On macOS the service is a launchd daemon run from a root-owned binary, and
 the restart is the `launchctl kickstart -k` that `6net install` already uses
 after it places a binary. launchd can refuse to start a job whose binary was
-replaced; the update notices and loads the job afresh before it gives up.
+replaced; the update notices and loads the job afresh before it gives up. A
+hangup sent to the daemon by hand (`sudo kill -HUP`) stops the service, and
+launchd leaves it stopped until it is started again: `sudo launchctl kickstart
+system/io.6net.connector`, or the next start of the machine.
 
 Everything the updater runs, it runs by an absolute path in `/usr/bin`,
 `/bin`, `/usr/sbin` or `/sbin`: `systemctl`, `launchctl`, `dpkg-query` and
@@ -661,9 +664,10 @@ sudo ./6net join --origin https://control.example -
 ```
 
 Join runs in the foreground and sets up the system interface. Stop with
-Ctrl-C. Resume with `sudo ./6net serve` using the saved key. Keep the source
-file private and remove it after exchange. The client clears its own staged
-copy. For unprivileged userspace operation, set `SIXNET_STATE_DIR` to an
+Ctrl-C. Closing the terminal stops it in the same way. One that was started
+under `nohup` runs on. Resume with `sudo ./6net serve` using the saved key. Keep
+the source file private and remove it after exchange. The client clears its own
+staged copy. For unprivileged userspace operation, set `SIXNET_STATE_DIR` to an
 absolute, dedicated directory and pass `--userspace` to join and serve.
 This mode does not configure routes for other applications; see
 [Userspace mode](#userspace-mode) for how they use the device then.
@@ -1378,6 +1382,17 @@ are in a session of their own, where a Ctrl-C in the terminal does not reach
 them. Nor does a terminal that closes end the removal, or a program its output
 was piped to that is gone, as with `6net update`: `leave` and `logout` then go
 on to do the rest as well.
+
+Every command and daemon is otherwise called off by its terminal closing (a
+SIGHUP) as by Ctrl-C, unless it was started to ignore that, as under `nohup`.
+`install` and `uninstall` ignore it from their start, `update` once it has
+checked this machine, and `leave` and `logout` once they come to the service. A
+question that is open when the terminal closes, or when the command is called
+off, was not agreed to, and what was typed by then of a token, an enrollment or
+a policy is not used. Of a pipe only its end can be seen: it is taken as the end
+of the input, whatever ended the program that was writing to it. `kill -HUP`
+sent by hand to the service's daemon stops it as a SIGTERM does: it ends with
+status 0, and systemd and launchd leave it stopped.
 
 A unit of the service's name anywhere but `/etc/systemd/system`, in `/run`
 or `/usr/lib` or written by a generator, is not one `6net install` wrote. It
@@ -2479,7 +2494,14 @@ The one given (https://control.example) is not used.`
   the terminal the command was typed at (`/dev/tty`) when it has one, and
   needs `--yes` when it has none. Declining changes nothing. A declined
   `6net login` ends the login that was just approved and keeps the one the
-  machine had.
+  machine had. So does one that is called off after the approval and before it
+  begins to add the machine, and it waits ten seconds at most for the account
+  then. Called off later, it leaves the new login saved. Where the account has
+  this machine already, the approval itself ended the login the machine had from
+  that accounts service, and the new one is saved in its place. A new login that
+  the account does not end in that time is left as it is, and saved only where
+  the machine had none: the command says so and what to do, and `6net login`
+  again settles which login this machine has.
 - **`6net login` waits for the account to see the machine.** Adding the
   machine is answered before it is finished: its address in the account's
   network is given a moment later, and the login can be bound to the machine
@@ -2562,8 +2584,8 @@ The one given (https://control.example) is not used.`
   two things happened: nothing took the enrollment, so it is unspent, or the
   daemon took it and has not answered, so it may be spent. One command at a
   time does this on a state directory, and a second is told to wait. A
-  command that is interrupted takes its file back. One that is
-  killed outright, or whose terminal is closed, cannot. A daemon that is
+  command that is interrupted, or whose terminal closes, takes its file back.
+  One that is killed outright cannot. A daemon that is
   running, or whose node is still coming up, then still presents the
   enrollment if it takes the file within the command's wait and five seconds
   more, so the device may be added with nobody there to be told. If the
@@ -2714,9 +2736,10 @@ directory is add its last word to `status.json`:
 
 - `at` is when it stopped.
 - `"reason": "asked"` is a daemon that was told to stop: `systemctl stop`, a
-  SIGTERM, an interrupt. `exit_code` is 0. It is the same wherever the stop
-  found the daemon: serving, waiting for a place, or still joining. (Before
-  this, a daemon stopped while it was still joining ended with exit code 1.)
+  SIGTERM, an interrupt, its terminal closing, a `kill -HUP`. `exit_code` is 0.
+  It is the same wherever the stop found the daemon: serving, waiting for a
+  place, or still joining. (Before this, a daemon stopped while it was still joining
+  ended with exit code 1.)
 - `"reason": "failed"` is a daemon that ended with an error, and `exit_code`
   is the code its process ended with: 2 for a setting that will be as wrong
   on the next start, 75 for what a restart may mend, 1 for anything else. The
@@ -2792,9 +2815,10 @@ daemon ends with an error. Under systemd it is started again two seconds after
 it ended (`RestartSec=2`), and `StartLimitIntervalSec=0` in the unit turns off
 the limit that a host may have on how often a service is started. It is not
 started again after the exit codes the unit lists, which no restart mends, or
-after it was asked to stop. launchd has no start limit: it starts the daemon
-again after every exit but a clean one, with at least 30 seconds from one start
-to the next (`ThrottleInterval`).
+after it was asked to stop, by a `kill -HUP` too. launchd has no start limit: it
+starts the daemon again after every exit but a clean one, with at least 30
+seconds from one start to the next (`ThrottleInterval`). A daemon that was asked
+to stop, by a `kill -HUP` too, ends with a clean one.
 
 An installed service has the service file of the client that wrote it, and
 `6net update` replaces the binary and restarts the service without writing that
