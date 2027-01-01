@@ -181,7 +181,7 @@ func TestUninstallOnMacOSBootsOutNothingWithNoPlist(t *testing.T) {
 		if err := Uninstall(context.Background(), opts, runner); err != nil {
 			t.Fatalf("Uninstall = %v", err)
 		}
-		runner.wants(t, "launchctl bootout system/io.6net.connector")
+		runner.wants(t, "launchctl bootout system/io.6net.connector", print)
 	})
 
 	t.Run("a plist that is a link to nothing is no plist", func(t *testing.T) {

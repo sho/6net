@@ -1267,9 +1267,27 @@ did. When the rest fails as well, both are said. What the cleanup does not
 report, it does not report here either: it restores what it can and says
 nothing of a resolver command that failed, as at the daemon's start.
 
-Where the supervisor did not stop the daemon, the cleanup is not run. For an
-interface service the message then says to run `sudo 6net cleanup --interface`
-once the daemon has stopped.
+The cleanup, and what `leave` and `logout` do with the state directory, come
+after the daemon and not beside it. systemd's `disable --now` returns with the
+daemon gone. launchd's `bootout` returns while it is on its way out, so on macOS
+the three commands then ask launchd until it has let go of the label, for up to
+30 seconds, which is longer than the plist gives the daemon to stop, and say that
+they wait. A `bootout` can answer that it failed while the daemon goes all the
+same, or because no daemon was loaded. One that failed is a stop only where
+launchd then says itself that it does not hold the label, and its answer is a
+note. A `launchctl` that cannot be run, or that is refused, has not said so, and
+the daemon counts as not stopped (`launchd did not say whether it still holds
+io.6net.connector`).
+
+Where the supervisor did not stop the daemon, or launchd still holds it after
+the 30 seconds, the unit is removed and the cleanup is not run. `uninstall` says
+`the supervisor did not stop the daemon` and why (`the supervisor still holds
+io.6net.connector 30s after it was told to let it go`), and ends with status 1.
+For an interface service it says as well to run `sudo 6net cleanup --interface`
+once the daemon has stopped. `leave` says the same, and that the daemon may
+still be running: the device is not withdrawn and its key is kept, and `leave`
+run again once the daemon has stopped finishes. `logout` keeps the key and the
+login, and is run again to finish.
 
 `uninstall`, `leave` and `logout` can be called off, by Ctrl-C or a
 SIGTERM, until they begin to remove the service. Called off by then, nothing

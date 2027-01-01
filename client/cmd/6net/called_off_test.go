@@ -18,12 +18,15 @@ import (
 	"github.com/sho/6net/client/sixnet"
 )
 
-// interrupting is a supervisor whose caller gives up while it is asked for
-// something.
+// interrupting is a launchd whose caller gives up while it is asked for
+// something, and that has let go of the label when it is asked about it.
 type interrupting struct{ interrupt func() }
 
-func (i interrupting) Run(ctx context.Context, _ string, _ ...string) error {
+func (i interrupting) Run(ctx context.Context, _ string, args ...string) error {
 	i.interrupt()
+	if args[0] == "print" {
+		return errors.New("Could not find service in domain for port")
+	}
 	return ctx.Err()
 }
 

@@ -644,20 +644,11 @@ func serviceHasProcess(ctx context.Context, opts Options, runner Runner, p platf
 // stop ends the daemon and waits for the supervisor to have let it go.
 //
 // systemd's stop returns when the service's processes are gone, and its
-// failure is the stop's. launchd's bootout returns while the job is still on
-// its way out, and can answer with an error while it goes ("Boot-out failed:
-// 36: Operation now in progress"): what it said is a note, and what counts is
-// whether launchd holds the label once it has been waited for
-// (awaitUnloaded). A bootout taken at its word left the label to go a moment
-// later with nothing to load it again.
-//
-// The wait is not the caller's to call off. A bootout that was sent is on
-// its way whatever becomes of the caller, and the label goes when launchd is
-// done with it: an install that stopped waiting because its context had
-// ended looked once more, found the label still held, started nothing, and
-// the label went a moment later for good. So the wait has a context of its
-// own, which the caller's ending does not end, and unloadGrace is as long as
-// it lasts.
+// failure is the stop's. launchd's bootout is waited for, and not taken at its
+// word (awaitStopped): the label would go a moment later with nothing to load it
+// again. The wait goes on when the install's own context has ended. An install
+// that stopped waiting then would find the label still held and start nothing,
+// and the label would go a moment later for good.
 func (r *stagedRun) stop() error {
 	if len(r.p.loaded) == 0 {
 		for _, argv := range r.p.stop {
@@ -673,18 +664,11 @@ func (r *stagedRun) stop() error {
 			break
 		}
 	}
-	wait, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), finishTime)
-	defer cancel()
-	if awaitUnloaded(wait, r.runner, r.p.loaded) {
-		if said != nil {
-			r.done.notes = append(r.done.notes, fmt.Sprintf("%v; the supervisor let go of %s all the same", said, r.opts.Label))
-		}
-		return nil
+	note, err := awaitStopped(r.ctx, r.runner, r.opts.Label, r.p.loaded, said)
+	if note != "" {
+		r.done.notes = append(r.done.notes, note)
 	}
-	if said != nil {
-		return fmt.Errorf("%w, and the supervisor still holds %s", said, r.opts.Label)
-	}
-	return fmt.Errorf("the supervisor still holds %s %v after it was told to let it go", r.opts.Label, unloadGrace)
+	return err
 }
 
 // unchanged is the refusal of an install that changed nothing in the state

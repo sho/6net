@@ -1360,7 +1360,7 @@ func TestUninstallStopsTheServiceAndRemovesTheUnitTwice(t *testing.T) {
 		t.Fatalf("Uninstall: %v", err)
 	}
 
-	runner.wants(t, "launchctl bootout system/io.6net.connector")
+	runner.wants(t, "launchctl bootout system/io.6net.connector", "launchctl print system/io.6net.connector")
 	if _, err := os.Stat(plist); !os.IsNotExist(err) {
 		t.Fatalf("the unit survived the uninstall: %v", err)
 	}
@@ -1387,7 +1387,9 @@ func TestUninstallReturnsAStopErrorWhenTheStopFails(t *testing.T) {
 	var out bytes.Buffer
 	opts.Out = &out
 
-	err := Uninstall(context.Background(), opts, &fakeRunner{fail: map[string]error{"launchctl": errors.New("Boot-out failed: 5: Input/output error")}})
+	// launchd holds the label for as long as it is asked.
+	grace(t, 300*time.Millisecond)
+	err := Uninstall(context.Background(), opts, &fakeRunner{loaded: true, lingers: 1000, fail: map[string]error{"launchctl": errors.New("Boot-out failed: 5: Input/output error")}})
 
 	var stop *StopError
 	if !errors.As(err, &stop) || !strings.Contains(stop.Error(), "Boot-out failed") {
@@ -1549,7 +1551,7 @@ func TestUninstallOnLinuxHasSystemdForgetTheUnit(t *testing.T) {
 		if err := Uninstall(context.Background(), opts, runner); err != nil {
 			t.Fatalf("Uninstall: %v", err)
 		}
-		runner.wants(t, "launchctl bootout system/io.6net.connector")
+		runner.wants(t, "launchctl bootout system/io.6net.connector", "launchctl print system/io.6net.connector")
 	})
 }
 

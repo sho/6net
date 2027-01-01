@@ -455,10 +455,19 @@ func TestUnfinishedSaysWhatIsLeftAfterTheServiceWasRemoved(t *testing.T) {
 	}
 }
 
+// ranCommands is a supervisor that does what it is told. launchd has let go of
+// a label once it was told to boot it out.
 type ranCommands struct{ ran [][]string }
 
 func (r *ranCommands) Run(_ context.Context, name string, args ...string) error {
 	r.ran = append(r.ran, append([]string{name}, args...))
+	if name == "launchctl" && args[0] == "print" {
+		for _, argv := range r.ran {
+			if argv[0] == "launchctl" && argv[1] == "bootout" {
+				return errors.New("Could not find service in domain for port")
+			}
+		}
+	}
 	return nil
 }
 

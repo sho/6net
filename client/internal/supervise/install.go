@@ -94,6 +94,9 @@ func (e Exec) Output(ctx context.Context, name string, args ...string) (string, 
 	}
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Env = toolEnv()
+	if e.apart {
+		cmd.SysProcAttr = Apart()
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return string(out), fmt.Errorf("%s: %w", strings.Join(append([]string{name}, args...), " "), err)
@@ -2099,8 +2102,14 @@ func (e *StopError) Error() string {
 // one is a local decision and the other belongs to the organization, and a
 // command that quietly did both would make the second one unrecoverable.
 //
-// A stop the supervisor refused is a *StopError, returned last; any other
-// error ends Uninstall where it happened.
+// On macOS it waits for launchd to let go of the label (awaitStopped), so that
+// what a caller does next, restoring the resolver or taking the state directory,
+// comes after the daemon and not beside it. systemd's stop returns with the
+// daemon gone.
+//
+// A stop the supervisor refused, or that was not over in the time there is for
+// it, is a *StopError, returned last; any other error ends Uninstall where it
+// happened.
 //
 // The caller's context calls it off until it begins, and not after. One that
 // has ended by then is that context's error, with nothing stopped and nothing
@@ -2133,18 +2142,23 @@ func Uninstall(ctx context.Context, opts Options, runner Runner) error {
 		return uninstallSystemd(ctx, opts, p, runner)
 	}
 
-	var refused []error
+	var said error
 	for _, argv := range p.deactivate {
-		if err := runToItsEnd(ctx, runner, argv); err != nil {
-			// A supervisor asked to stop something it is not running says so
-			// and exits non-zero. That is the answer to a second uninstall,
-			// not a failure of this one — say it and carry on removing. Which
-			// of the two it was is the caller's to judge: see StopError.
-			fmt.Fprintf(opts.Out, "note: %v\n", err)
-			refused = append(refused, err)
-			continue
+		if said = runToItsEnd(ctx, runner, argv); said != nil {
+			break
 		}
 		fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
+	}
+	fmt.Fprintf(opts.Out, "waiting for the daemon to be gone, for up to %v\n", unloadGrace)
+	// Said and carried on from, whichever it is: the plist is removed all the
+	// same, and what a daemon that may still run means is the caller's to judge
+	// (StopError).
+	note, unstopped := awaitStopped(ctx, runner, opts.Label, p.loaded, said)
+	if unstopped != nil {
+		note = unstopped.Error()
+	}
+	if note != "" {
+		fmt.Fprintf(opts.Out, "note: %s\n", note)
 	}
 
 	if err := os.Remove(p.unitPath); err != nil {
@@ -2170,8 +2184,8 @@ func Uninstall(ctx context.Context, opts Options, runner Runner) error {
 	}
 
 	fmt.Fprintf(opts.Out, "%s is left in place — this stops supervising the connector, it does not un-enrol this machine\n", opts.StateDir)
-	if len(refused) > 0 {
-		return &StopError{Failures: refused}
+	if unstopped != nil {
+		return &StopError{Failures: []error{unstopped}}
 	}
 	return nil
 }
@@ -2320,11 +2334,17 @@ func Apart() *syscall.SysProcAttr { return &syscall.SysProcAttr{Setsid: true} }
 func runToItsEnd(ctx context.Context, runner Runner, argv []string) error {
 	own, done := Finishing(ctx)
 	defer done()
+	return inOwnSession(runner).Run(own, argv[0], argv[1:]...)
+}
+
+// inOwnSession is runner with each of its commands started apart from the
+// terminal (Apart).
+func inOwnSession(runner Runner) Runner {
 	if e, ok := runner.(Exec); ok {
 		e.apart = true
-		runner = e
+		return e
 	}
-	return runner.Run(own, argv[0], argv[1:]...)
+	return runner
 }
 
 // unloadedByNobody is Uninstall on launchd when there is no plist.
@@ -3331,6 +3351,76 @@ func awaitUnloaded(ctx context.Context, runner Runner, loaded []string) bool {
 	}
 	return true
 }
+
+// awaitStopped waits for launchd to let go of a label it was told to boot out,
+// and is an error when it still holds it after that. said is what the bootout
+// answered.
+//
+// bootout returns while the job is still on its way out, and can answer with an
+// error while it goes ("Boot-out failed: 36: Operation now in progress"), or
+// because the job was not loaded. So what it said is a note, and what counts is
+// whether launchd holds the label once it has been waited for (awaitUnloaded). A
+// bootout that failed is a stop only where launchd itself says that it does not
+// hold the label (saysNotHeld).
+//
+// The wait is not the caller's to call off. A bootout that was sent is on its way
+// whatever becomes of the caller, and the label goes when launchd is done with
+// it. So the wait has a context of its own, which the caller's ending does not
+// end, and unloadGrace is as long as it lasts, with a question that gets no answer
+// too. Nor does a Ctrl-C reach what it asks launchd with: a question that was cut
+// short would read as a label that is gone.
+func awaitStopped(ctx context.Context, runner Runner, label string, loaded []string, said error) (note string, err error) {
+	runner = inOwnSession(runner)
+	// A question has a second at least, where a test leaves the wait no time.
+	bounded := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.WithoutCancel(ctx), max(unloadGrace, time.Second))
+	}
+	wait, cancel := bounded()
+	defer cancel()
+	gone := awaitUnloaded(wait, runner, loaded)
+	if gone && said != nil {
+		ask, cancel := bounded()
+		defer cancel()
+		if !saysNotHeld(ask, runner, loaded) {
+			return "", fmt.Errorf("%w, and launchd did not say whether it still holds %s", said, label)
+		}
+	}
+	switch {
+	case gone && said != nil:
+		return fmt.Sprintf("%v; the supervisor let go of %s all the same", said, label), nil
+	case gone:
+		return "", nil
+	case said != nil:
+		return "", fmt.Errorf("%w, and the supervisor still holds %s", said, label)
+	}
+	return "", fmt.Errorf("the supervisor still holds %s %v after it was told to let it go", label, unloadGrace)
+}
+
+// saysNotHeld asks launchd about a label it is not thought to hold, and is whether
+// it says so itself. A launchctl that cannot be run, or that is refused, fails as
+// well, and a bootout that failed for the same reason stopped nothing.
+//
+// The exit code and the words are both looked for, and either will do, since
+// either may change with a release of macOS.
+func saysNotHeld(ctx context.Context, runner Runner, loaded []string) bool {
+	var page string
+	var err error
+	if r, ok := runner.(outputRunner); ok {
+		page, err = r.Output(ctx, loaded[0], loaded[1:]...)
+	} else {
+		err = runner.Run(ctx, loaded[0], loaded[1:]...)
+	}
+	if err == nil {
+		return false
+	}
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == launchctlNotFound ||
+		strings.Contains(page+err.Error(), "Could not find")
+}
+
+// launchctlNotFound is what `launchctl print` exits with for a label launchd does
+// not hold (`Could not find service "io.6net.connector" in domain for system`).
+const launchctlNotFound = 113
 
 // activateUnit is shared by daemon and per-user installation. An unloaded
 // launchd label can race bootout; activation remains the authoritative result.
