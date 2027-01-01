@@ -74,7 +74,7 @@ func TestAFailedStartHasTheFilterFirstAndLast(t *testing.T) {
 }
 
 // Where the router does not come up the start ends with the router's error, and
-// takes its interface with it.
+// takes its interface and its engine with it.
 func TestAFailedStartSaysWhatStoppedTheRouter(t *testing.T) {
 	if os.Geteuid() != 0 || !JoinAsked {
 		t.Skip("needs root, and OVERLAY_INGRESS_JOIN=1 on a machine that is thrown away")
@@ -90,6 +90,7 @@ func TestAFailedStartSaysWhatStoppedTheRouter(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
+	before := engineGoroutines()
 	node, err := Up(ctx, Options{
 		ControlURL: "http://127.0.0.1:1", AuthKey: "test", Hostname: "node", Dir: t.TempDir(), Interface: true, Warnf: t.Logf,
 		// The start is asked for no filter where there can be none.
@@ -105,6 +106,7 @@ func TestAFailedStartSaysWhatStoppedTheRouter(t *testing.T) {
 	if _, err := net.InterfaceByName("6net0"); err == nil {
 		t.Error("6net0 is still there after a start that failed")
 	}
+	noEngineMoreThan(t, before)
 }
 
 // A start can fail before the router is asked to come up, and closes it then
