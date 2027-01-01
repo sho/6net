@@ -14,8 +14,8 @@ import (
 )
 
 // What an install keeps of the engine's state is the identity with the prefs of
-// the start, and nothing else, so the start that follows finds nothing to write:
-// it leaves the file as it is, and the engine comes up on it.
+// the start, so what the start that follows does before the engine reads the file
+// leaves it as it is, and the engine comes up on it.
 func TestAStartLeavesTheStateAnInstallKept(t *testing.T) {
 	opts := Options{Dir: t.TempDir(), ControlURL: "http://127.0.0.1:1", Hostname: "device", Warnf: t.Errorf}
 	prefs := ipn.NewPrefs()

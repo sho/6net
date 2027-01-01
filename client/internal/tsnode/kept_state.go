@@ -16,8 +16,14 @@ const MaxEngineState = maxEngineState
 
 // KeptEngineState is the state file for a node that has run in userspace mode
 // and is to start in interface mode with opts: what such a start keeps of raw
-// (identityIn), with the prefs it starts with, so that the start finds nothing
-// to write. raw is the file as it is, and nil for none.
+// (identityIn), with the prefs it starts with, so that the start has nothing to
+// change in it before the engine reads it. The engine then writes the file in its
+// own form. raw is the file as it is, and nil for none.
+//
+// Unlike what an install keeps of node.json, this is not held to the fields this
+// program knows: the node's key block is kept with all that is in it, and a file
+// that is already as such a start would have it is passed on with all that is in
+// its entries.
 //
 // Nothing is read or written here. What raw holds that is no identity the engine
 // could have written is an ErrEngineState, and where there is none yet, and opts
