@@ -24,7 +24,9 @@ defmodule Sixnet.Overlay.Nodes do
   that removes old rows has to keep all of them**: without any one, a tenant's
   node can never again be told that the tenant has it no more.
 
-  Nothing removes them today. A foreign key would, with another row: deleting a
+  One thing in the code does not: `Sixnet.Release.rollback/2` past the migration
+  that made `node_claims` drops every claim and deletes the events that tell of
+  them. A foreign key would remove them too, with another row: deleting a
   subject deletes the nodes it enrolled, each with every tenant's claim on it,
   and its own claims on others, and deleting a network deletes its subjects.
   Neither is ever deleted. A subject is marked removed

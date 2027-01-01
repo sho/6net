@@ -271,9 +271,8 @@ defmodule Sixnet.Api.Nodes do
   A node whose own networks are all closed is still who it says. `control_closed`
   is for the client to act on.
 
-  It is never a yes for a claim that is over: a client may admit a node on any
-  2xx of this call. That a claim is over is `verify_released/3`'s to say, and
-  the two stay two calls.
+  It is never a 2xx for a claim that is over. That a claim is over is
+  `verify_released/3`'s to say, and the two stay two calls.
   """
   @spec verify_credential(Tenant.t(), term(), term()) :: {:ok, map()} | error()
   def verify_credential(%Tenant{} = tenant, id, credential) do
@@ -306,8 +305,8 @@ defmodule Sixnet.Api.Nodes do
   the other does not.
 
   It answers of the calling tenant's claim alone, admits nothing and changes
-  nothing. What it reads is kept for good (`Sixnet.Overlay.Nodes`, "What
-  outlives a node").
+  nothing. What it reads is to be kept for good (`Sixnet.Overlay.Nodes`, "What
+  outlives a node", which names the one exception).
   """
   @spec verify_released(Tenant.t(), term(), term()) :: {:ok, map()} | error()
   def verify_released(%Tenant{} = tenant, id, credential) do

@@ -2,9 +2,10 @@ defmodule SixnetWeb.Plugs.TenantAuth do
   @moduledoc """
   Admits a control API call by its tenant credential, and names the actor.
 
-  The credential is the bearer. A call without a valid one is a 401, and
-  each refusal spends from the caller's address bucket; past it the answer
-  is 429 without a lookup.
+  The credential is the bearer. One of the right form is looked up on every
+  call, and a valid one is admitted whatever the caller's address bucket holds.
+  A call without a valid one is a 401 and spends from that bucket; past it the
+  answer is 429.
 
   The tenant says who is acting in three optional headers, which are
   recorded and not interpreted: `x-sixnet-actor-kind`, `x-sixnet-actor-id`

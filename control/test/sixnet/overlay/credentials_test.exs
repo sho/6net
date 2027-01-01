@@ -74,7 +74,17 @@ defmodule Sixnet.Overlay.CredentialsTest do
 
       assert Credentials.confirms?(credential, hash)
 
-      for presented <- [other, credential <> "x", "", nil, [credential], %{value: credential}, 7],
+      # What is stored is not itself a credential.
+      for presented <- [
+            hash,
+            other,
+            credential <> "x",
+            "",
+            nil,
+            [credential],
+            %{value: credential},
+            7
+          ],
           do: refute(Credentials.confirms?(presented, hash))
 
       for presented <- [credential, nil], do: refute(Credentials.confirms?(presented, nil))

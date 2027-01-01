@@ -25,17 +25,11 @@ defmodule SixnetWeb.Api.NodeController do
     answer(Nodes.release(tenant, actor, id, params), &Map.take(&1, [:id, :name, :status]))
   end
 
-  # Read from the body alone: a query string is kept by whatever logs URLs.
-  def verify_credential(conn, %{"node_id" => id}) do
-    credential = conn.body_params["credential"]
-    answer(Nodes.verify_credential(conn.assigns.tenant, id, credential), & &1)
-  end
+  def verify_credential(conn, %{"node_id" => id}),
+    do: answer(Nodes.verify_credential(conn.assigns.tenant, id, credential(conn)), & &1)
 
-  # From the body alone, as above.
-  def verify_released(conn, %{"node_id" => id}) do
-    credential = conn.body_params["credential"]
-    answer(Nodes.verify_released(conn.assigns.tenant, id, credential), & &1)
-  end
+  def verify_released(conn, %{"node_id" => id}),
+    do: answer(Nodes.verify_released(conn.assigns.tenant, id, credential(conn)), & &1)
 
   def resolve(conn, params),
     do: answer(Nodes.resolve(conn.assigns.tenant, params["address"]), & &1)
@@ -47,4 +41,9 @@ defmodule SixnetWeb.Api.NodeController do
     %{tenant: tenant, actor: actor} = conn.assigns
     answer(Nodes.cancel_enrollment(tenant, actor, id, params), & &1)
   end
+
+  # Read from the body alone: a query string is kept by whatever logs URLs. A
+  # body of a type that is not parsed has none, and its params are not fetched.
+  defp credential(%Plug.Conn{body_params: %{"credential" => credential}}), do: credential
+  defp credential(%Plug.Conn{}), do: nil
 end

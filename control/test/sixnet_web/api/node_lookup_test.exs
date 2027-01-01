@@ -19,6 +19,7 @@ defmodule SixnetWeb.Api.NodeLookupTest do
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Repo
+  alias Sixnet.TracedCalls
 
   @report %{
     version: "0.4.1",
@@ -229,6 +230,14 @@ defmodule SixnetWeb.Api.NodeLookupTest do
       assert call!(ctx.owner, :post, ctx.path, 401, %{credential: ctx.secret}) == refused
     end
 
+    test "takes a body that is not JSON for one with no credential", ctx do
+      body = %{credential: ctx.secret}
+      plain = %{"content-type" => "text/plain"}
+      answer = call!(ctx.owner, :post, ctx.path, 401, body, plain)
+      assert answer == %{"error" => "invalid_credential"}
+      assert %{"ok" => true} = call!(ctx.owner, :post, ctx.path, 200, body)
+    end
+
     test "is not found for a node the tenant never had, whatever it holds", ctx do
       body = %{credential: ctx.secret}
       call!(ctx.stranger, :post, ctx.path, 404, body)
@@ -288,9 +297,8 @@ defmodule SixnetWeb.Api.NodeLookupTest do
     defp released(node), do: {200, %{"node_id" => node, "released" => true}}
 
     # What `verify-credential` and then `verify-released` answer a node's own
-    # credential. The first is never a 2xx for a claim that is over: a client
-    # may admit a node on any 2xx of it, whatever the body says. So the second
-    # is a route of its own, and is not to be folded into the first.
+    # credential. The first is never a 2xx for a claim that is over, so the
+    # second is a route of its own, and is not to be folded into the first.
     @held {200, 401}
     @over {401, 200}
 
@@ -386,6 +394,8 @@ defmodule SixnetWeb.Api.NodeLookupTest do
           :person_gone -> call!(ctx.owner, :delete, "/people/#{ctx.person}", 200)
         end
 
+        # The call that ended it has ended the claim: no job is waited for.
+        assert ask(ctx.owner, "verify-released", node, %{credential: secret}) == released(node)
         Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
 
         assert ask(ctx.owner, "verify-released", node, %{credential: secret}) == released(node)
@@ -469,6 +479,36 @@ defmodule SixnetWeb.Api.NodeLookupTest do
             {ctx.owner, "x", ctx.secret}
           ],
           do: assert(both.(credential, node, %{credential: secret}, "") == [@missing, @missing])
+    end
+
+    test "compares the credential once, whether the tenant has the node or not", ctx do
+      gone = machine_node!(ctx.owner, ctx.network)
+      gone_secret = node_credential!(gone)
+      call!(ctx.owner, :delete, "/nodes/#{gone}", 200)
+
+      for {node, secret, status} <- [
+            {ctx.node, ctx.secret, 401},
+            {ctx.node, "wrong", 401},
+            {gone, "wrong", 401},
+            {gone, gone_secret, 200}
+          ] do
+        compared =
+          TracedCalls.during([{Credentials, :confirms?, 2}], fn ->
+            assert {^status, _answer} =
+                     ask(ctx.owner, "verify-released", node, %{credential: secret})
+          end)
+
+        assert length(compared) == 1
+      end
+    end
+
+    test "takes a body that is not JSON for one with no credential", ctx do
+      call!(ctx.owner, :delete, "/nodes/#{ctx.node}", 200)
+      body = %{credential: ctx.secret}
+      plain = %{"content-type" => "text/plain"}
+      answer = call!(ctx.owner, :post, ctx.path, 401, body, plain)
+      assert {401, answer} == @refused
+      assert ask(ctx.owner, "verify-released", ctx.node, body) == released(ctx.node)
     end
 
     test "looks a node it does not find up as verify-credential does, and no further", ctx do

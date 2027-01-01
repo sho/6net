@@ -1981,7 +1981,8 @@ client's decision.
 
 `verify-released` is answered from a node's row, the hash of its credential and
 the tenant's ended claim on it. All three are kept for good, and anything that
-ever removes old rows has to keep them.
+ever removes old rows has to keep them. The one exception is rolling the schema
+back past the `node_claims` migration, which drops the claims.
 
 `presence` is `last_seen_at`, `local_addresses`, `relayed`, `home_derp`, `capver`
 and `connector_version`, as the node last reported them. Each is null, or an
