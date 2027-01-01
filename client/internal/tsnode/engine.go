@@ -122,8 +122,9 @@ var ErrNeedsRoot = errors.New("interface mode needs root")
 // It makes this process's environment the program's own and leaves it so
 // (sysenv.Fix): it is the whole of a command, and is not for a program that
 // has more to do afterwards in the environment it was started in. The
-// daemon does not come through here. Its start runs cleanUp below in the
-// environment its supervisor gave it, and its stop is the engine closing.
+// daemon does not come through here. Its start runs cleanUp below in its own
+// environment, with the PATH `6net` has set by then (sysenv.FixPath), and its
+// stop is the engine closing.
 func CleanUp(logf logger.Logf, p product.ProductConfig) error {
 	if os.Geteuid() != 0 {
 		return fmt.Errorf("tsnode: %w: the system resolver is root's", ErrNeedsRoot)
@@ -218,6 +219,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	if err := checkJoin(opts); err != nil {
 		return nil, err
 	}
+	sayPath(warnTo(opts.Warnf))
 	// Not tailscaled's: overlay traffic is accepted only from the overlay
 	// interface (ingress.go). First, so that a join it refuses has made
 	// nothing, and so that it is in place before the interface exists.
@@ -436,6 +438,17 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	node.revoked = revoked.ch
 	node.ingress = ingress
 	return node, nil
+}
+
+// sayPath says so where the system's commands, which the engine runs as root by
+// the process's PATH, may come from elsewhere than the system's directories. The
+// PATH is the whole process's, so it is the program's to set and not the node's:
+// `6net` has, and a program that embeds the node may not know to.
+func sayPath(warnf func(string, ...any)) {
+	if elsewhere := sysenv.Elsewhere(); len(elsewhere) != 0 {
+		warnf("in interface mode the system's commands are run as root from this process's PATH, and it has directories besides the system's own: %q. "+
+			"A program that runs a node in interface mode calls sixnet.UseSystemPath first", elsewhere)
+	}
 }
 
 // closeInterface closes the netstack that answers names and then the rest. The

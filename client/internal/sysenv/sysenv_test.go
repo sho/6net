@@ -77,6 +77,27 @@ func TestFixPathChangesThePathAndNothingElse(t *testing.T) {
 	}
 }
 
+func TestElsewhereIsWhatIsInThePathBesidesTheSystemsDirectories(t *testing.T) {
+	keepEnvironment(t)
+	for _, tc := range []struct {
+		path string
+		want []string
+	}{
+		{"/usr/bin:/sbin", nil},
+		{"", nil},
+		{"/usr/local/bin:/usr/bin::/opt/somebodys/bin", []string{"/usr/local/bin", "", "/opt/somebodys/bin"}},
+	} {
+		os.Setenv("PATH", tc.path)
+		if got := Elsewhere(); !slices.Equal(got, tc.want) {
+			t.Errorf("with PATH %q, elsewhere is %q, want %q", tc.path, got, tc.want)
+		}
+		FixPath()
+		if got := Elsewhere(); len(got) != 0 {
+			t.Errorf("after FixPath, elsewhere is %q", got)
+		}
+	}
+}
+
 func TestEnvIsAPathOfTheSystemsDirectoriesAndALocale(t *testing.T) {
 	want := []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin", "LC_ALL=C"}
 	if got := Env(); !slices.Equal(got, want) {

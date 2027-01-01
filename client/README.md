@@ -352,12 +352,13 @@ A command that is in none of those directories is an error that names them.
 
 There is a fifth directory, looked in last: `/run/current-system/sw/bin`,
 which is where NixOS has these commands and has no `/usr/bin` to speak of.
-It is one only root can put a program in, as the other four are:
+On Linux it is one only root can put a program in, as the other four are:
 `/run/current-system` is a link the system's activation makes as root, in
 `/run`, where nobody else can write, and it leads into `/nix/store`, which
-is mounted read-only and written only by the Nix daemon. On any other system
+is mounted read-only and written only by the Nix daemon. On any other Linux
 the path is not there, and only root could make it. This has been reasoned
-and not run: no command here has been run on NixOS.
+and not run: no command here has been run on NixOS. On macOS the system's own
+commands are in the first four.
 
 `systemctl`, `busctl` and `launchctl`, and whatever else `install` runs, are
 given an environment of the client's own and nothing of the one the command

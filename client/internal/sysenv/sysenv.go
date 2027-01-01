@@ -6,18 +6,21 @@ package sysenv
 
 import (
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 )
 
 // Dirs are the directories a supervisor's or the system's own command is
-// run from, in the order they are looked in. Each is one only root can put a
-// program in.
+// run from, in the order they are looked in. On Linux each is one only root can
+// put a program in, and on macOS the first four are, which is where the system's
+// own are there.
 //
 // The last is where NixOS has them, which has no /usr/bin to speak of:
 // /run/current-system is a link the system's activation makes, as root, in
 // /run, which is root's and which nobody else can write in, and it leads
 // into /nix/store, which is mounted read-only and written only by the Nix
-// daemon. On any other system there is no such path, and only root could
+// daemon. On any other Linux there is no such path, and only root could
 // make one.
 var Dirs = []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin", "/run/current-system/sw/bin"}
 
@@ -42,6 +45,16 @@ func Env() []string {
 // not put back.
 func FixPath() {
 	os.Setenv("PATH", strings.Join(Dirs, ":"))
+}
+
+// Elsewhere are the entries of this process's PATH that are none of Dirs, as
+// PATH has them: where a command it runs by name may come from besides. An empty
+// entry, which is the directory the process is in, is one. After FixPath and Fix
+// there are none.
+func Elsewhere() []string {
+	return slices.DeleteFunc(filepath.SplitList(os.Getenv("PATH")), func(dir string) bool {
+		return slices.Contains(Dirs, dir)
+	})
 }
 
 // Fix makes Env this process's own environment, and leaves it so.

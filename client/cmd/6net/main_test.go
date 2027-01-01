@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -216,13 +217,15 @@ func TestADaemonInInterfaceModeFindsTheSystemsCommandsAlone(t *testing.T) {
 	t.Cleanup(func() { runClient, euid, checkIngress = wasRun, wasEuid, wasCheck })
 	euid = func() int { return 0 }
 	checkIngress = func(sixnet.ProductConfig) error { return nil }
-	path, kept, ran := "", "", 0
+	rest := func() []string {
+		return slices.DeleteFunc(os.Environ(), func(entry string) bool { return strings.HasPrefix(entry, "PATH=") })
+	}
+	path, kept, ran := "", []string(nil), 0
 	runClient = func(context.Context, sixnet.Client) error {
-		path, kept = os.Getenv("PATH"), os.Getenv("SIXNET_TEST_KEPT")
+		path, kept = os.Getenv("PATH"), rest()
 		ran++
 		return nil
 	}
-	t.Setenv("SIXNET_TEST_KEPT", "kept")
 
 	const given, system = "/somebody/elses:/usr/bin", "/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin"
 	join := []string{"join", "--origin", "https://control.example", "-"}
@@ -240,16 +243,33 @@ func TestADaemonInInterfaceModeFindsTheSystemsCommandsAlone(t *testing.T) {
 		{append([]string{"join", "--stage"}, join[1:]...), 0, given},
 	} {
 		t.Setenv("PATH", given)
-		path, kept, ran = given, "kept", 0
+		was := rest()
+		path, kept, ran = given, was, 0
 		args := append([]string{tc.args[0], "--state-dir", filepath.Join(t.TempDir(), "state")}, tc.args[1:]...)
 		var output bytes.Buffer
 		if err := command(t.Context(), args, bytes.NewReader(raw), &output, &output, func(sixnet.Service) error { return nil }, defaultAccountDeps(&output)); err != nil {
 			t.Fatalf("%q: %v %s", args, err, &output)
 		}
-		if ran != tc.runs || path != tc.after || os.Getenv("PATH") != tc.after || kept != "kept" {
-			t.Errorf("%q ran the daemon %d times, with PATH %q (and %q after), and the rest %q; want %d, %q and the rest as it was",
-				tc.args, ran, path, os.Getenv("PATH"), kept, tc.runs, tc.after)
+		if ran != tc.runs || path != tc.after || os.Getenv("PATH") != tc.after || !slices.Equal(kept, was) || !slices.Equal(rest(), was) {
+			t.Errorf("%q ran the daemon %d times, with PATH %q (and %q after), and the rest as it was: %t; want %d, %q and the rest as it was",
+				tc.args, ran, path, os.Getenv("PATH"), slices.Equal(kept, was) && slices.Equal(rest(), was), tc.runs, tc.after)
 		}
+	}
+}
+
+// A join on a device that is on 6net already runs no node, and changes nothing.
+func TestAJoinThatRunsNoNodeLeavesThePath(t *testing.T) {
+	dir, _, _ := onSixnet(t)
+	const given = "/somebody/elses:/usr/bin"
+	t.Setenv("PATH", given)
+	var output bytes.Buffer
+	err := command(t.Context(), []string{"join", "--state-dir", dir, "-"}, strings.NewReader(""), &output, &output,
+		func(sixnet.Service) error { return nil }, defaultAccountDeps(&output))
+	if err == nil || !strings.Contains(err.Error(), "join requires --origin") {
+		t.Fatalf("the join was not refused for want of an origin: %v %s", err, &output)
+	}
+	if got := os.Getenv("PATH"); got != given {
+		t.Errorf("a join that runs no node set PATH to %q", got)
 	}
 }
 
