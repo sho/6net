@@ -1,8 +1,12 @@
 package tsnode
 
 import (
+	"errors"
 	"net/netip"
 	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"tailscale.com/net/dns"
@@ -36,12 +40,14 @@ func TestTheRouterIsGivenOnlyTheOverlay(t *testing.T) {
 		),
 		LocalRoutes: prefixes("192.0.2.0/24"),
 		NewMTU:      1280,
+		// The router keeps the kind of packet filter it came up with.
+		NetfilterKind: "nftables",
 	}
 	was := *asked
 	was.LocalAddrs, was.Routes = slices.Clone(asked.LocalAddrs), slices.Clone(asked.Routes)
 
 	var got *router.Config
-	r := overlayRouter{recordingRouter{set: func(cfg *router.Config) { got = cfg }}}
+	r := &overlayRouter{Router: recordingRouter{set: func(cfg *router.Config) { got = cfg }}}
 	if err := r.Set(asked); err != nil {
 		t.Fatal(err)
 	}
@@ -54,8 +60,11 @@ func TestTheRouterIsGivenOnlyTheOverlay(t *testing.T) {
 	if !slices.Equal(got.LocalRoutes, asked.LocalRoutes) || got.NewMTU != 1280 {
 		t.Errorf("the rest of the configuration changed: %+v", got)
 	}
+	if got.NetfilterKind != "" {
+		t.Errorf("the router is asked for the packet filter %q, want the one it has", got.NetfilterKind)
+	}
 	// The engine compares what it asked with what it asks next.
-	if !slices.Equal(asked.LocalAddrs, was.LocalAddrs) || !slices.Equal(asked.Routes, was.Routes) {
+	if !slices.Equal(asked.LocalAddrs, was.LocalAddrs) || !slices.Equal(asked.Routes, was.Routes) || asked.NetfilterKind != was.NetfilterKind {
 		t.Errorf("the engine's own configuration was changed: %+v", asked)
 	}
 
@@ -84,6 +93,73 @@ type recordingRouter struct {
 }
 
 func (r recordingRouter) Set(cfg *router.Config) error { r.set(cfg); return nil }
+
+// A router that did not come up is closed all the same, by whoever gets to it
+// first: what its Close trips over is an error, and not the end of the
+// process. One that came up is closed as it is.
+func TestARouterThatDidNotComeUpCanBeClosed(t *testing.T) {
+	noFilter := errors.New("no packet filter")
+	closes := errors.New("the close's own")
+	for _, tc := range []struct {
+		what      string
+		start     bool // whether Up is asked for at all
+		up, close error
+		panics    bool
+		want      string // of Close's error
+		through   bool   // Close's panic is the caller's
+	}{
+		{what: "never asked to come up", panics: true, want: "did not come up: no runner"},
+		{what: "failed to come up", start: true, up: noFilter, panics: true, want: "did not come up: no runner"},
+		{what: "failed, and closes", start: true, up: noFilter, close: closes, want: closes.Error()},
+		{what: "came up, and closes", start: true, close: closes, want: closes.Error()},
+		{what: "came up, and panics", start: true, panics: true, through: true},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			var said atomic.Int32
+			r := &overlayRouter{
+				Router: startingRouter{up: tc.up, close: func() error {
+					if tc.panics {
+						panic("no runner")
+					}
+					return tc.close
+				}},
+				logf: func(string, ...any) { said.Add(1) },
+			}
+			if tc.start {
+				if err := r.Up(); err != tc.up {
+					t.Fatalf("Up = %v, want the router's own %v", err, tc.up)
+				}
+			}
+			// The start that failed, and the engine on a goroutine of its own.
+			var wg sync.WaitGroup
+			for range 2 {
+				wg.Go(func() {
+					defer func() {
+						if p := recover(); (p != nil) != tc.through {
+							t.Errorf("Close panicked with %v, want it to: %t", p, tc.through)
+						}
+					}()
+					if err := r.Close(); err == nil || !strings.Contains(err.Error(), tc.want) {
+						t.Errorf("Close = %v, want %q", err, tc.want)
+					}
+				})
+			}
+			wg.Wait()
+			if caught := tc.panics && !tc.through; (said.Load() == 2) != caught {
+				t.Errorf("said %d times, want it said of each panic that was caught: %t", said.Load(), caught)
+			}
+		})
+	}
+}
+
+type startingRouter struct {
+	router.Router
+	up    error
+	close func() error
+}
+
+func (r startingRouter) Up() error    { return r.up }
+func (r startingRouter) Close() error { return r.close() }
 
 func addrs(ss ...string) []netip.Addr {
 	out := make([]netip.Addr, 0, len(ss))

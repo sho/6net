@@ -303,7 +303,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	}
 	// Not tailscaled's: only the overlay's own addresses, routes and resolver
 	// reach the machine, whatever the head names (overlayonly.go).
-	rtr = overlayRouter{rtr}
+	rtr = &overlayRouter{Router: rtr, logf: logf}
 	undo = append(undo, func() { rtr.Close() })
 
 	osDNS, err := dns.NewOSConfigurator(logf, sys.HealthTracker.Get(), bus, sys.PolicyClientOrDefault(), sys.ControlKnobs(), devName)

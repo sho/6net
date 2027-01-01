@@ -1,13 +1,16 @@
 package tsnode
 
 import (
+	"fmt"
 	"net/netip"
 	"slices"
+	"sync/atomic"
 
 	"tailscale.com/net/dns"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tstun"
+	"tailscale.com/types/logger"
 	"tailscale.com/wgengine/filter"
 	"tailscale.com/wgengine/router"
 )
@@ -38,15 +41,49 @@ func inOverlay(p netip.Prefix) bool {
 }
 
 // overlayRouter is the OS router, given only the overlay's addresses and
-// routes.
-type overlayRouter struct{ router.Router }
+// routes. It can be closed whether or not it came up.
+type overlayRouter struct {
+	router.Router
+	logf logger.Logf
+	// up says that Up has succeeded. Close may come from another goroutine
+	// than Up: the engine closes itself on one of its own when its device goes.
+	up atomic.Bool
+}
 
-func (r overlayRouter) Set(cfg *router.Config) error {
+func (r *overlayRouter) Up() error {
+	err := r.Router.Up()
+	if err == nil {
+		r.up.Store(true)
+	}
+	return err
+}
+
+func (r *overlayRouter) Set(cfg *router.Config) error {
 	return r.Router.Set(overlayConfig(cfg))
 }
 
+// Close closes the router. A start that fails closes one that has not come up,
+// and on Linux the engine's router makes what its Close works with in Up. So a
+// Close that panics then is an error, and the start ends with what stopped it.
+// Nothing is left by it: a router that has not come up has added no address and
+// no route, and the interface goes with its device. One that did come up has
+// what it needs, and its panic is not caught.
+func (r *overlayRouter) Close() (err error) {
+	if !r.up.Load() {
+		defer func() {
+			if p := recover(); p != nil {
+				err = fmt.Errorf("closing a router that did not come up: %v", p)
+				r.logf("tsnode: %v", err)
+			}
+		}()
+	}
+	return r.Router.Close()
+}
+
 // overlayConfig is cfg without the addresses and routes that are outside the
-// overlay's range. A nil cfg, which shuts the router down, stays nil.
+// overlay's range, and without a kind of packet filter: the engine adds no
+// rules to the machine's (interfacePrefs), so the router keeps the kind it came
+// up with. A nil cfg, which shuts the router down, stays nil.
 func overlayConfig(cfg *router.Config) *router.Config {
 	if cfg == nil {
 		return nil
@@ -54,6 +91,7 @@ func overlayConfig(cfg *router.Config) *router.Config {
 	only := *cfg
 	only.LocalAddrs = keepOverlay(cfg.LocalAddrs)
 	only.Routes = keepOverlay(cfg.Routes)
+	only.NetfilterKind = ""
 	return &only
 }
 

@@ -7,10 +7,17 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/sho/6net/client/internal/overlayingress"
+
+	"tailscale.com/net/netmon"
+	"tailscale.com/net/tstun"
+	"tailscale.com/tsd"
+	"tailscale.com/wgengine/router"
 )
 
 // The filter is asked for before the overlay interface is there, and a start
@@ -59,4 +66,67 @@ func TestAFailedStartHasTheFilterFirstAndLast(t *testing.T) {
 	if _, err := net.InterfaceByName(tun); err == nil {
 		t.Errorf("%s is still there after a start that failed", tun)
 	}
+}
+
+// Where the packet-filter tools give no usable answer the OS router does not
+// come up. The start ends with the router's error, and takes its interface
+// with it.
+func TestAFailedStartSaysWhatStoppedTheRouter(t *testing.T) {
+	if os.Geteuid() != 0 || !JoinAsked {
+		t.Skip("needs root, and OVERLAY_INGRESS_JOIN=1 on a machine that is thrown away")
+	}
+	// Each runs, and says nothing: no rules, and no version.
+	tools := t.TempDir()
+	for _, name := range []string{"iptables", "ip6tables"} {
+		if err := os.WriteFile(filepath.Join(tools, name), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", tools+":"+os.Getenv("PATH"))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	node, err := Up(ctx, Options{
+		ControlURL: "http://127.0.0.1:1", AuthKey: "test", Hostname: "node", Dir: t.TempDir(), Interface: true, Warnf: t.Logf,
+		// The start is asked for no filter where there can be none.
+		RanOnInterface: NoTablesHere,
+	})
+	if err == nil {
+		node.Close()
+		t.Fatal("the start did not fail")
+	}
+	if !strings.Contains(err.Error(), "router.Up") || !strings.Contains(err.Error(), "netfilter") {
+		t.Errorf("the start failed with %v, want the router's own error", err)
+	}
+	// The engine closes the router on a goroutine of its own as well.
+	time.Sleep(time.Second)
+	if _, err := net.InterfaceByName("6net0"); err == nil {
+		t.Error("6net0 is still there after a start that failed")
+	}
+}
+
+// A start can fail before the router is asked to come up, and closes it then
+// too.
+func TestAFailedStartClosesARouterThatWasNeverUp(t *testing.T) {
+	if os.Geteuid() != 0 || !JoinAsked {
+		t.Skip("needs root, and OVERLAY_INGRESS_JOIN=1 on a machine that is thrown away")
+	}
+	sys := tsd.NewSystem()
+	defer sys.Bus.Get().Close()
+	netMon, err := netmon.New(sys.Bus.Get(), t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer netMon.Close()
+	dev, _, err := tstun.New(t.Logf, "6net0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dev.Close()
+	rtr, err := router.New(t.Logf, dev, netMon, sys.HealthTracker.Get(), sys.Bus.Get())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// It must return: whether with an error is the engine's.
+	t.Logf("closing it: %v", (&overlayRouter{Router: rtr, logf: t.Logf}).Close())
 }
