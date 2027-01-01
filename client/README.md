@@ -3313,7 +3313,7 @@ into their own main `go.mod`, because Go ignores `replace` directives in
 dependency modules:
 
 ```go
-replace tailscale.com => github.com/gentility-ai/genscale v1.101.0-pre.6net.9
+replace tailscale.com => github.com/gentility-ai/genscale v1.101.0-pre.6net.10
 ```
 
 Build release binaries and Sites guest connectors with the restricted profile

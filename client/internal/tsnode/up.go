@@ -437,12 +437,12 @@ var closeServer = closeOwn
 
 // closeOwn closes srv, which a node was brought up on or was to be. The engine
 // leaves its head first, and begins on nothing more that the head said. A netmap
-// it is part-way through is not waited for.
+// it is part-way through is not waited for, and it takes on no more of that one.
 //
-// The library's close does not wait for a netmap that came as it began. That one
-// would be taken on by an engine that is closed already, and written to a state
-// directory that may be another node's by then: this same program can start one
-// there as soon as this has returned (AfterClose).
+// An engine that is closed keeps to this itself ("Closing a node" in genscale's
+// GENSCALE.md). Leaving the head first is a second guard of the state directory,
+// which may be another node's as soon as this has returned: this same program can
+// start one there (AfterClose).
 //
 // Leaving the head is waited for no longer than leaveLimit, and then the server is
 // closed all the same.
@@ -552,7 +552,7 @@ func awaitLogin(bus loginBus) bool {
 //
 // Two tells, because the bus can deliver either first. NeedsLogin is the state
 // the backend settles in when the netmap is nil and the auth cannot continue
-// without a URL visit (ipnlocal/local.go:6611); BrowseToURL is the URL itself,
+// without a URL visit (ipnlocal/local.go:6616); BrowseToURL is the URL itself,
 // and NotifyInitialState delivers both in its first message.
 func needsLogin(notify ipn.Notify) bool {
 	if notify.State != nil && *notify.State == ipn.NeedsLogin {
