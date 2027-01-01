@@ -447,7 +447,26 @@ func (c *Client) PollToken(ctx context.Context, deviceCode string) (TokenRespons
 	return resp, nil
 }
 
+// PollSettles is how long a poll that was sent still has for its answer once ctx is
+// over. The accounts service gives a token once: an approval whose answer nobody
+// takes has ended the login this machine had, and given it none.
+const PollSettles = 3 * time.Second
+
+// pollToken is PollToken for WaitForToken: once it is sent, its answer is waited for
+// PollSettles longer than ctx.
+func (c *Client) pollToken(ctx context.Context, deviceCode string) (TokenResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return TokenResponse{}, err
+	}
+	polling, end := context.WithCancel(context.WithoutCancel(ctx))
+	defer end()
+	defer context.AfterFunc(ctx, func() { time.AfterFunc(PollSettles, end) })()
+	return c.PollToken(polling, deviceCode)
+}
+
 // WaitForToken polls POST /oauth/token until approved, denied, expired, or cancelled.
+// It may give a token although ctx is over, where the approval was on its way: the
+// caller has a login to keep or to end then.
 func (c *Client) WaitForToken(ctx context.Context, auth DeviceAuthResponse) (TokenResponse, error) {
 	interval := defaultPollInterval
 	if auth.Interval > 0 {
@@ -469,7 +488,7 @@ func (c *Client) WaitForToken(ctx context.Context, auth DeviceAuthResponse) (Tok
 			return TokenResponse{}, &APIError{StatusCode: http.StatusBadRequest, Code: "expired_token"}
 		}
 
-		tok, err := c.PollToken(ctx, auth.DeviceCode)
+		tok, err := c.pollToken(ctx, auth.DeviceCode)
 		if err == nil {
 			return tok, nil
 		}

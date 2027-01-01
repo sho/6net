@@ -2496,7 +2496,8 @@ The one given (https://control.example) is not used.`
   `6net login` ends the login that was just approved and keeps the one the
   machine had. So does one that is called off after the approval and before it
   begins to add the machine, and it waits ten seconds at most for the account
-  then. Called off later, it leaves the new login saved. Where the account has
+  then. An approval that is on its way as the command is called off is waited for
+  first, within that time. Called off later, it leaves the new login saved. Where the account has
   this machine already, the approval itself ended the login the machine had from
   that accounts service, and the new one is saved in its place. A new login that
   the account does not end in that time is left as it is, and saved only where

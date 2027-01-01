@@ -586,9 +586,10 @@ func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, l
 }
 
 // afterCallOff is ctx for what a login still has to ask of the account when it was
-// called off, which is not for long.
+// called off, which is not for long: ten seconds, with what the answer to its
+// approval may have taken.
 func afterCallOff(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	return context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second-accountscli.PollSettles)
 }
 
 // endLogin ends a new login that nothing has written down, creds, and says what
