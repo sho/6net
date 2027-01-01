@@ -3439,6 +3439,14 @@ if errors.Is(err, sixnet.ErrNodeRevoked) {
 }
 ```
 
+In interface mode Run starts the engine on the node's identity and on nothing
+else. The engine's directory is `tailscale` in the state directory. What is in
+it beside the identity is removed at every such start, and named in the log
+unless it is the engine's own leavings, so a program keeps nothing of its own
+there. Where the engine's state holds no identity the engine could have
+written, Run changes nothing and returns `sixnet.ErrEngineState`, also with
+EnrollRefused.
+
 Customize a copy of ProductConfig for another product. The label determines
 the service name. A Lifecycle extension gets a new Binding on adoption and
 refresh, including the home organization, pinned client and credential.

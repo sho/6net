@@ -235,7 +235,9 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	if err := os.MkdirAll(opts.Dir, 0o700); err != nil {
 		return nil, fmt.Errorf("tsnode: state directory: %w", err)
 	}
-	if err := forgetNetmap(opts.Dir); err != nil {
+	// Not tailscaled's: the engine starts on the node's identity, and on nothing
+	// else it or anybody left in its directory (engine_state.go).
+	if err := identityOnly(opts.Dir, opts.AuthKey == "", warnTo(opts.Warnf)); err != nil {
 		return nil, err
 	}
 
@@ -400,7 +402,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	// tsnet Server.start: start with the prefs and the key, and log in when
 	// the backend comes up asking to. With a key that login presents it; on a
 	// rejoin the head has forgotten, it produces the URL the wait refuses.
-	if err := lb.Start(ipn.Options{UpdatePrefs: interfacePrefs(opts), AuthKey: opts.AuthKey}); err != nil {
+	if err := startBackend(lb, opts); err != nil {
 		return nil, fmt.Errorf("tsnode: starting the backend: %w", err)
 	}
 	if netDebugWanted(os.LookupEnv, opts.Product.Resolve().NetDebugEnv) {

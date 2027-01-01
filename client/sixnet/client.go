@@ -166,6 +166,10 @@ func validateEnrollment(e Enrollment, requireOrigin bool) error {
 
 // Client uses the product daemon directory unless Dir is set. The zero value
 // uses 6net's standalone defaults. Interface mode requires root.
+//
+// The engine's own directory is <state directory>/tailscale, and nothing else
+// may be kept there: a start in interface mode keeps the node's identity in it
+// and removes the rest.
 type Client struct {
 	Product       ProductConfig
 	Dir, Hostname string

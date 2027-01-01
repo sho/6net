@@ -53,6 +53,11 @@ var (
 	ErrNoIdentity = tsnode.ErrNoIdentity
 	// ErrRejoinRefused reports that the head refused the persisted node key.
 	ErrRejoinRefused = tsnode.ErrRejoinRefused
+	// ErrEngineState reports a start in interface mode on a state directory
+	// whose engine state, under <state directory>/tailscale, holds no identity
+	// the engine could have written. Run returns it with exitcodes.EnrollRefused,
+	// having changed nothing there; do not restart on it.
+	ErrEngineState = tsnode.ErrEngineState
 	// ErrNodeRevoked reports that this device was revoked. Run returns it with
 	// exitcodes.EnrollRefused; do not restart on it.
 	ErrNodeRevoked = tsnode.ErrNodeRevoked
