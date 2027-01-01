@@ -3,6 +3,7 @@ package status
 import (
 	"encoding/json"
 	"errors"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -285,6 +286,16 @@ func TestRenderDoesNotPrintAReasonItDoesNotKnow(t *testing.T) {
 // them there is no such key.
 func TestEnrollmentsAreSaidOfARunningDaemonAlone(t *testing.T) {
 	none := &state.EnrollmentsStatus{Reason: state.EnrollmentsNotAnnounced}
+	// An install that replaces what a daemon that took none had written.
+	install := func(s *state.Store) error {
+		dir, err := os.Open(s.Dir)
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		return errors.Join(s.SaveStatus(state.Status{WrittenAt: now(), Revision: 7, Enrollments: none}),
+			state.Opened(dir, s.Dir).UpdateAnew(state.UpdateStatus{ManifestURL: "https://releases.example/manifest.json"}))
+	}
 	for name, tc := range map[string]struct {
 		write func(*state.Store) error
 		state State
@@ -311,6 +322,13 @@ func TestEnrollmentsAreSaidOfARunningDaemonAlone(t *testing.T) {
 		"revoked": {func(s *state.Store) error {
 			return errors.Join(s.SaveStatus(state.Status{WrittenAt: now(), Revision: 7, Enrollments: none}), s.MarkRevoked(now(), "0.1.0"))
 		}, Revoked, false},
+		"installed": {install, Joined, false},
+		"installed, and no place": {func(s *state.Store) error {
+			return errors.Join(install(s), s.ClearStopped(), s.MarkWaiting(now(), "0.1.0", none))
+		}, NoPlace, true},
+		"installed, and stopped": {func(s *state.Store) error {
+			return errors.Join(install(s), s.MarkStopped("0.1.0", state.Stopped{At: now(), Reason: state.StoppedAsked}))
+		}, Stopped, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			store := &state.Store{Dir: t.TempDir()}
@@ -324,7 +342,7 @@ func TestEnrollmentsAreSaidOfARunningDaemonAlone(t *testing.T) {
 			if err != nil || got.State != tc.state {
 				t.Fatalf("Load = %+v, %v", got, err)
 			}
-			if last, err := store.LoadStatus(); err != nil || (got.State == Stopped || got.State == Revoked) && last.Enrollments != nil {
+			if last, err := store.LoadStatus(); err != nil && got.State != Joined || (got.State == Stopped || got.State == Revoked) && last.Enrollments != nil {
 				t.Errorf("status.json says %+v of enrollments, %v", last.Enrollments, err)
 			}
 			wire, err := json.Marshal(got)
