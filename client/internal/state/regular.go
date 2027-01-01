@@ -96,11 +96,17 @@ func linksTo(info os.FileInfo) (names uint64, counted bool) {
 	return uint64(st.Nlink), true
 }
 
-// kindOf says what a thing that is no regular file is.
+// kindOf says what a thing in the directory is.
 func kindOf(mode os.FileMode) string {
 	switch {
+	case mode.IsRegular():
+		return "a plain file"
 	case mode.IsDir():
 		return "a directory"
+	case mode&os.ModeSymlink != 0:
+		return "a symbolic link"
+	case mode&os.ModeSocket != 0:
+		return "a socket"
 	case mode&os.ModeNamedPipe != 0:
 		return "a pipe"
 	case mode&os.ModeDevice != 0:

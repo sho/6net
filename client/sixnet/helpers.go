@@ -10,6 +10,7 @@ import (
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/origin"
 	"github.com/sho/6net/client/internal/overlayhttp"
+	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/sysenv"
 	"github.com/sho/6net/client/internal/terminal"
 	"github.com/sho/6net/client/internal/tsnode"
@@ -60,6 +61,40 @@ var (
 	// directory. Run returns it with exitcodes.EnrollRefused,
 	// having changed nothing there; do not restart on it.
 	ErrEngineState = tsnode.ErrEngineState
+	// ErrStateNotRoots reports a start in interface mode, by root on Linux, on
+	// a state directory that is not root's, or in which one of the names the
+	// client keeps its state by, or something under `tailscale`, is not, or may
+	// be written by its group or others. Each of those names is a plain file or
+	// is missing, and `tailscale` is a directory or is missing: a link by one of
+	// them is refused, whoever owns it. Nothing was made or written there. Any
+	// other name in the directory is the caller's and is not asked about.
+	//
+	// The error names the first thing that is at fault and what is wrong with
+	// it. It is a state.NotRootsError (errors.As), for a program that writes a
+	// sentence of its own.
+	//
+	// The look is of what is in the directory. Where a link of root's under
+	// `tailscale` leads, and whose the directories above the state directory
+	// are, is the caller's to know: an account that may rename the directory
+	// can put another in its place.
+	//
+	// Client.Run, join.Run, egress.RunRelay and egress.RunProxy return it with
+	// exitcodes.Usage; do not restart on it. The one exception is Client.Run
+	// on a directory that is itself another account's, whose error is also a
+	// state.OtherOwnerError (errors.As) and carries no exit code.
+	//
+	// It is said before anything else a start could be refused the directory
+	// for. So where something in the directory is at fault, the start returns
+	// this with exitcodes.Usage also where one of these three is so as well:
+	//
+	//   - another program holds the directory (state.ErrBusy);
+	//   - the directory's lock file is not one the client made
+	//     (state.LockFileError);
+	//   - the engine's state holds no identity the engine could have written, or
+	//     `tailscale` is a link (ErrEngineState).
+	//
+	// supervise.CheckStart asks beforehand.
+	ErrStateNotRoots = state.ErrStateNotRoots
 	// ErrNodeRevoked reports that this device was revoked. Run returns it with
 	// exitcodes.EnrollRefused; do not restart on it.
 	ErrNodeRevoked = tsnode.ErrNodeRevoked
