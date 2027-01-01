@@ -38,7 +38,7 @@ func TestANodeLooksForNoCredentialsToAskItself(t *testing.T) {
 	dir := t.TempDir()
 	joined := head.Up(t, ctx, dir, nil)
 	lookedFor("once it had joined")
-	joined.Close()
+	tsnodetest.Close(t, joined)
 
 	node, err := tsnode.Up(ctx, tsnode.Options{ControlURL: head.URL, Hostname: "device", Dir: dir})
 	if err != nil {
