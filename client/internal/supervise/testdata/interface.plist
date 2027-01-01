@@ -21,6 +21,8 @@
 	</dict>
 	<key>ThrottleInterval</key>
 	<integer>30</integer>
+	<key>ExitTimeOut</key>
+	<integer>25</integer>
 	<key>ProcessType</key>
 	<string>Interactive</string>
 	<key>StandardOutPath</key>

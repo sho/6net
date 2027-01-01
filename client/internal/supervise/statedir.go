@@ -394,7 +394,9 @@ func stateDirOf(words []string) (string, error) {
 // WorkingDirectory, EnvironmentVariables, and whatever a later macOS adds.
 // So nothing is looked for by name. The label, the command and the log
 // directory are read, the whole plist is rendered again from them, and a
-// file that differs from that in anything is not one this program wrote.
+// file that differs from that in anything is not one this program wrote. The
+// one exception is the plist without ExitTimeOut, which is as clients before
+// this one wrote it.
 func launchdStateDir(plist string) (string, error) {
 	u, err := launchdUnit(plist)
 	return u.StateDir, err
@@ -477,7 +479,10 @@ func launchdUnit(plist string) (Unit, error) {
 	// As it is written, with nothing refused for what it names: a directory
 	// that is not a plain path is one a client before this one wrote, and
 	// UnitStateDir says what to do about it.
-	if plist != renderLaunchd(u) {
+	// Clients before this one wrote the same without launchdStop, which changes
+	// nothing of what the daemon is or runs on.
+	written := renderLaunchd(u)
+	if plist != written && plist != strings.Replace(written, launchdStop, "", 1) {
 		return Unit{}, &notAsRendered{dir: dir}
 	}
 	return u, nil

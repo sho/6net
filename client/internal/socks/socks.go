@@ -466,6 +466,10 @@ const (
 // together: what does not end when it is told to is left.
 const closing = 2 * time.Second
 
+// CloseLimit is the longest that Close takes: closing, and a pause for each batch
+// of MaxConnections.
+const CloseLimit = closing + (MaxConnections+batch-1)/batch*pause
+
 // Close stops accepting, removes a unix socket, and ends every connection there
 // is: both sides are reset, except one whose stream had ended, which is closed
 // the ordinary way. A client that has no peer is ended at once, and the others a

@@ -22,6 +22,15 @@ var refusals = []int{
 	exitcodes.CapverTooOld,
 }
 
+// systemdStopSeconds is how long systemd lets the daemon take to stop. It is
+// longer than the daemon's own limits add up to (serve.StopLimit), with time
+// over for putting the machine's routes and resolver back in interface mode.
+//
+// systemd allows the same again to ExecStopPost, and once more from telling it
+// to end to killing it. So a stop in interface mode can take three times this,
+// and an update waits longer than that (selfupdate.RestartTimeout).
+const systemdStopSeconds = 35
+
 // RenderSystemd renders the systemd service unit for u.
 //
 // network-online.target rather than network.target: the connector's first act
@@ -34,6 +43,14 @@ var refusals = []int{
 // stopped — and a refusal (a revoked node, a stale enrollment, a binary too
 // old) stays stopped too, rather than knocking on the mothership's door every
 // two seconds forever.
+//
+// StartLimitIntervalSec=0 is no limit to how often it is started, so that a
+// daemon whose error can pass goes on being started for as long as it takes,
+// whatever limit the host has set for its services. A limit would be one more
+// number to keep in step with RestartSec, which is the brake here.
+//
+// TimeoutStopSec is how long a stop may take before systemd kills the daemon
+// (systemdStopSeconds), whatever the host allows its services.
 //
 // The hardening lines are the ordinary daemon minimum: no privilege
 // escalation, a private /tmp, and a read-only system with exactly two
@@ -90,6 +107,7 @@ func RenderSystemd(u Unit) (string, error) {
 		b.WriteString("After=network-online.target\n")
 	}
 	b.WriteString("Wants=network-online.target\n")
+	b.WriteString("StartLimitIntervalSec=0\n")
 	b.WriteString("\n")
 	b.WriteString("[Service]\n")
 	b.WriteString("Type=simple\n")
@@ -100,6 +118,7 @@ func RenderSystemd(u Unit) (string, error) {
 	b.WriteString("Restart=on-failure\n")
 	b.WriteString("RestartPreventExitStatus=" + strings.Join(codes(refusals), " ") + "\n")
 	b.WriteString("RestartSec=2\n")
+	b.WriteString("TimeoutStopSec=" + strconv.Itoa(systemdStopSeconds) + "\n")
 	if !u.Interface {
 		b.WriteString("User=" + u.Product.Resolve().ServiceUser + "\n")
 	}

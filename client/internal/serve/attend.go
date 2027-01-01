@@ -15,8 +15,10 @@ import (
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/forward"
 	"github.com/sho/6net/client/internal/gateway"
+	"github.com/sho/6net/client/internal/parting"
 	"github.com/sho/6net/client/internal/refusal"
 	"github.com/sho/6net/client/internal/report"
+	"github.com/sho/6net/client/internal/socks"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/traffic"
 	"github.com/sho/6net/client/internal/tsnode"
@@ -223,6 +225,15 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 		exits.Retry()
 	})
 }
+
+// StopLimit is the longest that what a serving daemon stops takes, one part after
+// the other: the parts that end stops, and then the engine in userspace mode. A
+// document that is being applied, and a join that is under way, are ended first
+// and are not counted, and nor is putting the machine's routes and resolver back
+// in interface mode. It counts the shares and not a forward, since a node has one
+// of the two and both have parting.Limit. What starts a daemon has to allow it
+// longer than this to stop (supervise.RenderSystemd, supervise.RenderLaunchd).
+const StopLimit = socks.CloseLimit + parting.Limit + (parting.Limit + egress.LastReports) + tsnode.CloseLimit
 
 // end stops what the node serves, before the node is closed. Each part tells its
 // peers and takes its time over it, one after the other, for they share the way

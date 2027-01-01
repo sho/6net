@@ -55,6 +55,8 @@ func TestAPlistIsReadOnlyWhenItIsWhatTheRendererWrites(t *testing.T) {
 			"a key nobody has heard of":  add("\t<key>SomethingNew</key>\n\t<true/>\n"),
 			"Program added first":        change("<dict>\n\t<key>Label</key>", "<dict>\n\t<key>Program</key>\n\t<string>/opt/wrapper</string>\n\t<key>Label</key>"),
 			"another process type":       change("<string>Interactive</string>", "<string>Background</string>"),
+			"another stop limit":         change(launchdStop, "\t<key>ExitTimeOut</key>\n\t<integer>1</integer>\n"),
+			"no end to a stop":           change(launchdStop, "\t<key>ExitTimeOut</key>\n\t<integer>0</integer>\n"),
 			"KeepAlive taken away":       change("\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n", ""),
 			"RunAtLoad off":              change("\t<key>RunAtLoad</key>\n\t<true/>", "\t<key>RunAtLoad</key>\n\t<false/>"),
 			"its errors sent elsewhere":  change("/var/log/6net/"+DefaultLabel+".err.log", "/b/err.log"),
