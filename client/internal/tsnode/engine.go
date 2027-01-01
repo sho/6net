@@ -358,7 +358,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	sys.Set(ns)
 	// Last in, so first undone: tsnet Server.close closes the netstack
 	// before the backend.
-	undo = append(undo, func() { closeInterface(func() { ns.Close() }, func() {}, closeLimit, logf) })
+	undo = append(undo, func() { closeInterface(func() { ns.Close() }, func() {}, CloseLimit, logf) })
 
 	// getLocalBackend: the store, at the path tsnet uses, so a node that
 	// switches mode comes back as itself.
@@ -431,7 +431,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 			netMon.Close()
 			dialer.Close()
 			bus.Close()
-		}, closeLimit, node.tell)
+		}, CloseLimit, node.tell)
 	})
 	node.revoked = revoked.ch
 	node.ingress = ingress

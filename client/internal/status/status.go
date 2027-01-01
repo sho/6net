@@ -117,7 +117,7 @@ type Snapshot struct {
 	Stale bool          `json:"stale,omitempty"`
 
 	// Stopped is the daemon's last word, and only the state Stopped has one:
-	// when it ended, why (state.StoppedAsked, state.StoppedFailed) and the
+	// when it ended, why (state.StoppedAsked and the others) and the
 	// code its process ended with. Age is then the time since it ended, and
 	// Name, Organizations and SignInExpired are what the daemon last wrote
 	// while it ran.
@@ -513,7 +513,7 @@ with a new enrollment:
 		if len(snapshot.SignInExpired) > 0 {
 			section(&b, "sign-in expired", signIns(snapshot), "")
 		}
-		if failed, code := stopReason(snapshot); failed && code == exitcodes.Temporary {
+		if failed, code := stopReason(snapshot); failed && (code == exitcodes.Temporary || lostFilter(snapshot)) {
 			// No command to start it by: one without the flags the daemon had
 			// would start it as something else.
 			b.WriteString(`
@@ -582,6 +582,12 @@ func stopReason(snapshot Snapshot) (failed bool, code int) {
 		return true, 0
 	}
 	return snapshot.Stopped.Reason != state.StoppedAsked, snapshot.Stopped.ExitCode
+}
+
+// lostFilter is whether the daemon ended because it lost the overlay ingress
+// filter it was set to run behind, which a start can mend.
+func lostFilter(snapshot Snapshot) bool {
+	return snapshot.Stopped != nil && snapshot.Stopped.Reason == state.StoppedFilterLost
 }
 
 // stopped is the daemon's last word as a person reads it.

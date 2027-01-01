@@ -2,6 +2,7 @@
 Description=6net connector (io.6net.connector)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -9,6 +10,7 @@ ExecStart=/usr/local/bin/6net serve --state-dir /var/lib/6net
 Restart=on-failure
 RestartPreventExitStatus=2 3 4 5
 RestartSec=2
+TimeoutStopSec=90
 User=6net
 NoNewPrivileges=true
 PrivateTmp=true

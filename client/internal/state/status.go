@@ -50,13 +50,13 @@ const StateNoPlace = "no_place"
 // it out before it does anything else (Store.ClearStopped), and every
 // snapshot a running daemon writes is without one.
 //
-// It is an instant, one of two closed words and a number, and never the
+// It is an instant, one of three closed words and a number, and never the
 // error's own text. The file it is written in is readable by anyone, and an
 // error can carry an address or a URL. The text is in the daemon's log.
 type Stopped struct {
 	// At is when the daemon stopped.
 	At time.Time `json:"at"`
-	// Reason is StoppedAsked or StoppedFailed.
+	// Reason is StoppedAsked, StoppedFailed or StoppedFilterLost.
 	Reason string `json:"reason"`
 	// ExitCode is the code the daemon's process ended with: 0 where it was
 	// asked to stop, and otherwise what its error calls for (exitcodes.Of),
@@ -70,6 +70,9 @@ const (
 	StoppedAsked = "asked"
 	// StoppedFailed is a daemon that ended with an error.
 	StoppedFailed = "failed"
+	// StoppedFilterLost is a daemon set to run only behind the overlay
+	// ingress filter that ended because it lost the filter.
+	StoppedFilterLost = "ingress_filter_lost"
 )
 
 // Status is what the daemon was doing the last time it said so: the document it

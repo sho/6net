@@ -3308,8 +3308,8 @@ func ownByServiceUser(ctx context.Context, opts Options, runner Runner) error {
 }
 
 // unloadGrace bounds the wait for launchd to let go of a label it was told to
-// boot out. launchd gives a stopping job 20 seconds before it kills it. A
-// test shortens it.
+// boot out. It is longer than launchd gives the daemon to stop before it kills
+// it (launchdStopSeconds). A test shortens it.
 var unloadGrace = 30 * time.Second
 
 // awaitUnloaded waits until the supervisor no longer holds the label, and says

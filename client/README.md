@@ -882,7 +882,9 @@ held to it: the command is read from `ProgramArguments`, the plist `6net
 install` writes for that command is written out again, and the file must be
 that, byte for byte. A key added, changed or taken away is a refusal, since
 what such a key does to the daemon cannot be asked of launchd; `sudo 6net
-install` with the same `--state-dir` writes the plist again. With no plist at
+install` with the same `--state-dir` writes the plist again. The one plist read
+besides is the same without `ExitTimeOut`, as clients up to `v0.3.3` wrote it.
+Those clients do not read a plist that has the key. With no plist at
 that path, `6net uninstall` boots nothing out: nothing then says which state
 directory a job of that label runs. It says there is no plist, and if launchd
 has a job loaded by the label all the same, it says so, removes nothing, and
@@ -2322,6 +2324,10 @@ directory is add its last word to `status.json`:
   on the next start, 75 for what a restart may mend, 1 for anything else. The
   error's own words are in the daemon's log and not in the file, which anyone
   may read.
+- `"reason": "ingress_filter_lost"` is a daemon set to run only behind the
+  overlay ingress filter (`--require-ingress-filter`) that lost it. `exit_code`
+  is 1. Its service starts it again, and `6net status` says so, as it does
+  after an exit code of 75.
 
 `6net status` then says `stopped 3m0s ago, asked to stop`, or `failed with
 exit code 75`, with the organizations the device is in as the daemon last
@@ -2372,7 +2378,26 @@ too few for a device that is an exit. They are too few for one that shares ports
 as well, and for one with `--socks5` beside `--forward-shares` or `--forward`,
 which may take eleven. Start such a container with `--stop-timeout 20`.
 
-The word is written only by a program that holds the state directory:
+The service that `6net install` writes allows it, whatever the host's own
+settings are: `ExitTimeOut` in the plist is 25 seconds, and `TimeoutStopSec` in
+the unit is 90. Both are longer than the sixteen seconds and leave time for the
+routes and the resolver, which have no limit of their own.
+
+**How often a service is started again.** Without limit, for as long as the
+daemon ends with an error. Under systemd it is started again two seconds after
+it ended (`RestartSec=2`), and `StartLimitIntervalSec=0` in the unit turns off
+the limit that a host may have on how often a service is started. It is not
+started again after the exit codes the unit lists, which no restart mends, or
+after it was asked to stop. launchd has no start limit: it starts the daemon
+again after every exit but a clean one, with at least 30 seconds from one start
+to the next (`ThrottleInterval`).
+
+An installed service has the service file of the client that wrote it, and
+`6net update` replaces the binary and restarts the service without writing that
+file. To get the limits above on a service that a client up to `v0.3.3`
+installed, run `sudo 6net install` again with the flags it was installed with.
+
+The last word is written only by a program that holds the state directory:
 
 - A second daemon that is refused with 75 because the directory is in use
   writes nothing, then or after. The file is the running daemon's.
