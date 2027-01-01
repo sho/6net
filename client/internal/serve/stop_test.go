@@ -143,9 +143,12 @@ func TestADaemonThatStopsEndsWhatItsForwardCarries(t *testing.T) {
 	ctx, stop := context.WithTimeout(t.Context(), 60*time.Second)
 	defer stop()
 	const other = "fd06:6e7:0:1::9"
-	node := tsnodetest.GatewayNode(t, ctx, []string{inAcme}, []string{other})
-	if _, err := node.AdoptAddresses(ctx); err != nil {
-		t.Fatal(err)
+	// The gateway is another node: it alone may connect to what is forwarded.
+	node, beyond, _ := tsnodetest.Pair(t, ctx, netip.MustParseAddr(inAcme), netip.MustParseAddr(other))
+	for _, n := range []*tsnode.Node{node, beyond} {
+		if _, err := n.AdoptAddresses(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// A unix socket path is limited to about a hundred bytes, and t.TempDir is
@@ -163,7 +166,7 @@ func TestADaemonThatStopsEndsWhatItsForwardCarries(t *testing.T) {
 	greets(t, program)
 
 	var gateway config.Gateway
-	gateway, server := testGateway(t, inAcme, 443, func(w http.ResponseWriter, r *http.Request) {
+	gateway, server := testGateway(t, other, 443, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path != config.Path:
 			w.WriteHeader(http.StatusNoContent)
@@ -177,7 +180,7 @@ func TestADaemonThatStopsEndsWhatItsForwardCarries(t *testing.T) {
 	})
 	store := &state.Store{Dir: t.TempDir()}
 	identity := state.Node{NodeID: "6f1c2d3e-4a5b-4c6d-8e7f-a1b2c3d4e5f6", NodeCredential: "the-nodes-own-credential",
-		HeadURL: "https://head.example", Hostname: "box", GatewayAddr: inAcme, GatewayPort: 443, CAPEM: gateway.CAPEM}
+		HeadURL: "https://head.example", Hostname: "box", GatewayAddr: other, GatewayPort: 443, CAPEM: gateway.CAPEM}
 	if err := store.SaveNode(identity); err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +188,7 @@ func TestADaemonThatStopsEndsWhatItsForwardCarries(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
 	}
 	attendance := Attendance{Session: Session{Node: node}, Store: store, Identity: identity,
-		Env: enroll.Env{GatewayAddr: netip.MustParseAddrPort("[" + inAcme + "]:443")}}
+		Env: enroll.Env{GatewayAddr: netip.MustParseAddrPort("[" + other + "]:443")}}
 	ended := make(chan error, 1)
 	go func() {
 		ended <- runDaemon(ctx, Options{Forward: forward.Spec{Kind: forward.KindRunner, Socket: socket}},
@@ -194,7 +197,7 @@ func TestADaemonThatStopsEndsWhatItsForwardCarries(t *testing.T) {
 
 	var conn net.Conn
 	for conn == nil {
-		if conn, err = node.DialInOrg(ctx, netip.AddrPortFrom(netip.MustParseAddr(inAcme), forward.RunnerPort)); err != nil {
+		if conn, err = beyond.DialInOrg(ctx, netip.AddrPortFrom(netip.MustParseAddr(inAcme), forward.RunnerPort)); err != nil {
 			conn = nil
 			select {
 			case err := <-ended:

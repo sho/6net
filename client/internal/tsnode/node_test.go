@@ -20,7 +20,7 @@ import (
 // listener set, the grant set, the org boundary — is bookkeeping, and
 // bookkeeping does not need a head, a netstack or a network to be wrong.
 func testNode(listen func(network, addr string) (net.Listener, error)) *Node {
-	return &Node{listen: listen, listeners: map[netip.Addr]net.Listener{}}
+	return &Node{listen: listen, listeners: map[netip.Addr]net.Listener{}, status: noEngine}
 }
 
 type fakeListener struct {
