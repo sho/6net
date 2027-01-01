@@ -27,6 +27,7 @@ import (
 	"github.com/sho/6net/client/internal/overlayingress"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/terminal"
+	"github.com/sho/6net/client/internal/thisbuild"
 )
 
 // The defaults an install takes when nobody says otherwise.
@@ -166,11 +167,23 @@ type Options struct {
 	// runs the daemon from there — `--place-binary`. Desk installs from inside
 	// its own bundle, which the person owns; a root daemon run from there is
 	// one that person can rewrite, so the daemon runs a copy root owns.
+	//
+	// What is placed is the build that is running, or nothing: an install
+	// whose own file is another by then is refused with ErrReplaced. On macOS
+	// that is told by the code signature, for a program built for one
+	// architecture that is not the main executable of an app bundle. Another
+	// kind of program names its file with Executable.
 	PlaceBinary string
-	// Executable answers where this binary is. Empty means os.Executable,
-	// which is the only thing a real install ever wants; naming it is how a
-	// test places a binary of its own making.
+	// Executable answers where the binary is that PlaceBinary copies, and
+	// that the unit names when there is neither PlaceBinary nor BinaryPath.
+	// Empty means the one that is running, which is the only thing a real
+	// install ever wants; naming it is how a test places a binary of its own
+	// making. The file it names is opened once, through a symbolic link if it
+	// is one, and is copied as it is found. One that is not a regular file is
+	// refused.
 	Executable func() (string, error)
+	// thisBuild stands in for the build that is running (thisbuild.Running).
+	thisBuild func() (*thisbuild.Build, error)
 	// Euid answers who is running the install. Empty means os.Geteuid, which
 	// is the only thing a real install ever wants; naming it is how a test
 	// asks what root's install would refuse without being root.
@@ -328,8 +341,8 @@ func (o Options) withDefaults() Options {
 	if o.LookupEnv == nil {
 		o.LookupEnv = os.LookupEnv
 	}
-	if o.Executable == nil {
-		o.Executable = os.Executable
+	if o.thisBuild == nil {
+		o.thisBuild = thisbuild.Running
 	}
 	if o.Euid == nil {
 		o.Euid = os.Geteuid
@@ -394,9 +407,13 @@ func (o Options) unit() (Unit, error) {
 	return u, nil
 }
 
-// self is this binary, with its symlinks resolved.
+// self is where this binary is, with its symlinks resolved.
 func (o Options) self() (string, error) {
-	exe, err := o.Executable()
+	find := o.Executable
+	if find == nil {
+		find = os.Executable
+	}
+	exe, err := find()
 	if err != nil {
 		return "", fmt.Errorf("supervise: finding this binary: %w", err)
 	}
@@ -407,6 +424,24 @@ func (o Options) self() (string, error) {
 	return resolved, nil
 }
 
+// program is the binary PlaceBinary copies: the one Executable names, or the
+// build that is running.
+func (o Options) program() (*thisbuild.Build, error) {
+	if o.Executable == nil {
+		return o.thisBuild()
+	}
+	path, err := o.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("finding this binary: %w", err)
+	}
+	return thisbuild.Named(path)
+}
+
+// ErrReplaced is an Install with PlaceBinary refused because the file this
+// program was started from is not the build that is running any more. Nothing
+// is placed, and nothing is stopped.
+var ErrReplaced = thisbuild.ErrReplaced
+
 // placeBinary copies this binary to PlaceBinary under Root, and says whether
 // the bytes there changed — the daemon still running the old ones is then
 // owed a restart. Content decides, not mtime: Desk places the binary on every
@@ -416,14 +451,20 @@ func (o Options) self() (string, error) {
 // The copy is written beside the target and renamed over it, so a daemon
 // starting at any moment finds either the old binary or the new one, whole.
 // It is renamed in even when the bytes are the same, so a file someone else
-// left at the path with the right bytes and the wrong owner is not kept. It is
+// left at the path with the right bytes and the wrong owner is not kept, and
+// neither is this binary's own file when it is the one at the path. It is
 // owned by root when root is running the install; a test is not root, and the
 // ownership is the only part of the copy it cannot check.
-func placeBinary(o Options) (bool, error) {
-	source, err := o.self()
+//
+// The binary is opened once, and what is compared, copied and confirmed is
+// what was read from that. The copy is confirmed before anybody but root can
+// read it, in a directory only root can change (CheckPlacement).
+func placeBinary(ctx context.Context, o Options) (bool, error) {
+	source, err := o.program()
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("supervise: %w. Nothing was placed", err)
 	}
+	defer source.File.Close()
 	target := filepath.Join(o.Root, o.PlaceBinary)
 
 	// Lstat, not Stat: a symlink at the target pointing at this very binary
@@ -434,10 +475,7 @@ func placeBinary(o Options) (bool, error) {
 	existing, err := os.Lstat(target)
 	switch {
 	case err == nil && existing.Mode().IsRegular():
-		if a, err := os.Stat(source); err == nil && os.SameFile(a, existing) {
-			return false, nil
-		}
-		if before, err = copyHashing(io.Discard, target); err != nil {
+		if before, err = hashOf(target); err != nil {
 			return false, fmt.Errorf("supervise: reading %s: %w", target, err)
 		}
 	case err != nil && !errors.Is(err, fs.ErrNotExist):
@@ -455,9 +493,17 @@ func placeBinary(o Options) (bool, error) {
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
 
-	after, err := copyHashing(tmp, source)
+	after, err := copyHashing(tmp, source.File)
 	if err != nil {
-		return false, fmt.Errorf("supervise: copying %s to %s: %w", source, target, err)
+		return false, fmt.Errorf("supervise: copying %s to %s: %w", source.File.Name(), target, err)
+	}
+	switch err := source.Confirm(ctx, tmp.Name()); {
+	case errors.Is(err, thisbuild.ErrUnsigned):
+		fmt.Fprintf(o.Out, "note: this build has no code signature, so it could not be confirmed that the binary placed at %s is the one that is running\n", o.PlaceBinary)
+	case errors.Is(err, ErrReplaced):
+		return false, fmt.Errorf("supervise: %w; nothing was placed. Run the install again", err)
+	case err != nil:
+		return false, fmt.Errorf("supervise: %w; nothing was placed", err)
 	}
 	if err := tmp.Chmod(0o755); err != nil {
 		return false, fmt.Errorf("supervise: placing %s: %w", target, err)
@@ -618,16 +664,21 @@ func untrusted(p product.ProductConfig, err error) error {
 	return fmt.Errorf("%w: %w — use `%s join` instead, or pass --place-binary /usr/local/bin/%s", ErrUntrustedBinary, err, name, name)
 }
 
-// copyHashing copies the file at path into w and returns the SHA-256 of what
-// it copied, in the one read.
-func copyHashing(w io.Writer, path string) ([sha256.Size]byte, error) {
+// hashOf is the SHA-256 of the file at path.
+func hashOf(path string) ([sha256.Size]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return [sha256.Size]byte{}, err
 	}
 	defer f.Close()
+	return copyHashing(io.Discard, f)
+}
+
+// copyHashing copies r into w and returns the SHA-256 of what it copied, in
+// the one read.
+func copyHashing(w io.Writer, r io.Reader) ([sha256.Size]byte, error) {
 	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(w, h), f); err != nil {
+	if _, err := io.Copy(io.MultiWriter(w, h), r); err != nil {
 		return [sha256.Size]byte{}, err
 	}
 	return [sha256.Size]byte(h.Sum(nil)), nil
@@ -1032,7 +1083,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 
 	var placed bool
 	if opts.PlaceBinary != "" {
-		if placed, err = placeBinary(opts); err != nil {
+		if placed, err = placeBinary(ctx, opts); err != nil {
 			return err
 		}
 	}

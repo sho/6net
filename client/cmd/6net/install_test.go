@@ -256,3 +256,17 @@ func TestNothingTheClientSaysNamesAReplaceFlag(t *testing.T) {
 		t.Fatalf("the usage text names --replace, or is not the usage text:\n%s", usage)
 	}
 }
+
+// An install whose own file is another by now says so in the library's words,
+// which are this command's too, and ends with status 1: it has no status of
+// its own.
+func TestInstallSaysThatItsOwnFileWasReplaced(t *testing.T) {
+	refusal := fmt.Errorf("supervise: %w; nothing was placed. Run the install again", supervise.ErrReplaced)
+	err := installSays(refusal)
+	if !errors.Is(err, supervise.ErrReplaced) || !strings.Contains(err.Error(), "the file this program was started from has been replaced since; nothing was placed. Run the install again") {
+		t.Errorf("installSays = %v", err)
+	}
+	if code, coded := exitcodes.Of(err); coded {
+		t.Errorf("the refusal carries exit code %d, want none", code)
+	}
+}

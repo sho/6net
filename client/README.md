@@ -819,6 +819,18 @@ sudo ./6net install --place-binary /usr/local/bin/6net
 sudo 6net net check --endpoints
 ```
 
+`--place-binary` places the build that is running, or nothing. On Linux it is
+copied from `/proc/self/exe`, which is the program itself and not a path to
+it, and an install without `/proc` is refused. On macOS it is copied from the
+path the program was started from, and before the copy takes its place it is
+held to the running program's code signature: the system says which code hash
+it started, and `/usr/bin/codesign` whether the copy is whole and has that
+hash. When it is another build, or that cannot be asked, the install ends with
+status 1, nothing is placed, and a daemon that was running runs on. A build
+without a code signature, which only an Intel Mac runs, is placed with a note
+that it could not be confirmed. The file that is placed is root's with mode
+0755, also when its bytes are the ones that were there.
+
 State lives in `/var/lib/6net` by default. Use the same `--state-dir` on
 every command if overriding it. Status and net check read the daemon's
 last observations, including their age. Private peer endpoints require

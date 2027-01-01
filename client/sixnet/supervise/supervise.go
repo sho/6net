@@ -15,6 +15,12 @@ var (
 	ErrPlaceBinaryPath      = internal.ErrPlaceBinaryPath
 	ErrBinaryAndPlaceBinary = internal.ErrBinaryAndPlaceBinary
 	ErrUntrustedBinary      = internal.ErrUntrustedBinary
+	// ErrReplaced is an Install with Options.PlaceBinary refused, with
+	// nothing placed and nothing stopped, because the file this program was
+	// started from is not the build that is running any more. Only macOS
+	// refuses one: Linux has the running build in hand whatever became of its
+	// file. It is never the answer when Options.Executable names the file.
+	ErrReplaced = internal.ErrReplaced
 	// ErrUnitMasked is an Install refused, before anything is written,
 	// because the unit is masked: the first file by its name that systemd
 	// would read is a link to /dev/null or an empty file, wherever that
