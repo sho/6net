@@ -42,7 +42,7 @@ func Env() []string {
 // long as it lives, and whose environment is its own to settle: one that embeds
 // a node in interface mode. The engine finds the commands it runs (resolvconf,
 // systemctl, iptables and others) through the process's PATH. The daemon of
-// `6net` settles the rest as well (tsnode.FixEnvironment). Like Fix, it is not
+// `6net` settles the rest as well (tsnode.SettleEnvironment). Like Fix, it is not
 // put back.
 func FixPath() {
 	os.Setenv("PATH", strings.Join(Dirs, ":"))

@@ -123,7 +123,7 @@ var ErrNeedsRoot = errors.New("interface mode needs root")
 // (sysenv.Fix): it is the whole of a command, and is not for a program that
 // has more to do afterwards in the environment it was started in. The
 // daemon does not come through here. Its start runs cleanUp below in the
-// environment `6net` has made by then (FixEnvironment), and its stop is the
+// environment `6net` has made by then (SettleEnvironment), and its stop is the
 // engine closing.
 func CleanUp(logf logger.Logf, p product.ProductConfig) error {
 	if os.Geteuid() != 0 {

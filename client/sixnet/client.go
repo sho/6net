@@ -175,8 +175,8 @@ type Client struct {
 	Product       ProductConfig
 	Dir, Hostname string
 	// Interface puts the node on a network interface of the machine's. It runs
-	// the system's commands as root, by the process's PATH: a program that sets
-	// it calls UseSystemPath first.
+	// the system's commands as root, by the process's PATH and with its
+	// environment: a program that sets it calls SettleEnvironment first.
 	Interface bool
 	Lifecycle Lifecycle
 	// LeaveWithdrawnOpen leaves a connection that is open when access to it

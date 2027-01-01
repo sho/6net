@@ -7,12 +7,13 @@ import (
 
 	"tailscale.com/envknob"
 
+	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/sysenv"
 )
 
 // keptVariables are the variables a daemon in interface mode keeps of the
-// environment it was started in, beside its program's own (FixEnvironment).
-// Each is one the daemon itself reads while it runs, or that the supervisor sets
+// environment it was started in, beside its program's own (SettleEnvironment).
+// Each is one the client itself reads while it runs, or that the supervisor sets
 // for every service, and none tells a command of the system's what to do.
 var keptVariables = []string{
 	// The proxy the overlay's control and relay connections go through.
@@ -25,15 +26,32 @@ var keptVariables = []string{
 	// Go's own, which it reads as the program starts, and the first again
 	// whenever it changes.
 	"GODEBUG", "GOGC", "GOMAXPROCS", "GOMEMLIMIT", "GOTRACEBACK",
-	// What systemd and launchd set for every service. Nothing here reads them.
+	// The port of the proxy that egress.RunProxy serves (enroll.VarProxyPort).
+	"OVERLAY_PROXY_PORT",
+	// What systemd and launchd set for every service, kept so that they are not
+	// named at every start. The client reads none. On macOS the engine looks in
+	// XPC_SERVICE_NAME for the names of Tailscale's own apps, which no service
+	// of this client's has.
 	"USER", "INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID", "MEMORY_PRESSURE_WATCH", "MEMORY_PRESSURE_WRITE",
 	"XPC_SERVICE_NAME", "XPC_FLAGS",
 }
 
-// FixEnvironment makes this process's environment the one a daemon in interface
-// mode runs in: PATH is sysenv.Dirs, the locale is C, and of the rest there are
-// keptVariables and those that own says are the program's. It answers the names
-// of the others, sorted, without those of the locale.
+// KeptVariables are the names SettleEnvironment keeps for a program with
+// product p beside those it is given, sorted: keptVariables, and the variable p
+// names that the node reads itself as it starts.
+func KeptVariables(p product.ProductConfig) []string {
+	names := slices.Clone(keptVariables)
+	if debug := p.Resolve().NetDebugEnv; debug != "" {
+		names = append(names, debug)
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// SettleEnvironment makes this process's environment the one a node in interface
+// mode runs in: sysenv.Env, and of what was there KeptVariables and own, by exact
+// name. It answers the names of the others, sorted, without those of the locale.
+// See sixnet.SettleEnvironment for what it promises a program.
 //
 // A node sets one of the engine's variables itself as it starts
 // (quietLibrary), and one more while its engine is made (TS_LOGS_DIR), so this
@@ -52,32 +70,29 @@ var keptVariables = []string{
 // about what is logged and what is kept for debugging, and TS_DEBUG_CONTROL_FLAGS,
 // whose words the engine sends the control plane with each request for the map.
 //
-// It is for a program whose whole job from here on is the daemon, and is called
-// before anything else can be reading the environment. Like sysenv.Fix, it is not put back.
-func FixEnvironment(own func(name string) bool) (dropped []string) {
-	sysenv.FixPath()
-	os.Setenv("LC_ALL", "C")
-	var kept [][2]string
+// Everything is taken out at once and what is kept is set again, which is the one
+// way that also takes out an entry with no name, or with no "=". In between there
+// is no environment at all. Like sysenv.Fix, it is not put back.
+func SettleEnvironment(p product.ProductConfig, own ...string) (dropped []string) {
+	settled := sysenv.Env()
+	names := append(KeptVariables(p), own...)
 	for _, entry := range os.Environ() {
-		name, value, named := strings.Cut(entry, "=")
+		name, _, named := strings.Cut(entry, "=")
 		switch {
-		case !named || name == "":
-			// It has no name to be taken out by, and goes below.
-		case name == "PATH" || name == "LC_ALL" || slices.Contains(keptVariables, name) || own(name):
-			kept = append(kept, [2]string{name, value})
+		case !named || name == "" || name == "PATH" || name == "LC_ALL":
+		case slices.Contains(names, name):
+			settled = append(settled, entry)
 		default:
 			envknob.Setenv(name, "")
-			os.Unsetenv(name)
 			if name != "LANG" && name != "LANGUAGE" && !strings.HasPrefix(name, "LC_") {
 				dropped = append(dropped, name)
 			}
 		}
 	}
-	if len(os.Environ()) != len(kept) {
-		os.Clearenv()
-		for _, variable := range kept {
-			os.Setenv(variable[0], variable[1])
-		}
+	os.Clearenv()
+	for _, entry := range settled {
+		name, value, _ := strings.Cut(entry, "=")
+		os.Setenv(name, value)
 	}
 	slices.Sort(dropped)
 	return dropped

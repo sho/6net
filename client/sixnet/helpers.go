@@ -135,9 +135,8 @@ var (
 // starts, before it runs either. The library does not: the PATH is the whole
 // process's, and every command the program runs by name from then on is found
 // there too. Nothing puts it back. The rest of the environment is left as it is,
-// and those commands are given all of it: what is in it is the program's to see
-// to, as `6net` does for its own daemon. It reads nothing, and
-// may be the first thing a program does. A node that comes up in interface mode
+// and those commands are given all of it: SettleEnvironment sees to that as well.
+// It reads nothing, and may be the first thing a program does. A node that comes up in interface mode
 // with another directory in the PATH says so where it says what an operator has
 // to read.
 func UseSystemPath() { sysenv.FixPath() }

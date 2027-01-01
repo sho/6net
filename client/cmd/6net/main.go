@@ -20,7 +20,6 @@ import (
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/terminal"
-	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/version"
 	"github.com/sho/6net/client/sixnet"
 	"golang.org/x/sys/unix"
@@ -450,16 +449,18 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	// As root, the engine runs the system's commands from here on, by name and
 	// with this process's environment.
 	if c.Interface {
-		if dropped := tsnode.FixEnvironment(ownVariable); len(dropped) != 0 {
+		if dropped := sixnet.SettleEnvironment(p, ownVariables(p)...); len(dropped) != 0 {
 			logger.Printf("with an interface the system's commands run as root, so the daemon keeps no variable it does not know. Not kept: %q", dropped)
 		}
 	}
 	return runClient(ctx, c)
 }
 
-// ownVariable says whether a variable is one this program reads.
-func ownVariable(name string) bool {
-	return strings.HasPrefix(name, "SIXNET_") || name == enroll.VarLeaveWithdrawnOpen
+// ownVariables are the variables `6net` has read for its daemon by the time it
+// settles the environment. They are kept, so that the log names none of them as
+// one that did nothing.
+func ownVariables(p sixnet.ProductConfig) []string {
+	return []string{p.StateDirEnv, p.RequireFilterEnv, p.AllowUnfilteredEnv, enroll.VarLeaveWithdrawnOpen}
 }
 
 // joinAttach is `6net join` on a device that has its identity already.

@@ -1285,7 +1285,8 @@ the node is up, `TS_LOGS_DIR`, which is its state directory:
 
 | Variable | What it is for |
 |---|---|
-| `SIXNET_*`, `OVERLAY_LEAVE_WITHDRAWN_OPEN` | this program's own settings |
+| `SIXNET_STATE_DIR`, `SIXNET_NET_DEBUG`, `SIXNET_REQUIRE_INGRESS_FILTER`, `SIXNET_ALLOW_UNFILTERED_INTERFACE`, `OVERLAY_LEAVE_WITHDRAWN_OPEN` | this program's own settings |
+| `OVERLAY_PROXY_PORT` | the port of the proxy that a program embeds (`egress.RunProxy`) |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `ALL_PROXY`, and the same in small letters | the proxy the overlay's control and relay connections go through |
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | where the certificates it trusts are |
 | `TZ` | the time zone of its log |
@@ -1297,9 +1298,18 @@ they held. The engine's own (`TS_*`) are among them, and are taken back in the
 engine too, but for a few that it has read before the program begins. Those only
 change what it logs and keeps for debugging, and (`TS_DEBUG_CONTROL_FLAGS`) the
 debugging words it sends the control plane. In userspace mode the environment is
-what the daemon was started with. A program that embeds the client sets `PATH` with
-`sixnet.UseSystemPath()` before it runs a node in interface mode, and what else
-is in its environment is its own to see to.
+what the daemon was started with.
+
+A program that embeds the client does the same for its own process with
+`sixnet.SettleEnvironment(product)`, before it runs a node in interface mode, and
+names after the product whatever else it reads from then on.
+`sixnet.KeptVariables(product)` is the list, which for a product of its own has
+the debug variable that product names and none of `6net`'s settings. The call
+answers the names it dropped, and logs nothing. It changes the environment of the
+whole process for good, so what the program starts later has no `HOME` unless it
+is given one, and it is called before anything else in the process reads the
+environment and after a join's `OVERLAY_*` variables are read.
+`sixnet.UseSystemPath()` sets `PATH` alone.
 
 The program that is started is the build that is running, and no other. On
 Linux that is `/proc/self/exe`, which is the program itself and not a path to
@@ -3611,8 +3621,9 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   `GatewayTLS`/`NewGatewayHTTPClient`, `SanitizeTerminal`, version stamping
   (`SetVersion`, `VersionString`, `NodeCapver`, `GenscaleVersion`), and overlay
   range helpers (`OverlayRange`, `OrgPrefix`, `ReservedSubnets`,
-  `HintDefaultRoute`, `CleanUpInterface`), and `UseSystemPath`, which a program
-  calls before it runs a node in interface mode.
+  `HintDefaultRoute`, `CleanUpInterface`), and `SettleEnvironment` (with
+  `KeptVariables`) and `UseSystemPath`, one of which a program calls before it
+  runs a node in interface mode.
 - `sixnet/join` — headless foreground `OVERLAY_*` runner (`Run`, `Read`,
   `ReadOrRejoin`, `EnvFromEnrollment`, `EnvFromNode`, optional `Forward`). `Run`
   ends with `sixnet.ErrNodeRevoked` on a revocation, and with

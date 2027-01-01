@@ -244,13 +244,14 @@ func TestADaemonInInterfaceModeRunsInAnEnvironmentOfItsOwn(t *testing.T) {
 	// The environment of each run is this one, and the test's is put back.
 	given := []string{
 		"HTTPS_PROXY=http://proxy.example:3128", "IPTABLES_ANY=secret-value", "LANG=de_DE.UTF-8", "OVERLAY_LEAVE_WITHDRAWN_OPEN=0",
-		"OVERLAY_OTHER=1", "PATH=/somebody/elses:/usr/bin", "SIXNET_NET_DEBUG=0", "TS_DEBUG_USE_IP_COMMAND=true",
+		"OVERLAY_OTHER=1", "PATH=/somebody/elses:/usr/bin", "SIXNET_NET_DEBUG=0", "SIXNET_OTHER=1",
+		"SIXNET_REQUIRE_INGRESS_FILTER=0", "TS_DEBUG_USE_IP_COMMAND=true",
 	}
 	system := []string{
 		"HTTPS_PROXY=http://proxy.example:3128", "LC_ALL=C", "OVERLAY_LEAVE_WITHDRAWN_OPEN=0",
-		"PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin", "SIXNET_NET_DEBUG=0",
+		"PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin", "SIXNET_NET_DEBUG=0", "SIXNET_REQUIRE_INGRESS_FILTER=0",
 	}
-	const named = `Not kept: ["IPTABLES_ANY" "OVERLAY_OTHER" "TS_DEBUG_USE_IP_COMMAND"]`
+	const named = `Not kept: ["IPTABLES_ANY" "OVERLAY_OTHER" "SIXNET_OTHER" "TS_DEBUG_USE_IP_COMMAND"]`
 	putBackTheEnvironment(t)
 
 	join := []string{"join", "--origin", "https://control.example", "-"}
