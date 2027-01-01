@@ -20,6 +20,7 @@ import (
 	"github.com/sho/6net/client/internal/accountscli"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/sixnet"
+	"github.com/sho/6net/client/sixnet/supervise"
 	"golang.org/x/sys/unix"
 )
 
@@ -123,6 +124,15 @@ func TestNothingACommandReadsOutlivesIt(t *testing.T) {
 			t.Errorf("the account was asked %v, and there were %d attach(es)", a.calls, spy.asked())
 		}
 		untouched(t, store, was)
+	})
+
+	// The install that was refused is not run again.
+	t.Run("install", func(t *testing.T) {
+		told := installs(t, supervise.UnconfirmedHeadError{StateDir: "/var/lib/other", NodeID: "node_01", HeadURL: "https://head.example"})
+		code, says := calledOffWhileItReads(t, nil, accountDeps{}, []string{"install", "--state-dir", "/var/lib/other", "--place-binary", "/usr/local/bin/6net"})
+		if code != 1 || !strings.HasSuffix(says, "[y/N] 6net: declined, and nothing was changed\n") || len(*told) != 1 {
+			t.Errorf("exit %d after %d installs: %s", code, len(*told), says)
+		}
 	})
 }
 
@@ -539,6 +549,9 @@ const (
 	// daemonEnds is where a daemon says that it runs, and that it came to its
 	// end: two files with this name and ".runs" or ".closed" after it.
 	daemonEnds = "SIXNET_TEST_DAEMON_ENDS"
+	// installAsks is the file that an install writes a line to, with the control
+	// server it was told to expect. Told of none it is refused, so that it asks.
+	installAsks = "SIXNET_TEST_INSTALL_ASKS"
 )
 
 // TestTheProgramItself is main, for startProgram. By itself it is nothing.
@@ -554,6 +567,19 @@ func TestTheProgramItself(t *testing.T) {
 		}
 		<-ctx.Done()
 		return os.WriteFile(mark+".closed", nil, 0o600)
+	}
+	if mark := os.Getenv(installAsks); mark != "" {
+		installService = func(_ context.Context, svc sixnet.Service, _ string) error {
+			f, err := os.OpenFile(mark, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			if _, err := f.WriteString("expects " + svc.ExpectHeadURL + "\n"); err != nil || svc.ExpectHeadURL != "" {
+				return err
+			}
+			return &supervise.UnconfirmedHeadError{StateDir: svc.Product.StateDir, NodeID: joinedNode, HeadURL: "https://head.example"}
+		}
 	}
 	os.Args = append([]string{"6net"}, strings.Split(args, "\n")...)
 	main()
@@ -661,25 +687,40 @@ func TestAHangupClosesADaemonThatNohupDidNotStart(t *testing.T) {
 }
 
 // A question ends when the terminal it was asked on is gone, whether or not the
-// command is told of that by a hangup, and that is no agreement.
+// command is told of that by a hangup, and that is no agreement. An install is
+// never told.
 func TestAQuestionEndsWithItsTerminal(t *testing.T) {
-	for name, under := range map[string][]string{"told": nil, "not told": {"sh", "-c", `trap "" HUP; exec "$@"`, "sh"}} {
+	unheard := []string{"sh", "-c", `trap "" HUP; exec "$@"`, "sh"}
+	for name, is := range map[string]struct {
+		under         []string
+		command, says string
+	}{
+		"told":                                  {nil, "leave", "nothing was removed"},
+		"not told":                              {unheard, "leave", "nothing was removed"},
+		"install":                               {nil, "install", "declined, and nothing was changed"},
+		"install, started with hangups ignored": {unheard, "install", "declined, and nothing was changed"},
+	} {
 		t.Run(name, func(t *testing.T) {
+			installed := filepath.Join(t.TempDir(), "installs")
 			dir, store, was := onSixnet(t)
 			addClaim(t, store, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-2"})
 			ours, theirs := openTerminal(t)
-			p := startProgram(t, under, func(c *exec.Cmd) {
+			p := startProgram(t, is.under, func(c *exec.Cmd) {
+				c.Env = append(c.Env, installAsks+"="+installed)
 				c.Stdin = theirs
 				c.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
-			}, "leave", "--state-dir", dir)
+			}, is.command, "--state-dir", dir)
 			mustDo(t, theirs.Close())
 			p.within(t, "the question", func() bool { return strings.Contains(p.says.String(), "[y/N]") })
 			// Typed and not entered: it is not an answer.
 			_, err := ours.WriteString("y")
 			mustDo(t, err)
 			mustDo(t, ours.Close())
-			if code := p.ends(t); code != 1 || !strings.Contains(p.says.String(), "nothing was removed") {
+			if code := p.ends(t); code != 1 || !strings.Contains(p.says.String(), is.says) {
 				t.Errorf("exit %d: %s", code, p.says)
+			}
+			if got, err := os.ReadFile(installed); is.command == "install" && (err != nil || string(got) != "expects \n") {
+				t.Errorf("the installs: %q, %v", got, err)
 			}
 			untouched(t, store, was)
 		})
