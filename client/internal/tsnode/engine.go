@@ -303,7 +303,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	}
 	// Not tailscaled's: only the overlay's own addresses, routes and resolver
 	// reach the machine, whatever the head names (overlayonly.go).
-	rtr = overlayRouter{rtr}
+	rtr = &overlayRouter{Router: rtr, logf: logf}
 	undo = append(undo, func() { rtr.Close() })
 
 	osDNS, err := dns.NewOSConfigurator(logf, sys.HealthTracker.Get(), bus, sys.PolicyClientOrDefault(), sys.ControlKnobs(), devName)
@@ -332,8 +332,8 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 		OnNoPeer: onNoPeer,
 	})
 	if err != nil {
-		// A failed engine has closed its TUN wrapper, and with it dev; the undo
-		// closes dev again, which wireguard-go's closeOnce makes harmless.
+		// A failed engine closes nothing that it was given. The undo closes the
+		// router and dev, and the interface goes with dev.
 		return nil, fmt.Errorf("tsnode: the engine: %w", err)
 	}
 	sys.Set(engine)
