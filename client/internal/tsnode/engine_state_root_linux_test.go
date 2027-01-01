@@ -114,3 +114,24 @@ func TestAJoinedNodeStartsInInterfaceModeOnItsIdentityAlone(t *testing.T) {
 		t.Errorf("there is %q, want the engine's directory and nothing beside it", names)
 	}
 }
+
+// A first join in interface mode presents the key it was given: the head here
+// takes no node without it.
+func TestANodeJoinedInInterfaceModePresentsItsKey(t *testing.T) {
+	if os.Geteuid() != 0 || !tsnode.JoinAsked || tsnode.NoTablesHere {
+		t.Skip("needs root and nf_tables, and OVERLAY_INGRESS_JOIN=1 on a machine that is thrown away")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	head := tsnodetest.NewHead(t)
+	head.RequiresKey()
+	node, err := tsnode.Up(ctx, tsnode.Options{ControlURL: head.URL, AuthKey: "test", Hostname: "device",
+		Dir: filepath.Join(t.TempDir(), "tailscale"), Interface: true, Warnf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	if at, err := node.AdoptAddresses(ctx); err != nil || len(at) == 0 {
+		t.Errorf("it came up at %v (%v), want an address", at, err)
+	}
+}

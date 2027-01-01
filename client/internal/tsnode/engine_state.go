@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -15,6 +16,7 @@ import (
 
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnlocal"
+	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 )
 
@@ -35,7 +37,8 @@ import (
 // directory's (profile-data/<id>), so it is taken only as the engine makes it.
 
 // ErrEngineState is a start in interface mode on a state directory whose engine
-// state does not hold an identity the engine could have written. The engine is
+// state does not hold an identity the engine could have written, or whose
+// engine directory is a link or not a directory. The engine is
 // not started on it, and nothing in it is changed. A start that is tried again
 // finds the same, so it is for a person: the sentence says what is wrong, and
 // the remedy.
@@ -52,16 +55,21 @@ const (
 // removedNamed is how many of the things that were removed are named.
 const removedNamed = 20
 
+// maxEngineState is more than any state file the engine writes. A start reads
+// no more than that into memory.
+const maxEngineState = 16 << 20
+
 // identityOnly has the engine's directory dir hold this node's identity and
 // nothing else. rejoin says that the identity has to be there: the node has no
 // key to join with.
 //
 // The state file is written only where something in it has to go. Every step is
-// taken inside dir and follows no symbolic link in it.
+// taken inside dir and follows no symbolic link in it, and dir is itself a
+// directory and not a link: only the engine's own is emptied.
 func identityOnly(dir string, rejoin bool, warnf func(string, ...any)) error {
-	root, err := os.OpenRoot(dir)
+	root, err := openEngineDir(dir)
 	if err != nil {
-		return fmt.Errorf("tsnode: the engine's state: %w", err)
+		return err
 	}
 	defer root.Close()
 
@@ -81,7 +89,9 @@ func identityOnly(dir string, rejoin bool, warnf func(string, ...any)) error {
 	}
 	for _, entry := range names {
 		name := entry.Name()
-		if name == stateFile {
+		// A state file with nothing in it, which the engine's store does not
+		// open, goes too.
+		if name == stateFile && held != nil {
 			continue
 		}
 		// A link is removed, and not what it leads to.
@@ -98,7 +108,7 @@ func identityOnly(dir string, rejoin bool, warnf func(string, ...any)) error {
 		}
 		for _, name := range slices.Sorted(maps.Keys(held)) {
 			if _, kept := identity[name]; !kept && !servesNothing(name, held[name]) {
-				removed = append(removed, strconv.Quote(string(name))+" in "+stateFile)
+				removed = append(removed, strconv.Quote(shortened(string(name)))+" in "+stateFile)
 			}
 		}
 	}
@@ -110,6 +120,28 @@ func identityOnly(dir string, rejoin bool, warnf func(string, ...any)) error {
 		warnf("removed from %q what an interface-mode start does not use: %s%s", dir, strings.Join(removed, ", "), more)
 	}
 	return nil
+}
+
+// openEngineDir opens the engine's directory, and refuses a link in its place.
+func openEngineDir(dir string) (*os.Root, error) {
+	named, err := os.Lstat(filepath.Clean(dir)) // a last slash would follow a link
+	if err != nil {
+		return nil, fmt.Errorf("tsnode: the engine's state: %w", err)
+	}
+	if !named.IsDir() {
+		return nil, fmt.Errorf("tsnode: %w: %q is a link or not a directory, and a start in interface mode removes what is in the engine's directory. Nothing was changed. Put the directory itself there",
+			ErrEngineState, dir)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("tsnode: the engine's state: %w", err)
+	}
+	// What was opened is what was looked at.
+	if opened, err := root.Stat("."); err != nil || !os.SameFile(named, opened) {
+		root.Close()
+		return nil, fmt.Errorf("tsnode: the engine's state: %q was changed as it was opened (%v)", dir, err)
+	}
+	return root, nil
 }
 
 // notAnIdentity is what is wrong with a state file that holds none.
@@ -131,7 +163,7 @@ func refusedState(dir string, err error) error {
 // its directory as it runs: a cached netmap, a log, or a state file it did not
 // finish writing.
 func leftByEngine(name string) bool {
-	return name == "profile-data" || strings.HasPrefix(name, "tailscaled.log") ||
+	return name == stateFile || name == "profile-data" || strings.HasPrefix(name, "tailscaled.log") ||
 		strings.HasPrefix(name, "sockstats.log") || strings.HasPrefix(name, stateFile+".tmp")
 }
 
@@ -149,7 +181,7 @@ func servesNothing(name ipn.StateKey, value []byte) bool {
 }
 
 // readEngineState is the engine's state file as the engine's own store reads
-// it. One that is not there, or is empty, holds nothing.
+// it. One that is not there, or is empty, holds nothing, which is nil.
 func readEngineState(root *os.Root) (map[ipn.StateKey][]byte, error) {
 	info, err := root.Lstat(stateFile)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -160,9 +192,17 @@ func readEngineState(root *os.Root) (map[ipn.StateKey][]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, notAnIdentity{errors.New("it is not a regular file")}
 	}
-	raw, err := root.ReadFile(stateFile)
+	f, err := root.Open(stateFile)
 	if err != nil {
 		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxEngineState+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxEngineState {
+		return nil, notAnIdentity{fmt.Errorf("it is larger than %d bytes, and the engine writes none that is", maxEngineState)}
 	}
 	if len(raw) == 0 {
 		return nil, nil
@@ -174,17 +214,35 @@ func readEngineState(root *os.Root) (map[ipn.StateKey][]byte, error) {
 	return held, nil
 }
 
+// keyBlock is the engine's persist.Persist, the key block of a profile, but for
+// its AttestationKey: one that cannot be read is no reason for the engine not to
+// start, and any other field that cannot be is.
+type keyBlock struct {
+	PrivateNodeKey        key.NodePrivate
+	OldPrivateNodeKey     key.NodePrivate
+	UserProfile           tailcfg.UserProfile
+	NetworkLockKey        key.NLPrivate
+	NodeID                tailcfg.StableNodeID
+	DisallowedTKAStateIDs []string
+}
+
 // identityIn is the identity in held, and nothing else of it, or a notAnIdentity.
 //
 // Where held has nothing beside the identity it is answered as it is. What else
 // is in the current profile is then left there, and is no reason to write the
 // file again: the start replaces all of it but the node's keys (startBackend).
+// Prefs the engine cannot read are taken out, as it would not come to a start.
 //
 // With no current profile there is no identity yet, and only the machine's key
 // is kept. That is a first join's; a rejoin is refused.
 func identityIn(held map[ipn.StateKey][]byte, rejoin bool) (map[ipn.StateKey][]byte, error) {
 	identity := map[ipn.StateKey][]byte{}
-	if machine, ok := held[ipn.MachineKeyStateKey]; ok {
+	machine, hasMachine := held[ipn.MachineKeyStateKey]
+	if hasMachine {
+		var k key.MachinePrivate
+		if err := k.UnmarshalText(machine); err != nil || k.IsZero() {
+			return nil, notAnIdentity{errors.New("the machine's key in it is not one the engine writes")}
+		}
 		identity[ipn.MachineKeyStateKey] = machine
 	}
 	current := string(held[ipn.CurrentProfileStateKey])
@@ -208,10 +266,16 @@ func identityIn(held map[ipn.StateKey][]byte, rejoin bool) (map[ipn.StateKey][]b
 		return nil, notAnIdentity{fmt.Errorf("its list of profiles has no entry for the current one, %q, as the engine writes one", current)}
 	}
 
-	// The key block is kept as it is written. That it holds a node's key is all
-	// that is asked of it here.
+	// The engine would make a new machine's key beside the node's, and the head
+	// knows the node by both.
+	if !hasMachine {
+		return nil, notAnIdentity{errors.New("it holds a node's profile and no machine's key")}
+	}
+
+	// The key block is kept as it is written. That the engine can read it, and
+	// that it holds a node's key, is all that is asked of it here.
 	var prefs struct{ Config json.RawMessage }
-	var keys struct{ PrivateNodeKey key.NodePrivate }
+	var keys keyBlock
 	if err := json.Unmarshal(held[ipn.StateKey(current)], &prefs); err != nil {
 		return nil, notAnIdentity{fmt.Errorf("its current profile, %q, is not in the form the engine writes: %w", current, err)}
 	}
@@ -227,7 +291,8 @@ func identityIn(held map[ipn.StateKey][]byte, rejoin bool) (map[ipn.StateKey][]b
 	identity[ipn.CurrentProfileStateKey] = held[ipn.CurrentProfileStateKey]
 	identity[ipn.KnownProfilesStateKey] = held[ipn.KnownProfilesStateKey]
 	identity[ipn.StateKey(current)] = held[ipn.StateKey(current)]
-	if len(profiles) == 1 && len(identity) == len(held) {
+	readable := ipn.PrefsFromBytes(held[ipn.StateKey(current)], ipn.NewPrefs()) == nil
+	if len(profiles) == 1 && len(identity) == len(held) && readable {
 		return identity, nil
 	}
 	var err error

@@ -533,7 +533,23 @@ func fillOtherThan(t *testing.T, name string, v, other reflect.Value) {
 	if !fill(v) {
 		t.Fatalf("no way is known here to fill %s, a %s: say one in fill", name, v.Type())
 	}
-	if reflect.DeepEqual(v.Interface(), other.Interface()) {
+	makeOther(t, name, v, other)
+}
+
+// makeOther has v, which is filled, differ from other, and in a struct each
+// field from the same one of other.
+func makeOther(t *testing.T, name string, v, other reflect.Value) {
+	t.Helper()
+	parts := 0
+	if v.Kind() == reflect.Struct {
+		for _, field := range reflect.VisibleFields(v.Type()) {
+			if field.IsExported() {
+				makeOther(t, name+"."+field.Name, v.FieldByIndex(field.Index), other.FieldByIndex(field.Index))
+				parts++
+			}
+		}
+	}
+	if parts == 0 && reflect.DeepEqual(v.Interface(), other.Interface()) {
 		if v.Kind() != reflect.Bool {
 			t.Fatalf("%s is filled with %v, which the start sets", name, v)
 		}

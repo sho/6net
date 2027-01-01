@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -68,7 +69,7 @@ func TestTheLibraryNeverEndsTheProcess(t *testing.T) {
 				return err
 			}
 			read++
-			named := map[string][]string{}
+			named, helper := map[string][]string{}, false
 			for _, spec := range file.Imports {
 				of, _ := strconv.Unquote(spec.Path.Value)
 				name := filepath.Base(of)
@@ -76,16 +77,26 @@ func TestTheLibraryNeverEndsTheProcess(t *testing.T) {
 					name = spec.Name.Name
 				}
 				named[name] = ends[of]
+				// A helper of tests' has a Fatal that is the test's.
+				helper = helper || of == "testing"
 			}
 			ast.Inspect(file, func(n ast.Node) bool {
-				if sel, ok := n.(*ast.SelectorExpr); ok {
-					if of, ok := sel.X.(*ast.Ident); ok {
-						for _, end := range named[of.Name] {
-							if sel.Sel.Name == end {
-								t.Errorf("%s: %s.%s ends the process", files.Position(n.Pos()), of.Name, end)
-							}
+				sel, ok := n.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				of, _ := sel.X.(*ast.Ident)
+				if of != nil {
+					if ending, imported := named[of.Name]; imported {
+						if slices.Contains(ending, sel.Sel.Name) {
+							t.Errorf("%s: %s.%s ends the process", files.Position(n.Pos()), of.Name, sel.Sel.Name)
 						}
+						return true
 					}
+				}
+				// Not a package's: a value's, and a logger's has the same names.
+				if !helper && slices.Contains(ends["log"], sel.Sel.Name) {
+					t.Errorf("%s: %s of a logger ends the process", files.Position(n.Pos()), sel.Sel.Name)
 				}
 				return true
 			})
