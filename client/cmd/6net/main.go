@@ -140,7 +140,7 @@ func help(out io.Writer, name string, f *flag.FlagSet) int {
 }
 
 func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer) int {
-	return runWithDeps(ctx, args, in, out, stderr, sixnet.Service.CheckOwner, defaultAccountDeps(stderr))
+	return runWithDeps(ctx, args, in, out, stderr, thisMachine.owner, defaultAccountDeps(stderr))
 }
 
 func runWithDeps(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer, checkOwner func(sixnet.Service) error, acctDeps accountDeps) int {
@@ -325,7 +325,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		if !iface {
 			return bad
 		}
-		return svc.Cleanup()
+		return thisMachine.cleanup(svc)
 	case "install":
 		return installSays(installService(ctx, svc, place))
 	case "uninstall":

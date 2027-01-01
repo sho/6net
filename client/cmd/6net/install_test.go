@@ -155,14 +155,12 @@ func TestInstallSaysWhatA6netUserCanDoAboutAUsedEnrollment(t *testing.T) {
 // which is a usage error before anything is installed.
 func TestTheInstallCommandNeverNamesAReplaceFlag(t *testing.T) {
 	t.Setenv("SIXNET_STATE_DIR", t.TempDir())
-	asked := 0
+	asked, was := 0, installService
 	installService = func(_ context.Context, svc sixnet.Service, _ string) error {
 		asked++
 		return &supervise.WouldReplaceError{StateDir: svc.Product.StateDir, NodeID: "node_01", Offered: svc.Product.StateDir, ExpiresAt: "2026-09-06T12:00:00Z"}
 	}
-	defer func() {
-		installService = func(ctx context.Context, svc sixnet.Service, place string) error { return svc.Install(ctx, place) }
-	}()
+	defer func() { installService = was }()
 
 	var out bytes.Buffer
 	code := run(t.Context(), []string{"install"}, nil, &out, &out)

@@ -315,9 +315,6 @@ func TestTheStrictSwitchIsRefusedInUserspaceMode(t *testing.T) {
 // names what can be done. Where the filter can be had, the same join gets as
 // far as writing the enrollment.
 func TestJoinRefusedForWantOfTheIngressFilterWritesNothing(t *testing.T) {
-	if (sixnet.Service{Product: sixnet.DefaultProduct()}).Installed() {
-		t.Skip("6net is installed on this machine, and a join here is refused for that first")
-	}
 	server := httptest.NewTLSServer(nil)
 	defer server.Close()
 	raw, err := json.Marshal(map[string]any{"enrollment": state.Enrollment{
@@ -576,6 +573,7 @@ func TestServeExitsThreeOnceRevokedAndStatusSaysSo(t *testing.T) {
 func TestARefusedDaemonSaysToStartItAgain(t *testing.T) {
 	was := runClient
 	t.Cleanup(func() { runClient = was })
+	t.Setenv("PATH", os.Getenv("PATH")) // A start in interface mode changes it.
 	const says = ". Where a service runs this daemon, start it again once that is mended by hand\n"
 	usage := func(err error) error { return exitcodes.Wrap(exitcodes.Usage, err) }
 	for what, tc := range map[string]struct {

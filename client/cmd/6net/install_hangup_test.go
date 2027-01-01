@@ -17,7 +17,7 @@ func TestAnInstallGoesOnAfterAHangup(t *testing.T) {
 	}
 	lost := []os.Signal{syscall.SIGHUP, syscall.SIGPIPE}
 	t.Cleanup(func() { signal.Reset(lost...) })
-	if err := installService(t.Context(), sixnet.Service{}, ""); err == nil {
+	if err := realInstall(t.Context(), sixnet.Service{}, ""); err == nil {
 		t.Fatal("an install by an account that is not root passed")
 	}
 	for _, s := range lost {

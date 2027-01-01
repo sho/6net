@@ -16,7 +16,6 @@ import (
 	"github.com/sho/6net/client/internal/accountscli"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/supervise"
-	"github.com/sho/6net/client/sixnet"
 )
 
 // `leave` and `logout` on a machine systemd runs, over a service whose
@@ -149,9 +148,7 @@ func TestRealSystemdLeaveAndLogoutGoOnOverADaemonThatHoldsNoLock(t *testing.T) {
 			// What the command asks the machine is the machine's own answer.
 			was := thisMachine
 			t.Cleanup(func() { thisMachine = was })
-			thisMachine.installed = sixnet.Service.Installed
-			thisMachine.supervises = sixnet.Service.Supervises
-			thisMachine.uninstall = func(ctx context.Context, svc sixnet.Service) error { return svc.Uninstall(ctx) }
+			thisMachine = realMachine
 
 			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 			defer cancel()
