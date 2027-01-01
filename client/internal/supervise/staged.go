@@ -567,7 +567,11 @@ func installChanged(ctx context.Context, opts Options, runner Runner, p platform
 		free()
 		return nil, r.unchanged(err, "Run install again once that is put right.")
 	} else if err != nil {
-		return nil, leftDown(err, fmt.Sprintf("An install that is run again once that is put right gives %s the rest and starts it.", w.goes.account()))
+		again := fmt.Sprintf("An install that is run again once that is put right gives %s the rest and starts it.", w.goes.account())
+		if r.took != nil && r.took.keeps != nil && r.took.keeps.head != nil {
+			again += " Tell it again which control server to expect."
+		}
+		return nil, leftDown(err, again)
 	}
 	leadsThere := func() error {
 		if err := occupied.Held(); err != nil {

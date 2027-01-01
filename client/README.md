@@ -1844,7 +1844,7 @@ it in new files of root's. What it does not know is not carried over.
 | Name | What the install does |
 | --- | --- |
 | `node.json` | Keeps the identity, its keys, its addresses and the control server. The network's configuration is sent to the daemon again |
-| `enrollment.json` | Keeps an enrollment that waits for a daemon and has not run out, where there is no identity |
+| `enrollment.json` | Keeps an enrollment that waits for a daemon, where there is no identity. Removes one that has run out, and says so |
 | `claims.json` | Keeps the record of who the device was given to |
 | `mode.json` | Records that the node ran in userspace mode until now |
 | `status.json` | Keeps the address a release is told of, and nothing of how the daemon was. `6net status` says that the daemon has not written a status yet until root's has |
@@ -3867,9 +3867,10 @@ identity in another way sets `Options.AllowUnenrolled`, and the install then
 does all it does elsewhere and stages nothing. An enrollment that has run out,
 or one on offer with no more than a minute left, then counts as none: another
 that is on offer, or is staged, is used. It is left where it is, with a line that
-says it was not used. One in the state directory goes to the daemon's account with
-the directory, and is as it was otherwise. Where there is no state directory the
-install makes it. `6net install` does not set the option.
+says it was not used. One in the state directory goes to the service user with the
+directory, and is as it was otherwise. Where the directory goes from that account
+to root, one that has run out is removed, with a line that says so. Where there is
+no state directory the install makes it. `6net install` does not set the option.
 
 A state directory whose path goes through a link in `/proc` that leads each
 process to something of its own is refused on Linux at step 1, by every

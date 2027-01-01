@@ -22,6 +22,8 @@ func KeptEngineState(raw []byte, stateDir string, node *state.Node, enrollment *
 	if err != nil {
 		return nil, err
 	}
+	// So that these are all the options of that start. What is kept does not turn on
+	// this one today.
 	env.Interface = true
 	return tsnode.KeptEngineState(raw, options(env, log.Printf, nil))
 }

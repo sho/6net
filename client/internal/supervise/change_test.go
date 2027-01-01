@@ -814,6 +814,10 @@ func TestAChangeThatFailsPartWayIsFinishedByTheNextInstall(t *testing.T) {
 				if !strings.Contains(strings.ToLower(err.Error()), "run install again") && !strings.Contains(err.Error(), "run the same command again") && !strings.Contains(err.Error(), "install that is run again") {
 					t.Errorf("it does not say what to do: %v", err)
 				}
+				// The directory is the service user's again, and so is asked about.
+				if got, want := strings.HasSuffix(err.Error(), "An install that is run again once that is put right gives root the rest and starts it. Tell it again which control server to expect."), m.to == 0 && !staged && name == "something in it cannot be given"; got != want {
+					t.Errorf("that it is to be told the control server again is said: %t, want %t: %v", got, want, err)
+				}
 				if wasRun(m.runner, m.c.resume) {
 					t.Errorf("the service was started again: %q", m.runner.argv())
 				}

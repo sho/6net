@@ -176,7 +176,8 @@ type Options struct {
 	// so does one on offer that is about to, with no more than a minute left: it is
 	// left where it is, with the bytes, the name and the mode it has, and a line on
 	// Out says that it was not used. One in the state directory goes to the service
-	// user with the directory, and is removed where the directory goes to root.
+	// user with the directory, and is removed where the directory goes to root,
+	// which a line on Out says too.
 	// Another that is on offer, or is staged, is used as if the first were not
 	// there. Any other is staged as in any install. An identity that cannot be read
 	// is refused with the option as without it.

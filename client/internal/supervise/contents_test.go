@@ -492,22 +492,35 @@ func TestAJoinThatHadBegunGoesOnAsRoot(t *testing.T) {
 	}
 }
 
-// Beside an identity that is kept, an enrollment that has run out is dropped with
-// the rest.
-func TestAnEnrollmentBesideAnIdentityIsDropped(t *testing.T) {
-	m := changes(t)
-	old := mintedEnrollment()
-	old.ExpiresAt = "2026-01-01T00:00:00Z"
-	save(t, m.opts.StateDir, old)
-	belongs(serviceUID, filepath.Join(m.opts.StateDir, "enrollment.json"))
-	must(t, Install(t.Context(), m.opts, m.runner))
-	m.finished(t)
-	whole(t, m.opts.StateDir, m.node)
-	if _, err := os.Lstat(filepath.Join(m.opts.StateDir, "enrollment.json")); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("the enrollment: %v, want it gone", err)
-	}
-	if want := "dropped what this program had kept there: enrollment.json, status.json\n"; !strings.Contains(m.said.String(), want) {
-		t.Errorf("it said\n%s\nwant\n%s", m.said, want)
+// An enrollment that has run out is not kept, beside an identity or with none, and
+// one line says that it was removed and no more of it.
+func TestAnEnrollmentThatHasRunOutIsRemoved(t *testing.T) {
+	for name, identity := range map[string]bool{"beside an identity": true, "on a machine with none": false} {
+		t.Run(name, func(t *testing.T) {
+			m := changes(t)
+			at := filepath.Join(m.opts.StateDir, "enrollment.json")
+			old := mintedEnrollment()
+			old.ExpiresAt = "2026-01-01T00:00:00Z"
+			save(t, m.opts.StateDir, old)
+			belongs(serviceUID, at)
+			if !identity {
+				must(t, os.Remove(filepath.Join(m.opts.StateDir, "node.json")))
+				m.opts.AllowUnenrolled = true
+				// Nothing is kept that names a control server, so none is asked about.
+				m.opts.ExpectHeadURL = ""
+			}
+			must(t, Install(t.Context(), m.opts, m.runner))
+			m.finished(t)
+			if identity {
+				whole(t, m.opts.StateDir, m.node)
+			}
+			if _, err := os.Lstat(at); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the enrollment: %v, want it gone", err)
+			}
+			if want := "removed an enrollment that had run out from " + m.opts.StateDir + "\n"; strings.Count(m.said.String(), want) != 1 || strings.Contains(m.said.String(), "enrollment.json") {
+				t.Errorf("it said\n%s\nwant once, and nothing else of the file\n%s", m.said, want)
+			}
+		})
 	}
 }
 

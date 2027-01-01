@@ -144,9 +144,11 @@ type whatIsKept struct {
 	// puts one there itself.
 	enrollment *state.Enrollment
 	staged     bool
-	claims     []state.Claim
-	claimed    bool
-	update     *state.UpdateStatus
+	// ranOut says that there was one that had run out, which is not kept.
+	ranOut  bool
+	claims  []state.Claim
+	claimed bool
+	update  *state.UpdateStatus
 	// mode is how root's own daemon last ran (rootsMode), and nil for none.
 	mode *state.Mode
 	// engine is the engine's state file, and nil for none.
@@ -205,6 +207,7 @@ func (o Options) readKept(d *daemonsAccount, dir *os.File, staged *staging, user
 			return nil, unfit("the enrollment", err)
 		}
 	}
+	c.ranOut = waits && staged == nil && !unexpired(waiting, o.Now())
 	switch {
 	case staged != nil:
 		if !late {
@@ -243,7 +246,7 @@ func (o Options) readKept(d *daemonsAccount, dir *os.File, staged *staging, user
 			}
 			break
 		}
-		if !waits || !unexpired(waiting, o.Now()) {
+		if !waits || c.ranOut {
 			break
 		}
 		if waiting, err = enroll.KeptEnrollment(waiting); err != nil {
@@ -421,7 +424,12 @@ func (t *taking) anew() error {
 	if err := t.spare(true); err != nil {
 		return err
 	}
-	if !c.staged {
+	if c.ranOut {
+		if err := own.RemoveOwn("enrollment.json"); err != nil {
+			return err
+		}
+		fmt.Fprintf(t.g.out, "removed an enrollment that had run out from %s\n", terminal.Text(t.g.top))
+	} else if !c.staged {
 		if err := write("enrollment.json", c.enrollment != nil, func() error { return own.EnrollmentAnew(*c.enrollment) }); err != nil {
 			return err
 		}
