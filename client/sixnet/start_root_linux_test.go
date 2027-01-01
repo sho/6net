@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/sixnet/supervise"
@@ -96,6 +98,74 @@ func TestRootStartsWithAnInterfaceOnlyWhereTheStateIsRoots(t *testing.T) {
 				}
 			}
 		})
+	}
+
+	// What is root's, and is not a plain file by the name of one. A daemon that
+	// opened the pipe would wait on it.
+	for what, put := range map[string]func(at, theirs string) error{
+		"a link to the user's file": func(at, theirs string) error { return os.Symlink(theirs, at) },
+		"a link to a file of root's": func(at, theirs string) error {
+			return errors.Join(os.WriteFile(at+".real", []byte("{}"), 0o600), os.Symlink(at+".real", at))
+		},
+		"a pipe": func(at, _ string) error { return unix.Mkfifo(at, 0o600) },
+	} {
+		for _, name := range []string{"node.json", "status.json", "tailscale"} {
+			t.Run("root's "+what+" for "+name, func(t *testing.T) {
+				dir, theirs := t.TempDir(), filepath.Join(t.TempDir(), "theirs")
+				if err := errors.Join(os.Chmod(dir, 0o711), os.WriteFile(theirs, []byte("{}"), 0o600), os.Lchown(theirs, user, user)); err != nil {
+					t.Fatal(err)
+				}
+				if err := put(filepath.Join(dir, name), theirs); err != nil {
+					t.Fatal(err)
+				}
+				asked := supervise.CheckStart(supervise.Options{StateDir: dir, Interface: true})
+				err := start(dir, true)
+				var of *state.NotRootsError
+				if !errors.As(err, &of) || of.Path != filepath.Join(dir, name) || of.Fault != state.FaultKind || of.UID != 0 {
+					t.Fatalf("the start = %v, want it refused for what the thing is", err)
+				}
+				if code, _ := exitcodes.Of(err); code != exitcodes.Usage || asked == nil || asked.Error() != err.Error() {
+					t.Errorf("the start = %v, with the code %d, and CheckStart = %v", err, code, asked)
+				}
+				if _, err := os.Lstat(filepath.Join(dir, ".lock")); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("the lock file: %v, want none", err)
+				}
+			})
+		}
+	}
+
+	// Files of two accounts beside each other: each of the user's is named in
+	// turn, and once all is root's the daemon has the directory.
+	mixed := t.TempDir()
+	if err := errors.Join(os.Chmod(mixed, 0o711), os.MkdirAll(filepath.Join(mixed, "tailscale", "profile-data"), 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	users := []string{"claims.json", "mode.json", "tailscale/profile-data", "tailscale/tailscaled.state"}
+	for _, name := range append([]string{"status.json", "netcheck.json", "tailscale/derpmap.cached.json"}, users...) {
+		if name != "tailscale/profile-data" {
+			if err := os.WriteFile(filepath.Join(mixed, name), []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, name := range users {
+		if err := os.Lchown(filepath.Join(mixed, name), user, user); err != nil {
+			t.Fatal(err)
+		}
+	}
+	named := map[string]bool{}
+	for range users {
+		var of *state.NotRootsError
+		if err := start(mixed, true); !errors.As(err, &of) || of.Fault != state.FaultOwner || of.UID != user {
+			t.Fatalf("the start on files of two accounts = %v", err)
+		}
+		named[of.Path] = true
+		if err := os.Lchown(of.Path, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := start(mixed, true); err == nil || errors.Is(err, ErrStateNotRoots) || len(named) != len(users) {
+		t.Errorf("the start once all is root's = %v, after %v were named", err, named)
 	}
 
 	// A directory that is root's and that others may write in.

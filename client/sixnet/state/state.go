@@ -13,6 +13,16 @@ const (
 	// TSNetDir is the subdirectory inside a state directory where tsnet keeps
 	// its own node key state.
 	TSNetDir = internal.TSNetDir
+
+	// FaultOwner is a thing that belongs to another account than root. An
+	// install (supervise.Install) gives it to root.
+	FaultOwner = internal.FaultOwner
+	// FaultWritable is a thing of root's that its group or others may write to.
+	FaultWritable = internal.FaultWritable
+	// FaultKind is a thing that is not what the client makes by that name: a
+	// link, whoever owns it and wherever it leads, a pipe, or a directory in the
+	// name of a file, say. It is removed by hand.
+	FaultKind = internal.FaultKind
 )
 
 var (
@@ -80,6 +90,19 @@ type (
 	// OtherOwnerError is a state directory that belongs to another account
 	// (UID) than the one the program runs as (errors.As).
 	OtherOwnerError = internal.OtherOwnerError
+	// NotRootsError is sixnet.ErrStateNotRoots, with the first thing the start
+	// is refused for (errors.As): its Path, what is wrong with it (Fault), the
+	// account it belongs to (UID) and, for FaultWritable and FaultKind, its
+	// Mode. Where the thing is the state directory itself the error is an
+	// OtherOwnerError too.
+	//
+	// Path is as it was found, and under `tailscale` may be a name another
+	// account chose: put it through sixnet.SanitizeTerminal before a terminal
+	// has it. Error has done so.
+	NotRootsError = internal.NotRootsError
+	// NotRootsFault is what is wrong with the thing a NotRootsError names:
+	// FaultOwner, FaultWritable or FaultKind.
+	NotRootsFault = internal.NotRootsFault
 
 	Store               = internal.Store
 	Node                = internal.Node

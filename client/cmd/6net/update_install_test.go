@@ -255,7 +255,8 @@ func TestStatusNamesAnUpdateThatWasNotConfirmedAndUpdateFinishesIt(t *testing.T)
 	out, code := cli(t, "status")
 	want := "\nupdate not confirmed\n" +
 		"  this is 0.4.0, put here at 2026-12-28 03:04 UTC by an update from 0.3.4 that has not seen the daemon come up on it\n" +
-		"  unless that update is still running, finish it or put 0.3.4 back with: sudo 6net update\n"
+		"  unless that update is still running, run: sudo 6net update\n" +
+		"  it confirms 0.4.0, puts 0.3.4 back, or says what to do first\n"
 	if code != 0 || !strings.HasSuffix(out, want) {
 		t.Fatalf("status exited %d:\n%s\nwant it to end:\n%s", code, out, want)
 	}
@@ -341,6 +342,101 @@ func TestUpdateLeavesADaemonThatWouldNotStartAgain(t *testing.T) {
 		t.Errorf("the service was restarted %d time(s) and watched for %q:\n%s", service.restarts, service.waited, out)
 	}
 	unchanged(t, self)
+}
+
+// unitOf installs the service's unit for dir in a directory of the test's, with
+// an interface or without.
+func unitOf(t *testing.T, p sixnet.ProductConfig, iface bool) {
+	t.Helper()
+	p = p.Resolve()
+	unit := supervise.Unit{Label: p.Label, BinaryPath: "/usr/local/bin/6net", StateDir: p.StateDir, LogDir: p.LogDir, Interface: iface}
+	render, at := supervise.RenderSystemd, "etc/systemd/system/6net-connector.service"
+	if runtime.GOOS == "darwin" {
+		render, at = supervise.RenderLaunchd, "Library/LaunchDaemons/"+p.Label+".plist"
+	}
+	text, err := render(unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	at = filepath.Join(root, at)
+	if err := errors.Join(os.MkdirAll(filepath.Dir(at), 0o755), os.WriteFile(at, []byte(text), 0o644)); err != nil {
+		t.Fatal(err)
+	}
+	old := unitRoot
+	unitRoot = root
+	t.Cleanup(func() { unitRoot = old })
+	if !supervise.UnitInstalled(runtime.GOOS, root, p.Label) {
+		t.Fatalf("no unit is installed by the name %s", p.Label)
+	}
+}
+
+// What the update asks of the machine's own service is asked as its unit has it:
+// of a daemon with an interface, and of no other. And what watches that service
+// after a restart asks the same.
+func TestTheInstalledServiceIsAskedAsItsUnitHasIt(t *testing.T) {
+	machines := host // Before anything stands in for it.
+	dir, _ := notRoots(t)
+	p := sixnet.DefaultProduct()
+	p.StateDir = dir
+	for _, iface := range []bool{true, false} {
+		unitOf(t, p, iface)
+		service, ok := machines.service(p, io.Discard).(supervised)
+		if !ok || service.starts == nil {
+			t.Fatal("the installed service is not asked whether its daemon refuses its state directory")
+		}
+		// It does not come up, and it has nobody to ask but the directory.
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		defer cancel()
+		service.runner = silent{}
+		for how, err := range map[string]error{"before": machines.starts(p), "after": service.Healthy(ctx, "0.4.0", time.Now())} {
+			if refused := errors.Is(err, sixnet.ErrStateNotRoots); refused != iface {
+				t.Errorf("%s the restart, with an interface %t = %v", how, iface, err)
+			}
+		}
+	}
+}
+
+// silent is a supervisor that answers nothing.
+type silent struct{}
+
+func (silent) Run(context.Context, string, ...string) error { return errors.New("no supervisor") }
+
+// An update that was cut short, whose new daemon refuses its state directory:
+// nothing is finished or taken back, a daemon that runs is left running, and the
+// command says what to run. After that it is confirmed.
+func TestAnUpdateCutShortWaitsForTheInstall(t *testing.T) {
+	self, h := updatable(t)
+	service := &recorder{}
+	h.installed = func(sixnet.ProductConfig) bool { return true }
+	h.service = func(sixnet.ProductConfig, io.Writer) selfupdate.Service { return service }
+	dir, starts := notRoots(t)
+	h.starts = starts
+	if err := errors.Join(os.Rename(self, self+".previous"), os.WriteFile(self, standInClient(t, "0.4.0"), 0o755),
+		os.WriteFile(selfupdate.PendingPath(self), []byte(`{"from":"0.3.4","to":"0.4.0","started":"2026-12-28T03:04:05Z"}`), 0o644)); err != nil {
+		t.Fatal(err)
+	}
+	live(t, "0.4.0", nil)
+	before := beside(t, self)
+
+	out, code := cli(t, "update")
+	if code == 0 || !strings.Contains(out, "nothing was updated") || !strings.Contains(out, "Run `sudo 6net install") {
+		t.Fatalf("update exited %d:\n%s", code, out)
+	}
+	if got := says(t, self); !strings.HasPrefix(got, "6net 0.4.0 ") || service.restarts != 0 || len(service.waited) != 0 || beside(t, self) != before {
+		t.Errorf("the binary in place says %q, the service was restarted %d time(s) and watched for %q, and the directory holds %q", got, service.restarts, service.waited, beside(t, self))
+	}
+	if out, _ := cli(t, "status"); !strings.Contains(out, "update not confirmed") || !strings.Contains(out, "or says what to do first") {
+		t.Errorf("status says:\n%s", out)
+	}
+
+	// The install has given root the directory and started the daemon.
+	if err := os.Remove(filepath.Join(dir, "node.json")); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ = cli(t, "update"); !strings.Contains(out, "the service is running 0.4.0: that update is confirmed") || service.restarts != 0 {
+		t.Errorf("update after the install, with %d restart(s):\n%s", service.restarts, out)
+	}
 }
 
 // refusing is the service of a machine whose new daemon refuses its state

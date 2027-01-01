@@ -131,7 +131,7 @@ type Options struct {
 // it with sixnet.ErrEngineState, also as exitcodes.EnrollRefused. By root on
 // Linux it then starts only on a state directory that is root's and that nobody
 // else may write in (state.ErrOpenDir), in which all that the client keeps is
-// root's too (sixnet.ErrStateNotRoots, as exitcodes.Usage).
+// root's alone too (sixnet.ErrStateNotRoots, as exitcodes.Usage).
 func Run(ctx context.Context, opts Options) error {
 	if err := forward.CheckAllowed(opts.Forward); err != nil {
 		return err

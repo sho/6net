@@ -10,9 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
 	internal "github.com/sho/6net/client/internal/supervise"
+	public "github.com/sho/6net/client/sixnet/state"
 	"github.com/sho/6net/client/sixnet/supervise"
 )
 
@@ -57,6 +60,41 @@ func TestCheckStartAnswersWhatTheDaemonsStartDoes(t *testing.T) {
 		"the identity another account's": {
 			func(_ *testing.T, dir string) (string, string) { return dir, filepath.Join(dir, "node.json") },
 			func(err error) bool { return errors.Is(err, ErrStateNotRoots) },
+		},
+		"a link of root's for the identity": {
+			func(t *testing.T, dir string) (string, string) {
+				at, to := filepath.Join(dir, "node.json"), filepath.Join(t.TempDir(), "node.json")
+				if err := errors.Join(os.Rename(at, to), os.Symlink(to, at)); err != nil {
+					t.Fatal(err)
+				}
+				return dir, to
+			},
+			func(err error) bool {
+				var of *public.NotRootsError
+				return errors.Is(err, ErrStateNotRoots) && errors.As(err, &of) && of.Fault == public.FaultKind && !strings.Contains(err.Error(), "install")
+			},
+		},
+		"a pipe of root's for the identity": {
+			func(t *testing.T, dir string) (string, string) {
+				at := filepath.Join(dir, "node.json")
+				if err := errors.Join(os.Remove(at), unix.Mkfifo(at, 0o600)); err != nil {
+					t.Fatal(err)
+				}
+				return dir, ""
+			},
+			func(err error) bool { return errors.Is(err, ErrStateNotRoots) },
+		},
+		"the identity for others to write": {
+			func(t *testing.T, dir string) (string, string) {
+				if err := os.Chmod(filepath.Join(dir, "node.json"), 0o606); err != nil {
+					t.Fatal(err)
+				}
+				return dir, ""
+			},
+			func(err error) bool {
+				var of *public.NotRootsError
+				return errors.Is(err, ErrStateNotRoots) && errors.As(err, &of) && of.Fault == public.FaultWritable && of.Mode == 0o606
+			},
 		},
 		"the directory another account's": {
 			func(_ *testing.T, dir string) (string, string) { return dir, dir },

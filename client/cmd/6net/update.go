@@ -62,8 +62,10 @@ func updateNotice(status sixnet.Status) string {
 // unconfirmedNotice is what status says when this binary was put here by an
 // update that never saw the daemon come up on it: one that is still running,
 // or one the machine went down under. `6net update` finishes it or takes it
-// back. It is said whatever SIXNET_UPDATE is: it is about this machine, not
-// about a release.
+// back, or changes nothing and says what stands in the way: a service that is
+// not running, or a state directory its daemon would refuse (serviceStarts). It
+// is said whatever SIXNET_UPDATE is: it is about this machine, not about a
+// release.
 func unconfirmedNotice() string {
 	self, err := host.self()
 	if err != nil {
@@ -75,8 +77,9 @@ func unconfirmedNotice() string {
 	}
 	return fmt.Sprintf("\nupdate not confirmed\n"+
 		"  this is %s, put here at %s by an update from %s that has not seen the daemon come up on it\n"+
-		"  unless that update is still running, finish it or put %s back with: sudo 6net update\n",
-		record.To, record.Started.UTC().Format("2006-01-02 15:04 UTC"), record.From, record.From)
+		"  unless that update is still running, run: sudo 6net update\n"+
+		"  it confirms %s, puts %s back, or says what to do first\n",
+		record.To, record.Started.UTC().Format("2006-01-02 15:04 UTC"), record.From, record.To, record.From)
 }
 
 func renderUpdateNotice(notice selfupdate.Notice, off bool, how string) string {
@@ -218,14 +221,19 @@ var host = updateHost{
 }
 
 // serviceStarts asks the daemon's own look at its state directory of the
-// installed service's (supervise.CheckStart). It takes nothing and writes
-// nothing, so the daemon runs on meanwhile.
+// installed service's (supervise.CheckStart), which has an interface or not as
+// its unit says. It takes nothing and writes nothing, so the daemon runs on
+// meanwhile.
 func serviceStarts(p sixnet.ProductConfig) error {
 	return supervise.CheckStart(supervise.Options{
 		Product:   p,
-		Interface: supervise.UnitIsInterface(runtime.GOOS, "/", p.Resolve().Label),
+		Interface: supervise.UnitIsInterface(runtime.GOOS, unitRoot, p.Resolve().Label),
 	})
 }
+
+// unitRoot is where the supervisor's directories are, for serviceStarts. A test
+// stands in a directory of its own.
+var unitRoot = "/"
 
 // supervised is the installed service as the updater sees it.
 type supervised struct {
@@ -371,7 +379,10 @@ func renderCheck(notice selfupdate.Notice, canVerify bool, manifestURL string) s
 // Each refusal comes before anything is fetched, in the order a person can do
 // something about it: a binary something else owns, a build that can verify
 // nothing, an account that may not, a service this binary is not the one for, a
-// state directory the daemon would not start on again.
+// state directory the daemon would not start on again. The last is asked before
+// an update that was cut short is looked at too: that one also ends in a start,
+// or has ended in one that was refused, and what puts the directory right is the
+// install, which starts the daemon as well.
 func install(ctx context.Context, out io.Writer, p sixnet.ProductConfig, c sixnet.Client, verify selfupdate.Verifier, pre bool) error {
 	self, err := host.self()
 	if err != nil {

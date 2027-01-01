@@ -263,8 +263,10 @@ func CheckDirectories(opts Options) error { return internal.CheckDirectories(opt
 // makes it. An error is the start's own, one of:
 //
 //   - sixnet.ErrStateNotRoots: the directory is not root's, or something the
-//     client keeps in it is not. Where it is the directory itself, the error is
-//     a state.OtherOwnerError too (errors.As);
+//     client keeps in it is not, or may be written by more than root, or is not
+//     the plain file or the directory the client makes by that name. It is a
+//     state.NotRootsError (errors.As), which says which. Where it is the
+//     directory itself, the error is a state.OtherOwnerError too;
 //   - state.ErrOpenDir: its group, or everybody, may write in the directory;
 //   - state.ErrLinkedDir: the directory is named by a symbolic link;
 //   - an error with no name of its own, for a path that is not absolute or is

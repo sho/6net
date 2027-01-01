@@ -3,12 +3,19 @@ package state
 import (
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/sho/6net/client/internal/exitcodes"
 )
@@ -155,6 +162,232 @@ func TestAStartWithAnInterfaceTakesNothingOthersMayWriteTo(t *testing.T) {
 	}
 	if err := CheckRootsStart(dir, remedy); err != nil {
 		t.Errorf("CheckRootsStart with a link of root's = %v", err)
+	}
+}
+
+// Each of the client's own names in the directory is a plain file or is missing,
+// and the engine's is a directory or is missing. Anything else there refuses the
+// start, whoever's it is and wherever a link leads, with what it is, and with
+// what to do, which is not the install. Nothing is waited on or opened.
+func TestAStartWithAnInterfaceTakesNothingElseByAFilesName(t *testing.T) {
+	defer AsRootOnLinux(func(path string, _ uint32) uint32 {
+		if strings.Contains(path, "theirs") {
+			return 4242
+		}
+		return 0
+	})()
+	outside := t.TempDir()
+	for _, name := range []string{"roots", "theirs"} {
+		if err := errors.Join(os.Mkdir(filepath.Join(outside, name+"-dir"), 0o700),
+			os.WriteFile(filepath.Join(outside, name), []byte("{}"), 0o600)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := func(to string) func(at string) error {
+		return func(at string) error { return os.Symlink(filepath.Join(outside, to), at) }
+	}
+	for what, tc := range map[string]struct {
+		put  func(at string) error
+		says string
+		mode os.FileMode
+	}{
+		"a link of root's to a file of root's":           {link("roots"), "a symbolic link", os.ModeSymlink},
+		"a link of root's to another account's file":     {link("theirs"), "a symbolic link", os.ModeSymlink},
+		"a link of root's to a directory":                {link("roots-dir"), "a symbolic link", os.ModeSymlink},
+		"a link of root's that leads nowhere":            {link("nowhere"), "a symbolic link", os.ModeSymlink},
+		"a pipe of root's":                               {func(at string) error { return unix.Mkfifo(at, 0o600) }, "a pipe", os.ModeNamedPipe},
+		"a directory in a file's name, or the other way": {nil, "", 0},
+	} {
+		for _, name := range append(Names(), TSNetDir) {
+			dir := kept(t)
+			at := filepath.Join(dir, name)
+			put, says, mode, made := tc.put, tc.says, tc.mode, "a plain file"
+			if name == TSNetDir {
+				made = "a directory"
+			}
+			if put == nil {
+				put, says, mode = func(at string) error { return os.Mkdir(at, 0o700) }, "a directory", os.ModeDir
+				if name == TSNetDir {
+					put, says, mode = func(at string) error { return os.WriteFile(at, nil, 0o600) }, "a plain file", 0
+				}
+			}
+			if err := errors.Join(os.RemoveAll(at), put(at)); err != nil {
+				t.Fatal(err)
+			}
+			before := listed(t, dir)
+			for how, start := range starts(dir) {
+				ran, err := start()
+				var of *NotRootsError
+				if code, _ := exitcodes.Of(err); ran || !errors.Is(err, ErrStateNotRoots) || !errors.As(err, &of) || code != exitcodes.Usage {
+					t.Errorf("%s with %s by the name %s = %t, %v, want ErrStateNotRoots", how, what, name, ran, err)
+					continue
+				}
+				if of.Path != at || of.Fault != FaultKind || of.UID != 0 || of.Mode.Type() != mode {
+					t.Errorf("%s with %s by the name %s has %+v", how, what, name, of)
+				}
+				want := at + " is " + says + ", and a node with an interface starts only where that is " + made + ", which the client makes itself, or is missing. Remove it. Nothing in the directory was changed"
+				if got := err.Error(); got != want {
+					t.Errorf("%s with %s by the name %s says %q, want %q", how, what, name, got, want)
+				}
+			}
+			if after := listed(t, dir); !slices.Equal(before, after) {
+				t.Errorf("with %s by the name %s the directory held %q and holds %q", what, name, before, after)
+			}
+		}
+	}
+
+	// Another account's is refused as what it is, and not as whose.
+	dir := kept(t)
+	at := filepath.Join(dir, nodeFile)
+	if err := errors.Join(os.Remove(at), os.Symlink(filepath.Join(outside, "roots"), at)); err != nil {
+		t.Fatal(err)
+	}
+	defer AsRootOnLinux(func(path string, _ uint32) uint32 {
+		if path == at {
+			return 4242
+		}
+		return 0
+	})()
+	for how, start := range starts(dir) {
+		ran, err := start()
+		var of *NotRootsError
+		if ran || !errors.As(err, &of) || of.Fault != FaultKind || of.UID != 4242 || strings.Contains(err.Error(), remedy) {
+			t.Errorf("%s with another account's link = %t, %v", how, ran, err)
+		}
+	}
+}
+
+// What is at fault can be told from the error, for each fault, by a program
+// that writes its own sentence.
+func TestTheRefusalSaysWhatIsAtFault(t *testing.T) {
+	for name, tc := range map[string]struct {
+		at    string
+		uid   uint32
+		mode  os.FileMode
+		want  NotRootsError
+		other bool
+	}{
+		"another account's file": {at: nodeFile, uid: 4242, want: NotRootsError{Fault: FaultOwner, UID: 4242}},
+		"the directory":          {at: "", uid: 4242, want: NotRootsError{Fault: FaultOwner, UID: 4242}, other: true},
+		"a file others may write to": {at: "tailscale/tailscaled.state", mode: 0o662,
+			want: NotRootsError{Fault: FaultWritable, Mode: 0o662}},
+		"a directory others may write in": {at: "tailscale/profile-data", mode: 0o770,
+			want: NotRootsError{Fault: FaultWritable, Mode: os.ModeDir | 0o770}},
+	} {
+		dir := kept(t)
+		at := filepath.Join(dir, tc.at)
+		if tc.mode != 0 {
+			if err := os.Chmod(at, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		back := AsRootOnLinux(func(path string, _ uint32) uint32 {
+			if path == at {
+				return tc.uid
+			}
+			return 0
+		})
+		t.Cleanup(back)
+		for how, start := range starts(dir) {
+			_, err := start()
+			var of *NotRootsError
+			if !errors.As(err, &of) || !errors.Is(err, ErrStateNotRoots) {
+				t.Errorf("%s with %s = %v, want a NotRootsError", how, name, err)
+				continue
+			}
+			if of.Path != at || of.Fault != tc.want.Fault || of.UID != tc.want.UID || of.Mode != tc.want.Mode {
+				t.Errorf("%s with %s has %+v, want %+v", how, name, of, tc.want)
+			}
+			if other := new(OtherOwnerError); errors.As(err, &other) != tc.other {
+				t.Errorf("%s with %s is the directory's: %t, want %t", how, name, !tc.other, tc.other)
+			}
+		}
+		back()
+	}
+}
+
+// Some of the client's names another account's and some root's, at the top of the
+// directory and under the engine's: the first that is not root's is named, and
+// once none is left the start has the directory.
+func TestAStartWithAnInterfaceOnADirectoryOfTwoAccounts(t *testing.T) {
+	dir := kept(t)
+	theirs := map[string]bool{}
+	for _, name := range []string{statusFile, modeFile, "tailscale/profile-data", "tailscale/profile-data/1/some"} {
+		theirs[filepath.Join(dir, name)] = true
+	}
+	defer AsRootOnLinux(func(path string, _ uint32) uint32 {
+		if theirs[path] {
+			return 4242
+		}
+		return 0
+	})()
+	for _, name := range []string{statusFile, modeFile, "tailscale/profile-data", "tailscale/profile-data/1/some"} {
+		for how, start := range starts(dir) {
+			ran, err := start()
+			var of *NotRootsError
+			if ran || !errors.As(err, &of) || of.Path != filepath.Join(dir, name) || of.Fault != FaultOwner {
+				t.Errorf("%s = %t, %v, want it refused for %s", how, ran, err, name)
+			}
+		}
+		delete(theirs, filepath.Join(dir, name))
+	}
+	for how, start := range starts(dir) {
+		if ran, err := start(); !ran {
+			t.Errorf("%s once all is root's = %v", how, err)
+		}
+	}
+}
+
+// The store makes each of its names as a plain file: nothing in the package
+// makes a link that is followed, a pipe, a device or a socket, and the one
+// directory it makes is the state directory itself.
+func TestTheStoreMakesPlainFilesAlone(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	makesOther := regexp.MustCompile("^(Symlink|Symlinkat|Mkfifo|Mkfifoat|Mknod|Mknodat|Listen|ListenUnix|ListenUnixgram|ListenPacket|Bind|CopyFS)$")
+	makesDirectory := regexp.MustCompile("^Mkdir")
+	var directories []string
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		tree, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(tree, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			s, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if makesOther.MatchString(s.Sel.Name) {
+				t.Errorf("%s calls %s, and a start with an interface takes only plain files by the store's names", file, s.Sel.Name)
+			}
+			if makesDirectory.MatchString(s.Sel.Name) {
+				directories = append(directories, types.ExprString(call.Args[0]))
+			}
+			return true
+		})
+	}
+	slices.Sort(directories)
+	if want := []string{"dir", "dir", "s.Dir", "s.Dir"}; !slices.Equal(directories, want) {
+		t.Errorf("the store makes the directories %q, want %q, each the state directory", directories, want)
+	}
+	// And what it writes by each name is one.
+	store := &Store{Dir: t.TempDir()}
+	for _, name := range Names() {
+		if err := store.writeDurable(name, struct{}{}, filePerm); err != nil {
+			t.Fatal(err)
+		}
+		if info, err := os.Lstat(filepath.Join(store.Dir, name)); err != nil || !info.Mode().IsRegular() {
+			t.Errorf("%s is %v, %v", name, info, err)
+		}
 	}
 }
 
