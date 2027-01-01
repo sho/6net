@@ -84,7 +84,7 @@ func TestAnInstallGivenAnotherNameForTheServicesDirectoryStages(t *testing.T) {
 	for _, goos := range []string{"linux", "darwin"} {
 		t.Run(goos, func(t *testing.T) {
 			opts, runner, _ := replacing(t, goos)
-			link := filepath.Join(t.TempDir(), "by-another-name")
+			link := filepath.Join(filepath.Dir(opts.StateDir), "by-another-name")
 			if err := os.Symlink(filepath.Dir(opts.StateDir), link); err != nil {
 				t.Fatal(err)
 			}

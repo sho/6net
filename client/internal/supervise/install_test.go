@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
@@ -158,18 +160,69 @@ func options(t *testing.T, goos string) Options {
 		// asked for by name, by the tests that set Euid to 0.
 		Euid: func() int { return 1000 },
 		look: ownDirectories(filepath.Dir(dir)),
+		// The service user, whom a test's commands make or find.
+		Account: func(context.Context, string) (int, int, error) { return serviceUID, serviceGID, nil },
+		handing: toldOfGiving,
 	}
+}
+
+// serviceUID and serviceGID are the service user's in these tests.
+const serviceUID, serviceGID = 4242, 4243
+
+// toldOfGiving has the runner told that the state directory is about to be
+// given to an account, in its place among the commands: `give 6net <dir>`.
+func toldOfGiving(ctx context.Context, runner Runner, to, dir string) error {
+	return runner.Run(ctx, "give", to, dir)
 }
 
 // ownDirectories looks at a daemon's directories from top down, and takes the
 // account that runs the test for root.
+//
+// What is given to an account is that account's from then on, and nothing on
+// the disk is changed for it.
 func ownDirectories(top string) *rootsLook {
-	return &rootsLook{top: top, owner: func(_ string, uid uint32) uint32 {
+	return &rootsLook{top: top, owner: func(at string, uid uint32) uint32 {
+		if to, ok := given[fileAt(at)]; ok {
+			return to
+		}
 		if int(uid) == os.Geteuid() {
 			return 0
 		}
 		return uid
+	}, give: func(f *os.File, uid, gid int) error {
+		given[fileAt(f.Name())] = uint32(uid)
+		return nil
 	}}
+}
+
+// given is whose a file has become, by its path and its inode.
+var given = map[ownedFile]uint32{}
+
+type ownedFile struct {
+	path string
+	ino  uint64
+}
+
+func fileAt(path string) ownedFile {
+	// By whatever links the directory it is in was reached.
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
+		path = filepath.Join(dir, filepath.Base(path))
+	}
+	var st unix.Stat_t
+	if unix.Lstat(path, &st) != nil {
+		return ownedFile{path: path}
+	}
+	return ownedFile{path, st.Ino}
+}
+
+// serviceUsers makes the state directory the service user's already, as one is
+// that an earlier install gave it.
+func serviceUsers(t *testing.T, opts Options) {
+	t.Helper()
+	if err := os.MkdirAll(opts.StateDir, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	given[fileAt(opts.StateDir)] = serviceUID
 }
 
 // homes is the passwd database standing still: a lookup that answers for the
@@ -356,8 +409,8 @@ func TestInstallOnDarwinWritesThePlistAndBootstrapsIt(t *testing.T) {
 }
 
 // The systemd unit names User=6net, so installing it is also promising
-// that user exists. getent is the question and useradd is the answer; chown
-// hands the daemon the two directories it must write.
+// that user exists. getent is the question and useradd is the answer. The
+// directories it must write are then given to it.
 func TestInstallOnLinuxCreatesTheServiceUserThenEnablesTheUnit(t *testing.T) {
 	opts := options(t, "linux")
 	seedEnrollment(t, opts.SourceStateDir)
@@ -384,11 +437,11 @@ func TestInstallOnLinuxCreatesTheServiceUserThenEnablesTheUnit(t *testing.T) {
 	runner.wants(t,
 		"getent passwd 6net",
 		"useradd --system --user-group --no-create-home --shell /usr/sbin/nologin 6net",
-		"chown -R 6net:6net "+opts.StateDir+" "+opts.LogDir,
+		"give 6net "+opts.StateDir,
 		"systemctl daemon-reload",
 		// The enrollment is staged here, as whoever runs the install, and is
 		// given to the daemon's account before the daemon is started on it.
-		"chown -R 6net:6net "+opts.StateDir+" "+opts.LogDir,
+		"give 6net "+opts.StateDir,
 		"systemctl enable --now 6net-connector",
 	)
 }
@@ -414,8 +467,8 @@ func TestInstallOnLinuxLeavesAnExistingServiceUserAlone(t *testing.T) {
 
 // An interface install runs the daemon as root, so there is no service user
 // to promise: getent and useradd would be work done for an account the unit
-// never names. The directories go to root, recursively, so a root daemon never
-// writes into a directory another account owns.
+// never names. The state directory goes to root, with what is in it, so a root
+// daemon never writes into a directory another account owns.
 func TestInstallOnLinuxWithAnInterfaceRunsAsRootAndMakesNoServiceUser(t *testing.T) {
 	opts := options(t, "linux")
 	opts.Interface = true
@@ -442,9 +495,9 @@ func TestInstallOnLinuxWithAnInterfaceRunsAsRootAndMakesNoServiceUser(t *testing
 	}
 
 	runner.wants(t,
-		"chown -R root:root "+opts.StateDir+" "+opts.LogDir,
+		"give root "+opts.StateDir,
 		"systemctl daemon-reload",
-		"chown -R root:root "+opts.StateDir+" "+opts.LogDir,
+		"give root "+opts.StateDir,
 		"systemctl enable --now 6net-connector",
 	)
 }
@@ -504,7 +557,7 @@ func TestInstallOnLinuxSwitchingAnEnrolledMachineToAnInterfaceRestartsIt(t *test
 		t.Fatalf("unit =\n%s\nwant\n%s", got, want)
 	}
 	runner.wants(t,
-		"chown -R root:root "+opts.StateDir+" "+opts.LogDir,
+		"give root "+opts.StateDir,
 		"systemctl daemon-reload",
 		"systemctl enable --now 6net-connector",
 		"systemctl restart 6net-connector",
@@ -558,7 +611,7 @@ func TestInstallReinstallingTheSameUnitRestartsNothing(t *testing.T) {
 			case "linux":
 				runner.wants(t,
 					"getent passwd 6net",
-					"chown -R 6net:6net "+opts.StateDir+" "+opts.LogDir,
+					"give 6net "+opts.StateDir,
 					"systemctl daemon-reload",
 					"systemctl enable --now 6net-connector",
 				)
@@ -2598,6 +2651,7 @@ func TestInstallOnAStateDirectoryInTmpSaysTheServiceHasNoPrivateTmp(t *testing.T
 			var out bytes.Buffer
 			opts.Out = &out
 			seedEnrollment(t, opts.SourceStateDir)
+			serviceUsers(t, opts)
 
 			if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
 				t.Fatalf("Install = %v", err)
@@ -2638,8 +2692,8 @@ func TestAUnitWithAPrivateTmpOverItsStateDirectoryIsRefusedUntilInstalledAgain(t
 	t.Cleanup(func() { os.RemoveAll(inTmp) })
 	opts := options(t, "linux")
 	opts.StateDir = filepath.Join(inTmp, "6net")
-	opts.Interface = true
 	seedEnrollment(t, opts.SourceStateDir)
+	serviceUsers(t, opts)
 	if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
 		t.Fatalf("Install = %v", err)
 	}
@@ -2782,6 +2836,10 @@ func TestAUnitKnowsWhereTmpLeads(t *testing.T) {
 		opts := options(t, "linux")
 		opts.Interface = true
 		opts.StateDir = filepath.Join(real, "realtmp", "6net")
+		if err := os.Chmod(real, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		opts.look.top = real
 		asked := map[string]bool{}
 		opts.Found = func(place string) string {
 			asked[place] = true

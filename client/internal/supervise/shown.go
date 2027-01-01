@@ -60,7 +60,7 @@ var mountProperties = []string{
 //
 // A value that is not known to be off is taken as on.
 var ownPlaces = places{
-	{name: "PrivateTmp", off: []string{"no"}, at: privateTmp, fix: ". `install` run again, as root, with this state directory writes the unit without PrivateTmp"},
+	{name: "PrivateTmp", off: []string{"no"}, at: privateTmp, fix: ". `install` run again, as root, with this state directory writes the unit without PrivateTmp; a daemon that runs as root is installed on no directory in a place everybody can write, so for that one copy the directory elsewhere and name the copy"},
 	{name: "ProtectHome", off: []string{"no", "read-only"}, at: []string{"/home", "/root", "/run/user"}},
 	{name: "PrivateDevices", off: []string{"no"}, at: []string{"/dev"}},
 	{name: "ProtectKernelModules", off: []string{"no"}, at: []string{"/usr/lib/modules", "/lib/modules"}},

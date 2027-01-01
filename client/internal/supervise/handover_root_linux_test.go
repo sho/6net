@@ -1,0 +1,173 @@
+//go:build linux && directories_root
+
+package supervise
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/sho/6net/client/internal/state"
+)
+
+// These give files away in fact, which takes root:
+//
+//	go test -tags directories_root -exec sudo -run '^TestRoot' ./internal/supervise
+//
+// They stay in directories of their own, and the accounts are numbers that no
+// account has to have.
+
+// reallyOnLinux is a state directory with a daemon's files in it and others',
+// every one the account's that it is to come from, and the options to give it
+// to the daemon's.
+func reallyOnLinux(t *testing.T, iface bool) (opts Options, top string) {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		t.Fatal("this test takes root")
+	}
+	opts, top = onLinux(t, iface)
+	opts.look = &rootsLook{top: opts.look.top, owner: func(_ string, uid uint32) uint32 { return uid }}
+	opts.handing = nil
+	mixed(t, opts, top)
+	in := func(name string) string { return filepath.Join(opts.StateDir, name) }
+	must(t, unix.Mkfifo(in("pipe"), 0o600))
+	socket, err := net.Listen("unix", in("socket"))
+	must(t, err)
+	t.Cleanup(func() { socket.Close() })
+	if iface {
+		for _, path := range append(strings.Split(everything(t, opts.StateDir), "\n"), opts.StateDir) {
+			must(t, os.Lchown(path, serviceUID, serviceGID))
+		}
+	}
+	must(t, os.Lchown(in("jobs/person"), person, person))
+	must(t, os.Lchown(in("theirs"), person, person))
+	return opts, top
+}
+
+func owner(t *testing.T, path string) [2]uint32 {
+	t.Helper()
+	var st unix.Stat_t
+	must(t, unix.Lstat(path, &st))
+	return [2]uint32{st.Uid, st.Gid}
+}
+
+// The state directory is given in fact, and nothing outside it is: not where a
+// link leads, and not a file that has another name there.
+func TestRootGivesTheStateDirectory(t *testing.T) {
+	for _, iface := range []bool{true, false} {
+		t.Run(fmt.Sprintf("interface %t", iface), func(t *testing.T) {
+			opts, top := reallyOnLinux(t, iface)
+			in := func(name string) string { return filepath.Join(opts.StateDir, name) }
+			from, to := [2]uint32{0, 0}, [2]uint32{serviceUID, serviceGID}
+			if iface {
+				from, to = to, from
+			}
+			// One that a daemon has open, under a lock it does not let go.
+			held, err := os.OpenFile(in("held.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+			must(t, err)
+			defer held.Close()
+			must(t, held.Chown(int(from[0]), int(from[1])))
+			must(t, unix.Flock(int(held.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+			outside := owner(t, top)
+
+			if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); err != nil {
+				t.Fatalf("PrepareDirectories = %v", err)
+			}
+			for name, want := range map[string][2]uint32{
+				".": to, "status.json": to, "tailscale": to, "tailscale/profile-data/1/some": to, "jobs": to, "jobs/deep/file": to,
+				"pipe": to, "socket": to, "held.lock": to,
+				"jobs/person": {person, person}, "theirs": {person, person}, "theirs/deep/file": from, "jobs/link": from, "second": from,
+			} {
+				if got := owner(t, in(name)); got != want {
+					t.Errorf("%s is %v's, want %v", name, got, want)
+				}
+			}
+			if got := owner(t, top); got != outside {
+				t.Errorf("where a link leads is %v's, and was %v's", got, outside)
+			}
+			again, err := os.Open(in("held.lock"))
+			must(t, err)
+			defer again.Close()
+			if err := unix.Flock(int(again.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+				t.Errorf("the lock on the file that was given = %v, want it held still", err)
+			}
+			if info, err := os.Stat(opts.StateDir); err != nil || info.Mode().Perm() != 0o711&^umask() {
+				t.Errorf("the state directory: %v, %v, want its mode left", info, err)
+			}
+		})
+	}
+}
+
+// What is given is what was opened. With another directory put in the place of
+// the one that was looked at, by whoever can, the other one is not given.
+func TestRootGivesNothingThatTookTheDirectorysPlace(t *testing.T) {
+	for _, iface := range []bool{true, false} {
+		opts, top := reallyOnLinux(t, iface)
+		other := filepath.Join(top, "other")
+		must(t, os.MkdirAll(filepath.Join(other, "deep"), 0o755))
+		must(t, os.WriteFile(filepath.Join(other, "deep", "file"), nil, 0o600))
+		opts.handing = func(context.Context, Runner, string, string) error {
+			must(t, os.Rename(opts.StateDir, filepath.Join(top, "was")))
+			must(t, os.Rename(other, opts.StateDir))
+			return nil
+		}
+		if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); err != nil {
+			t.Fatalf("PrepareDirectories = %v", err)
+		}
+		for _, name := range []string{".", "deep", "deep/file"} {
+			if got := owner(t, filepath.Join(opts.StateDir, name)); got != [2]uint32{0, 0} {
+				t.Errorf("interface %t: %s of the other directory is %v's, want root's", iface, name, got)
+			}
+		}
+	}
+}
+
+// Directories that are missing are made and given: the state directory
+// traversable and not listable, as the store keeps it.
+func TestRootMakesTheDirectoriesThatAreMissing(t *testing.T) {
+	for _, iface := range []bool{true, false} {
+		opts, top := reallyOnLinux(t, iface)
+		must(t, os.RemoveAll(filepath.Join(top, "lib")))
+		must(t, os.RemoveAll(filepath.Join(top, "logs")))
+		if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); err != nil {
+			t.Fatalf("PrepareDirectories = %v", err)
+		}
+		want := [2]uint32{serviceUID, serviceGID}
+		if iface {
+			want = [2]uint32{0, 0}
+		}
+		for path, mode := range map[string]os.FileMode{opts.StateDir: 0o711, opts.LogDir: 0o755} {
+			info, err := os.Lstat(path)
+			must(t, err)
+			if got := owner(t, path); got != want || info.Mode().Perm() != mode&^umask() {
+				t.Errorf("interface %t: %s is %v's with mode %v, want %v and %o", iface, path, got, info.Mode(), want, mode)
+			}
+			if got := owner(t, filepath.Dir(path)); got != [2]uint32{0, 0} {
+				t.Errorf("interface %t: %s is %v's, want root's", iface, filepath.Dir(path), got)
+			}
+		}
+	}
+}
+
+// A file of a third account's is refused in fact, with nothing given.
+func TestRootRefusesAThirdAccountsStateFile(t *testing.T) {
+	for _, iface := range []bool{true, false} {
+		opts, _ := reallyOnLinux(t, iface)
+		file := filepath.Join(opts.StateDir, state.TSNetDir, "tailscaled.state")
+		must(t, os.Lchown(file, person, person))
+		was := owner(t, opts.StateDir)
+		if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); !errors.Is(err, ErrUntrustedDirectory) {
+			t.Errorf("interface %t: PrepareDirectories = %v, want ErrUntrustedDirectory", iface, err)
+		}
+		if got := owner(t, opts.StateDir); got != was {
+			t.Errorf("interface %t: the state directory is %v's, and was %v's", iface, got, was)
+		}
+	}
+}

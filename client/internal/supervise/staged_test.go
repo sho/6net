@@ -392,7 +392,7 @@ func TestAnInstallThatReplacesStopsTheDaemonBeforeItChangesAnything(t *testing.T
 
 			var atStop, atStart []string
 			var freeAtStart, heldAtHandOver, handedOver bool
-			chowns := 0
+			given := 0
 			runner.before = func(line string) error {
 				switch {
 				case line == c.stop:
@@ -401,8 +401,8 @@ func TestAnInstallThatReplacesStopsTheDaemonBeforeItChangesAnything(t *testing.T
 				case line == c.start:
 					atStart = namesIn(t, opts.StateDir)
 					freeAtStart = free(t, opts.StateDir)
-				case strings.HasPrefix(line, "chown "):
-					if chowns++; chowns == 2 {
+				case strings.HasPrefix(line, "give "):
+					if given++; given == 2 {
 						handedOver = true
 						heldAtHandOver = !free(t, opts.StateDir)
 					}
@@ -451,13 +451,13 @@ func TestAnInstallThatStagesRunsItsStepsInOrder(t *testing.T) {
 		if err := Install(context.Background(), opts, runner); err != nil {
 			t.Fatal(err)
 		}
-		chown := "chown -R 6net:6net " + opts.StateDir + " " + opts.LogDir
+		give := "give 6net " + opts.StateDir
 		runner.wants(t,
 			"getent passwd 6net",
-			chown,
+			give,
 			"systemctl daemon-reload",
 			"systemctl stop 6net-connector",
-			chown,
+			give,
 			"systemctl enable --now 6net-connector",
 		)
 	})
@@ -1154,16 +1154,15 @@ func TestStagingThatFailsLeavesTheEnrollmentWhereItCameFrom(t *testing.T) {
 }
 
 // The state directory is there before it is given to the account the daemon
-// runs as, on a first install too: giving away a directory that is not there
-// fails, on a machine that has a chown.
+// runs as, on a first install too.
 func TestTheStateDirectoryIsMadeBeforeItIsGivenToTheDaemonsAccount(t *testing.T) {
 	opts := options(t, "linux")
 	opts.LookupEnv = environment(minted(t))
 	runner := &stepped{fakeRunner: &fakeRunner{}}
-	chowns := 0
+	given := 0
 	runner.before = func(line string) error {
-		if strings.HasPrefix(line, "chown ") {
-			chowns++
+		if strings.HasPrefix(line, "give ") {
+			given++
 			if _, err := os.Stat(opts.StateDir); err != nil {
 				t.Errorf("when %q was run: %v", line, err)
 			}
@@ -1173,8 +1172,8 @@ func TestTheStateDirectoryIsMadeBeforeItIsGivenToTheDaemonsAccount(t *testing.T)
 	if err := Install(context.Background(), opts, runner); err != nil {
 		t.Fatal(err)
 	}
-	if chowns != 2 {
-		t.Errorf("the directories were given to the daemon's account %d times, want before the stop and after the staging:\n%v", chowns, runner.argv())
+	if given != 2 {
+		t.Errorf("the directories were given to the daemon's account %d times, want before the stop and after the staging:\n%v", given, runner.argv())
 	}
 }
 
@@ -1183,11 +1182,11 @@ func TestTheStateDirectoryIsMadeBeforeItIsGivenToTheDaemonsAccount(t *testing.T)
 // started on a file it cannot read.
 func TestAnEnrollmentThatCannotBeHandedOverLeavesTheServiceStopped(t *testing.T) {
 	opts, runner, _ := replacing(t, "linux")
-	chowns := 0
+	given := 0
 	runner.before = func(line string) error {
-		if strings.HasPrefix(line, "chown ") {
-			if chowns++; chowns == 2 {
-				return errors.New("chown: changing ownership: Operation not permitted")
+		if strings.HasPrefix(line, "give ") {
+			if given++; given == 2 {
+				return errors.New("operation not permitted")
 			}
 		}
 		return nil

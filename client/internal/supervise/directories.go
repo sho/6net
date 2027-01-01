@@ -1,6 +1,7 @@
 package supervise
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -16,8 +17,9 @@ import (
 
 // ErrUntrustedDirectory is an install refused because the daemon would run as
 // root on a state or log directory another account could change, or because
-// something in one of them is another account's to change. The error names the
-// path, and says what is wrong with it.
+// something in one of them is another account's to change; and on Linux, one
+// whose state directory is not to be given to the account the daemon runs as
+// (stateDirectory). The error names the path, and says what is wrong with it.
 var ErrUntrustedDirectory = errors.New("supervise: the daemon this installs runs as root, and its state and log directories must be ones only root can change")
 
 // ErrDirectoryUnread is an install refused, or a question left unanswered
@@ -36,16 +38,22 @@ func CheckDirectories(opts Options) error {
 	if err != nil {
 		return err
 	}
-	return opts.directories(p)
+	return opts.directories(context.Background(), p, nil)
 }
 
-// directories holds the daemon's state and log directories to being root's,
-// where the daemon runs as root and there is no service user to give them to.
-// It is the one check behind Install and CheckDirectories.
+// directories holds the daemon's directories to what the daemon needs of them.
+// It is the one check behind Install, PrepareDirectories and CheckDirectories.
+// held is the state directory where the install has it open, or nil.
 //
-// What it asks is that only root can change them: each directory on the path,
-// from the root down, is root's and writable by nobody else, and so is the
-// directory itself. What is missing at the end of a path is made by the
+// On Linux that is the state directory, which is given to the account the
+// daemon runs as: stateDirectory. The log directory is not asked about there:
+// the daemon's output goes to the journal, and a log directory that is there
+// is left as it is (makeLogDir).
+//
+// On macOS the daemon runs as root and there is no service user to give them
+// to. What is asked there is that only root can change them: each directory on
+// the path, from the root down, is root's and writable by nobody else, and so
+// is the directory itself. What is missing at the end of a path is made by the
 // install, and is root's then. A symbolic link on the way is followed when it
 // is root's, as macOS's own /var is, and leads to what is there: no directory
 // can be made through one that does not.
@@ -63,14 +71,11 @@ func CheckDirectories(opts Options) error {
 // directory that is another account's is refused and not taken over: giving it
 // to root would leave that account its access lists, the other names of its
 // files, and the files it has open.
-func (o Options) directories(p platform) error {
+func (o Options) directories(ctx context.Context, p platform, held *os.File) error {
 	if p.needsServiceUser {
-		return nil
+		return o.stateDirectory(ctx, held)
 	}
-	l := rootsLook{top: "/", owner: func(_ string, uid uint32) uint32 { return uid }}
-	if o.look != nil {
-		l = *o.look
-	}
+	l := o.looks()
 	logs := Unit{Label: o.Label, LogDir: o.LogDir}
 	for _, look := range []func() error{
 		func() error { return l.in(o.StateDir, l.stateFiles) },
@@ -91,6 +96,15 @@ func (o Options) directories(p platform) error {
 	return nil
 }
 
+// looks is a look that has found nothing yet: a test's, or the system's.
+func (o Options) looks() *rootsLook {
+	if o.look != nil {
+		l := *o.look
+		return &l
+	}
+	return &rootsLook{top: "/", owner: func(_ string, uid uint32) uint32 { return uid }}
+}
+
 // rootsLook is one look at the two directories.
 type rootsLook struct {
 	// top is where every path starts, and owner whose a thing is. They are /
@@ -98,6 +112,9 @@ type rootsLook struct {
 	// own, and root for the account that runs it.
 	top   string
 	owner func(path string, uid uint32) uint32
+	// give stands in for changing the owner of what is open (giveOpen), which
+	// only root can do. Nil changes it.
+	give func(f *os.File, uid, gid int) error
 	// unread is the first thing that could not be looked at.
 	unread error
 }
@@ -106,6 +123,10 @@ type rootsLook struct {
 type notRoots struct{ path, why string }
 
 func (e *notRoots) Error() string { return e.path + ": " + e.why }
+
+// secondName is why a file with a second name is refused: whoever can change it
+// there changes it here.
+const secondName = "the file has another name as well, in a place that is not known"
 
 // found sorts what a look ended with: a path that fails the check is the
 // answer, and anything else is kept as unread.
@@ -317,6 +338,11 @@ func (l *rootsLook) fit(at string, st *unix.Stat_t) error {
 	if uid := l.owner(at, st.Uid); uid != 0 {
 		return &notRoots{at, fmt.Sprintf("it is owned by uid %d, not root, so that account could change it", uid)}
 	}
+	return writableByOthers(at, st)
+}
+
+// writableByOthers is who may write to a file or a directory by its mode.
+func writableByOthers(at string, st *unix.Stat_t) error {
 	if st.Mode&0o022 != 0 {
 		mode := fs.FileMode(st.Mode & 0o777)
 		if st.Mode&unix.S_IFMT == unix.S_IFDIR {
@@ -377,7 +403,7 @@ func (l *rootsLook) file(dir *os.File, name string) error {
 		return err
 	}
 	if st.Nlink > 1 {
-		return &notRoots{at, "the file has another name as well, in a place that is not known"}
+		return &notRoots{at, secondName}
 	}
 	f, err := openToLook(dir, name, 0)
 	if errors.Is(err, fs.ErrNotExist) {

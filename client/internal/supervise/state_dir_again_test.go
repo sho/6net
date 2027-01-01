@@ -65,12 +65,12 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 	for _, goos := range []string{"linux", "darwin"} {
 		for _, replace := range []bool{true, false} {
 			for name, when := range map[string]struct {
-				// at is the command the name changes before, the chown'th of
-				// them for a chown, and clock has it change at the first look
+				// at is the command the name changes before, the give'th of
+				// them for a giving, and clock has it change at the first look
 				// at the time once the service was stopped, which is with the
 				// lock taken and the directory looked at once.
 				at    string
-				chown int
+				give  int
 				clock bool
 				// staged says the enrollment was staged by then.
 				staged bool
@@ -82,7 +82,7 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 				// link that leads nowhere.
 				another, nowhere bool
 			}{
-				"as the directories are given away":      {chown: 1, linux: true},
+				"as the directories are given away":      {give: 1, linux: true},
 				"as systemd reads the unit":              {at: "systemctl daemon-reload", linux: true},
 				"as the service is stopped":              {at: "stop"},
 				"as the service is stopped, to nowhere":  {at: "stop", nowhere: true},
@@ -90,8 +90,8 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 				"with the lock taken, another directory": {clock: true, another: true},
 				"as it is staged":                        {staging: true, staged: true},
 				"as it is staged, another directory":     {staging: true, staged: true, another: true},
-				"once it is staged":                      {chown: 2, linux: true, staged: true},
-				"once it is staged, another directory":   {chown: 2, linux: true, staged: true, another: true},
+				"once it is staged":                      {give: 2, linux: true, staged: true},
+				"once it is staged, another directory":   {give: 2, linux: true, staged: true, another: true},
 			} {
 				if when.linux && goos != "linux" {
 					continue
@@ -115,15 +115,15 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 						e.other = filepath.Join(filepath.Dir(opts.StateDir), "gone")
 					}
 					other, own := everythingOrNone(t, e.other), everything(t, opts.StateDir)
-					chowns, stopped, freeAtResume := 0, false, false
+					given, stopped, freeAtResume := 0, false, false
 					var lines []string
 					ranBefore := 0
 					runner.before = func(line string) error {
 						lines = append(lines, line)
-						if strings.HasPrefix(line, "chown ") {
-							chowns++
+						if strings.HasPrefix(line, "give ") {
+							given++
 						}
-						if (when.at != "" && line == when.at) || (when.chown > 0 && chowns == when.chown) {
+						if (when.at != "" && line == when.at) || (when.give > 0 && given == when.give) {
 							e.swap(t)
 						}
 						stopped = stopped || line == c.stop
@@ -175,7 +175,7 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 							if len(lines) != ranBefore {
 								t.Errorf("ran %q once it was staged, want nothing: the name leads to the other directory", lines[ranBefore:])
 							}
-						} else if !strings.HasPrefix(last, "chown ") {
+						} else if !strings.HasPrefix(last, "give ") {
 							t.Errorf("the last command was %q, want nothing after the directory was given away", last)
 						}
 						return
@@ -253,7 +253,7 @@ func TestAnInstallWithNothingToStageLooksAtTheDirectoryAgain(t *testing.T) {
 	e := elsewhere(t, opts.StateDir, true)
 	other := everything(t, e.other)
 	runner.before = func(line string) error {
-		if strings.HasPrefix(line, "chown ") {
+		if strings.HasPrefix(line, "give ") {
 			e.swap(t)
 		}
 		return nil

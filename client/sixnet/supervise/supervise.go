@@ -26,37 +26,62 @@ var (
 	// refused too, with the system's own error and not this one.
 	ErrUntrustedBinary = internal.ErrUntrustedBinary
 	// ErrUntrustedDirectory is an Install by root refused, before anything is
-	// written or stopped, because the daemon would run as root and another
-	// account could change its state or its log directory. The error names
-	// the path that is wrong and says what is wrong with it. What is asked:
+	// written or stopped, because its state or its log directory is not one
+	// the daemon may be given. The error names the path that is wrong and says
+	// what is wrong with it. That only root can change a directory means here
+	// that it and every directory on the way to it, from / down, are owned by
+	// root and writable by nobody else. What is missing at the end
+	// of a path is made by the install. A symbolic link on the way is followed
+	// when root owns it. The state directory itself may be no link, and an
+	// error that is neither of these two says so.
 	//
-	//   - every directory on the way to the two, from / down, and the two
-	//     themselves, are owned by root and writable by nobody else, by their
-	//     mode or by an access list, on a volume that holds to ownership. What
-	//     is missing at the end of a path is made by the install. A symbolic
-	//     link on the way is followed when root owns it. The state directory
-	//     itself may be no link, and an error that is neither of these two
-	//     says so;
+	// On macOS, where the daemon runs as root and has no service user, it is
+	// asked of every Install, with Options.Interface or without:
+	//
+	//   - only root can change the state directory and the log directory, by
+	//     their mode or by an access list, on a volume that holds to ownership;
 	//   - in them, the service's two log files, the names this library keeps
 	//     its state by, and everything under the engine's directory
 	//     (`tailscale`) are missing, or are files that root owns and nobody
 	//     else can write, with one name, and no links.
 	//
-	// Any other name in them is not looked at, and is the caller's to answer
-	// for. Nobody but root can add a name to a directory that has passed, or
-	// put another thing in a name's place.
+	// On Linux it is asked of the state directory, which Install gives to the
+	// account the daemon runs as, with what is in it:
 	//
-	// Nothing is mended: a directory that is another account's is refused and
-	// not taken over. It is asked of every Install on macOS, where the daemon
-	// runs as root and has no service user, with Options.Interface or without.
-	// An Install on Linux does not ask it. No option turns it off.
-	// CheckDirectories asks the same beforehand.
+	//   - with Options.Interface the daemon runs as root. Only root can change
+	//     the directories on the way, and the state directory is missing, or is
+	//     root's or the service user's and writable by nobody else. The names
+	//     this library keeps its state by, and everything under `tailscale`, are
+	//     missing, or are files of root's or the service user's that nobody else
+	//     can write, or links that root owns;
+	//   - without it the daemon runs as the service user. The state directory is
+	//     that account's already, whatever is above it, or it is missing or
+	//     root's, where only root can change it. The same names are missing, or
+	//     are root's or the service user's;
+	//   - one of those files that has another name as well is refused where its
+	//     owner would change, and where the directory it is in comes from the
+	//     service user to root.
+	//
+	// A log directory is never refused on Linux. One that is there is left as
+	// it is, and one that Install makes is given to the service user where the
+	// daemon runs as that account.
+	//
+	// Any other name in a directory is not looked at, and is the caller's to
+	// answer for. On Linux it is given with the directory where it is root's or
+	// the service user's. A link, a device and what is a third account's are
+	// left, and so is a file with another name as well, which Options.Out is
+	// told of.
+	//
+	// Nothing is mended: a directory that is a third account's is refused and
+	// not taken over. No option turns it off. CheckDirectories asks the same
+	// beforehand.
 	ErrUntrustedDirectory = internal.ErrUntrustedDirectory
 	// ErrDirectoryUnread is the same Install refused, before anything is
-	// written or stopped, because something on the way to one of the two
+	// written or stopped, because something on the way to one of the
 	// directories, or in it, could not be looked at, because a symbolic link
-	// on the way leads nowhere, or because the system takes the path to
-	// another place than its names lead to one by one. From CheckDirectories it
+	// on the way leads nowhere, because the system takes the path to another
+	// place than its names lead to one by one, or on Linux because the service
+	// user could not be looked up (Options.Account). From CheckDirectories it
 	// is no answer, and not a pass: an account that is not root cannot look
 	// into a directory that is root's alone.
 	ErrDirectoryUnread = internal.ErrDirectoryUnread
@@ -201,15 +226,43 @@ func CheckPlacement(path string) error { return internal.CheckPlacement(path) }
 // itself, so a program may ask it before it fetches an enrollment that would
 // run out, and need not ask it at all. It reads what is there and changes
 // nothing, and anybody may ask. Options.StateDir, LogDir, Label, Product and
-// GOOS are what it goes by, with the defaults Install has for them.
+// GOOS are what it goes by, and on Linux Interface and Account, with the
+// defaults Install has for them.
 //
 // ErrUntrustedDirectory is a directory Install would refuse, and says why.
 // ErrDirectoryUnread is no answer: something could not be looked at, and
 // nothing that could be was wrong. Install asks again, as root. Nil is an
 // answer about the directories as they are now.
-//
-// It goes by the rule of ErrUntrustedDirectory, which is for an install whose
-// daemon runs as root and has no service user: every install on macOS. For an
-// install on Linux it is nil and has looked at nothing, which does not say that
-// the directories are safe.
 func CheckDirectories(opts Options) error { return internal.CheckDirectories(opts) }
+
+// PrepareDirectories makes the daemon's state and log directories and gives
+// them to the account the daemon runs as, as Install does and by the same code,
+// for a program that has to write in them before it can call Install. It is run
+// by root. It needs no enrollment, writes no unit, and neither reads nor
+// touches a service.
+//
+// On Linux without Options.Interface the daemon runs as the service user, and
+// where there is no such account PrepareDirectories makes it, as Install does:
+// it runs getent and then useradd with runner. A failure of that wraps the
+// runner's error, and is neither of the two errors below. Nothing else is run.
+//
+// The options are those of CheckDirectories, and Out. The directories are
+// looked at first, and one that CheckDirectories would refuse is refused with
+// the same error, with no account and no directory made and nothing given. Then:
+//
+//   - the state directory is made where there is none (mode 0711), and on
+//     Linux is given to the daemon's account with what is in it, as
+//     ErrUntrustedDirectory says. A file the caller wrote there as root is the
+//     daemon's from then on. A mode is never changed;
+//   - the log directory is made where there is none (mode 0755). On Linux one
+//     it made is given to the service user where the daemon runs as that
+//     account, and one that was there is left as it is.
+//
+// What was left as it was, and might be looked for, is said on Options.Out, a
+// line each: a file with another name as well, and a log directory that is not
+// the service user's. What is right already is not touched, so it can be called
+// again, beside a daemon that runs: a file that is open or locked is given like
+// any other. On macOS the daemon is root, and nothing is given.
+func PrepareDirectories(ctx context.Context, opts Options, runner Runner) error {
+	return internal.PrepareDirectories(ctx, opts, runner)
+}

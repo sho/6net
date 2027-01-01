@@ -38,6 +38,11 @@ func (b *between) Run(ctx context.Context, name string, args ...string) error {
 			return err
 		}
 	}
+	// The state directory is about to be given (toldOfGiving), which is no
+	// command.
+	if name == "give" {
+		return nil
+	}
 	if err := b.Exec.Run(ctx, name, args...); err != nil {
 		return err
 	}
@@ -179,7 +184,9 @@ func (m *realInstall) recorded(t *testing.T, want ...string) {
 func (m *realInstall) install(t *testing.T, runner *between) error {
 	t.Helper()
 	runner.Exec = Exec{Stderr: m.said}
-	err := Install(t.Context(), m.opts, runner)
+	opts := m.opts
+	opts.handing = toldOfGiving
+	err := Install(t.Context(), opts, runner)
 	t.Logf("install ran:\n\t%s", strings.Join(runner.lines, "\n\t"))
 	if m.said.Len() > 0 {
 		t.Logf("install said:\n%s", m.said)
@@ -231,11 +238,11 @@ func TestRealSystemdInstallReplacesUnderAStoppedDaemon(t *testing.T) {
 	m := machine(t).served(t, false)
 	runner := &between{}
 	var heldAtHandOver, freeAtStart bool
-	chowns := 0
+	given := 0
 	runner.before = func(line string) error {
 		switch {
-		case strings.HasPrefix(line, "chown "):
-			if chowns++; chowns == 2 {
+		case strings.HasPrefix(line, "give "):
+			if given++; given == 2 {
 				heldAtHandOver = !free(t, m.dir)
 			}
 		case line == m.c.start:
@@ -256,8 +263,8 @@ func TestRealSystemdInstallReplacesUnderAStoppedDaemon(t *testing.T) {
 	if state := is(t, "active"); state != "active" {
 		t.Errorf("the service is %s: %s", state, systemdSays(t))
 	}
-	want := []string{"chown -R root:root " + installDir + " " + installLogs, "systemctl daemon-reload", m.c.stop,
-		"chown -R root:root " + installDir + " " + installLogs, m.c.start}
+	want := []string{"give root " + installDir, "systemctl daemon-reload", m.c.stop,
+		"give root " + installDir, m.c.start}
 	if strings.Join(runner.lines, "\n") != strings.Join(want, "\n") {
 		t.Errorf("install ran\n\t%s\nwant\n\t%s", strings.Join(runner.lines, "\n\t"), strings.Join(want, "\n\t"))
 	}
@@ -492,15 +499,17 @@ func TestRealSystemdInstallStartsTheServiceAgainWhenTheDiscardIsRefused(t *testi
 func TestRealSystemdInstallIsFinishedByTheSameCommandWhenStagingFailed(t *testing.T) {
 	m := machine(t).served(t, false)
 	inTheWay := filepath.Join(m.dir, "enrollment.json")
-	runner := &between{after: func(line string) {
-		if line == m.c.stop {
-			// A directory where the enrollment goes: nothing is renamed over it.
-			if err := os.MkdirAll(filepath.Join(inTheWay, "x"), 0o700); err != nil {
-				t.Fatal(err)
-			}
+	runner := &between{}
+	// A directory where the enrollment goes, once the directory was looked at
+	// for the last time: nothing is renamed over it.
+	beforeDiscard = func() {
+		if err := os.MkdirAll(filepath.Join(inTheWay, "x"), 0o700); err != nil {
+			t.Fatal(err)
 		}
-	}}
+	}
+	t.Cleanup(func() { beforeDiscard = nil })
 	err := m.install(t, runner)
+	beforeDiscard = nil
 	plainFailure(t, err)
 	says(t, err, "staging the enrollment in "+installDir, "The identity of node node_01 has been discarded and nothing is staged in its place",
 		"io.6net.connector is left stopped", "still where it came from, the OVERLAY_* environment, alive until",
@@ -1274,12 +1283,12 @@ func TestRealSystemdInstallHandsTheStagedEnrollmentToTheServicesAccount(t *testi
 	m.said.Reset()
 
 	var rootsAtHandOver bool
-	chowns := 0
+	given := 0
 	runner := &between{before: func(line string) error {
-		if !strings.HasPrefix(line, "chown ") {
+		if !strings.HasPrefix(line, "give ") {
 			return nil
 		}
-		if chowns++; chowns == 2 {
+		if given++; given == 2 {
 			// Staged by root, and not yet the daemon's. What the daemon
 			// that was stopped wrote is taken away, so that what is found
 			// later is the next one's.

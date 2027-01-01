@@ -214,12 +214,6 @@ func TestInstallAsRootRefusesDirectoriesAnotherAccountCouldChange(t *testing.T) 
 				if asked == nil || asked.Error()+". Nothing was written, and nothing was stopped" != err.Error() {
 					t.Errorf("CheckDirectories = %v, and Install = %v", asked, err)
 				}
-				// Not root's install, and not macOS: no such question.
-				linux := opts
-				linux.GOOS = "linux"
-				if err := CheckDirectories(linux); err != nil {
-					t.Errorf("CheckDirectories on Linux = %v", err)
-				}
 			})
 		}
 	}

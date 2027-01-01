@@ -40,6 +40,16 @@ jobs:
           go test -tags interface_root -exec sudo -count=1 -v \
             -run '^TestInterfaceModeLetsOnlyDNSThroughToTheServiceAddress$' ./internal/tsnode | tee "$RUNNER_TEMP/interface.log"
           grep -F -e '--- PASS: TestInterfaceModeLetsOnlyDNSThroughToTheServiceAddress' "$RUNNER_TEMP/interface.log"
+      # Giving files to another account takes root. The accounts are numbers, and
+      # the files are in the tests' own directories.
+      - name: The state directory is given to the daemon's account
+        run: |
+          set -o pipefail
+          go test -tags directories_root -exec sudo -count=1 -timeout 5m -v \
+            -run '^TestRoot(Gives|Makes|Refuses)' ./internal/supervise | tee "$RUNNER_TEMP/directories.log"
+          for name in GivesTheStateDirectory GivesNothingThatTookTheDirectorysPlace MakesTheDirectoriesThatAreMissing RefusesAThirdAccountsStateFile; do
+            grep -F -e "--- PASS: TestRoot$name " "$RUNNER_TEMP/directories.log"
+          done
       - run: go build ./cmd/6net
       - run: go build ./cmd/6net-gateway
       - run: go test -tags "$TAGS" ./...

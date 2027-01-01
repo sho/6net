@@ -1,0 +1,741 @@
+package supervise
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"os/user"
+	"path"
+	"path/filepath"
+	"strconv"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/sho/6net/client/internal/state"
+)
+
+// PrepareDirectories makes the daemon's state and log directories and gives
+// them to the account the daemon runs as, as Install does and by the same
+// code. See the public package for what it promises.
+func PrepareDirectories(ctx context.Context, opts Options, runner Runner) error {
+	opts = opts.withDefaults()
+	if err := stateDirNoLink(opts.StateDir); err != nil {
+		return err
+	}
+	if err := stateDirNotByProc(opts); err != nil {
+		return err
+	}
+	p, err := platformFor(opts)
+	if err != nil {
+		return err
+	}
+	if err := opts.directories(ctx, p, nil); err != nil {
+		return err
+	}
+	return opts.makeDirectories(ctx, runner, p, true)
+}
+
+// makeDirectories makes the directories that are missing, the state directory
+// where makeState says so, and gives them to the account the daemon runs as.
+//
+// The account is first: a machine that cannot make it is left as it was.
+func (o Options) makeDirectories(ctx context.Context, runner Runner, p platform, makeState bool) error {
+	if p.needsServiceUser && !o.Interface {
+		if err := ensureServiceUser(ctx, o, runner); err != nil {
+			return err
+		}
+	}
+	if makeState {
+		if err := os.MkdirAll(o.StateDir, 0o711); err != nil {
+			return fmt.Errorf("supervise: creating %s: %w", o.StateDir, err)
+		}
+	}
+	if err := o.handOver(ctx, runner, p, nil); err != nil {
+		return err
+	}
+	return o.makeLogDir(ctx, p)
+}
+
+// daemonsAccount is who the daemon on Linux runs as, and the service user's
+// account, which is asked for once and only when something is not root's.
+type daemonsAccount struct {
+	// root says the daemon runs as root.
+	root bool
+	// name is the service user's.
+	name   string
+	lookup func() (uid, gid int, err error)
+
+	asked    bool
+	uid, gid int
+	// err is why there is no uid: the account is not there, or could not be
+	// looked up.
+	err error
+}
+
+func (o Options) daemonsAccount(ctx context.Context) *daemonsAccount {
+	d := &daemonsAccount{root: o.Interface, name: o.Product.Resolve().ServiceUser}
+	d.lookup = func() (int, int, error) {
+		if o.Account != nil {
+			return o.Account(ctx, d.name)
+		}
+		return accountOf(ctx, d.name)
+	}
+	return d
+}
+
+// ids is the service user's uid and gid.
+func (d *daemonsAccount) ids() (uid, gid int, err error) {
+	if !d.asked {
+		d.asked = true
+		d.uid, d.gid, d.err = d.lookup()
+	}
+	return d.uid, d.gid, d.err
+}
+
+// isUser reports whether uid is the service user's. Where there is no such
+// account it is not. Where that could not be told, it is an error.
+func (d *daemonsAccount) isUser(uid uint32) (bool, error) {
+	is, _, err := d.ids()
+	var unknown user.UnknownUserError
+	switch {
+	case errors.As(err, &unknown):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("looking up the %s service user: %w", d.name, err)
+	}
+	return uint32(is) == uid, nil
+}
+
+// whose sorts an owner: root, the service user, or neither, which is an error
+// of the path at.
+func (d *daemonsAccount) whose(at string, uid uint32, remedy string) (root bool, err error) {
+	if uid == 0 {
+		return true, nil
+	}
+	is, err := d.isUser(uid)
+	if err != nil {
+		return false, err
+	}
+	if !is {
+		return false, &notRoots{at, fmt.Sprintf("it is owned by uid %d, which is neither root nor %s%s", uid, d.name, remedy)}
+	}
+	return false, nil
+}
+
+// copyIt is what to do with a state directory of a third account. A copy made
+// by root is root's, whatever is in it, so it is for a directory that is
+// trusted.
+const copyIt = ". If you trust what it holds, have root copy it into a new directory (cp -R) and use that one"
+
+// says is what the refusal of a state directory on Linux begins with.
+func (d *daemonsAccount) says() string {
+	if d.root {
+		return "supervise: the daemon this installs runs as root, and its state directory must be one only root can change"
+	}
+	return fmt.Sprintf("supervise: the daemon this installs runs as %s, and its state directory must be that account's already, or one only root can change", d.name)
+}
+
+// untrustedState is a state directory on Linux that is refused. It is
+// ErrUntrustedDirectory, in the words of the daemon that would run on it.
+type untrustedState struct {
+	says string
+	not  *notRoots
+}
+
+func (e *untrustedState) Error() string { return e.says + ": " + e.not.Error() }
+
+// Is says of an identity with a second name what reading it would say too
+// (state.ErrNodeNotAFile).
+func (e *untrustedState) Is(target error) bool {
+	return target == ErrUntrustedDirectory || (target == state.ErrNodeNotAFile && e.not.why == secondName && path.Base(e.not.path) == "node.json")
+}
+
+func (e *untrustedState) Unwrap() error { return e.not }
+
+// stateDirectory holds the state directory on Linux to the rule of the daemon
+// that will run on it, and changes nothing. held is the directory where the
+// install has it open, and is nil where it does not.
+//
+// Root gives the directory to the daemon's account, with what is in it
+// (handOver), so it has to be one that is that account's to have:
+//
+//   - for a daemon that is root, every directory above it is root's and
+//     writable by nobody else, as on macOS, and the directory is missing, or
+//     is root's or the service user's and writable by nobody else. What the
+//     daemon opens in it is root's or the service user's too, and no link but
+//     root's;
+//   - for a daemon that is the service user, the directory is that account's
+//     already, wherever it is, or it passes as it does for root's daemon.
+//     What the daemon opens in it is root's or that account's.
+//
+// The service user could have given a file another name, or another file a name
+// in its directory. So a file the daemon opens that has a second name is
+// refused where its owner would change, and where the directory it is in comes
+// from the service user to root.
+func (o Options) stateDirectory(ctx context.Context, held *os.File) error {
+	l, d := o.looks(), o.daemonsAccount(ctx)
+	dir, err := l.daemonsDir(o.StateDir, d, held)
+	if err == nil && dir != nil {
+		defer dir.Close()
+		var st unix.Stat_t
+		if err = fstat(dir, &st); err == nil {
+			err = l.daemonsNames(dir, d, d.root && l.owner(dir.Name(), st.Uid) != 0)
+		}
+	}
+	return d.sorted(err)
+}
+
+// sorted is what a look at the state directory ended with, as the caller is
+// told of it.
+func (d *daemonsAccount) sorted(err error) error {
+	if not, is := err.(*notRoots); is {
+		return &untrustedState{d.says(), not}
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrDirectoryUnread, err)
+	}
+	return nil
+}
+
+// daemonsDir opens the state directory at name once it has passed, and answers
+// nil where there is none yet. A directory that is held is the one it answers,
+// or else an error: what was looked at and what is given are one directory.
+func (l *rootsLook) daemonsDir(name string, d *daemonsAccount, held *os.File) (*os.File, error) {
+	if !filepath.IsAbs(name) {
+		return nil, fmt.Errorf("%q is not an absolute path", name)
+	}
+	var st unix.Stat_t
+	if !d.root {
+		// The account's own already: it can do with it as it likes, and what
+		// is above it says nothing more of it.
+		if dir, is, err := l.usersOwn(name, d); err != nil {
+			return nil, err
+		} else if is {
+			return theHeld(dir, held)
+		}
+	}
+	above := filepath.Dir(name)
+	in, there, err := l.walk(above)
+	if err != nil {
+		return nil, err
+	}
+	defer in.Close()
+	if err := leadsTo(above, in, there); err != nil || !there {
+		return nil, err
+	}
+	base := filepath.Base(name)
+	if err := lookAt(in, base, &st); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	at := path.Join(in.Name(), base)
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return nil, &os.PathError{Op: "open", Path: at, Err: unix.ENOTDIR}
+	}
+	if _, err := d.whose(at, l.owner(at, st.Uid), copyIt); err != nil {
+		return nil, err
+	}
+	if err := writableByOthers(at, &st); err != nil {
+		return nil, err
+	}
+	dir, err := openToLook(in, base, unix.O_DIRECTORY)
+	if err != nil {
+		return nil, err
+	}
+	if err := l.access(dir, at); err != nil {
+		dir.Close()
+		return nil, err
+	}
+	return theHeld(dir, held)
+}
+
+// usersOwn opens the directory at name where it is the service user's. Whose it
+// is can be told of one that may not be opened.
+func (l *rootsLook) usersOwn(name string, d *daemonsAccount) (dir *os.File, is bool, err error) {
+	info, err := os.Lstat(name)
+	if err != nil || !info.IsDir() {
+		return nil, false, nil // For the walk to say.
+	}
+	uid := l.owner(name, info.Sys().(*syscall.Stat_t).Uid)
+	if uid == 0 {
+		return nil, false, nil
+	}
+	if is, err := d.isUser(uid); err != nil || !is {
+		return nil, false, err
+	}
+	dir, err = os.OpenFile(name, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, false, err
+	}
+	var st unix.Stat_t
+	if err = fstat(dir, &st); err == nil {
+		if is, err = d.isUser(l.owner(name, st.Uid)); err == nil && is {
+			return dir, true, nil
+		}
+	}
+	dir.Close()
+	return nil, false, err
+}
+
+// theHeld answers dir where it is the directory that is held, or where none is.
+// It closes the one it does not answer.
+func theHeld(dir, held *os.File) (*os.File, error) {
+	if held == nil {
+		return dir, nil
+	}
+	is, err := dir.Stat()
+	if err == nil {
+		var want os.FileInfo
+		if want, err = held.Stat(); err == nil && !os.SameFile(is, want) {
+			err = fmt.Errorf("%s: %w", dir.Name(), state.ErrReplaced)
+		}
+	}
+	if err != nil {
+		dir.Close()
+		return nil, err
+	}
+	return dir, nil
+}
+
+func fstat(f *os.File, st *unix.Stat_t) error {
+	for {
+		switch err := unix.Fstat(int(f.Fd()), st); err {
+		case nil:
+			return nil
+		case unix.EINTR:
+		default:
+			return &os.PathError{Op: "stat", Path: f.Name(), Err: err}
+		}
+	}
+}
+
+// daemonsNames looks at what the daemon opens in its state directory: the
+// names the state store uses, and everything under the engine's directory.
+// taken says the directory comes from the service user to root.
+func (l *rootsLook) daemonsNames(dir *os.File, d *daemonsAccount, taken bool) error {
+	var all []error
+	for _, name := range state.Names() {
+		all = append(all, l.daemonsOwn(dir, name, d, taken, false))
+	}
+	all = append(all, l.daemonsOwn(dir, state.TSNetDir, d, taken, true))
+	return worst(all...)
+}
+
+// daemonsOwn looks at one thing the daemon opens, by name in the open
+// directory in, and at everything below it where it is the engine's.
+func (l *rootsLook) daemonsOwn(in *os.File, name string, d *daemonsAccount, taken, engines bool) error {
+	var st unix.Stat_t
+	switch err := lookAt(in, name, &st); {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	}
+	at, kind := path.Join(in.Name(), name), st.Mode&unix.S_IFMT
+	uid := l.owner(at, st.Uid)
+	if kind == unix.S_IFLNK {
+		switch {
+		case !d.root:
+			// Followed by the service user, and never by root here.
+			return nil
+		case uid != 0:
+			return &notRoots{at, fmt.Sprintf("it is a symbolic link owned by uid %d, not root, so that account could repoint it", uid)}
+		}
+	}
+	roots, err := d.whose(at, uid, "")
+	if err != nil {
+		return err
+	}
+	if kind != unix.S_IFDIR && st.Nlink > 1 && (roots != d.root || taken) {
+		return &notRoots{at, secondName}
+	}
+	if kind == unix.S_IFLNK {
+		return nil
+	}
+	if d.root {
+		if kind != unix.S_IFREG && !(engines && kind == unix.S_IFDIR) {
+			return &notRoots{at, "it is not a regular file, where there has to be one or nothing"}
+		}
+		if err := writableByOthers(at, &st); err != nil {
+			return err
+		}
+	}
+	if !engines || kind != unix.S_IFDIR {
+		return nil
+	}
+	dir, err := openToLook(in, name, unix.O_DIRECTORY)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // Gone since, which is missing.
+	}
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	names, err := namesInside(dir)
+	if err != nil {
+		return err
+	}
+	var all []error
+	for _, name := range names {
+		all = append(all, l.daemonsOwn(dir, name, d, taken || d.root && !roots, true))
+	}
+	return worst(all...)
+}
+
+// namesInside is what an open directory holds, and nothing where it is gone.
+func namesInside(dir *os.File) ([]string, error) {
+	names, err := dir.Readdirnames(-1)
+	if errors.Is(err, fs.ErrNotExist) {
+		err = nil
+	}
+	return names, err
+}
+
+// handOver gives the state directory, and what is in it, to the account the
+// daemon runs as: to root from the service user, or to the service user from
+// root. What is a third account's is left, and so are links, devices, and a
+// file with a second name, which is said on Out. It is held to the rule again
+// as it goes (stateDirectory), and everything is changed by way of what was
+// opened, so a name that has come to lead elsewhere changes nothing there.
+//
+// An install does it before the daemon is stopped, where a machine that cannot
+// refuses with the daemon running, and again once it has staged an enrollment,
+// in the directory that is held. On macOS there is nobody to give it to: the
+// daemon is root, and the directories were held to being root's.
+func (o Options) handOver(ctx context.Context, runner Runner, p platform, held *os.File) error {
+	if !p.needsServiceUser {
+		return nil
+	}
+	l, d := o.looks(), o.daemonsAccount(ctx)
+	g := giving{l: l, d: d, to: d.name, out: o.Out}
+	giving := fmt.Sprintf("giving %s its directories", d.name)
+	if d.root {
+		g.to, giving = "root", "giving root the interface daemon's directories"
+	}
+	failed := func(err error) error { return fmt.Errorf("supervise: %s: %w", giving, err) }
+	if err := ctx.Err(); err != nil {
+		return failed(err)
+	}
+	if !d.root {
+		var err error
+		if g.uid, g.gid, err = d.ids(); err != nil {
+			return failed(fmt.Errorf("looking up the %s service user: %w", d.name, err))
+		}
+	}
+	// By its name it may have become a link since it was looked at, which the
+	// daemon would not start on. One that is held is given whatever its name
+	// leads to, and the name is looked at after.
+	if held == nil {
+		if isLink(o.StateDir) {
+			return failed(fmt.Errorf("%s: %w", o.StateDir, state.ErrLinkedDir))
+		}
+	}
+	dir, err := l.daemonsDir(o.StateDir, d, held)
+	if err != nil {
+		return failed(d.sorted(err))
+	}
+	if dir == nil {
+		return nil
+	}
+	defer dir.Close()
+	if o.handing != nil {
+		if err := o.handing(ctx, runner, g.to, o.StateDir); err != nil {
+			return failed(err)
+		}
+	}
+	if err := g.directory(dir); err != nil {
+		return failed(d.sortedGiving(err))
+	}
+	return nil
+}
+
+// sortedGiving is sorted for what came up while the directory was given: a
+// path that is refused is said as the look says it, and anything else is the
+// system's own error.
+func (d *daemonsAccount) sortedGiving(err error) error {
+	if _, is := err.(*notRoots); is {
+		return d.sorted(err)
+	}
+	return err
+}
+
+// giving is one handing over.
+type giving struct {
+	l        *rootsLook
+	d        *daemonsAccount
+	to       string
+	uid, gid int
+	out      io.Writer
+}
+
+// directory gives the state directory.
+//
+// Root takes the directory first and then what is in it, so that from there on
+// the service user can put nothing else in the place of what is looked at. To
+// the service user it goes last, for the same reason.
+func (g giving) directory(dir *os.File) error {
+	if g.d.root {
+		taken, err := g.changes(dir)
+		if err != nil {
+			return err
+		}
+		if taken {
+			if err := g.give(dir); err != nil {
+				return err
+			}
+		}
+		// With the directory root's, nobody else changes what is found in it.
+		// In a directory below it that was the service user's, it is so once
+		// that one is root's too, so the daemon's are looked at after as well.
+		if err := g.l.daemonsNames(dir, g.d, taken); err != nil {
+			return err
+		}
+		if err := g.below(dir); err != nil {
+			return err
+		}
+		return g.l.daemonsNames(dir, g.d, taken)
+	}
+	if err := g.l.daemonsNames(dir, g.d, false); err != nil {
+		return err
+	}
+	if err := g.below(dir); err != nil {
+		return err
+	}
+	changes, err := g.changes(dir)
+	if err != nil || !changes {
+		return err
+	}
+	return g.give(dir)
+}
+
+// changes reports whether what is open as f is given: it is root's or the
+// service user's, and not yet the one's it goes to.
+func (g giving) changes(f *os.File) (bool, error) {
+	var st unix.Stat_t
+	if err := fstat(f, &st); err != nil {
+		return false, err
+	}
+	return g.given(g.l.owner(f.Name(), st.Uid))
+}
+
+func (g giving) given(uid uint32) (bool, error) {
+	if uint32(g.uid) == uid {
+		return false, nil
+	}
+	if uid == 0 {
+		return true, nil
+	}
+	return g.d.isUser(uid)
+}
+
+func (g giving) give(f *os.File) error {
+	if g.l.give != nil {
+		return g.l.give(f, g.uid, g.gid)
+	}
+	return giveOpen(f, g.uid, g.gid)
+}
+
+// below gives everything in the open directory dir.
+func (g giving) below(dir *os.File) error {
+	names, err := namesInside(dir)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if err := g.entry(dir, name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// entry gives what is by name in the open directory in. A name that is gone by
+// the time it is opened is missing: a daemon may be running.
+func (g giving) entry(in *os.File, name string) error {
+	var st unix.Stat_t
+	if err := lookAt(in, name, &st); err != nil {
+		return err
+	}
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFDIR:
+		dir, err := openToLook(in, name, unix.O_DIRECTORY)
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		if err := fstat(dir, &st); err != nil {
+			return err
+		}
+		uid := g.l.owner(dir.Name(), st.Uid)
+		changes, err := g.given(uid)
+		if err != nil {
+			return err
+		}
+		if !changes && uid != uint32(g.uid) {
+			return nil // A third account's, with what is in it.
+		}
+		if changes && g.d.root {
+			if err := g.give(dir); err != nil {
+				return err
+			}
+		}
+		if err := g.below(dir); err != nil {
+			return err
+		}
+		if changes && !g.d.root {
+			return g.give(dir)
+		}
+		return nil
+	case unix.S_IFREG, unix.S_IFSOCK, unix.S_IFIFO:
+	default:
+		return nil
+	}
+	f, err := openToGive(in, name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	// What was opened is what is asked about: another thing may have the name
+	// since it was looked at.
+	if err := fstat(f, &st); err != nil {
+		return err
+	}
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFREG, unix.S_IFSOCK, unix.S_IFIFO:
+	default:
+		return nil
+	}
+	changes, err := g.given(g.l.owner(f.Name(), st.Uid))
+	if err != nil || !changes {
+		return err
+	}
+	if st.Nlink > 1 {
+		fmt.Fprintf(g.out, "left %s as it is, and did not give it to %s: it has another name as well\n", f.Name(), g.to)
+		return nil
+	}
+	return g.give(f)
+}
+
+// makeLogDir makes the log directory where there is none, and gives the one it
+// made to the service user, for a daemon that is that account. One that is
+// there is left as it is, whoever's it is.
+func (o Options) makeLogDir(ctx context.Context, p platform) error {
+	creating := func(err error) error { return fmt.Errorf("supervise: creating %s: %w", o.LogDir, err) }
+	if !p.needsServiceUser || o.Interface {
+		if err := os.MkdirAll(o.LogDir, 0o755); err != nil {
+			return creating(err)
+		}
+		return nil
+	}
+	l, d := o.looks(), o.daemonsAccount(ctx)
+	above, base := filepath.Dir(o.LogDir), filepath.Base(o.LogDir)
+	if err := os.MkdirAll(above, 0o755); err != nil {
+		return creating(err)
+	}
+	in, err := os.Open(above)
+	if err != nil {
+		return creating(err)
+	}
+	defer in.Close()
+	made := false
+	switch err := unix.Mkdirat(int(in.Fd()), base, 0o755); err {
+	case nil:
+		made = true
+	case unix.EEXIST:
+		// A directory, or a link to one.
+		if err := os.MkdirAll(o.LogDir, 0o755); err != nil {
+			return creating(err)
+		}
+	default:
+		return creating(&os.PathError{Op: "mkdir", Path: o.LogDir, Err: err})
+	}
+	failed := func(err error) error {
+		return fmt.Errorf("supervise: giving %s its log directory: %w", d.name, err)
+	}
+	uid, gid, err := d.ids()
+	if err != nil {
+		return failed(err)
+	}
+	var st unix.Stat_t
+	if made {
+		dir, err := openToLook(in, base, unix.O_DIRECTORY)
+		if err != nil {
+			return failed(err)
+		}
+		defer dir.Close()
+		if err := fstat(dir, &st); err != nil {
+			return failed(err)
+		}
+		// Others may be able to change the directory it is in, and have put
+		// another in its place. An empty one of root's is as good as the one
+		// that was made, and any other is not given.
+		if l.owner(dir.Name(), st.Uid) == 0 {
+			names, err := namesInside(dir)
+			if err != nil {
+				return failed(err)
+			}
+			if len(names) == 0 {
+				if err := (giving{l: l, d: d, uid: uid, gid: gid}).give(dir); err != nil {
+					return failed(err)
+				}
+				return nil
+			}
+		}
+	}
+	if err := unix.Stat(o.LogDir, &st); err != nil {
+		return failed(&os.PathError{Op: "stat", Path: o.LogDir, Err: err})
+	}
+	if l.owner(o.LogDir, st.Uid) != uint32(uid) {
+		fmt.Fprintf(o.Out, "left the log directory %s as it is: it was there already, and it is not %s's\n", o.LogDir, d.name)
+	}
+	return nil
+}
+
+// accountOf asks the system for an account's uid and gid: getent, which knows
+// every account the system does, and where there is no getent, what this
+// program can look up by itself. An account that is not there is a
+// user.UnknownUserError.
+func accountOf(ctx context.Context, name string) (uid, gid int, err error) {
+	getent, err := findTool("getent")
+	if err != nil {
+		u, err := user.Lookup(name)
+		if err != nil {
+			return 0, 0, err
+		}
+		return numbers(u.Uid, u.Gid)
+	}
+	cmd := exec.CommandContext(ctx, getent, "passwd", name)
+	cmd.Env = toolEnv()
+	line, err := cmd.Output()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 2 {
+		return 0, 0, user.UnknownUserError(name)
+	}
+	if err != nil {
+		return 0, 0, fmt.Errorf("getent passwd %s: %w", name, err)
+	}
+	fields := bytes.Split(bytes.TrimSpace(line), []byte(":"))
+	if len(fields) < 4 {
+		return 0, 0, fmt.Errorf("getent passwd %s: an answer that is no account: %q", name, line)
+	}
+	return numbers(string(fields[2]), string(fields[3]))
+}
+
+func numbers(uid, gid string) (int, int, error) {
+	u, err := strconv.ParseUint(uid, 10, 32)
+	if err != nil {
+		return 0, 0, fmt.Errorf("the uid %q: %w", uid, err)
+	}
+	g, err := strconv.ParseUint(gid, 10, 32)
+	if err != nil {
+		return 0, 0, fmt.Errorf("the gid %q: %w", gid, err)
+	}
+	return int(u), int(g), nil
+}
