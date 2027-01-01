@@ -92,12 +92,14 @@ defmodule Sixnet.Overlay.Roster do
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.EnrollmentFlow
+  alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.GrantWorker
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.OrgLinks
+  alias Sixnet.Overlay.ResourceChanges
   alias Sixnet.Repo
   alias Sixnet.Subjects
   alias Sixnet.Subjects.Membership
@@ -174,10 +176,16 @@ defmodule Sixnet.Overlay.Roster do
   defp held_networks(%Subject{organization_id: home}, nodes),
     do: Enum.uniq([home | Enum.flat_map(nodes, &Overlay.node_revocation_org_ids(&1.id))])
 
-  defp release(actor, node, %Subject{tenant_id: tenant_id}, reason, locked) do
+  # The end of a node is an event in each network it has a place in. A device
+  # that has only just registered has none yet, and its end is one all the same.
+  # The caller holds the lock a place is given under.
+  defp release(actor, node, %Subject{organization_id: home} = removed, reason, locked) do
+    placed = home in Grants.active_organization_ids(node.id)
+
     with {:ok, _released} <-
-           Overlay.release_node_under_locks(actor, node, tenant_id, reason, locked),
-         do: :ok
+           Overlay.release_node_under_locks(actor, node, removed.tenant_id, reason, locked) do
+      if placed, do: :ok, else: ResourceChanges.announce(home, "nodes", node.id)
+    end
   end
 
   @doc "Takes, now, the network locks `remove_machine/2` will take for `machine`."
@@ -500,17 +508,7 @@ defmodule Sixnet.Overlay.Roster do
   end
 
   defp revoke_nodes(actor, removed, seeded) do
-    Enum.reduce_while(nodes(removed.id), {:ok, removed}, fn node, acc ->
-      case Overlay.release_node_under_locks(
-             actor,
-             node,
-             removed.tenant_id,
-             "machine removed",
-             seeded
-           ) do
-        {:ok, _revoked} -> {:cont, acc}
-        {:error, reason} -> {:halt, {:error, reason}}
-      end
-    end)
+    with :ok <- each(nodes(removed.id), &release(actor, &1, removed, "machine removed", seeded)),
+         do: {:ok, removed}
   end
 end

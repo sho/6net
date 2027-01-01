@@ -229,6 +229,62 @@ defmodule SixnetWeb.Api.RemoveSubjectTest do
     assert told.(&remove(ctx, &1.machine)) == revoked
   end
 
+  # What the tenant goes by to close what it has open to a node.
+  describe "a tenant that reads its events" do
+    for kind <- @kinds do
+      test "is told of each node a removed #{kind} had, and reads it as revoked", ctx do
+        %{id: id, node: first} = made = made!(ctx, unquote(kind))
+        nodes = [first, another_node!(ctx, unquote(kind), made)]
+        assert told(ctx, fn -> assert remove(ctx, id).status == 200 end) == Enum.sort(nodes)
+
+        for _ <- 1..2 do
+          for node <- nodes do
+            assert %{"id" => ^node, "status" => "revoked", "network_ids" => []} =
+                     call!(ctx.owner, :get, "/nodes/#{node}", 200)
+          end
+
+          # And so once the removal is sent again, which is no event.
+          assert told(ctx, fn -> assert remove(ctx, id).status == 200 end) == []
+        end
+      end
+
+      test "is told of a node of a removed #{kind} that had no address yet", ctx do
+        %{id: id} = made = made!(ctx, unquote(kind))
+        attrs = Map.merge(owner(unquote(kind), made), %{name: "new", head_node_id: "hn-new"})
+        actor = Sixnet.Actor.system(:test, network_id: ctx.network)
+        {:ok, %{id: node}} = Sixnet.Overlay.enroll_node(actor, attrs)
+        refute Repo.exists?(from(g in NodeGrant, where: g.node_id == ^node))
+
+        assert node in told(ctx, fn -> assert remove(ctx, id).status == 200 end)
+        assert %{"status" => "revoked"} = call!(ctx.owner, :get, "/nodes/#{node}", 200)
+      end
+
+      test "is told of a #{kind} that is removed once its network is closed", ctx do
+        %{id: id, node: node} = made!(ctx, unquote(kind))
+        call!(ctx.owner, :put, "#{ctx.base}/closure", 200)
+        assert told(ctx, fn -> assert remove(ctx, id).status == 200 end) == [node]
+        assert_gone(node)
+      end
+    end
+  end
+
+  defp owner(:runtime, %{id: id}), do: %{case_runtime_id: id}
+  defp owner(:machine, %{id: id}), do: %{machine_id: id}
+  defp owner(_a_computers, %{machine: machine}), do: %{machine_id: machine}
+
+  # The nodes that `/events` names in the network for what `fun` does.
+  defp told(ctx, fun) do
+    %{"cursor" => cursor} = call!(ctx.owner, :get, "/events?limit=500", 200)
+    fun.()
+    %{"events" => events} = call!(ctx.owner, :get, "/events?limit=500&after=#{cursor}", 200)
+
+    here =
+      for %{"resource" => "nodes", "record_id" => id} = e <- events, do: {e["network_id"], id}
+
+    assert Enum.all?(here, fn {network, _id} -> network == ctx.network end)
+    here |> Enum.map(&elem(&1, 1)) |> Enum.uniq() |> Enum.sort()
+  end
+
   defp timeline(ctx), do: call!(ctx.owner, :get, "#{ctx.base}/timeline?limit=200", 200)["events"]
 
   describe "an enrolment nobody has used" do
@@ -404,6 +460,7 @@ defmodule SixnetWeb.Api.RemoveSubjectTest do
   end
 
   defp another_node!(ctx, :runtime, %{id: id}), do: node!(ctx.network, %{case_runtime_id: id})
+  defp another_node!(ctx, :machine, %{id: id}), do: node!(ctx.network, %{machine_id: id})
 
   defp another_node!(ctx, _a_computers, made),
     do: computer_node!(ctx.network, made.machine, made.computer).node.id
