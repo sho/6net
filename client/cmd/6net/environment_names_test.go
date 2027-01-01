@@ -66,7 +66,7 @@ var readsEnvironment = map[string]struct {
 	"internal/enroll/env.go Read":                      {1, "the enrollment, which a program reads before the settling"},
 	"internal/enroll/env.go ReadOrRejoin":              {1, "the enrollment, which a program reads before the settling"},
 	"internal/gateway/config.go Read":                  {1, "the gateway, which has no interface"},
-	"internal/product/product.go UserDir":              {2, "a person's own state directory; a daemon is given its own"},
+	"internal/product/product.go UserDir":              {3, "a person's own state directory; a daemon is given its own"},
 	"internal/supervise/install.go withDefaults":       {1, "an install"},
 	"internal/supervise/install.go sourceStateDir":     {2, "an install"},
 	"internal/supervise/install.go configDir":          {1, "an install"},
@@ -96,7 +96,8 @@ func TestEveryVariableTheClientReadsIsKeptOrKnownNotToBe(t *testing.T) {
 	}
 	// The beginning of a name alone is one of these too, and nobody's.
 	ours := regexp.MustCompile(`^(SIXNET|OVERLAY)_[A-Z0-9_]*$`)
-	reads := strings.Fields("Getenv LookupEnv Environ ExpandEnv")
+	// The directories are HOME, XDG_* or TMPDIR, which are not kept.
+	reads := strings.Fields("Getenv LookupEnv Environ ExpandEnv UserHomeDir UserConfigDir UserCacheDir TempDir")
 	named, places := map[string]string{}, map[string]int{}
 	err = filepath.WalkDir(module, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -133,7 +134,8 @@ func TestEveryVariableTheClientReadsIsKeptOrKnownNotToBe(t *testing.T) {
 				case *ast.SelectorExpr:
 					// By whatever name the package goes there, and as a value too.
 					// A field of that name is an option a program hands in.
-					if from, ok := n.X.(*ast.Ident); ok && slices.Contains(reads, n.Sel.Name) && imports(tree, from.Name) {
+					if from, ok := n.X.(*ast.Ident); ok && imports(tree, from.Name) &&
+						(slices.Contains(reads, n.Sel.Name) || from.Name == "envknob" && !strings.HasPrefix(n.Sel.Name, "Set")) {
 						places[in]++
 					}
 				}

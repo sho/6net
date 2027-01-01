@@ -34,8 +34,10 @@ import "github.com/sho/6net/client/internal/tsnode"
 //     join.ReadEnv(os.LookupEnv) calls that first, or its enrollment is gone.
 //     Do not name those variables in own: the system's commands would be given
 //     the key.
-//   - sixnet/state.New and DefaultDir read HOME and SIXNET_STATE_DIR where they
-//     are given no directory. Name the directory, or call them first.
+//   - sixnet/state.New where it is given no directory, and DefaultDir, read
+//     SIXNET_STATE_DIR, XDG_CONFIG_HOME and HOME. Afterwards they may answer another
+//     directory, and without HOME one under the working directory. Name the
+//     directory, or call them first.
 //
 // The engine's own variables (TS_*) are dropped as any other, and the engine is
 // told, since it has read most of them by the time a program begins. A few it
