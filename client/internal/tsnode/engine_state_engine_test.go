@@ -53,7 +53,8 @@ func TestANodeComesBackOnItsIdentityAlone(t *testing.T) {
 
 	var said string
 	warnf := func(format string, args ...any) { said += fmt.Sprintf(format, args...) }
-	if err := tsnode.IdentityOnly(dir, true, warnf); err != nil {
+	opts := tsnode.Options{ControlURL: head.URL, Hostname: "device", Dir: dir, Warnf: warnf}
+	if err := tsnode.ReadyEngineState(opts); err != nil {
 		t.Fatal(err)
 	}
 	if said != "" {
@@ -68,7 +69,7 @@ func TestANodeComesBackOnItsIdentityAlone(t *testing.T) {
 		}
 	})
 
-	again, err := tsnode.Up(ctx, tsnode.Options{ControlURL: head.URL, Hostname: "device", Dir: dir})
+	again, err := tsnode.Up(ctx, opts)
 	if err != nil {
 		t.Fatalf("coming back: %v", err)
 	}
