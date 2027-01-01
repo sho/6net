@@ -421,7 +421,9 @@ func CheckDirectories(opts Options) error { return internal.CheckDirectories(opt
 // and may be asked while a daemon runs on the directory.
 //
 // The directory is Options.StateDir, or the product's, made plain as Install
-// makes it. An error is the start's own, one of:
+// makes it. An error is the start's own, with the same exit code: the first three
+// have exitcodes.Usage, which says not to start the daemon again before somebody
+// has mended the directory. It is one of:
 //
 //   - sixnet.ErrStateNotRoots: the directory is not root's, or something the
 //     client keeps in it is not, or may be written by more than root, or is not

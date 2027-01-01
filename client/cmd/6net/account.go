@@ -119,10 +119,16 @@ var thisMachine = struct {
 	installed  func(sixnet.Service) bool
 	supervises func(sixnet.Service) (bool, error)
 	uninstall  func(context.Context, sixnet.Service) error
+	// owner is whether another product's service owns the host, and cleanup
+	// puts the machine's resolver back.
+	owner   func(sixnet.Service) error
+	cleanup func(sixnet.Service) error
 }{
 	installed:  sixnet.Service.Installed,
 	supervises: sixnet.Service.Supervises,
 	uninstall:  func(ctx context.Context, svc sixnet.Service) error { return svc.Uninstall(ctx) },
+	owner:      sixnet.Service.CheckOwner,
+	cleanup:    sixnet.Service.Cleanup,
 }
 
 func (d accountDeps) serviceInstalled(svc sixnet.Service) bool {
@@ -173,21 +179,18 @@ func (i installed) Installed() bool                     { return i.deps.serviceI
 func (i installed) Supervises() (bool, error)           { return i.deps.serviceSupervises(i.svc) }
 func (i installed) Uninstall(ctx context.Context) error { return i.deps.uninstallService(ctx, i.svc) }
 
+// defaultAccountDeps is what a person's command runs with. The service it asks
+// is thisMachine's, which is what nothing here means.
 func defaultAccountDeps(stderr io.Writer) accountDeps {
 	return accountDeps{
 		OpenBrowser: defaultOpenBrowser,
 		JoinAndExchange: func(ctx context.Context, env enroll.Env, store *state.Store) (state.Node, error) {
 			return defaultJoinAndExchange(ctx, env, store, stderr)
 		},
-		IsTerminal:       isTerminalReader,
-		OpenTTY:          func() (io.ReadWriteCloser, error) { return os.OpenFile("/dev/tty", os.O_RDWR, 0) },
-		Hostname:         os.Hostname,
-		ServiceInstalled: sixnet.Service.Installed,
-		UninstallService: func(ctx context.Context, svc sixnet.Service) error {
-			return svc.Uninstall(ctx)
-		},
-		ServiceSupervises: sixnet.Service.Supervises,
-		Euid:              os.Geteuid,
+		IsTerminal: isTerminalReader,
+		OpenTTY:    func() (io.ReadWriteCloser, error) { return os.OpenFile("/dev/tty", os.O_RDWR, 0) },
+		Hostname:   os.Hostname,
+		Euid:       os.Geteuid,
 	}
 }
 

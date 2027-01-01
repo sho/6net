@@ -60,10 +60,13 @@ var (
 
 	// ErrOpenDir is a state directory that its group, or everybody, may
 	// write in. The daemon and the commands take none, and nor does a node
-	// with an interface that root brings up on Linux.
+	// with an interface that root brings up on Linux. sixnet.Client.Run
+	// returns it with exitcodes.Usage: only a person can mend it, so do not
+	// restart on it.
 	ErrOpenDir = internal.ErrOpenDir
 	// ErrLinkedDir is a state directory named by a symbolic link, which the
-	// daemon and the commands do not follow.
+	// daemon and the commands do not follow. sixnet.Client.Run returns it
+	// with exitcodes.Usage, as it does ErrOpenDir.
 	ErrLinkedDir = internal.ErrLinkedDir
 )
 
@@ -88,7 +91,10 @@ type (
 	// again for it.
 	LockFileError = internal.LockFileError
 	// OtherOwnerError is a state directory that belongs to another account
-	// (UID) than the one the program runs as (errors.As).
+	// (UID) than the one the program runs as (errors.As). sixnet.Client.Run
+	// returns it with exitcodes.Usage in interface mode. In userspace mode it
+	// has no exit code, and a restart can mend it: until a volume is mounted,
+	// the directory in its place is root's.
 	OtherOwnerError = internal.OtherOwnerError
 	// NotRootsError is sixnet.ErrStateNotRoots, with the first thing the start
 	// is refused for (errors.As): its Path, what is wrong with it (Fault), the

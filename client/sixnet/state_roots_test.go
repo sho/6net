@@ -145,12 +145,76 @@ func TestCheckStartAnswersWhatTheDaemonsStartDoes(t *testing.T) {
 			if askedCode, askedFatal := exitcodes.Of(asked); code != askedCode || fatal != askedFatal {
 				t.Errorf("the start's code is %d, %t and CheckStart's %d, %t", code, fatal, askedCode, askedFatal)
 			}
+			// The root of the file system is no state directory at all.
+			if refused := started != nil && name != "the root"; fatal != refused || refused && code != exitcodes.Usage {
+				t.Errorf("the start's code is %d, %t, want %d for a directory that only a person can mend", code, fatal, exitcodes.Usage)
+			}
 
 			// Without an interface neither asks.
 			if err := supervise.CheckStart(supervise.Options{StateDir: start}); err != nil {
 				t.Errorf("CheckStart for a daemon without an interface = %v", err)
 			}
 		})
+	}
+}
+
+// A daemon that is refused the directory for what that is itself ends with the code
+// that a service is not started again on. Without an interface there is one that a
+// restart can mend: until a volume is mounted, what is in its place is root's.
+func TestADaemonIsNotStartedAgainOnADirectoryAPersonMends(t *testing.T) {
+	another := func(t *testing.T, dir string) string {
+		t.Cleanup(state.As(os.Geteuid() + 1))
+		return dir
+	}
+	open := func(t *testing.T, dir string) string {
+		if err := os.Chmod(dir, 0o770); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	link := func(t *testing.T, dir string) string {
+		at := filepath.Join(t.TempDir(), "link")
+		if err := os.Symlink(dir, at); err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+	isAnothers := func(err error) bool { return errors.As(err, new(*state.OtherOwnerError)) }
+	for name, tc := range map[string]struct {
+		prepare func(t *testing.T, dir string) string
+		is      func(error) bool
+		iface   bool
+		usage   bool
+	}{
+		"another account's, with an interface":  {another, isAnothers, true, true},
+		"another account's":                     {another, isAnothers, false, false},
+		"writable by others, with an interface": {open, func(err error) bool { return errors.Is(err, state.ErrOpenDir) }, true, true},
+		"writable by others":                    {open, func(err error) bool { return errors.Is(err, state.ErrOpenDir) }, false, true},
+		"by a link, with an interface":          {link, func(err error) bool { return errors.Is(err, state.ErrLinkedDir) }, true, true},
+		"by a link":                             {link, func(err error) bool { return errors.Is(err, state.ErrLinkedDir) }, false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := aDevice(t)
+			c.Dir, c.Interface = tc.prepare(t, c.Dir), tc.iface
+			err := c.hold(func(*state.Store) (func(func()), error) { t.Error("the daemon had the directory"); return nil, nil })
+			if code, fatal := exitcodes.Of(err); !tc.is(err) || fatal != tc.usage || fatal && code != exitcodes.Usage {
+				t.Errorf("the start = %v, with the code %d, %t", err, code, fatal)
+			}
+			// A command that takes the directory ends as it did.
+			if err := state.Exclusive(c.Dir, func(*state.Store) error { return nil }); !tc.is(err) {
+				t.Errorf("taking the directory = %v", err)
+			} else if code, fatal := exitcodes.Of(err); fatal {
+				t.Errorf("taking the directory has the code %d", code)
+			}
+		})
+	}
+
+	// What the daemon ends with once it has the directory is its own.
+	c := aDevice(t)
+	for _, c.Interface = range []bool{false, true} {
+		if err := c.hold(func(*state.Store) (func(func()), error) { return nil, state.ErrOpenDir }); err != state.ErrOpenDir {
+			t.Errorf("what the daemon ended with came back as %#v", err)
+		}
 	}
 }
 

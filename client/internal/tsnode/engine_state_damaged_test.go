@@ -194,7 +194,7 @@ func TestTheKeptPartsHaveOnlyTheFieldsThatWereLookedAt(t *testing.T) {
 		t.Errorf("the engine's key block has %q beside the AttestationKey, want %q", got, want)
 	}
 	// The start writes the rest of the entry anew from the prefs it sets and
-	// from what the head answers; LocalUserID is used on Windows alone.
+	// from what the head answers. It takes LocalUserID out.
 	if got, want := fields(reflect.TypeFor[ipn.LoginProfile]()), []string{
 		"ControlURL string", "ID ipn.ProfileID", "Key ipn.StateKey", "LocalUserID ipn.WindowsUserID", "Name string",
 		"NetworkProfile ipn.NetworkProfile", "NodeID tailcfg.StableNodeID", "UserProfile tailcfg.UserProfile",

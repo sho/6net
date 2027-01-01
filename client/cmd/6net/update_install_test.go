@@ -403,7 +403,7 @@ func unitOf(t *testing.T, p sixnet.ProductConfig, iface bool) {
 // of a daemon with an interface, and of no other. And what watches that service
 // after a restart asks the same.
 func TestTheInstalledServiceIsAskedAsItsUnitHasIt(t *testing.T) {
-	machines := host // Before anything stands in for it.
+	machines := realHost // Its unit is in a directory of this test's (unitRoot).
 	dir, _ := notRoots(t)
 	p := sixnet.DefaultProduct()
 	p.StateDir = dir
