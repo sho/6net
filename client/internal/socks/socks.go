@@ -419,8 +419,13 @@ func (p *Proxy) serve(c *connection) {
 	}
 	p.alive.Ask(peer)
 	from, _ := tsnode.AddrPort(peer.LocalAddr())
-	reply(client, succeeded, from)
-	if !p.connected(c, target) || !unwatched() {
+	// Before the client is told, so that Close has it among those with a peer
+	// from when it can say something.
+	there := p.connected(c, target)
+	if there {
+		reply(client, succeeded, from)
+	}
+	if !there || !unwatched() {
 		// Closed since.
 		carry.Reset(peer)
 		carry.Reset(client)
@@ -449,9 +454,9 @@ func (p *Proxy) Port() uint16 {
 }
 
 // batch is how many connections Close ends together, and pause how long it lets
-// what their peers are told leave before the next, from when all of them are over.
-// A reset is one packet and is sent once, and a queue on a relayed path that is
-// full drops what is in it (egress.Preflight.Drain has the sizes).
+// what their peers are told leave before the next. A reset is one packet and is
+// sent once, and a queue on a relayed path that is full drops what is in it
+// (egress.Preflight.Drain has the sizes).
 const (
 	batch = 16
 	pause = 50 * time.Millisecond
@@ -465,7 +470,8 @@ const closing = 2 * time.Second
 // is: both sides are reset, except one whose stream had ended, which is closed
 // the ordinary way. A client that has no peer is ended at once, and the others a
 // batch at a time, the oldest first. Each batch is over before its pause begins,
-// except what does not end within closing.
+// until closing is spent. After that a batch's pause begins when it was told to
+// end.
 //
 // It returns when the last batch has had its pause too, so the node is to be
 // closed after it: a node that is closed drops what it has not sent. On a
