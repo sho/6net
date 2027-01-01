@@ -99,7 +99,7 @@ func (e *unfitError) Unwrap() error        { return e.why }
 // the control server it names is not one the install was told to expect
 // (Options.ExpectHeadURL).
 //
-// HeadURL, Origin and NodeID are what the service user's files name. Each was
+// HeadURL and NodeID are what the service user's files name. Each was
 // checked first and is printable ASCII with no space, so it may be printed as it
 // is; a file with anything else in them is ErrUnfitIdentity, which does not repeat
 // the value. That says nothing of whose address it is: have the person compare it
@@ -110,9 +110,8 @@ type UnconfirmedHeadError struct {
 	StateDir string
 	// NodeID is the node the identity is of, and "" for an enrollment.
 	NodeID string
-	// HeadURL is the control server that is named, and Origin the address of the
-	// control plane, which may be "".
-	HeadURL, Origin string
+	// HeadURL is the control server that is named.
+	HeadURL string
 	// Expected is the one the install was told to expect, and "" for none.
 	Expected string
 	// Late is a refusal made with the service stopped. The error this one is
@@ -239,7 +238,7 @@ func (o Options) readKept(d *daemonsAccount, dir *os.File, staged *staging, user
 				return nil, unfit("the identity", err)
 			}
 			c.node = &node
-			c.head = &UnconfirmedHeadError{NodeID: node.NodeID, HeadURL: node.HeadURL, Origin: node.Origin}
+			c.head = &UnconfirmedHeadError{NodeID: node.NodeID, HeadURL: node.HeadURL}
 			if c.claims, err = daemon.LoadClaimsInPlace(node.NodeID); err == nil {
 				c.claimed = true
 			} else if !errors.Is(err, state.ErrNoClaims) {
@@ -265,7 +264,7 @@ func (o Options) readKept(d *daemonsAccount, dir *os.File, staged *staging, user
 			return nil, err
 		}
 		if theirs {
-			c.head = &UnconfirmedHeadError{HeadURL: waiting.HeadURL, Origin: waiting.Origin}
+			c.head = &UnconfirmedHeadError{HeadURL: waiting.HeadURL}
 		}
 		if c.engine, err = o.engine(dir, nil, &waiting); err != nil {
 			return nil, unfit("the enrollment", err)
@@ -341,7 +340,7 @@ func (o Options) trust(d *daemonsAccount, c *whatIsKept, staged *staging, dir *o
 	if offer.enrollment, err = enroll.KeptEnrollment(offer.enrollment); err != nil {
 		return &unfitError{what: "the enrollment", dir: offer.origin, why: err}
 	}
-	c.head = &UnconfirmedHeadError{HeadURL: offer.enrollment.HeadURL, Origin: offer.enrollment.Origin}
+	c.head = &UnconfirmedHeadError{HeadURL: offer.enrollment.HeadURL}
 	return nil
 }
 

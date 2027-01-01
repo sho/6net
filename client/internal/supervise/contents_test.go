@@ -236,7 +236,6 @@ func TestAnIdentityThatCannotBeKeptIsRefused(t *testing.T) {
 // and is refused where it was not, or where another is named, with what a person
 // has to be asked.
 func TestAnInstallToRootIsToldWhichControlServerToExpect(t *testing.T) {
-	const origin = "https://control.example"
 	for name, c := range map[string]struct {
 		expects, names string
 		refused        bool
@@ -255,7 +254,7 @@ func TestAnInstallToRootIsToldWhichControlServerToExpect(t *testing.T) {
 				m := changes(t)
 				s, node := &state.Store{Dir: m.opts.StateDir}, m.node
 				rename := func() {
-					node.HeadURL, node.Origin = c.names, origin
+					node.HeadURL = c.names
 					must(t, s.SaveNode(node))
 					belongs(serviceUID, filepath.Join(m.opts.StateDir, "node.json"))
 				}
@@ -287,7 +286,7 @@ func TestAnInstallToRootIsToldWhichControlServerToExpect(t *testing.T) {
 					t.Fatalf("Install = %v, want an UnconfirmedHeadError", err)
 				}
 				names := strings.ReplaceAll(c.names, "\u202e", "%E2%80%AE")
-				if want := (UnconfirmedHeadError{StateDir: m.opts.StateDir, NodeID: "node_01", HeadURL: names, Origin: origin, Expected: c.expects, Late: late, account: "6net"}); *head != want {
+				if want := (UnconfirmedHeadError{StateDir: m.opts.StateDir, NodeID: "node_01", HeadURL: names, Expected: c.expects, Late: late, account: "6net"}); *head != want {
 					t.Errorf("it carries\n%+v\nwant\n%+v", *head, want)
 				}
 				told := "this install was not told which to expect"
@@ -313,8 +312,8 @@ func TestAnInstallToRootIsToldWhichControlServerToExpect(t *testing.T) {
 // error carries may be printed as it is, and one with a control in it, or a letter
 // that looks like another, is refused by the name of its field alone.
 func TestWhatAPersonIsAskedAboutMayBePrinted(t *testing.T) {
-	type fields struct{ head, origin, node string }
-	good := fields{"https://head.example", "https://control.example", "node_01"}
+	type fields struct{ head, node string }
+	good := fields{"https://head.example", "node_01"}
 	for name, c := range map[string]struct {
 		field string
 		with  func(*fields)
@@ -322,7 +321,6 @@ func TestWhatAPersonIsAskedAboutMayBePrinted(t *testing.T) {
 		"a control in the address":              {"head_url", func(f *fields) { f.head += "/\x1b[2J" }},
 		"a line in the address":                 {"head_url", func(f *fields) { f.head += "/\r\nx" }},
 		"a letter of another script":            {"head_url", func(f *fields) { f.head = "https://he\u0430d.example/x" }},
-		"a control in the origin":               {"origin", func(f *fields) { f.origin += "\x1b[2J" }},
 		"a control in the node":                 {"node_id", func(f *fields) { f.node += "\x1b[2J" }},
 		"one that turns the words, in the node": {"node_id", func(f *fields) { f.node += "\u202e" }},
 	} {
@@ -343,11 +341,11 @@ func TestWhatAPersonIsAskedAboutMayBePrinted(t *testing.T) {
 					names := func(f fields) {
 						if enrollment {
 							e := mintedEnrollment()
-							e.HeadURL, e.Origin = f.head, f.origin
+							e.HeadURL = f.head
 							save(t, m.opts.StateDir, e)
 						} else {
 							node := m.node
-							node.HeadURL, node.Origin, node.NodeID = f.head, f.origin, f.node
+							node.HeadURL, node.NodeID = f.head, f.node
 							must(t, s.SaveNode(node))
 						}
 						belongs(serviceUID, filepath.Join(m.opts.StateDir, file))
@@ -374,8 +372,8 @@ func TestWhatAPersonIsAskedAboutMayBePrinted(t *testing.T) {
 					if !strings.Contains(err.Error(), "its "+c.field+" is not one this program writes") {
 						t.Errorf("it does not name %s: %v", c.field, err)
 					}
-					for _, value := range []string{bad.head, bad.origin, bad.node} {
-						if value != good.head && value != good.origin && value != good.node && strings.Contains(err.Error(), value) {
+					for _, value := range []string{bad.head, bad.node} {
+						if value != good.head && value != good.node && strings.Contains(err.Error(), value) {
 							t.Errorf("it repeats %q: %q", value, err)
 						}
 					}
@@ -388,7 +386,7 @@ func TestWhatAPersonIsAskedAboutMayBePrinted(t *testing.T) {
 	}
 	// And what it says is clean whatever it is made of.
 	const esc = "\x1b[2J"
-	said := (&UnconfirmedHeadError{StateDir: "/s" + esc, NodeID: "n" + esc, HeadURL: "h" + esc, Origin: "o" + esc, Expected: "e" + esc, account: "6net"}).Error()
+	said := (&UnconfirmedHeadError{StateDir: "/s" + esc, NodeID: "n" + esc, HeadURL: "h" + esc, Expected: "e" + esc, account: "6net"}).Error()
 	if strings.Contains(said, "\x1b") || strings.Count(said, "\uFFFD[2J") != 4 {
 		t.Errorf("it says %q", said)
 	}
@@ -796,6 +794,52 @@ func TestWhateverIsBesideAnIdentityForAnEnrollmentIsDropped(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// The origin is not read from what the service user kept, so none is a reason to
+// refuse, none is written, and none is said. The daemon takes the one its first
+// configuration names, whatever there was before.
+func TestTheOriginIsTakenFromTheConfiguration(t *testing.T) {
+	const names = "https://control.example"
+	for kind, had := range map[string]string{"another": "https://elsewhere.example", "the same": names, "no address": "elsewhere", "a control": "https://elsewhere.example\x1b[2J", "none": ""} {
+		t.Run(kind+", of an identity", func(t *testing.T) {
+			m := changes(t)
+			s, node := &state.Store{Dir: m.opts.StateDir}, m.node
+			node.Origin = had
+			must(t, s.SaveNode(node))
+			belongs(serviceUID, filepath.Join(m.opts.StateDir, "node.json"))
+			must(t, Install(t.Context(), m.opts, m.runner))
+			m.finished(t)
+			whole(t, m.opts.StateDir, m.node) // Which has none.
+			if strings.Contains(m.said.String(), "elsewhere") {
+				t.Errorf("it said\n%s", m.said)
+			}
+			must(t, s.RecordOrigin(names))
+			node = m.node
+			node.Origin = names
+			whole(t, m.opts.StateDir, node)
+		})
+		for _, offered := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, of an enrollment, out of the account's own directory %t", kind, offered), func(t *testing.T) {
+				m := changes(t)
+				must(t, os.Remove(filepath.Join(m.opts.StateDir, "node.json")))
+				dir := m.opts.StateDir
+				if offered {
+					dir = t.TempDir()
+					m.opts.SourceStateDir = dir
+				}
+				e := mintedEnrollment()
+				e.Origin = had
+				save(t, dir, e)
+				belongs(serviceUID, dir, filepath.Join(dir, "enrollment.json"))
+				must(t, Install(t.Context(), m.opts, m.runner))
+				m.finished(t)
+				if got := loadEnrollment(t, m.opts.StateDir); got != mintedEnrollment() {
+					t.Errorf("the enrollment is %+v", got)
+				}
+			})
 		}
 	}
 }

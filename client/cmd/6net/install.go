@@ -54,9 +54,6 @@ func (d accountDeps) install(ctx context.Context, in io.Reader, prompt io.Writer
 			what, account, head)})
 	}
 	fmt.Fprintf(prompt, "%s has been kept by the %s account until now.\n  control server  %s\n", what, account, head)
-	if unconfirmed.Origin != "" {
-		fmt.Fprintf(prompt, "  origin          %s\n", terminal.Text(unconfirmed.Origin))
-	}
 	fmt.Fprint(prompt, "Your admin can confirm the address. It is also the `head` line of `sudo 6net status` on another device of the same network.\n")
 	if err := d.consent(in, prompt, false, "Run this device as root on that control server?"); err != nil {
 		return fmt.Errorf("%w, and nothing was changed", err)

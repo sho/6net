@@ -9,7 +9,6 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/sho/6net/client/internal/origin"
 	"github.com/sho/6net/client/internal/state"
 )
 
@@ -39,8 +38,11 @@ const (
 
 var nodeID = regexp.MustCompile(`\A[A-Za-z0-9._:-]{1,128}\z`)
 
-// KeptNode is what is kept of node, or an UnfitError. A case node's token and the
-// revision of a config document are not: the daemon is sent the document again.
+// KeptNode is what is kept of node, or an UnfitError. A case node's token is not, and
+// neither is the revision of a config document: the daemon is sent the document again.
+// Nor is the origin, whatever it is. The node's credential is sent there when it
+// leaves, so it is taken from that document (state.Store.RecordOrigin), as by a node
+// that joined with none.
 func KeptNode(node state.Node) (state.Node, error) {
 	kept := state.Node{
 		NodeID:         node.NodeID,
@@ -60,9 +62,6 @@ func KeptNode(node state.Node) (state.Node, error) {
 	if kept.HeadURL, err = keptHead(node.HeadURL); err != nil {
 		return state.Node{}, err
 	}
-	if kept.Origin, err = keptOrigin(node.Origin); err != nil {
-		return state.Node{}, err
-	}
 	if kept.GatewayAddr, kept.GatewayPort, err = keptGateway(node.GatewayAddr, node.GatewayPort); err != nil {
 		return state.Node{}, err
 	}
@@ -72,9 +71,11 @@ func KeptNode(node state.Node) (state.Node, error) {
 	return kept, nil
 }
 
-// KeptEnrollment is what is kept of e, or an UnfitError.
+// KeptEnrollment is what is kept of e, or an UnfitError. The origin is not, as in
+// KeptNode.
 func KeptEnrollment(e state.Enrollment) (state.Enrollment, error) {
 	kept := e
+	kept.Origin = ""
 	var err error
 	switch {
 	case !opaque(e.EnrollmentID, maxField):
@@ -87,9 +88,6 @@ func KeptEnrollment(e state.Enrollment) (state.Enrollment, error) {
 		return state.Enrollment{}, &UnfitError{"expires_at"}
 	}
 	if kept.HeadURL, err = keptHead(e.HeadURL); err != nil {
-		return state.Enrollment{}, err
-	}
-	if kept.Origin, err = keptOrigin(e.Origin); err != nil {
 		return state.Enrollment{}, err
 	}
 	if kept.GatewayAddr, kept.GatewayPort, err = keptGateway(e.GatewayAddr, e.GatewayPort); err != nil {
@@ -139,17 +137,6 @@ func keptHead(head string) (string, error) {
 		return "", &UnfitError{"head_url"}
 	}
 	return head, nil
-}
-
-func keptOrigin(from string) (string, error) {
-	if from == "" {
-		return "", nil
-	}
-	normal, err := origin.Normalize(from)
-	if err != nil || !opaque(normal, maxHeadURL) {
-		return "", &UnfitError{"origin"}
-	}
-	return normal, nil
 }
 
 // keptGateway is where the gateway is, both halves or neither, in the range a

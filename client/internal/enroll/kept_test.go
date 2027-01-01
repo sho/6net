@@ -17,14 +17,14 @@ func keptNode() state.Node {
 }
 
 // What is kept of an identity is what the next start needs, each field as this
-// program writes it. The revision and the tenant's token are not.
+// program writes it. The revision, the tenant's token and the origin are not.
 func TestWhatIsKeptOfAnIdentity(t *testing.T) {
 	got, err := KeptNode(keptNode())
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := keptNode()
-	want.LastRevision, want.RuntimeToken, want.HeadURL, want.CAPEM = state.NoRevision, "", "https://head.example", testCA(1)+testCA(2)
+	want.LastRevision, want.RuntimeToken, want.Origin, want.HeadURL, want.CAPEM = state.NoRevision, "", "", "https://head.example", testCA(1)+testCA(2)
 	if got != want {
 		t.Errorf("kept %+v\nwant %+v", got, want)
 	}
@@ -32,9 +32,9 @@ func TestWhatIsKeptOfAnIdentity(t *testing.T) {
 	if err != nil || again != got {
 		t.Errorf("what was kept is not kept as it is: %+v, %v", again, err)
 	}
-	// An identity with no gateway and no origin is one as well.
+	// An identity with no gateway is one as well.
 	bare := keptNode()
-	bare.Origin, bare.GatewayAddr, bare.GatewayPort, bare.CAPEM = "", "", 0, ""
+	bare.GatewayAddr, bare.GatewayPort, bare.CAPEM = "", 0, ""
 	if _, err := KeptNode(bare); err != nil {
 		t.Errorf("one with no gateway: %v", err)
 	}
@@ -77,7 +77,6 @@ func TestAFieldThisProgramDoesNotWriteIsNamed(t *testing.T) {
 		"a control server with a line":   {"head_url", func(n *state.Node) { n.HeadURL = "https://head.example/\nx" }},
 		"a control server with a space":  {"head_url", func(n *state.Node) { n.HeadURL = "https://head.example/ x" }},
 		"one in letters of elsewhere":    {"head_url", func(n *state.Node) { n.HeadURL = "https://he\u0430d.example/x" }},
-		"an origin that is no address":   {"origin", func(n *state.Node) { n.Origin = "nowhere" }},
 		"a gateway outside the network":  {"gateway_addr", func(n *state.Node) { n.GatewayAddr = "192.0.2.1" }},
 		"a port and no gateway":          {"gateway_addr", func(n *state.Node) { n.GatewayAddr = "" }},
 		"a gateway and no port":          {"gateway_port", func(n *state.Node) { n.GatewayPort = 0 }},
@@ -101,7 +100,7 @@ func TestWhatIsKeptOfAnEnrollment(t *testing.T) {
 	good := state.Enrollment{EnrollmentID: "enr_01", PreauthKey: "tskey-auth", Nonce: "nonce", ExpiresAt: "2026-09-06T12:00:00Z",
 		HeadURL: "https://head.example/", Origin: "https://control.example", GatewayAddr: "fd06:6e7:0:1::9", GatewayPort: 443, GatewayCA: testCA(1)}
 	want := good
-	want.HeadURL = "https://head.example"
+	want.HeadURL, want.Origin = "https://head.example", ""
 	if got, err := KeptEnrollment(good); err != nil || got != want {
 		t.Errorf("kept %+v, %v\nwant %+v", got, err, want)
 	}
@@ -111,7 +110,6 @@ func TestWhatIsKeptOfAnEnrollment(t *testing.T) {
 		"nonce":         func(e *state.Enrollment) { e.Nonce = "a\nb" },
 		"expires_at":    func(e *state.Enrollment) { e.ExpiresAt = "soon\x1b[2J" },
 		"head_url":      func(e *state.Enrollment) { e.HeadURL = "" },
-		"origin":        func(e *state.Enrollment) { e.Origin = "nowhere" },
 		"gateway_addr":  func(e *state.Enrollment) { e.GatewayAddr = "::1" },
 		"gateway_port":  func(e *state.Enrollment) { e.GatewayPort = -1 },
 		"gateway_ca":    func(e *state.Enrollment) { e.GatewayCA = "words" },

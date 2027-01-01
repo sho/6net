@@ -340,10 +340,9 @@ func installs(t *testing.T, refused supervise.UnconfirmedHeadError) *[]string {
 // terminal the person is shown it and asked, and the install that follows is told
 // to expect that one and no other. Anything but a yes changes nothing.
 func TestInstallAsksWhichControlServerADeviceIsToUse(t *testing.T) {
-	refused := supervise.UnconfirmedHeadError{StateDir: "/var/lib/other", NodeID: "node_01", HeadURL: "https://head.example", Origin: "https://control.example"}
+	refused := supervise.UnconfirmedHeadError{StateDir: "/var/lib/other", NodeID: "node_01", HeadURL: "https://head.example"}
 	const asks = "The device in /var/lib/other, node node_01, has been kept by the 6net account until now.\n" +
 		"  control server  https://head.example\n" +
-		"  origin          https://control.example\n" +
 		"Your admin can confirm the address. It is also the `head` line of `sudo 6net status` on another device of the same network.\n" +
 		"Run this device as root on that control server? [y/N] "
 	args := []string{"install", "--state-dir", "/var/lib/other", "--place-binary", "/usr/local/bin/6net"}
@@ -372,12 +371,12 @@ func TestInstallAsksWhichControlServerADeviceIsToUse(t *testing.T) {
 
 	// An enrollment is asked about too, and what another account wrote is made fit
 	// to print.
-	refused.NodeID, refused.Origin, refused.HeadURL = "", "", "https://head.example/\x1b[2J"
+	refused.NodeID, refused.HeadURL = "", "https://head.example/\x1b[2J"
 	installs(t, refused)
 	var stderr bytes.Buffer
 	runWithDeps(t.Context(), args, strings.NewReader("n\n"), io.Discard, &stderr, sixnet.Service.CheckOwner, deps)
 	if said := stderr.String(); !strings.HasPrefix(said, "The enrollment in /var/lib/other has been kept by the 6net account until now.\n  control server  https://head.example/") ||
-		strings.Contains(said, "\x1b") || strings.Contains(said, "origin") {
+		strings.Contains(said, "\x1b") {
 		t.Errorf("it said\n%q", said)
 	}
 }
