@@ -175,12 +175,17 @@ var (
 	// ErrUnfitIdentity is an Install with Options.Interface refused on Linux
 	// because the identity, or the enrollment, that the service user has kept in
 	// the state directory cannot be kept: it is not a plain file, or a field of it
-	// is not one this library writes, which the error names. It is made before
+	// is not one an install takes over, which the error names, or the system did
+	// not let it be read (errors.Is finds the system's error). A field is taken over
+	// as this library writes it, but for a gateway on this machine, which is a
+	// development one. An enrollment also has to name what the daemon joins with: an
+	// https control server with no path, or an http one on loopback, a gateway and
+	// its certificates. It is made before
 	// anything is written or stopped, or, where that account changed it while the
 	// install ran, with the daemon stopped and before the client's files are
-	// changed: the service is then started again. The machine is enrolled again,
-	// but for a record of who the device was given to that cannot be read: the
-	// error says what to do about that one.
+	// changed: the service is then started again. The error says what to do: the
+	// machine is enrolled again, but for what the system did not let be read and for
+	// a record of who the device was given to that cannot be read.
 	ErrUnfitIdentity = internal.ErrUnfitIdentity
 )
 
@@ -218,9 +223,10 @@ type (
 	// service user has kept until now, and the control server it names is not the
 	// one in Options.ExpectHeadURL, or that is empty. The control server says who
 	// the device's peers are and what its routes are, so a person, or a program
-	// that knows the address, says which it is. For an https address with no path the
-	// case of its letters, the port 443 and slashes at its end make no difference.
-	// Any other is to be written the same, but for slashes at its end.
+	// that knows the address, says which it is. The case of the
+	// scheme and of the host, slashes at the end, and the port where it is the
+	// scheme's own (443, or 80 for http) make no difference. Everything else does:
+	// the letters of a path, and a dot after the host's name.
 	//
 	// It carries the address that is named (errors.As), for a program that asks
 	// and calls Install again with it. It is made before anything is written or

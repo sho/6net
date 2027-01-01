@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -251,5 +252,40 @@ func TestAnInstallKeepsOnlyAStateWithAnIdentity(t *testing.T) {
 	raw, err := KeptEngineState(asJSON(t, engineKeys{ipn.MachineKeyStateKey: half[ipn.MachineKeyStateKey]}), Options{AuthKey: "tskey"})
 	if err != nil || raw != nil && !json.Valid(raw) {
 		t.Errorf("a machine's key alone: %q, %v", raw, err)
+	}
+}
+
+// Of the list of profiles an install keeps which one the engine is to start on. The
+// rest of the entry is as the service user left it, and the engine writes its own.
+func TestAnInstallKeepsNothingElseOfTheListOfProfiles(t *testing.T) {
+	opts := Options{Dir: t.TempDir(), ControlURL: "http://127.0.0.1:1", Hostname: "device", Warnf: t.Errorf}
+	was := anIdentity(t, "0a9f", interfacePrefs(opts))
+	was[ipn.KnownProfilesStateKey] = []byte(`{"0a9f": {"ID": "0a9f", "Key": "profile-0a9f", "Name": "a\u001b[2J", "ControlURL": "https://another.example", "NetworkProfile": {"DomainName": "another"}, "another": "field"}}`)
+	kept, err := KeptEngineState(asJSON(t, was), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(opts.Dir, stateFile)
+	if err := os.WriteFile(path, kept, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]ipn.LoginProfile
+	list := readState(t, opts.Dir)[ipn.KnownProfilesStateKey]
+	if err := json.Unmarshal(list, &got); err != nil {
+		t.Fatal(err)
+	}
+	if want := (ipn.LoginProfile{ID: "0a9f", Key: "profile-0a9f"}); len(got) != 1 || !reflect.DeepEqual(got["0a9f"], want) || bytes.Contains(list, []byte("another")) {
+		t.Errorf("kept %s", list)
+	}
+	if err := readyEngineState(opts); err != nil {
+		t.Fatal(err)
+	}
+	if now, err := os.ReadFile(path); err != nil || !bytes.Equal(now, kept) {
+		t.Errorf("the start changed the state file: %v", err)
+	}
+	lb := backendOn(t, opts.Dir)
+	defer lb.Shutdown()
+	if got, want := lb.NodeKey(), keysOf(t, was).PrivateNodeKey.Public(); string(lb.CurrentProfile().ID()) != "0a9f" || got != want {
+		t.Errorf("the engine is on profile %q with the node's key %v, want 0a9f and %v", lb.CurrentProfile().ID(), got, want)
 	}
 }

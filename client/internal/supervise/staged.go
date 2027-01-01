@@ -220,6 +220,8 @@ type stagedRun struct {
 	// took is the state directory once root has taken it from the service
 	// user, with what is this program's in it still to be given (Options.take).
 	took *taking
+	// waits is the look with the daemon stopped, for the leases it waits for.
+	waits *leases
 	// held is the state directory, and free lets it go (occupy).
 	held *os.File
 	free func()
@@ -303,6 +305,10 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	}
 	defer free()
 	defer r.letGo()
+	if err := r.noLeases(occupied.Directory()); err != nil {
+		free()
+		return nil, err
+	}
 	// The identity is read again now that no daemon is changing it. The
 	// daemon that was stopped ran until then, and one that was joining on a
 	// staged copy of this enrollment may have earned an identity with it
@@ -556,6 +562,10 @@ func installChanged(ctx context.Context, opts Options, runner Runner, p platform
 	}
 	defer free()
 	defer r.letGo()
+	if err := r.noLeases(occupied.Directory()); err != nil {
+		free()
+		return nil, err
+	}
 	if err := occupied.Held(); err != nil {
 		free()
 		return nil, r.elsewhere(err)
@@ -763,10 +773,15 @@ func (r *stagedRun) take(occupied *state.Store) (err error) {
 	if r.s.offer.origin != "" {
 		staged = &r.s
 	}
+	// What came by one of the names until the directory was root's may be leased too.
+	if err := r.noLeases(r.took.dir); err != nil {
+		r.free()
+		return err
+	}
 	r.took.keeps, err = r.opts.readKept(r.took.g.d, r.took.dir, staged, r.took.from, true)
 	if err == nil && staged == nil && !r.opts.AllowUnenrolled && r.took.keeps.node == nil && r.took.keeps.enrollment == nil {
 		r.free()
-		return r.unchanged(fmt.Errorf("supervise: %w in %s any more, and no identity: what the install found there has run out or gone since", state.ErrNoEnrollment, r.opts.StateDir), anotherEnrollment(r.opts))
+		return r.unchanged(fmt.Errorf("supervise: %w in %s any more, and no identity: what the install found there has gone since, has run out, or runs out too soon for a daemon to join with", state.ErrNoEnrollment, r.opts.StateDir), anotherEnrollment(r.opts))
 	}
 	if err == nil {
 		return nil
@@ -783,6 +798,25 @@ func (r *stagedRun) take(occupied *state.Store) (err error) {
 	return r.unchanged(fmt.Errorf("supervise: reading what %s holds: %w", r.opts.StateDir, err), "Run install again once that is put right.")
 }
 
+// noLeases waits for the leases on what is read in the open state directory dir,
+// with the daemon stopped. Both times it is asked it has the one limit.
+func (r *stagedRun) noLeases(dir *os.File) error {
+	if !r.opts.rewrites {
+		return nil
+	}
+	if r.waits == nil {
+		r.waits = newLeases()
+	}
+	err := r.opts.unleased(r.ctx, dir, r.waits, true)
+	var unfit *unfitError
+	if errors.As(err, &unfit) {
+		return r.unchanged(err, unfit.remedy()+".")
+	} else if err != nil {
+		return r.unchanged(fmt.Errorf("supervise: waiting for what %s holds: %w", r.opts.StateDir, err), "Run install again.")
+	}
+	return nil
+}
+
 // giveIt gives what is in the directory that is held to the account the daemon
 // runs as, and to the service user the directory too. given says whether any of
 // it was, by the time of an error.
@@ -793,8 +827,11 @@ func (r *stagedRun) giveIt(occupied *state.Store) (given bool, err error) {
 	return r.opts.handOver(r.ctx, r.runner, r.p, occupied.Directory())
 }
 
-// letGo closes what take opened.
+// letGo closes what take and noLeases opened.
 func (r *stagedRun) letGo() {
+	if r.waits != nil {
+		r.waits.close()
+	}
 	if r.took != nil {
 		r.took.close()
 	}

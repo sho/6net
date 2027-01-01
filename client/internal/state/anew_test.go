@@ -186,6 +186,9 @@ func TestARecordOfClaimsIsKeptWholeOrRefused(t *testing.T) {
 		"with a line in a name":    `{"version": 1, "node_id": "node_01", "claims": [{"via": "login", "network_id": "a\nb"}]}`,
 		"with a name that is long": `{"version": 1, "node_id": "node_01", "claims": [{"via": "login", "at": "` + strings.Repeat("a", maxClaimField+1) + `"}]}`,
 		"too large":                strings.Repeat(" ", maxClaims+1),
+		// "<" is written as six bytes.
+		"too large once written": `{"version": 1, "node_id": "node_01", "claims": [{"via": "login"}` +
+			strings.Repeat(`, {"via": "login", "at": "`+strings.Repeat("<", maxClaimField)+`"}`, maxClaims/512) + `]}`,
 	} {
 		if err := os.WriteFile(filepath.Join(dir.Name(), claimsFile), []byte(text), 0o600); err != nil {
 			t.Fatal(err)

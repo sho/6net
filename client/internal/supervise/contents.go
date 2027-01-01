@@ -62,8 +62,8 @@ var treatments = map[string]treatment{
 }
 
 // ErrUnfitIdentity is an install refused because the identity, or the enrollment,
-// that the service user has kept is not one this program could have written, or
-// cannot be read whole.
+// that the service user has kept is not one an install takes over, or cannot be read
+// whole.
 var ErrUnfitIdentity = errors.New("supervise: what the state directory holds cannot be kept")
 
 // unfitError is ErrUnfitIdentity: what is not kept, and why.
@@ -177,6 +177,29 @@ func (o Options) daemons() *state.Store {
 // confirmed. It changes nothing but staged, whose enrollment is one that is
 // checked too where it was the service user's.
 func (o Options) toKeep(ctx context.Context, staged *staging) error {
+	return o.inStateDir(func(dir *os.File) error {
+		d := o.daemonsAccount(ctx)
+		var st unix.Stat_t
+		if err := fstat(dir, &st); err != nil {
+			return err
+		}
+		users, err := d.isUser(o.looks().owner(dir.Name(), st.Uid))
+		if err != nil {
+			return err
+		}
+		_, err = o.readKept(d, dir, staged, users, false)
+		return err
+	})
+}
+
+// noLeases is unleased by the state directory's name, before anything is stopped.
+func (o Options) noLeases(ctx context.Context, l *leases) error {
+	return o.inStateDir(func(dir *os.File) error { return o.unleased(ctx, dir, l, false) })
+}
+
+// inStateDir opens the state directory by its name for do. One that is not there
+// has nothing in it.
+func (o Options) inStateDir(do func(dir *os.File) error) error {
 	dir, err := os.OpenFile(o.StateDir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -185,17 +208,7 @@ func (o Options) toKeep(ctx context.Context, staged *staging) error {
 		return fmt.Errorf("supervise: reading what %s holds: %w", o.StateDir, err)
 	}
 	defer dir.Close()
-	d := o.daemonsAccount(ctx)
-	var st unix.Stat_t
-	if err := fstat(dir, &st); err != nil {
-		return err
-	}
-	users, err := d.isUser(o.looks().owner(dir.Name(), st.Uid))
-	if err != nil {
-		return err
-	}
-	_, err = o.readKept(d, dir, staged, users, false)
-	return err
+	return do(dir)
 }
 
 // readKept is that, of the open state directory dir. users says that the
@@ -254,6 +267,9 @@ func (o Options) readKept(d *daemonsAccount, dir *os.File, staged *staging, user
 		}
 		if !waits || c.ranOut {
 			break
+		}
+		if late && !o.AllowUnenrolled && !unexpired(waiting, o.Now().Add(offerMargin)) {
+			break // The daemon would not have joined with it by then.
 		}
 		if waiting, err = enroll.KeptEnrollment(waiting); err != nil {
 			return nil, unfit("the enrollment", err)

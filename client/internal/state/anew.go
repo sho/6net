@@ -163,6 +163,9 @@ func (s *Store) LoadClaimsInPlace(nodeID string) ([]Claim, error) {
 			return nil, fmt.Errorf("%w: %s holds a claim this program does not write", ErrClaimsNotRead, path)
 		}
 	}
+	if !fits(document, maxClaims) {
+		return nil, fmt.Errorf("%w: %s is larger than any this program writes", ErrClaimsNotRead, path)
+	}
 	return document.Claims, nil
 }
 

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/sho/6net/client/internal/origin"
 	"github.com/sho/6net/client/internal/state"
 )
 
@@ -21,13 +22,15 @@ import (
 // path after it, in plain ASCII. Whether it is the one they mean is not to be told
 // from the address.
 
-// UnfitError is a field that is not as this program writes it.
+// UnfitError is a field that root's daemon is not given: it is not as this program
+// writes it, or the daemon would refuse it, or is a development gateway's, which is
+// on this machine and not in the network.
 type UnfitError struct {
 	// Field is its name in the file.
 	Field string
 }
 
-func (e *UnfitError) Error() string { return "its " + e.Field + " is not one this program writes" }
+func (e *UnfitError) Error() string { return "its " + e.Field + " is not one an install takes over" }
 
 const (
 	maxCredential = 4096
@@ -68,14 +71,24 @@ func KeptNode(node state.Node) (state.Node, error) {
 	if kept.CAPEM, err = keptCertificates(node.CAPEM, "ca_pem"); err != nil {
 		return state.Node{}, err
 	}
+	// Written again a certificate has lines it may not have had, and the next
+	// install has to read it.
+	if !state.NodeReadable(kept) {
+		return state.Node{}, &UnfitError{"ca_pem"}
+	}
 	return kept, nil
 }
 
 // KeptEnrollment is what is kept of e, or an UnfitError. The origin is not, as in
-// KeptNode.
+// KeptNode. What the daemon asks of an enrollment before it joins with it is asked
+// here: a control server that is an origin, and a gateway with its certificates.
 func KeptEnrollment(e state.Enrollment) (state.Enrollment, error) {
-	kept := e
-	kept.Origin = ""
+	kept := state.Enrollment{
+		EnrollmentID: e.EnrollmentID,
+		PreauthKey:   e.PreauthKey,
+		Nonce:        e.Nonce,
+		ExpiresAt:    e.ExpiresAt,
+	}
 	var err error
 	switch {
 	case !opaque(e.EnrollmentID, maxField):
@@ -90,11 +103,20 @@ func KeptEnrollment(e state.Enrollment) (state.Enrollment, error) {
 	if kept.HeadURL, err = keptHead(e.HeadURL); err != nil {
 		return state.Enrollment{}, err
 	}
+	if _, err := origin.Normalize(kept.HeadURL); err != nil {
+		return state.Enrollment{}, &UnfitError{"head_url"}
+	}
 	if kept.GatewayAddr, kept.GatewayPort, err = keptGateway(e.GatewayAddr, e.GatewayPort); err != nil {
 		return state.Enrollment{}, err
 	}
 	if kept.GatewayCA, err = keptCertificates(e.GatewayCA, "gateway_ca"); err != nil {
 		return state.Enrollment{}, err
+	}
+	switch {
+	case kept.GatewayAddr == "":
+		return state.Enrollment{}, &UnfitError{"gateway_addr"}
+	case kept.GatewayCA == "", !state.EnrollmentReadable(kept):
+		return state.Enrollment{}, &UnfitError{"gateway_ca"}
 	}
 	return kept, nil
 }

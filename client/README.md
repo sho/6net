@@ -1847,7 +1847,7 @@ it in new files of root's. What it does not know is not carried over.
 | `node.json` | Keeps the identity, its keys, its addresses and the control server. The network's configuration is sent to the daemon again, and [the origin](#the-origin-must-match) is taken from it: the one that was there is not kept. `6net leave` needs it, and is refused until then |
 | `enrollment.json` | Keeps an enrollment that waits for a daemon, where there is no identity. Its origin is not kept either. Removes one that has run out, and says so. Beside an identity whatever has the name is removed |
 | `claims.json` | Keeps the record of who the device was given to |
-| `mode.json` | Records that the node ran in userspace mode until now |
+| `mode.json` | Records that the node ran in userspace mode until now. A record that is root's own, in a directory that is root's, is kept |
 | `status.json` | Keeps the address a release is told of, and nothing of how the daemon was. `6net status` says that the daemon has not written a status yet until root's has |
 | `tailscale/` | Keeps the keys the device joined with, and the settings the daemon starts with |
 | `.lock`, `.attach.lock`, `.watch.lock` | Gives them to root |
@@ -1868,21 +1868,31 @@ sudo 6net install --expect-head https://head.example.com
 
 Off a terminal an install that is told of no address changes nothing and ends
 with exit code 2. So does any install that is told of another address than the
-identity names. Write it as the network does: for an `https` address with no path
-the case of its letters, the port 443 and slashes at its end make no difference,
-and any other is to be written the same, but for slashes at its end. Your admin can say which address it
-is, and `sudo 6net status` shows it as `head` on another device of the same
-network. It is the same for an enrollment the service user has kept. One from the
-install's environment, or from a directory that is not that account's, is not
-asked about.
+identity names. The case of `https` and of the host, slashes at the end, and the
+port where it is the usual one (443 for `https`, 80 for `http`) make no
+difference. Everything else does: the letters of a path, and a dot after the
+host's name. Your admin can say which address it is, and `sudo 6net status` shows
+it as `head` on another device of the same network. It is the same for an
+enrollment the service user has kept. One from the install's environment, or from
+a directory that is not that account's, is not asked about.
 
 The install is refused where an identity or an enrollment cannot be kept: it is
-not a plain file, or a field of it is not one the client writes. The refusal names
-the field. An enrollment beside an identity is not kept and is no reason to refuse,
-but for an install that is told to replace the identity
-(`supervise.Options.ReplaceIdentity`), which reads it. Enroll the machine again there. Where `claims.json` is what cannot be
-read, put the record's own file there. Without one the device is taken for one
-that other people may have been given too: remove the file if that will do.
+not a plain file, or a field of it is not one an install takes over. The client
+does not write such a one, or the gateway it names is not in the network but on
+this machine, as a development gateway is. An enrollment also has to name what
+the daemon joins with: an `https` control server with no path, a gateway and its
+certificates. The refusal names the field. Enroll the machine again there.
+
+Where `claims.json` is what cannot be read, put the record's own file there.
+Without one the device is taken for one that other people may have been given
+too: remove the file if that will do. Where the system did not let a file be
+read, the refusal says what the system answered: put that right, and run the
+install again. A file that another program has a lease on is waited for, up to a
+minute each time the install looks, and a line says so.
+
+An enrollment beside an identity is not kept and is no reason to refuse, but for
+an install that is told to replace the identity
+(`supervise.Options.ReplaceIdentity`), which reads it.
 
 A program that embeds the client names the address in
 `supervise.Options.ExpectHeadURL`, and tells the two refusals by
@@ -2595,10 +2605,11 @@ The one given (https://control.example) is not used.`
   when that is more than one place.** On a device that joined once it does
   what it always did, asked nothing. Where the record or the device's last
   config shows more than one organization, or the record cannot be read or
-  holds a claim that was never confirmed, a person at a terminal is asked,
-  and anything else is refused with exit 2 until it passes `--yes`. A script
-  that means to remove a shared device everywhere passes `--yes`. Nothing in
-  this repository runs `6net leave`.
+  holds a claim that was never confirmed, or there is no record and the daemon
+  has not written down either which organizations the device is in, a person
+  at a terminal is asked, and anything else is refused with exit 2 until it
+  passes `--yes`. A script that means to remove a shared device everywhere
+  passes `--yes`. Nothing in this repository runs `6net leave`.
 
 What the tests here prove is the command, the daemon and the state directory,
 against a control plane that is a test double, and the control plane's own

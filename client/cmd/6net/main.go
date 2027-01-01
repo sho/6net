@@ -635,8 +635,9 @@ func networkLabel(n attach.Network) string {
 // and anything else must pass --yes. A script that means to destroy a shared
 // identity says so. A device counts as shared when the record of who it was
 // added to names more than one, when what the daemon last wrote down names
-// more than one organization that holds it, or when the record cannot be read
-// or holds a claim that was never confirmed. An organization holds the device
+// more than one organization that holds it, when the record cannot be read
+// or holds a claim that was never confirmed, or when there is no record and
+// nothing the daemon wrote either. An organization holds the device
 // while its sign-in there has lapsed and while the device has no place: both
 // take the device off the network and remove nothing (state.Status.Holders).
 func confirmLeave(store *state.Store, yes bool, in io.Reader, stderr io.Writer, deps accountDeps) error {
@@ -648,7 +649,8 @@ func confirmLeave(store *state.Store, yes bool, in io.Reader, stderr io.Writer, 
 	// What the daemon last wrote down. A device that has been revoked is
 	// nobody's any more, whatever an older snapshot said.
 	organizations, out := 0, 0
-	if last, statusErr := store.LoadStatus(); statusErr == nil && last.State != state.StateRevoked {
+	last, statusErr := store.LoadStatus()
+	if statusErr == nil && last.State != state.StateRevoked {
 		organizations = len(last.Holders())
 		out = organizations - len(last.Organizations)
 	}
@@ -665,13 +667,13 @@ func confirmLeave(store *state.Store, yes bool, in io.Reader, stderr io.Writer, 
 	}
 	switch {
 	case errors.Is(err, state.ErrNoClaims):
-		// An identity from before the record existed. The last config document
-		// is all there is to go on, and one organization in it is a device
-		// that joined once.
-		if mode, modeErr := store.LoadMode(); organizations == 0 && modeErr == nil && mode.NodeID == node.NodeID && !mode.Changed.IsZero() {
-			// An install that gave root the directory dropped that document, and
-			// no daemon has written one since.
-			among = "The system service was changed to run as root and has not said since which organizations this machine is in"
+		// An identity from before the record existed. What a daemon last wrote
+		// down is all there is to go on, and one organization in it is a device
+		// that joined once. Where no daemon has written anything, or an install
+		// has dropped it, or a daemon ended or waits without a configuration
+		// since, nothing says so. A device that was revoked is nobody's.
+		if statusErr != nil || (last.State != state.StateRevoked && organizations == 0 && last.Revision == state.NoRevision) {
+			among = "Which organizations this machine is in is not known: there is no word of it from its daemon"
 		} else if organizations <= 1 {
 			return nil
 		}

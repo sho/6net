@@ -3,6 +3,7 @@ package supervise
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -173,7 +174,7 @@ func TestAnIdentityThatCannotBeKeptIsRefused(t *testing.T) {
 			how(&n)
 			must(t, s.SaveNode(n))
 		},
-			"supervise: the identity in %s cannot be kept: its " + name + " is not one this program writes", again}
+			"supervise: the identity in %s cannot be kept: its " + name + " is not one an install takes over", again}
 	}
 	writes := func(name, text, says, todo string) faults {
 		return faults{func(t *testing.T, in func(string) string, _ *state.Store, _ state.Node) {
@@ -369,7 +370,7 @@ func TestWhatAPersonIsAskedAboutMayBePrinted(t *testing.T) {
 					if errors.As(err, &head) || !errors.Is(err, ErrUnfitIdentity) {
 						t.Fatalf("Install = %v, want ErrUnfitIdentity", err)
 					}
-					if !strings.Contains(err.Error(), "its "+c.field+" is not one this program writes") {
+					if !strings.Contains(err.Error(), "its "+c.field+" is not one an install takes over") {
 						t.Errorf("it does not name %s: %v", c.field, err)
 					}
 					for _, value := range []string{bad.head, bad.node} {
@@ -496,7 +497,7 @@ func TestAnEnrollmentOfTheServiceUsersIsAskedAbout(t *testing.T) {
 	if !errors.Is(err, ErrUnfitIdentity) || len(m.runner.calls) != 0 {
 		t.Fatalf("Install = %v, and ran %q", err, m.runner.argv())
 	}
-	says(t, err, "supervise: the enrollment in "+m.opts.SourceStateDir+" cannot be kept: its nonce is not one this program writes")
+	says(t, err, "supervise: the enrollment in "+m.opts.SourceStateDir+" cannot be kept: its nonce is not one an install takes over")
 }
 
 // An address that the client would fetch no release from is not kept, and nothing of
@@ -647,6 +648,54 @@ func TestAnInstallThatWasKilledIsFinishedByTheNext(t *testing.T) {
 	}
 }
 
+// What an install keeps is no larger than what the next one reads. Certificates that
+// were on one line each are written on many, and one that would not fit then is
+// refused.
+func TestWhatIsKeptFitsTheNextInstall(t *testing.T) {
+	lines := strings.Split(strings.TrimSpace(gatewayCA), "\n")
+	oneLine := lines[0] + "\n" + strings.Join(lines[1:len(lines)-1], "") + "\n" + lines[len(lines)-1] + "\n"
+	const most = 1 << 20
+	sized := func(size int) *changing {
+		m := changes(t)
+		node := m.node
+		node.GatewayAddr, node.GatewayPort, node.CAPEM = "fd06:6e7:0:1::9", 443, ""
+		bare, err := json.Marshal(node)
+		must(t, err)
+		each, err := json.Marshal(oneLine)
+		must(t, err)
+		node.CAPEM = strings.Repeat(oneLine, (size-len(bare)-len(`,"ca_pem":""`))/(len(each)-2))
+		must(t, (&state.Store{Dir: m.opts.StateDir}).SaveNode(node))
+		at := filepath.Join(m.opts.StateDir, "node.json")
+		belongs(serviceUID, at)
+		if len(read(t, at)) > most {
+			t.Fatalf("node.json is %d bytes, which is no longer read", len(read(t, at)))
+		}
+		return m
+	}
+
+	m := sized(most)
+	err := Install(t.Context(), m.opts, m.runner)
+	if !errors.Is(err, ErrUnfitIdentity) || len(m.runner.calls) != 0 {
+		t.Fatalf("Install = %v, and ran %q", err, m.runner.argv())
+	}
+	says(t, err, "its ca_pem is not one an install takes over")
+	m.asItWas(t)
+
+	m = sized(most * 95 / 100)
+	must(t, Install(t.Context(), m.opts, m.runner))
+	m.finished(t)
+	first := read(t, filepath.Join(m.opts.StateDir, "node.json"))
+	// The next one finds what the first wrote, in a directory the service user had.
+	again := changes(t)
+	must(t, os.WriteFile(filepath.Join(again.opts.StateDir, "node.json"), []byte(first), 0o600))
+	belongs(serviceUID, filepath.Join(again.opts.StateDir, "node.json"))
+	must(t, Install(t.Context(), again.opts, again.runner))
+	again.finished(t)
+	if second := read(t, filepath.Join(again.opts.StateDir, "node.json")); second != first {
+		t.Errorf("the next install wrote %d bytes, and the first %d", len(second), len(first))
+	}
+}
+
 // What the service user puts by a name that is removed or written anew goes, and
 // stops nothing: a pipe, a link, a directory with more in it. What a link leads to
 // is as it was.
@@ -703,17 +752,31 @@ func TestAPipeIsNotWaitedOn(t *testing.T) {
 }
 
 // What the install found can be gone once the daemon is stopped: an enrollment that
-// ran out, an identity the daemon gave up. There is nothing to run on then, and the
-// install is refused as one that found nothing is, with the directory as it was. A
-// machine that may be unenrolled is installed.
+// ran out, or has not the minute left that a daemon is given to join in, and an
+// identity the daemon gave up. There is nothing to run on then, and the install is
+// refused as one that found nothing is, with the directory as it was. A machine that
+// may be unenrolled is installed.
 func TestNothingLeftToKeepIsRefused(t *testing.T) {
 	for _, unenrolled := range []bool{false, true} {
-		for name, waiting := range map[string]bool{"an enrollment that runs out": true, "an identity that goes": false} {
+		for name, c := range map[string]struct {
+			waiting bool
+			// left is the life the enrollment has once the daemon is stopped.
+			left time.Duration
+			kept bool
+		}{
+			"an enrollment that runs out":   {waiting: true},
+			"one with less than a minute":   {waiting: true, left: offerMargin - time.Second},
+			"one with a minute and no more": {waiting: true, left: offerMargin},
+			"one with more than that":       {waiting: true, left: offerMargin + time.Second, kept: true},
+			"an identity that goes":         {},
+		} {
 			t.Run(fmt.Sprintf("%s, %t", name, unenrolled), func(t *testing.T) {
 				m := changes(t)
 				m.opts.SourceStateDir, m.opts.AllowUnenrolled = m.opts.StateDir, unenrolled
 				node, at := filepath.Join(m.opts.StateDir, "node.json"), now
-				if waiting {
+				runsOut, err := time.Parse(time.RFC3339, mintedEnrollment().ExpiresAt)
+				must(t, err)
+				if c.waiting {
 					must(t, os.Remove(node))
 					save(t, m.opts.StateDir, mintedEnrollment())
 					belongs(serviceUID, filepath.Join(m.opts.StateDir, "enrollment.json"))
@@ -721,15 +784,18 @@ func TestNothingLeftToKeepIsRefused(t *testing.T) {
 				m.opts.Now = func() time.Time { return at }
 				m.runner.before = func(line string) error {
 					if line == m.c.stop {
-						at = now.Add(time.Hour)
+						at = runsOut.Add(-c.left)
 						os.Remove(node)
 					}
 					return nil
 				}
-				err := Install(t.Context(), m.opts, m.runner)
-				if unenrolled {
+				err = Install(t.Context(), m.opts, m.runner)
+				if unenrolled || c.kept {
 					must(t, err)
 					m.finished(t)
+					if _, err := (&state.Store{Dir: m.opts.StateDir}).LoadEnrollment(); (err == nil) != (c.left > 0) {
+						t.Errorf("LoadEnrollment = %v", err)
+					}
 					return
 				}
 				if !errors.Is(err, state.ErrNoEnrollment) || ranLast(m.runner) != m.c.resume {

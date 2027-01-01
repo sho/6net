@@ -1101,6 +1101,13 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		return fmt.Errorf("%w. Nothing was written, and nothing was stopped", err)
 	}
 	opts.rewrites = goes.gives && opts.Interface
+	if opts.rewrites {
+		waits := newLeases()
+		defer waits.close()
+		if err := opts.noLeases(ctx, waits); err != nil {
+			return err
+		}
+	}
 
 	// An interface daemon on Linux starts behind the overlay ingress filter.
 	// Where there cannot be one, it starts in one case only: it last ran in

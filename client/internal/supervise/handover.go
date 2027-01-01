@@ -501,7 +501,8 @@ func (o Options) readsEnrollment(dir *os.File) bool {
 		return true
 	}
 	_, err := state.Opened(dir, dir.Name()).ToRewrite().LoadNodeInPlace()
-	return err != nil
+	// One that is leased is waited for later (unleased), and is there.
+	return err != nil && !errors.Is(err, unix.EAGAIN)
 }
 
 // each asks is of what is by name in the open directory in, and where below says
