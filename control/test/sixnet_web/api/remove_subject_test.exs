@@ -286,6 +286,8 @@ defmodule SixnetWeb.Api.RemoveSubjectTest do
         refute Repo.exists?(from(g in NodeGrant, where: g.node_id == ^node))
 
         assert node in told(ctx, fn -> assert remove(ctx, id).status == 200 end)
+        # Once: there is no place whose end is told beside it.
+        assert [%Event{}] = Repo.all_by(Event, resource: "nodes", record_id: node)
         assert %{"status" => "revoked"} = call!(ctx.owner, :get, "/nodes/#{node}", 200)
       end
 

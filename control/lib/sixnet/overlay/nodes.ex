@@ -720,7 +720,11 @@ defmodule Sixnet.Overlay.Nodes do
 
   @doc """
   `release/4` inside an owner transaction, using only its already-locked
-  organization set.
+  organization set. Every release of a tenant's comes through here.
+
+  The tenant is told of each node it lets go of, in this transaction: in each
+  of its networks the node has a place in, and where it has none, in the one
+  the claim was made in (`NodeClaims.home/1`).
   """
   @spec release(term(), Node.t(), NodeClaims.tenant_id(), String.t(), MapSet.t()) ::
           {:ok, Node.t()} | {:error, term()}
@@ -728,8 +732,25 @@ defmodule Sixnet.Overlay.Nodes do
     true = Repo.in_transaction?()
 
     with {:ok, _locked} <- lock_node(node_id),
+         home = placeless_home(node_id, tenant_id),
          {:ok, _node} <- release_locked(actor, node, tenant_id, reason, seeded) do
+      if home, do: ResourceChanges.announce(home, "nodes", node_id)
       {:ok, NodeClaims.seen_by(Repo.get!(Node, node_id), tenant_id)}
+    end
+  end
+
+  # Where to tell the tenant of a node that it has and that has no place in its
+  # networks. Nil where there is a place, whose end is told there, where the
+  # tenant has let the node go already, and for the platform. Read under the
+  # node's lock, which a place is given under, and before the claim ends.
+  defp placeless_home(_node_id, nil), do: nil
+
+  defp placeless_home(node_id, tenant_id) do
+    with %NodeClaim{} = claim <- NodeClaims.live_for(node_id, tenant_id),
+         [] <- Grants.active_organization_ids(node_id, tenant_id) do
+      NodeClaims.home(claim)
+    else
+      _none_or_placed -> nil
     end
   end
 

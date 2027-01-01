@@ -2829,6 +2829,11 @@ the nodes you are showing.
 was heard from after two minutes of silence. A report that says what the last
 one did is not an event, and nor is a node going quiet: compare `last_seen_at`.
 
+A node the tenant lets go of is a `nodes` event in each of its networks the node
+had an address in. One that had no address in any is an event in the network it
+was enrolled in. `GET /nodes/:node_id` then answers 200 with the status
+`revoked`.
+
 The client's own changes to networks, people and subjects are not events.
 
 410 `unknown_cursor` means the database was restored to before that cursor.

@@ -153,6 +153,23 @@ defmodule Sixnet.Overlay.RevocationTest do
            end) =~ "head not configured"
   end
 
+  test "the platform's own machine is told of at home, with an address and without" do
+    scope = overlay_scope_fixture()
+    {%{machine_id: placed}, _grant} = machine_node_fixture(scope)
+
+    %{id: placeless, tenant_id: nil, organization_id: home} =
+      machine_fixture(%{organization: network_of(scope)})
+
+    attrs = %{machine_id: placeless, name: "new", head_node_id: "hn-new"}
+    {:ok, _node} = Overlay.enroll_node(scope, attrs)
+    Sixnet.Events.subscribe(home)
+
+    for id <- [placed, placeless] do
+      assert {:ok, _} = Overlay.remove_machine(scope, Repo.get!(Sixnet.Subjects.Subject, id))
+      assert_received {:resource_changed, %{table: "nodes"}}
+    end
+  end
+
   describe "revoke_node/4 — the machine door" do
     setup do
       %{scope: overlay_scope_fixture()}

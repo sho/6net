@@ -175,6 +175,21 @@ defmodule Sixnet.Overlay.Grants do
     )
   end
 
+  @doc "`active_organization_ids/1`, of one tenant's organizations."
+  @spec active_organization_ids(Ecto.UUID.t(), Ecto.UUID.t()) :: [Ecto.UUID.t()]
+  def active_organization_ids(node_id, tenant_id) do
+    Repo.all(
+      from(grant in NodeGrant,
+        join: network in Network,
+        on: network.id == grant.organization_id,
+        where: grant.node_id == ^node_id and grant.status == :active,
+        where: network.tenant_id == ^tenant_id,
+        order_by: grant.organization_id,
+        select: grant.organization_id
+      )
+    )
+  end
+
   @doc """
   Gives a node an address in an organization, and returns the row the
   projection wrote.
