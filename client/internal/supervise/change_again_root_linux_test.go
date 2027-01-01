@@ -155,7 +155,7 @@ func TestRootRefusesTheOldDaemonADirectoryThatWasGiven(t *testing.T) {
 // user's already is one an install ended part of the way through giving. Root's
 // daemon does not start on it.
 func TestRootRefusesItsDaemonADirectoryThatWasGivenInPart(t *testing.T) {
-	t.Skip("switched on by the change that has a daemon ask, as it starts, whether everything of its own in the directory is root's (state.NotRoots)")
+	t.Skip("switched on with #344, which has a daemon ask as it starts whether everything of its own in the directory is root's")
 	m := rootsChange(t, changesBack)
 	m.runner.letGo()
 	given := 0
