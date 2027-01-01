@@ -79,11 +79,21 @@ var (
 	// with another name as well. Options.Out is told of each that is not the
 	// daemon's account's already.
 	//
-	// With Options.Interface on Linux, Install gives root a directory that is
-	// the service user's, or has something the daemon opens in it that is, once
-	// the service is stopped and the directory's lock is taken, and writes the
-	// unit after that. Refused between the two, it leaves the directory and the
-	// unit as they were, and starts the service again if it stopped it.
+	// Where the daemon is to run as the other account than it did, root after
+	// the service user or the service user after root, Install stops the service
+	// and takes the directory's lock before it gives anything, and writes the
+	// unit after. Refused before it gives anything, it leaves the directory and
+	// the unit as they were, and starts the service again if it stopped it. From
+	// then on a failure leaves the service stopped and gives nothing back, and
+	// Install called again goes on from there. Until it has, the unit is the old
+	// one. The daemon it runs does not start on a directory that is the other
+	// account's, at a boot of the machine either, and root's does not start on
+	// one that is root's with something the client keeps in it that is not
+	// (sixnet.ErrStateNotRoots). A directory that goes to the service user is
+	// root's until the client's files in it are given, and root's daemon starts
+	// on it until then. An enrollment the install brings there is not staged by
+	// then. One that is staged in the directory already keeps its name
+	// throughout (Options.ReplaceIdentity).
 	//
 	// Nothing is mended: a directory that is a third account's is refused and
 	// not taken over. No option turns it off. CheckDirectories asks the same
@@ -175,6 +185,78 @@ type (
 	// before anything is written, and carries the node the machine is, if
 	// it is one (errors.As).
 	OutdatedEnrollmentError = internal.OutdatedEnrollmentError
+	// Starting is what Options.BeforeStart is told of the install that calls
+	// it.
+	//
+	// BeforeStart is for a program that keeps files of its own beside the
+	// client's in the state directory, which have to be the daemon's account's
+	// before the daemon starts. Install calls it once, in every install that
+	// comes so far, at one place: after the state directory and the client's own
+	// files in it are the daemon's account's and an enrollment is staged, where
+	// there is one, and before the unit is written and before any `systemctl
+	// enable`, `start` or `restart`, or `launchctl bootstrap` or `kickstart`. An
+	// install that is refused before that place does not call it, and no other
+	// starts the service by the unit it had.
+	//
+	// To is what Options say: the service user on Linux without
+	// Options.Interface, and root otherwise. From is decided as the install
+	// begins, before anything is given, by the first of these that holds:
+	//
+	//   - the other account, where a daemon has left something in the state
+	//     directory and the directory, or any of what a daemon leaves there, is
+	//     that account's. An enrollment and the lock file are not among that;
+	//   - the other account, where the unit file that is installed runs the
+	//     daemon as it (User=, and root without one). The file is read and no
+	//     drop-in of it is;
+	//   - To, where a daemon has left something there, or there is a unit file;
+	//   - "", where there is neither: no daemon has run on the directory.
+	//
+	// Those two are all it is read from: the files first, and then the unit
+	// file's own User=. Neither systemd nor a process is asked. Where a drop-in
+	// sets User=, the daemon may have run as another account than From says.
+	//
+	// An install that is run again after one that failed, or was killed, in the
+	// function is told the same From and To: the directory is To's by then, and
+	// the unit file is the old one. With no unit file, as after an uninstall, it
+	// is not: the files are To's, and nothing says any more that they were not.
+	//
+	// So the function brings the program's files to To every time, whatever From
+	// says.
+	//
+	// Stopped says that no daemon of the service runs and that the install holds
+	// the directory's lock. It is so wherever From is the other account and
+	// wherever Install stages an enrollment. Otherwise the service is as it was
+	// found, and a daemon of To's may be running on the directory: it is
+	// restarted after, if the unit or the binary changed.
+	//
+	// Dir is the state directory, open for reading. It is for the time of the
+	// call only, and the install closes it. Where Stopped is true it is the
+	// directory the install holds. Otherwise the install holds none, and it is
+	// the one by the directory's name as the function is called. The function
+	// reaches the program's files through it (openat, fchownat and the like),
+	// and not by a path: what the path leads to can change under it.
+	//
+	// A process of the service user's that is not the service's may be running all
+	// the while, and what the program keeps in the directory is that account's to
+	// change until the function has given it. Going to root, the function gives a
+	// directory of its own first, and then looks in it for links and for files with
+	// another name, which are not given. Going to the service user, that account can
+	// rename and replace what is in the state directory by then. Either way the
+	// function changes what it has opened, follows no link, and gives no file that
+	// has another name.
+	//
+	// Where Stopped is true the function has two minutes, on a context that does
+	// not end with the caller's. Otherwise the context is the caller's. An error
+	// ends the install. Where Stopped is true the service is left stopped, with
+	// its unit as it was, and what was given and staged stays so. Otherwise the
+	// service is not touched. The error Install answers wraps it and says to run the
+	// install again, which goes on with what was staged, and calls the function
+	// again. That is so for the same call with the same enrollment, and for one
+	// with no enrollment on offer. A panic is not caught: the
+	// directory is let go, and nothing is started.
+	//
+	// The function calls none of Install, Uninstall and PrepareDirectories.
+	Starting = internal.Starting
 )
 
 // Install installs and activates the connector's system service unit.
@@ -183,11 +265,11 @@ type (
 // is written or stopped, as the daemon refuses one. The directory is looked at
 // again once it is locked, and before the service is started.
 //
-// An install that stages an enrollment, or that gives root a directory of the
-// service user's (ErrUntrustedDirectory), stops the service and has it to start
-// again. The session the program runs in may arrive by way of that service, and
-// end with it, so a program that calls this from a terminal ignores a hangup and
-// a closed pipe first (SIGHUP and SIGPIPE), as `6net install` does.
+// An install that stages an enrollment, or that changes the account the daemon
+// runs as (ErrUntrustedDirectory), stops the service and has it to start again.
+// The session the program runs in may arrive by way of that service, and end with
+// it, so a program that calls this from a terminal ignores a hangup and a closed
+// pipe first (SIGHUP and SIGPIPE), as `6net install` does.
 func Install(ctx context.Context, opts Options, runner Runner) error {
 	return internal.Install(ctx, opts, runner)
 }
@@ -302,13 +384,18 @@ func CheckStart(opts Options) error { return internal.CheckStart(opts) }
 // the same error, with no account and no directory made and nothing given. Then:
 //
 //   - the state directory is made where there is none, with mode 0711
-//     whatever the umask, and on Linux is given to the daemon's account with the client's own files in it,
-//     as ErrUntrustedDirectory says. One of those that the caller wrote there
-//     as root, an enrollment for one, is the daemon's from then on. A file by
-//     another name is left as it is. A mode is never changed. With
-//     Options.Interface on Linux, a directory that is the service user's, or has
-//     something the daemon opens in it that is, is left as it is: Install gives
-//     it to root, with the daemon stopped, and a line on Options.Out says so;
+//     whatever the umask, and on Linux is given to the daemon's account with the
+//     client's own files in it, as ErrUntrustedDirectory says. One of those that
+//     the caller wrote there as root, an enrollment for one, is the daemon's
+//     from then on. A file by another name is left as it is. The mode of one
+//     that is there is not changed;
+//   - but a directory that a daemon of the other account has run on, or runs on,
+//     is left as it is: Install gives it, with the daemon stopped, and a line on
+//     Options.Out says so. For a daemon that is to run as root that is one that
+//     is the service user's, or has something the daemon opens in it that is.
+//     For the service user's daemon it is one with something of root's in it
+//     that a daemon leaves there, which an enrollment alone is not, and one of
+//     root's that a program holds the lock of;
 //   - the log directory is made where there is none (mode 0755). On Linux one
 //     it made is given to the service user where the daemon runs as that
 //     account, with that mode whatever the umask, and one that was there is

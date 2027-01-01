@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -25,6 +27,11 @@ type changing struct {
 	had    string
 	node   state.Node
 	said   *strings.Builder
+	// from and to are the uids of the account the directory comes from and of
+	// the one it goes to. account is the second as the install says it, and give
+	// the line that says it is about to be given to it.
+	from, to      uint32
+	account, give string
 }
 
 func changes(t *testing.T) *changing {
@@ -44,7 +51,61 @@ func changes(t *testing.T) *changing {
 	opts.Euid = func() int { return 0 }
 	opts.CheckIngress = func(string) error { return nil }
 	m.opts = opts
+	m.from, m.give, m.account = serviceUID, "give root "+opts.StateDir, "root"
 	return m
+}
+
+// rootsUnit has the unit that is installed be one that runs the daemon as root.
+func (m *changing) rootsUnit(t *testing.T) {
+	t.Helper()
+	writeUnit(t, m.opts, unitOf(m.opts))
+	m.opts.Process = startedWith(unitOf(m.opts).args()...)
+}
+
+// changesBack is the other way about: a service whose daemon runs as root, with
+// an identity, and an install that runs it as the service user.
+func changesBack(t *testing.T) *changing {
+	t.Helper()
+	m := changes(t)
+	belongs(0, append(strings.Split(everything(t, m.opts.StateDir), "\n"), m.opts.StateDir)...)
+	m.rootsUnit(t)
+	m.had, m.from, m.to, m.opts.Interface = read(t, m.unit), 0, serviceUID, false
+	m.give, m.account = "give 6net "+m.opts.StateDir, "the 6net account"
+	return m
+}
+
+// bothWays runs f for an install that gives the directory to root, and for one
+// that gives it to the service user.
+func bothWays(t *testing.T, name string, f func(t *testing.T, changes func(*testing.T) *changing)) {
+	t.Helper()
+	t.Run(name+", to root", func(t *testing.T) { f(t, changes) })
+	t.Run(name+", to the service user", func(t *testing.T) { f(t, changesBack) })
+}
+
+// ran fails unless these are the commands that were run, and before them what
+// asks for the service user where the daemon is to run as that account.
+func (m *changing) ran(t *testing.T, want ...string) {
+	t.Helper()
+	if m.to != 0 {
+		want = append([]string{"getent passwd 6net"}, want...)
+	}
+	m.runner.wants(t, want...)
+}
+
+// notGiven is the first thing the daemon opens that is not yet the account's it
+// is to run as.
+func (m *changing) notGiven(t *testing.T) string { return m.firstNot(t, m.to) }
+
+func (m *changing) firstNot(t *testing.T, uid uint32) string {
+	t.Helper()
+	dir, err := os.Open(m.opts.StateDir)
+	must(t, err)
+	defer dir.Close()
+	at, err := state.FirstOpened(dir, append(state.Names(), state.TSNetDir), func(path string, st *unix.Stat_t) (bool, error) {
+		return m.opts.looks().owner(path, st.Uid) != uid, nil
+	})
+	must(t, err)
+	return at
 }
 
 // stages has the install discard the identity for a fresh enrollment.
@@ -52,34 +113,24 @@ func (m *changing) stages(t *testing.T) {
 	m.opts.LookupEnv, m.opts.ReplaceIdentity = environment(minted(t)), true
 }
 
-// notRoots is the first thing of this program's that is not root's.
-func (m *changing) notRoots(t *testing.T) string {
-	t.Helper()
-	dir, err := os.Open(m.opts.StateDir)
-	must(t, err)
-	defer dir.Close()
-	at, _, err := state.NotRoots(dir, m.opts.look.owner)
-	must(t, err)
-	return at
-}
-
-// asItWas fails unless the directory is the service user's and the unit the one
-// that was there.
+// asItWas fails unless the directory is whose it was and the unit the one that
+// was there.
 func (m *changing) asItWas(t *testing.T) {
 	t.Helper()
-	if got := whose(t, m.opts, m.opts.StateDir); got != serviceUID {
-		t.Errorf("the state directory is uid %d's, want the service user's", got)
+	if got := whose(t, m.opts, m.opts.StateDir); got != m.from {
+		t.Errorf("the state directory is uid %d's, want uid %d's", got, m.from)
 	}
 	if got := read(t, m.unit); got != m.had {
 		t.Errorf("the unit was written:\n%s", got)
 	}
 }
 
-// finished fails unless everything is root's and the unit is this install's.
+// finished fails unless everything is the account's the daemon is to run as, and
+// the unit is this install's.
 func (m *changing) finished(t *testing.T) {
 	t.Helper()
-	if at := m.notRoots(t); at != "" {
-		t.Errorf("%s is not root's", at)
+	if at := m.notGiven(t); at != "" {
+		t.Errorf("%s is not %s's", at, m.account)
 	}
 	want, err := RenderSystemd(unitOf(m.opts))
 	must(t, err)
@@ -88,42 +139,39 @@ func (m *changing) finished(t *testing.T) {
 	}
 }
 
-// An install that gives root what was the service user's does it with the
-// daemon stopped and the directory held, and writes the unit after: until the
-// directory is root's, the service is what it was. It is so with an enrollment
-// to stage and with none, and where only something in the directory is the
-// service user's.
-func TestTheDaemonIsStoppedBeforeItsDirectoryIsGivenToRoot(t *testing.T) {
+// An install that gives the directory from one account to the other does it with
+// the daemon stopped and the directory held, and writes the unit after: until all
+// of it is given, the service is what it was. It is so with an enrollment to
+// stage and with none, and where only something in the directory is given.
+func TestTheDaemonIsStoppedBeforeItsDirectoryIsGiven(t *testing.T) {
 	for name, c := range map[string]struct {
 		staged bool
-		roots  bool
+		partly bool
 	}{
-		"with nothing to stage":             {},
-		"with an enrollment":                {staged: true},
-		"and only what is in it is not":     {roots: true},
-		"and only that, with an enrollment": {roots: true, staged: true},
+		"with nothing to stage":       {},
+		"with an enrollment":          {staged: true},
+		"only in part":                {partly: true},
+		"in part, with an enrollment": {partly: true, staged: true},
 	} {
-		t.Run(name, func(t *testing.T) {
+		bothWays(t, name, func(t *testing.T, changes func(*testing.T) *changing) {
 			m := changes(t)
 			if c.staged {
 				m.stages(t)
 			}
-			if c.roots {
-				belongs(0, strings.Split(everything(t, m.opts.StateDir), "\n")...)
-				belongs(0, m.opts.StateDir)
-				belongs(serviceUID, filepath.Join(m.opts.StateDir, state.TSNetDir, "certs/key"))
+			if c.partly {
+				belongs(m.to, append(strings.Split(everything(t, m.opts.StateDir), "\n"), m.opts.StateDir)...)
+				belongs(m.from, filepath.Join(m.opts.StateDir, state.TSNetDir, "certs/key"))
 			}
-			first := m.notRoots(t)
 			m.runner.before = func(line string) error {
 				unwritten, held := read(t, m.unit) == m.had, !free(t, m.opts.StateDir)
 				switch line {
-				case m.c.stop, "give root " + m.opts.StateDir:
-					if at := m.notRoots(t); at != first || !unwritten || !held {
-						t.Errorf("at %q: not root's: %q, want %q; the unit is as it was: %t; the directory is held: %t", line, at, first, unwritten, held)
+				case m.c.stop, m.give:
+					if at := m.notGiven(t); at == "" || !unwritten || !held {
+						t.Errorf("at %q: not given: %q; the unit is as it was: %t; the directory is held: %t", line, at, unwritten, held)
 					}
 				case "systemctl daemon-reload":
-					if at := m.notRoots(t); at != "" || unwritten || !held {
-						t.Errorf("at %q: not root's: %q; the unit is as it was: %t; the directory is held: %t", line, at, unwritten, held)
+					if at := m.notGiven(t); at != "" || unwritten || !held {
+						t.Errorf("at %q: not given: %q; the unit is as it was: %t; the directory is held: %t", line, at, unwritten, held)
 					}
 				case m.c.start:
 					if held {
@@ -135,7 +183,7 @@ func TestTheDaemonIsStoppedBeforeItsDirectoryIsGivenToRoot(t *testing.T) {
 			if err := Install(t.Context(), m.opts, m.runner); err != nil {
 				t.Fatalf("Install: %v", err)
 			}
-			m.runner.wants(t, m.c.stop, "give root "+m.opts.StateDir, "systemctl daemon-reload", m.c.start)
+			m.ran(t, m.c.stop, m.give, "systemctl daemon-reload", m.c.start)
 			m.finished(t)
 			if c.staged {
 				if _, err := os.Lstat(filepath.Join(m.opts.StateDir, "enrollment.json")); err != nil {
@@ -144,7 +192,7 @@ func TestTheDaemonIsStoppedBeforeItsDirectoryIsGivenToRoot(t *testing.T) {
 			} else {
 				whole(t, m.opts.StateDir, m.node)
 			}
-			for _, want := range []string{"gave " + m.opts.StateDir + " to root, with no daemon running on it\n", "wrote " + m.unit + "\n", "stopped io.6net.connector before "} {
+			for _, want := range []string{"gave " + m.opts.StateDir + " to " + m.account + ", with no daemon running on it\n", "wrote " + m.unit + "\n", "stopped io.6net.connector before "} {
 				if !strings.Contains(m.said.String(), want) {
 					t.Errorf("the summary does not say %q:\n%s", want, m.said)
 				}
@@ -153,14 +201,26 @@ func TestTheDaemonIsStoppedBeforeItsDirectoryIsGivenToRoot(t *testing.T) {
 				t.Errorf("the summary speaks of an enrollment, or does not:\n%s", m.said)
 			}
 
-			// The next one finds root's directory: it stops nothing.
+			// The next one finds the directory given: it stops nothing.
 			m.opts.LookupEnv, m.opts.ReplaceIdentity = environment(nil), false
 			if !c.staged {
 				m.runner.calls, m.runner.before = nil, nil
 				must(t, Install(t.Context(), m.opts, m.runner))
-				m.runner.wants(t, "give root "+m.opts.StateDir, "systemctl daemon-reload", m.c.start)
+				m.ran(t, m.give, "systemctl daemon-reload", m.c.start)
 			}
 		})
+	}
+}
+
+// To the service user the directory goes after what is in it, so that account
+// can change nothing there before, and the lock file after the directory: one of
+// that account's in root's directory is one no install takes.
+func TestTheDirectoryGoesToTheServiceUserAfterWhatIsInIt(t *testing.T) {
+	m := changesBack(t)
+	names := gives(t, &m.opts)
+	must(t, Install(t.Context(), m.opts, m.runner))
+	if n := len(*names); n < 5 || !slices.Equal((*names)[n-2:], []string{".", state.LockFile}) || slices.Index(*names, state.LockFile) != n-1 {
+		t.Errorf("it gave %q, want the directory and then the lock file last, and once", *names)
 	}
 }
 
@@ -174,6 +234,7 @@ func TestAnotherProgramsFilesAreNoReasonToStopTheDaemon(t *testing.T) {
 	must(t, os.WriteFile(other, nil, 0o600))
 	must(t, os.MkdirAll(m.opts.LogDir, 0o755))
 	belongs(serviceUID, other, m.opts.LogDir)
+	m.rootsUnit(t)
 	must(t, Install(t.Context(), m.opts, m.runner))
 	if wasRun(m.runner, m.c.stop) {
 		t.Errorf("the service was stopped: %q", m.runner.argv())
@@ -194,6 +255,7 @@ func TestALoginIsNoReasonToStopTheDaemon(t *testing.T) {
 		must(t, os.WriteFile(name, nil, 0o600))
 	}
 	belongs(serviceUID, theirs...)
+	m.rootsUnit(t)
 	must(t, Install(t.Context(), m.opts, m.runner))
 	if wasRun(m.runner, m.c.stop) {
 		t.Errorf("the service was stopped: %q", m.runner.argv())
@@ -206,12 +268,13 @@ func TestALoginIsNoReasonToStopTheDaemon(t *testing.T) {
 	}
 }
 
-// Whether an install changes the daemon's account goes by whose the files are,
-// and not by what is recorded of how the daemon ran (mode.json), or by whether
-// there is a unit.
+// Whether an install gives the directory goes by whose the files are, and not by
+// what is recorded of how the daemon ran (mode.json), or by whether there is a
+// unit. Where they are all root's the unit says whose daemon is stopped first.
 func TestWhoseTheFilesAreSaysWhetherTheDaemonsAccountChanges(t *testing.T) {
-	for name, c := range map[string]struct{ users, unit, recorded bool }{
+	for name, c := range map[string]struct{ users, unit, roots, recorded bool }{
 		"root's files, no record, a unit":         {unit: true},
+		"root's files, no record, root's unit":    {unit: true, roots: true},
 		"root's files, no record, no unit":        {},
 		"root's files, a record, no unit":         {recorded: true},
 		"the service user's, no record, a unit":   {users: true, unit: true},
@@ -238,16 +301,237 @@ func TestWhoseTheFilesAreSaysWhetherTheDaemonsAccountChanges(t *testing.T) {
 				asked := 0
 				m.opts.Show = saysRunning("inactive", "0", &asked)
 			}
+			if c.roots {
+				m.rootsUnit(t)
+			}
 			must(t, Install(t.Context(), m.opts, m.runner))
 			m.finished(t)
 			whole(t, m.opts.StateDir, m.node)
 			if got := strings.Contains(m.said.String(), "gave "+m.opts.StateDir+" to root, with no daemon running on it"); got != c.users {
 				t.Errorf("that the directory changed hands was said: %t, want %t:\n%s", got, c.users, m.said)
 			}
-			if got := wasRun(m.runner, m.c.stop); got != (c.users && c.unit) {
-				t.Errorf("the service was stopped: %t, want %t", got, c.users && c.unit)
+			if got := wasRun(m.runner, m.c.stop); got != (c.unit && !c.roots) {
+				t.Errorf("the service was stopped: %t, want %t", got, c.unit && !c.roots)
 			}
 		})
+	}
+}
+
+// enrollmentsIn is every file in dir that holds an enrollment, by its name or by
+// the one it has until it is whole.
+func enrollmentsIn(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	must(t, err)
+	var names []string
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), "enrollment.json") {
+			names = append(names, entry.Name())
+		}
+	}
+	return names
+}
+
+// An enrollment that goes to the service user with the directory has the name a
+// daemon looks for only once the directory is that account's. Until then root's
+// old daemon, which a boot may start, finds no identity and no enrollment. An
+// install that ends before has staged nothing and has left what was on offer, so
+// the same one goes on, and leaves one file.
+func TestAnEnrollmentIsStagedOnceTheDirectoryIsTheServiceUsers(t *testing.T) {
+	broken := errors.New("it did not work")
+	for name, killed := range map[string]bool{"fails": false, "is killed": true} {
+		t.Run(name, func(t *testing.T) {
+			m := changesBack(t)
+			m.opts.ReplaceIdentity = true
+			source := &state.Store{Dir: m.opts.SourceStateDir}
+			must(t, source.SaveEnrollment(mintedEnrollment()))
+			nothingToJoinOn := func(when string) {
+				t.Helper()
+				daemons := &state.Store{Dir: m.opts.StateDir}
+				_, node := daemons.LoadNode()
+				_, enrollment := daemons.LoadEnrollment()
+				if !state.IsNotEnrolled(node) || !state.IsNoEnrollment(enrollment) {
+					t.Errorf("%s: an identity: %v; an enrollment: %v; want neither", when, node, enrollment)
+				}
+				if _, err := source.LoadEnrollment(); err != nil {
+					t.Errorf("%s: what was on offer: %v", when, err)
+				}
+			}
+
+			give, gave, mended := m.opts.look.give, 0, false
+			m.opts.look.give = func(f *os.File, uid, gid int) error {
+				if !strings.HasPrefix(f.Name(), m.opts.StateDir) {
+					return give(f, uid, gid)
+				}
+				if !mended {
+					nothingToJoinOn("before " + f.Name() + " is given")
+				}
+				gave++
+				err := give(f, uid, gid)
+				// The lock file is the last of it, and the directory is given.
+				if mended || filepath.Base(f.Name()) != state.LockFile || err != nil {
+					return err
+				}
+				if got := whose(t, m.opts, m.opts.StateDir); got != serviceUID {
+					t.Errorf("the directory is uid %d's by then, want the service user's", got)
+				}
+				if killed {
+					runtime.Goexit()
+				}
+				return broken
+			}
+			ended := make(chan error, 1)
+			go func() {
+				defer close(ended)
+				ended <- Install(t.Context(), m.opts, m.runner)
+			}()
+			err := <-ended
+			if gave == 0 {
+				t.Fatal("nothing was given")
+			}
+			nothingToJoinOn("after an install that " + name)
+			if got := read(t, m.unit); got != m.had || !free(t, m.opts.StateDir) {
+				t.Errorf("the unit was written, or the directory is held: %s", got)
+			}
+			if killed {
+				// What a program leaves that does not get to clear it up.
+				must(t, os.WriteFile(filepath.Join(m.opts.StateDir, ".enrollment.json.77"), []byte("{}"), 0o600))
+				belongs(serviceUID, filepath.Join(m.opts.StateDir, ".enrollment.json.77"))
+			} else {
+				if !errors.Is(err, broken) {
+					t.Fatalf("Install = %v, want %v", err, broken)
+				}
+				says(t, err, "The enrollment is not staged in "+m.opts.StateDir, "io.6net.connector is left stopped",
+					"The enrollment is still where it came from, "+m.opts.SourceStateDir, "run the same command again before then")
+				if got := enrollmentsIn(t, m.opts.StateDir); len(got) != 0 {
+					t.Errorf("it left %q", got)
+				}
+			}
+
+			mended = true
+			m.runner.letGo()
+			must(t, Install(t.Context(), m.opts, m.runner))
+			m.finished(t)
+			if got := enrollmentsIn(t, m.opts.StateDir); !slices.Equal(got, []string{"enrollment.json"}) {
+				t.Errorf("the directory has %q, want one enrollment", got)
+			}
+			if _, err := source.LoadEnrollment(); !state.IsNoEnrollment(err) {
+				t.Errorf("what was on offer is still there: %v", err)
+			}
+		})
+	}
+}
+
+// What was on offer is cleared only once it is staged.
+func TestAnEnrollmentThatCannotTakeItsNameIsStillOnOffer(t *testing.T) {
+	m := changesBack(t)
+	m.opts.ReplaceIdentity = true
+	source := &state.Store{Dir: m.opts.SourceStateDir}
+	must(t, source.SaveEnrollment(mintedEnrollment()))
+	way := filepath.Join(m.opts.StateDir, "enrollment.json")
+	give := m.opts.look.give
+	m.opts.look.give = func(f *os.File, uid, gid int) error {
+		if filepath.Base(f.Name()) == state.LockFile {
+			must(t, os.MkdirAll(filepath.Join(way, "in the way"), 0o700))
+		}
+		return give(f, uid, gid)
+	}
+	err := Install(t.Context(), m.opts, m.runner)
+	says(t, err, "staging the enrollment in "+m.opts.StateDir, "The enrollment is still where it came from, "+m.opts.SourceStateDir)
+	if _, err := source.LoadEnrollment(); err != nil {
+		t.Errorf("what was on offer: %v", err)
+	}
+	m.ran(t, m.c.stop, m.give)
+}
+
+// The enrollment on offer can be the one that is in the state directory already.
+// An install that discards the identity for it and ends as it gives the directory
+// says where it is, and the same install run again goes on.
+func TestAnEnrollmentThatWasInTheDirectoryIsSaidToBeThere(t *testing.T) {
+	m := changesBack(t)
+	m.opts.ReplaceIdentity, m.opts.SourceStateDir = true, m.opts.StateDir
+	daemons := &state.Store{Dir: m.opts.StateDir}
+	must(t, daemons.SaveEnrollment(mintedEnrollment()))
+	give, broken := m.opts.look.give, errors.New("it did not work")
+	m.opts.look.give = func(f *os.File, uid, gid int) error {
+		if filepath.Base(f.Name()) == state.LockFile {
+			return broken
+		}
+		return give(f, uid, gid)
+	}
+	err := Install(t.Context(), m.opts, m.runner)
+	if !errors.Is(err, broken) {
+		t.Fatalf("Install = %v, want %v", err, broken)
+	}
+	says(t, err, "io.6net.connector is left stopped and "+"the identity of node "+m.node.NodeID+" has been discarded",
+		"The enrollment is in the directory this install held, "+m.opts.StateDir+", under its own name as before, alive until ", "run the same command again before then")
+	for _, not := range []string{"not staged", "came from"} {
+		if strings.Contains(err.Error(), not) {
+			t.Errorf("it says %q of an enrollment that is there: %v", not, err)
+		}
+	}
+	if got := enrollmentsIn(t, m.opts.StateDir); !slices.Equal(got, []string{"enrollment.json"}) {
+		t.Errorf("the directory has %q, want the enrollment as it was", got)
+	}
+
+	m.opts.look.give = give
+	m.runner.letGo()
+	must(t, Install(t.Context(), m.opts, m.runner))
+	m.finished(t)
+	if _, err := daemons.LoadEnrollment(); err != nil {
+		t.Errorf("the enrollment: %v", err)
+	}
+}
+
+// A link and a device are never given, so one that is the other account's is no
+// reason to stop the daemon.
+func TestALinkAndADeviceAreNoReasonToStopTheDaemon(t *testing.T) {
+	roots := &rootsLook{owner: func(string, uint32) uint32 { return 0 }}
+	for name, c := range map[string]struct {
+		st     unix.Stat_t
+		counts bool
+	}{
+		"a directory": {unix.Stat_t{Mode: unix.S_IFDIR}, true}, "a file": {unix.Stat_t{Mode: unix.S_IFREG}, true}, "a pipe": {unix.Stat_t{Mode: unix.S_IFIFO}, true}, "a socket": {unix.Stat_t{Mode: unix.S_IFSOCK}, true},
+		"a link": {unix.Stat_t{Mode: unix.S_IFLNK}, false}, "a block device": {unix.Stat_t{Mode: unix.S_IFBLK}, false}, "a character device": {unix.Stat_t{Mode: unix.S_IFCHR}, false},
+	} {
+		if got := (Options{Interface: false, look: roots}).isOthers("x", &c.st); got != c.counts {
+			t.Errorf("%s of root's, for the service user's daemon: %t, want %t", name, got, c.counts)
+		}
+	}
+
+	opts, runner := served(t, "linux")
+	exchanged(t, opts.StateDir)
+	link := filepath.Join(opts.StateDir, "status.json")
+	must(t, os.Remove(link))
+	must(t, os.Symlink("elsewhere", link))
+	belongs(serviceUID, append(strings.Split(everything(t, opts.StateDir), "\n"), opts.StateDir)...)
+	belongs(0, link)
+	opts.Euid = func() int { return 0 }
+	must(t, Install(t.Context(), opts, runner))
+	if stop := commandsOf(t, opts).stop; wasRun(runner, stop) {
+		t.Errorf("the service was stopped for a link: %q", runner.argv())
+	}
+}
+
+// Root is the account of a unit that names none, and of one that names it by its
+// name or its number.
+func TestTheAccountAUnitRunsItsServiceAs(t *testing.T) {
+	for unit, want := range map[string]string{
+		"":                                      rootsName,
+		"[Service]\nExecStart=/bin/true\n":      rootsName,
+		"[Service]\nUser=\n":                    rootsName,
+		"[Service]\nUser=0\n":                   rootsName,
+		"[Service]\nUser=root\n":                rootsName,
+		"[Service]\nUser=6net\n":                "6net",
+		"[Service]\n User= 6net \n":             "6net",
+		"[Service]\nUser=6net\nUser=0\n":        rootsName,
+		"[Service]\nUser=root\nUser=6net\n":     "6net",
+		"[Service]\nUser=6net\nUser=\n":         rootsName,
+		"[Service]\n#User=6net\nDynamicUser=no": rootsName,
+	} {
+		if got := runsAs(unit); got != want {
+			t.Errorf("%q runs as %q, want %q", unit, got, want)
+		}
 	}
 }
 
@@ -288,9 +572,9 @@ func TestAnotherProgramsNamesAreNoReasonToRefuseAChange(t *testing.T) {
 	}
 }
 
-// Up to where root has taken the directory and looked at it again, a refusal
-// leaves the directory the service user's and the unit unwritten, and starts
-// the service that was stopped.
+// Up to where something in the directory is given, a refusal leaves the
+// directory whose it was and the unit unwritten, and starts the service that was
+// stopped.
 func TestAChangeThatIsRefusedStartsTheServiceByTheUnitItHad(t *testing.T) {
 	broken := errors.New("it did not work")
 	for name, c := range map[string]struct {
@@ -330,6 +614,7 @@ func TestAChangeThatIsRefusedStartsTheServiceByTheUnitItHad(t *testing.T) {
 			}
 		}},
 		"the directory cannot be given": {want: unix.EPERM, how: func(_ *testing.T, m *changing, _ func()) {
+			must(t, os.MkdirAll(m.opts.LogDir, 0o755)) // Or it is the first that cannot.
 			m.opts.look.give = func(f *os.File, _, _ int) error {
 				return &os.PathError{Op: "chown", Path: f.Name(), Err: unix.EPERM}
 			}
@@ -343,7 +628,7 @@ func TestAChangeThatIsRefusedStartsTheServiceByTheUnitItHad(t *testing.T) {
 			t.Cleanup(func() { beforeStaging = nil })
 		}},
 	} {
-		t.Run(name, func(t *testing.T) {
+		bothWays(t, name, func(t *testing.T, changes func(*testing.T) *changing) {
 			m := changes(t)
 			if c.staged {
 				m.stages(t)
@@ -363,6 +648,10 @@ func TestAChangeThatIsRefusedStartsTheServiceByTheUnitItHad(t *testing.T) {
 				t.Errorf("it says that a unit was written: %v", err)
 			}
 			m.asItWas(t)
+			// What the install or the test makes is root's here.
+			if at := m.firstNot(t, 0); m.from == 0 && at != "" && whose(t, m.opts, at) != person {
+				t.Errorf("%s was given", at)
+			}
 			if got := ranLast(m.runner); got != m.c.resume {
 				t.Errorf("the last command was %q, want %q", got, m.c.resume)
 			}
@@ -375,18 +664,21 @@ func TestAChangeThatIsRefusedStartsTheServiceByTheUnitItHad(t *testing.T) {
 
 // A service that was not running is not started by an install that is refused.
 func TestAChangeThatIsRefusedStartsNothingThatWasNotRunning(t *testing.T) {
-	m := changes(t)
-	asked := 0
-	m.runner.letGo()
-	m.opts.Show = saysRunning("inactive", "0", &asked)
-	m.opts.look.give = func(*os.File, int, int) error { return unix.EIO }
-	err := Install(t.Context(), m.opts, m.runner)
-	if !errors.Is(err, unix.EIO) {
-		t.Fatalf("Install = %v, want EIO", err)
-	}
-	says(t, err, "io.6net.connector was not running, and was not started.")
-	m.asItWas(t)
-	m.runner.wants(t, "give root "+m.opts.StateDir)
+	bothWays(t, "not running", func(t *testing.T, changes func(*testing.T) *changing) {
+		m := changes(t)
+		asked := 0
+		m.runner.letGo()
+		m.opts.Show = saysRunning("inactive", "0", &asked)
+		must(t, os.MkdirAll(m.opts.LogDir, 0o755))
+		m.opts.look.give = func(*os.File, int, int) error { return unix.EIO }
+		err := Install(t.Context(), m.opts, m.runner)
+		if !errors.Is(err, unix.EIO) {
+			t.Fatalf("Install = %v, want EIO", err)
+		}
+		says(t, err, "io.6net.connector was not running, and was not started.")
+		m.asItWas(t)
+		m.ran(t, m.give)
+	})
 }
 
 // What the directory's lock answers is asked before anything is written or
@@ -405,7 +697,7 @@ func TestAChangeAsksForTheLockBeforeItStopsTheDaemon(t *testing.T) {
 			m.opts.Show = saysRunning("inactive", "0", &asked)
 		}},
 	} {
-		t.Run(name, func(t *testing.T) {
+		bothWays(t, name, func(t *testing.T, changes func(*testing.T) *changing) {
 			m := changes(t)
 			c.how(t, m)
 			if err := Install(t.Context(), m.opts, m.runner); !errors.Is(err, c.want) {
@@ -419,21 +711,23 @@ func TestAChangeAsksForTheLockBeforeItStopsTheDaemon(t *testing.T) {
 	}
 }
 
-// Where the name leads to another directory once root has the one that is held,
+// Where the name leads to another directory once the one that is held is given,
 // the service is not started, and the unit is not written.
-func TestAServiceIsNotStartedOnAnotherDirectoryThanRootTook(t *testing.T) {
-	m := changes(t)
-	e := elsewhere(t, m.opts.StateDir, false)
-	m.opts.handing = func(context.Context, Runner, string, string) error { e.swap(t); return nil }
-	err := Install(t.Context(), m.opts, m.runner)
-	if !e.done || !errors.Is(err, state.ErrReplaced) {
-		t.Fatalf("Install = %v (name changed: %t), want %v", err, e.done, state.ErrReplaced)
-	}
-	says(t, err, "io.6net.connector is left stopped", "Run install again once "+m.opts.StateDir+" is the state directory itself")
-	if got := read(t, m.unit); got != m.had {
-		t.Errorf("the unit was written:\n%s", got)
-	}
-	m.runner.wants(t, m.c.stop)
+func TestAServiceIsNotStartedOnAnotherDirectoryThanWasGiven(t *testing.T) {
+	bothWays(t, "replaced", func(t *testing.T, changes func(*testing.T) *changing) {
+		m := changes(t)
+		e := elsewhere(t, m.opts.StateDir, false)
+		m.opts.handing = func(context.Context, Runner, string, string) error { e.swap(t); return nil }
+		err := Install(t.Context(), m.opts, m.runner)
+		if !e.done || !errors.Is(err, state.ErrReplaced) {
+			t.Fatalf("Install = %v (name changed: %t), want %v", err, e.done, state.ErrReplaced)
+		}
+		says(t, err, "io.6net.connector is left stopped", "Run install again once "+m.opts.StateDir+" is the state directory itself")
+		if got := read(t, m.unit); got != m.had {
+			t.Errorf("the unit was written:\n%s", got)
+		}
+		m.ran(t, m.c.stop)
+	})
 }
 
 // A directory that stays root's is one the daemon the unit runs cannot open:
@@ -458,7 +752,7 @@ func TestAServiceIsNotStartedOnADirectoryThatCouldNotBeGivenBack(t *testing.T) {
 	m.runner.wants(t, m.c.stop)
 }
 
-// From where root is given what is in the directory on, a failure leaves the
+// From where something in the directory is given on, a failure leaves the
 // service stopped and says to run install again, which goes on from there.
 func TestAChangeThatFailsPartWayIsFinishedByTheNextInstall(t *testing.T) {
 	broken := errors.New("it did not work")
@@ -477,7 +771,7 @@ func TestAChangeThatFailsPartWayIsFinishedByTheNextInstall(t *testing.T) {
 		"something in it cannot be given": func(t *testing.T, m *changing) func() {
 			login := filepath.Join(m.opts.StateDir, state.LoginDir)
 			must(t, os.Mkdir(login, 0o700))
-			belongs(serviceUID, login)
+			belongs(m.from, login)
 			give := m.opts.look.give
 			m.opts.look.give = func(f *os.File, uid, gid int) error {
 				if f.Name() == login {
@@ -498,7 +792,7 @@ func TestAChangeThatFailsPartWayIsFinishedByTheNextInstall(t *testing.T) {
 		"the start fails":          fails("systemctl enable --now 6net-connector"),
 	} {
 		for _, staged := range []bool{false, true} {
-			t.Run(name+map[bool]string{true: ", with an enrollment"}[staged], func(t *testing.T) {
+			bothWays(t, name+map[bool]string{true: ", with an enrollment"}[staged], func(t *testing.T, changes func(*testing.T) *changing) {
 				m := changes(t)
 				if staged {
 					m.stages(t)
@@ -508,7 +802,7 @@ func TestAChangeThatFailsPartWayIsFinishedByTheNextInstall(t *testing.T) {
 				if !errors.Is(err, broken) && !errors.Is(err, os.ErrPermission) {
 					t.Fatalf("Install = %v, want %v", err, broken)
 				}
-				if !strings.Contains(strings.ToLower(err.Error()), "run install again") && !strings.Contains(err.Error(), "install that is run again") {
+				if !strings.Contains(strings.ToLower(err.Error()), "run install again") && !strings.Contains(err.Error(), "run the same command again") && !strings.Contains(err.Error(), "install that is run again") {
 					t.Errorf("it does not say what to do: %v", err)
 				}
 				if wasRun(m.runner, m.c.resume) {
@@ -517,8 +811,14 @@ func TestAChangeThatFailsPartWayIsFinishedByTheNextInstall(t *testing.T) {
 				mend()
 				asked := 0
 				m.opts.Show = saysRunning("inactive", "0", &asked)
-				m.opts.LookupEnv, m.opts.ReplaceIdentity = environment(nil), false
-				m.opts.SourceStateDir = m.opts.StateDir
+				// One that failed before the directory was the service user's has
+				// staged nothing for that account, and says the same command again.
+				if same := strings.Contains(err.Error(), "run the same command again"); same != (staged && m.to != 0 && name == "something in it cannot be given") {
+					t.Errorf("that the same command is run again is said: %t: %v", same, err)
+				} else if !same {
+					m.opts.LookupEnv, m.opts.ReplaceIdentity = environment(nil), false
+					m.opts.SourceStateDir = m.opts.StateDir
+				}
 				if err := Install(t.Context(), m.opts, m.runner); err != nil {
 					t.Fatalf("the next install: %v", err)
 				}
@@ -547,12 +847,12 @@ func TestAChangeIsNotRefusedForWhatTheUnitSays(t *testing.T) {
 			}
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
+		bothWays(t, name, func(t *testing.T, changes func(*testing.T) *changing) {
 			m := changes(t)
 			how(t, m)
 			must(t, Install(t.Context(), m.opts, m.runner))
 			m.finished(t)
-			m.runner.wants(t, m.c.stop, "give root "+m.opts.StateDir, "systemctl daemon-reload", m.c.start)
+			m.ran(t, m.c.stop, m.give, "systemctl daemon-reload", m.c.start)
 		})
 	}
 }
@@ -587,6 +887,116 @@ func TestPrepareDirectoriesLeavesAChangeToTheInstall(t *testing.T) {
 	}
 }
 
+// For the service user's daemon it gives a directory no daemon has run on, and
+// leaves one that root's has run on, or runs on now, to the install.
+func TestPrepareDirectoriesGivesTheServiceUserWhatNoDaemonRanOn(t *testing.T) {
+	const left = ", and is given to the 6net account with the daemon stopped"
+	for name, c := range map[string]struct {
+		// holds are names in the directory, each root's. users has the
+		// directory be the service user's.
+		holds []string
+		users bool
+		// running has a program hold the directory.
+		running bool
+		// says is what it says of the directory it leaves, and "" for one that
+		// it gives.
+		says string
+	}{
+		"nothing in it":          {},
+		"an enrollment":          {holds: []string{"enrollment.json", ".lock"}},
+		"another program's file": {holds: []string{"machine.json"}},
+		"a login":                {holds: []string{"accounts"}},
+		"an enrollment, and a daemon that started": {holds: []string{"enrollment.json"}, running: true, says: "it is root's, a program is running on it"},
+		"an identity":                       {holds: []string{"node.json"}, says: "it is root's"},
+		"the engine's directory":            {holds: []string{"tailscale"}, says: "it is root's"},
+		"the account's, with an enrollment": {users: true, holds: []string{"enrollment.json"}},
+		"the account's, with an identity":   {users: true, holds: []string{"node.json"}, says: "what is in it is in part root's"},
+		"the account's, and a daemon runs":  {users: true, running: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts, _ := onLinux(t, false)
+			must(t, os.RemoveAll(opts.StateDir))
+			must(t, os.Mkdir(opts.StateDir, 0o711))
+			belongs(serviceUID, opts.LogDir)
+			for _, name := range c.holds {
+				if at := filepath.Join(opts.StateDir, name); name == "accounts" || name == "tailscale" {
+					must(t, os.Mkdir(at, 0o700))
+				} else {
+					must(t, os.WriteFile(at, []byte("{}"), 0o600))
+				}
+			}
+			if c.users {
+				belongs(serviceUID, opts.StateDir)
+			}
+			if c.running {
+				heldAsADaemonHolds(t, opts.StateDir)
+			}
+			names, out := gives(t, &opts), &strings.Builder{}
+			opts.Out = out
+			must(t, PrepareDirectories(t.Context(), opts, &fakeRunner{}))
+			given := slices.DeleteFunc(slices.Clone(*names), func(name string) bool { return strings.HasPrefix(name, "..") })
+			if c.says != "" {
+				if want := "left " + opts.StateDir + " to the install: " + c.says + left + "\n"; out.String() != want || len(given) != 0 {
+					t.Errorf("it said %q and gave %q, want %q and nothing", out, given, want)
+				}
+				return
+			}
+			if strings.Contains(out.String(), "to the install") {
+				t.Errorf("it said %q", out)
+			}
+			for _, name := range append(c.holds, ".") {
+				want := uint32(serviceUID)
+				if name == "machine.json" {
+					want = 0
+				}
+				if got := whose(t, opts, filepath.Join(opts.StateDir, name)); got != want {
+					t.Errorf("%s is uid %d's, want %d", name, got, want)
+				}
+			}
+		})
+	}
+}
+
+// What root wrote beside the state of the service user's own daemon is given to
+// that account: no daemon of root's has run there.
+func TestPrepareDirectoriesGivesAnEnrollmentBesideTheAccountsOwnState(t *testing.T) {
+	opts, _ := onLinux(t, false)
+	must(t, os.RemoveAll(opts.StateDir))
+	must(t, os.Mkdir(opts.StateDir, 0o711))
+	in := func(name string) string { return filepath.Join(opts.StateDir, name) }
+	for _, name := range []string{"node.json", "enrollment.json"} {
+		must(t, os.WriteFile(in(name), []byte("{}"), 0o600))
+	}
+	belongs(serviceUID, opts.StateDir, in("node.json"))
+	gives(t, &opts)
+	out := &strings.Builder{}
+	opts.Out = out
+	must(t, PrepareDirectories(t.Context(), opts, &fakeRunner{}))
+	if got := whose(t, opts, in("enrollment.json")); got != serviceUID || strings.Contains(out.String(), "to the install") {
+		t.Errorf("the enrollment is uid %d's, want %d; it said %q", got, serviceUID, out)
+	}
+}
+
+// A directory of root's is held while it is given, so that root's daemon does
+// not start on it in between, and is let go after.
+func TestPrepareDirectoriesHoldsTheDirectoryItGives(t *testing.T) {
+	opts, _ := onLinux(t, false)
+	must(t, os.RemoveAll(opts.StateDir))
+	must(t, os.Mkdir(opts.StateDir, 0o711))
+	gives(t, &opts)
+	asked := 0
+	opts.handing = func(context.Context, Runner, string, string) error {
+		if asked++; free(t, opts.StateDir) {
+			t.Error("the directory is not held as it is given")
+		}
+		return nil
+	}
+	must(t, PrepareDirectories(t.Context(), opts, &fakeRunner{}))
+	if asked != 1 || !free(t, opts.StateDir) {
+		t.Errorf("it was given %d times, or is held still", asked)
+	}
+}
+
 // Once the identity is being discarded, nothing starts the daemon that had it:
 // not where the discard stops part of the way, and not where the enrollment that
 // was to take its place cannot be staged.
@@ -606,7 +1016,7 @@ func TestAChangeStartsNothingOnceTheIdentityIsBeingDiscarded(t *testing.T) {
 			t.Cleanup(func() { beforeStaging = nil })
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
+		bothWays(t, name, func(t *testing.T, changes func(*testing.T) *changing) {
 			m := changes(t)
 			m.stages(t)
 			how(t, m)

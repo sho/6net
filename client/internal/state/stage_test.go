@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -110,5 +111,92 @@ func TestStagingWritesThroughNoLinkAndLeavesNothingWhenRefused(t *testing.T) {
 	}
 	if err := (&Store{Dir: dir}).StageEnrollment(Enrollment{}); err == nil {
 		t.Error("staged by a store that holds no directory")
+	}
+}
+
+// One that cannot take its name is gone as Stage answers, since an install may
+// have let the directory go by the time it removes what it did not stage.
+func TestAnEnrollmentThatCannotBeStagedIsNotLeft(t *testing.T) {
+	dir := t.TempDir()
+	must(t, os.Chmod(dir, 0o700)) // Whatever the umask.
+	held, err := Hold(dir)
+	must(t, err)
+	u, err := held.WriteEnrollment(Enrollment{EnrollmentID: "enr", PreauthKey: "key"})
+	must(t, err)
+	must(t, os.Mkdir(filepath.Join(dir, enrollmentFile), 0o700))
+	if err := u.Stage(); err == nil {
+		t.Error("staged over a directory")
+	}
+	must(t, held.Close())
+	u.Remove()
+	entries, err := os.ReadDir(dir)
+	must(t, err)
+	if len(entries) != 1 || entries[0].Name() != enrollmentFile {
+		t.Errorf("the directory has %v, want only what was in the way", entries)
+	}
+}
+
+// An enrollment that is written and not staged is an unfinished file, which no
+// daemon reads. There is one at most, whoever left another, and none once an
+// enrollment is cleared.
+func TestAnEnrollmentThatIsNotStagedYetIsAnUnfinishedFile(t *testing.T) {
+	dir := t.TempDir()
+	must(t, os.Chmod(dir, 0o700)) // Whatever the umask.
+	held, err := Hold(dir)
+	must(t, err)
+	defer held.Close()
+	unfinished := func() (names []string) {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		must(t, err)
+		for _, entry := range entries {
+			if Unfinished(entry.Name()) {
+				names = append(names, entry.Name())
+			}
+		}
+		return names
+	}
+	leave := func() {
+		must(t, os.WriteFile(filepath.Join(dir, ".enrollment.json.77"), []byte("{}"), 0o600))
+		must(t, os.Symlink(filepath.Join(dir, ".status.json.77"), filepath.Join(dir, ".enrollment.json.78")))
+	}
+	// The store makes no directory, so none by such a name is its own.
+	for _, name := range []string{".enrollment.json.79", ".enrollment.json.80/in it"} {
+		must(t, os.MkdirAll(filepath.Join(dir, name), 0o700))
+	}
+	theirs := []string{".enrollment.json.79", ".enrollment.json.80", ".status.json.77"}
+	must(t, os.WriteFile(filepath.Join(dir, ".status.json.77"), nil, 0o600))
+
+	leave()
+	u, err := held.WriteEnrollment(Enrollment{EnrollmentID: "enr", PreauthKey: "key"})
+	must(t, err)
+	if got := unfinished(); len(got) != len(theirs)+1 || slices.Contains(got, ".enrollment.json.77") || slices.Contains(got, ".enrollment.json.78") {
+		t.Errorf("unfinished files: %q, want the one written and %q", got, theirs)
+	}
+	if _, err := held.LoadEnrollment(); !IsNoEnrollment(err) {
+		t.Errorf("LoadEnrollment = %v before it is staged", err)
+	}
+	must(t, u.Stage())
+	u.Remove()
+	if got, err := held.LoadEnrollment(); err != nil || got.EnrollmentID != "enr" {
+		t.Errorf("LoadEnrollment = %v, %v once it is staged", got, err)
+	}
+
+	u, err = held.WriteEnrollment(Enrollment{EnrollmentID: "another", PreauthKey: "key"})
+	must(t, err)
+	u.Remove()
+	if got, err := held.LoadEnrollment(); err != nil || got.EnrollmentID != "enr" || !slices.Equal(unfinished(), theirs) {
+		t.Errorf("LoadEnrollment = %v, %v, with %q, once another is given up", got, err, unfinished())
+	}
+
+	for name, store := range map[string]*Store{"held": held, "by its path": {Dir: dir}} {
+		leave()
+		must(t, store.ClearEnrollment())
+		if got := unfinished(); !slices.Equal(got, theirs) {
+			t.Errorf("%s: %q are left, want %q", name, got, theirs)
+		}
+		if _, err := os.Stat(filepath.Join(dir, ".enrollment.json.80", "in it")); err != nil {
+			t.Errorf("%s: what is in a directory that is not the store's: %v", name, err)
+		}
 	}
 }

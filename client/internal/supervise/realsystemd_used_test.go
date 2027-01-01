@@ -115,7 +115,7 @@ func TestRealSystemdInstallRefusesAnEnrollmentThatWasUsedWhileItRan(t *testing.T
 				t.Errorf("the refusal carries %+v, want %+v", *used, want)
 			}
 			plainFailure(t, err)
-			says(t, err, "the identity of node "+m.node.NodeID+" is whole", "was started again on the identity it had", "Unset the OVERLAY_* variables")
+			says(t, err, "the identity of node "+m.node.NodeID+" is whole", "was started again by the unit it had", "Unset the OVERLAY_* variables")
 			if last := runner.lines[len(runner.lines)-1]; last != m.c.resume {
 				t.Errorf("the last command was %q, want %q", last, m.c.resume)
 			}
@@ -165,7 +165,7 @@ func TestRealSystemdInstallKeepsAJoinThatBeganWhileItRan(t *testing.T) {
 		t.Fatalf("Install = %v, want ErrJoinBegun", err)
 	}
 	plainFailure(t, err)
-	says(t, err, "Nothing in "+m.dir+" was changed.", "was started again on what the directory held")
+	says(t, err, "Nothing in "+m.dir+" was changed.", "was started again by the unit it had")
 	if last := runner.lines[len(runner.lines)-1]; last != m.c.resume {
 		t.Errorf("the last command was %q, want %q", last, m.c.resume)
 	}
@@ -212,7 +212,7 @@ func TestRealSystemdInstallLeavesAnIdentityEarnedWithAnotherEnrollment(t *testin
 		t.Errorf("the refusal carries %+v, want a late one for node %s in %s", *would, m.node.NodeID, m.dir)
 	}
 	plainFailure(t, err)
-	says(t, err, "the identity of node "+m.node.NodeID+" is whole", "was started again on the identity it had", "run the install again with no enrollment on offer")
+	says(t, err, "the identity of node "+m.node.NodeID+" is whole", "was started again by the unit it had", "run the install again with no enrollment on offer")
 	if last := runner.lines[len(runner.lines)-1]; last != m.c.resume {
 		t.Errorf("the last command was %q, want %q", last, m.c.resume)
 	}

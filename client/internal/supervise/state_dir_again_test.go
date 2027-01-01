@@ -65,12 +65,12 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 	for _, goos := range []string{"linux", "darwin"} {
 		for _, replace := range []bool{true, false} {
 			for name, when := range map[string]struct {
-				// at is the command the name changes before, the give'th of
-				// them for a giving, and clock has it change at the first look
+				// at is the command the name changes before, give says that is
+				// the giving, and clock has it change at the first look
 				// at the time once the service was stopped, which is with the
 				// lock taken and the directory looked at once.
 				at    string
-				give  int
+				give  bool
 				clock bool
 				// staged says the enrollment was staged by then.
 				staged bool
@@ -82,16 +82,15 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 				// link that leads nowhere.
 				another, nowhere bool
 			}{
-				"as the directories are given away":      {give: 1, linux: true},
-				"as systemd reads the unit":              {at: "systemctl daemon-reload", linux: true},
+				"as it is given":                         {give: true, linux: true, staged: true},
+				"as it is given, another directory":      {give: true, linux: true, staged: true, another: true},
+				"as systemd reads the unit":              {at: "systemctl daemon-reload", linux: true, staged: true},
 				"as the service is stopped":              {at: "stop"},
 				"as the service is stopped, to nowhere":  {at: "stop", nowhere: true},
 				"with the lock taken":                    {clock: true},
 				"with the lock taken, another directory": {clock: true, another: true},
 				"as it is staged":                        {staging: true, staged: true},
 				"as it is staged, another directory":     {staging: true, staged: true, another: true},
-				"once it is staged":                      {give: 2, linux: true, staged: true},
-				"once it is staged, another directory":   {give: 2, linux: true, staged: true, another: true},
 			} {
 				if when.linux && goos != "linux" {
 					continue
@@ -115,15 +114,12 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 						e.other = filepath.Join(filepath.Dir(opts.StateDir), "gone")
 					}
 					other, own := everythingOrNone(t, e.other), everything(t, opts.StateDir)
-					given, stopped, freeAtResume := 0, false, false
+					stopped, freeAtResume := false, false
 					var lines []string
 					ranBefore := 0
 					runner.before = func(line string) error {
 						lines = append(lines, line)
-						if strings.HasPrefix(line, "give ") {
-							given++
-						}
-						if (when.at != "" && line == when.at) || (when.give > 0 && given == when.give) {
+						if (when.at != "" && line == when.at) || (when.give && strings.HasPrefix(line, "give ")) {
 							e.swap(t)
 						}
 						stopped = stopped || line == c.stop
@@ -164,19 +160,27 @@ func TestTheStateDirectoryIsLookedAtAgain(t *testing.T) {
 					}
 					says(t, err, "Run install again once "+opts.StateDir+" is the state directory itself")
 					if when.staged {
-						says(t, err, "The enrollment was staged by then", "is left stopped")
-						// It is in the directory that was held, whatever the
-						// name led to as it was written.
-						if got := loadEnrollment(t, e.was); got != mintedEnrollment() {
-							t.Errorf("the directory that was held has %+v staged, want %+v", got, mintedEnrollment())
+						// It is staged in the directory that was held, whatever the
+						// name led to as it was written, or not yet: for the
+						// service user that is once the directory is given.
+						if goos == "linux" && when.at == "" {
+							says(t, err, "The enrollment is not staged in "+opts.StateDir, "is left stopped", "still where it came from")
+							if got := enrollmentsIn(t, e.was); len(got) != 0 {
+								t.Errorf("the directory that was held has %q, want no enrollment", got)
+							}
+						} else {
+							says(t, err, "The enrollment was staged by then", "is left stopped")
+							if got := loadEnrollment(t, e.was); got != mintedEnrollment() {
+								t.Errorf("the directory that was held has %+v staged, want %+v", got, mintedEnrollment())
+							}
 						}
 						last := lines[len(lines)-1]
 						if when.staging {
 							if len(lines) != ranBefore {
 								t.Errorf("ran %q once it was staged, want nothing: the name leads to the other directory", lines[ranBefore:])
 							}
-						} else if !strings.HasPrefix(last, "give ") {
-							t.Errorf("the last command was %q, want nothing after the directory was given away", last)
+						} else if last != when.at && !strings.HasPrefix(last, "give ") {
+							t.Errorf("the last command was %q, want nothing after the name was changed", last)
 						}
 						return
 					}
