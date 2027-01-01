@@ -354,6 +354,25 @@ func (s *Store) remove(name string) error {
 	return nil
 }
 
+// unlink deletes what is by name where that is no directory. One that is a
+// directory, or is not there, is no error.
+func (s *Store) unlink(name string) error {
+	dir, ok := s.at()
+	if !ok {
+		dir, name = unix.AT_FDCWD, filepath.Join(s.Dir, name)
+	}
+	err := unix.Unlinkat(dir, name, 0)
+	if err == nil || err == unix.ENOENT {
+		return nil
+	}
+	// Of a directory one system says EPERM and another EISDIR.
+	var st unix.Stat_t
+	if fstatat(dir, name, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+		return nil
+	}
+	return err
+}
+
 // removeAll deletes a directory of the store's and everything in it. One
 // that is not there is no error.
 func (s *Store) removeAll(name string) error {

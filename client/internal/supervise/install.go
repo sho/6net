@@ -2748,6 +2748,20 @@ type offer struct {
 // theEnvironment is the origin of an offer read out of the environment.
 const theEnvironment = "the OVERLAY_* environment"
 
+// inPlace says whether the offer is the enrollment that was staged in the
+// daemon's state directory before this install began.
+func (o offer) inPlace() bool { return o.from == "" && o.origin != theEnvironment }
+
+// stays says where the enrollment is after an install that did not stage it,
+// and what to do.
+func (o offer) stays(opts Options) string {
+	where := "still where it came from, " + o.origin
+	if o.inPlace() {
+		where = "in the directory this install held, " + opts.StateDir + ", under its own name as before"
+	}
+	return fmt.Sprintf("The enrollment is %s, alive until %s: run the same command again before then. After that a new enrollment is needed.", where, o.enrollment.ExpiresAt)
+}
+
 // outdated is the refusal of an offer whose first date has passed, and nil
 // for any other (OutdatedEnrollmentError). nodeID is the node the state
 // directory holds the identity of, and "" for none.

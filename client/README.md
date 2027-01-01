@@ -4156,9 +4156,9 @@ daemon can come up on, and the error says what is left and what to run.
 | 6, before anything was removed | As it was. | Started again. | Plain. |
 | 6, part of the way | Part of the identity is gone. | Left stopped. | Plain. The same command again discards the rest and goes on. |
 | 7, staging, with nothing discarded | As it was. | Started again. | Plain. |
-| 7, staging, after a discard | No identity and no enrollment. The enrollment is still where it came from. | Left stopped. | Plain. The same command again stages it. |
+| 7, staging, after a discard | No identity and no enrollment. The enrollment is still where it came from. One that was staged in the directory before the install is there as it was. | Left stopped. | Plain. The same command again stages it. |
 | 7, giving the directory to root's daemon | The enrollment is staged. | Left stopped. | Plain. Install again gives the rest and starts the service. |
-| 7, giving the directory to the service user's daemon, or staging after that | The enrollment is not staged, and is still where it came from. What was given by then stays given. | Left stopped. | Plain. The same command again gives the rest and stages it. |
+| 7, giving the directory to the service user's daemon, or staging after that | The enrollment is not staged, and is still where it came from. One that was staged in the directory before the install is there as it was. What was given by then stays given. | Left stopped. | Plain. The same command again gives the rest and stages it. |
 | 7 or 10, the directory's name leads anywhere else than to the one that is held | The enrollment is staged in it, and at step 7 is where it came from as well. At step 7 of an install for the service user's daemon it is not staged, and is only where it came from. | Left stopped. | `state.ErrReplaced`, plain. The same install again once the name leads to it. |
 | 8, clearing it from where it came | The enrollment is staged. | Started on it. | Plain, after the summary. It names the second copy, which is deleted by hand before any install is run again. |
 | 9, `BeforeStart` answers an error | The enrollment is staged, and the directory is the daemon's account's. | Left stopped, with the unit it had. | Plain, around the error it answered. Install again goes on from there, and calls it again. |

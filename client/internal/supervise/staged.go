@@ -423,17 +423,21 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 			free()
 			return nil, r.unchanged(cause, advice)
 		}
-		return nil, fmt.Errorf("%w. %s has been discarded and nothing is staged in its place, so %s is left stopped. "+
-			"The enrollment is still where it came from, %s, alive until %s: run the same command again before then. After that a new enrollment is needed.%s",
-			cause, upperFirst(s.identity()), opts.Label, s.offer.origin, s.offer.enrollment.ExpiresAt, w.stays(down))
+		if s.offer.inPlace() {
+			return nil, fmt.Errorf("%w. %s has been discarded, and %s is left stopped. %s%s", cause, upperFirst(s.identity()), opts.Label, s.offer.stays(opts), w.stays(down))
+		}
+		return nil, fmt.Errorf("%w. %s has been discarded and nothing is staged in its place, so %s is left stopped. %s%s",
+			cause, upperFirst(s.identity()), opts.Label, s.offer.stays(opts), w.stays(down))
 	}
 	// The directory that is held is given to the daemon's account, and the
 	// daemon is started on it by its name. So the name has to lead to what was
 	// staged, before the one and before the other.
 	notStaged := func(err error) error {
-		return fmt.Errorf("%w. The enrollment is not staged in %s%s, and %s is left stopped. "+
-			"The enrollment is still where it came from, %s, alive until %s: run the same command again before then. After that a new enrollment is needed.%s",
-			err, opts.StateDir, r.discarded(), opts.Label, s.offer.origin, s.offer.enrollment.ExpiresAt, w.stays(down))
+		if s.offer.inPlace() {
+			return fmt.Errorf("%w. %s is left stopped%s. %s%s", err, opts.Label, r.discarded(), s.offer.stays(opts), w.stays(down))
+		}
+		return fmt.Errorf("%w. The enrollment is not staged in %s%s, and %s is left stopped. %s%s",
+			err, opts.StateDir, r.discarded(), opts.Label, s.offer.stays(opts), w.stays(down))
 	}
 	leadsThere := func() error {
 		err := occupied.Held()

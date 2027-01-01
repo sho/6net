@@ -444,6 +444,45 @@ func TestAnEnrollmentThatCannotTakeItsNameIsStillOnOffer(t *testing.T) {
 	m.ran(t, m.c.stop, m.give)
 }
 
+// The enrollment on offer can be the one that is in the state directory already.
+// An install that discards the identity for it and ends as it gives the directory
+// says where it is, and the same install run again goes on.
+func TestAnEnrollmentThatWasInTheDirectoryIsSaidToBeThere(t *testing.T) {
+	m := changesBack(t)
+	m.opts.ReplaceIdentity, m.opts.SourceStateDir = true, m.opts.StateDir
+	daemons := &state.Store{Dir: m.opts.StateDir}
+	must(t, daemons.SaveEnrollment(mintedEnrollment()))
+	give, broken := m.opts.look.give, errors.New("it did not work")
+	m.opts.look.give = func(f *os.File, uid, gid int) error {
+		if filepath.Base(f.Name()) == state.LockFile {
+			return broken
+		}
+		return give(f, uid, gid)
+	}
+	err := Install(t.Context(), m.opts, m.runner)
+	if !errors.Is(err, broken) {
+		t.Fatalf("Install = %v, want %v", err, broken)
+	}
+	says(t, err, "io.6net.connector is left stopped and "+"the identity of node "+m.node.NodeID+" has been discarded",
+		"The enrollment is in the directory this install held, "+m.opts.StateDir+", under its own name as before, alive until ", "run the same command again before then")
+	for _, not := range []string{"not staged", "came from"} {
+		if strings.Contains(err.Error(), not) {
+			t.Errorf("it says %q of an enrollment that is there: %v", not, err)
+		}
+	}
+	if got := enrollmentsIn(t, m.opts.StateDir); !slices.Equal(got, []string{"enrollment.json"}) {
+		t.Errorf("the directory has %q, want the enrollment as it was", got)
+	}
+
+	m.opts.look.give = give
+	m.runner.letGo()
+	must(t, Install(t.Context(), m.opts, m.runner))
+	m.finished(t)
+	if _, err := daemons.LoadEnrollment(); err != nil {
+		t.Errorf("the enrollment: %v", err)
+	}
+}
+
 // A link and a device are never given, so one that is the other account's is no
 // reason to stop the daemon.
 func TestALinkAndADeviceAreNoReasonToStopTheDaemon(t *testing.T) {

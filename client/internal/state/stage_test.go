@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -157,16 +158,20 @@ func TestAnEnrollmentThatIsNotStagedYetIsAnUnfinishedFile(t *testing.T) {
 	}
 	leave := func() {
 		must(t, os.WriteFile(filepath.Join(dir, ".enrollment.json.77"), []byte("{}"), 0o600))
-		must(t, os.MkdirAll(filepath.Join(dir, ".enrollment.json.78", "in it"), 0o700))
+		must(t, os.Symlink(filepath.Join(dir, ".status.json.77"), filepath.Join(dir, ".enrollment.json.78")))
 	}
-	other := filepath.Join(dir, ".status.json.77")
-	must(t, os.WriteFile(other, nil, 0o600))
+	// The store makes no directory, so none by such a name is its own.
+	for _, name := range []string{".enrollment.json.79", ".enrollment.json.80/in it"} {
+		must(t, os.MkdirAll(filepath.Join(dir, name), 0o700))
+	}
+	theirs := []string{".enrollment.json.79", ".enrollment.json.80", ".status.json.77"}
+	must(t, os.WriteFile(filepath.Join(dir, ".status.json.77"), nil, 0o600))
 
 	leave()
 	u, err := held.WriteEnrollment(Enrollment{EnrollmentID: "enr", PreauthKey: "key"})
 	must(t, err)
-	if got := unfinished(); len(got) != 2 {
-		t.Errorf("unfinished files: %q, want the one written and %s", got, other)
+	if got := unfinished(); len(got) != len(theirs)+1 || slices.Contains(got, ".enrollment.json.77") || slices.Contains(got, ".enrollment.json.78") {
+		t.Errorf("unfinished files: %q, want the one written and %q", got, theirs)
 	}
 	if _, err := held.LoadEnrollment(); !IsNoEnrollment(err) {
 		t.Errorf("LoadEnrollment = %v before it is staged", err)
@@ -180,15 +185,18 @@ func TestAnEnrollmentThatIsNotStagedYetIsAnUnfinishedFile(t *testing.T) {
 	u, err = held.WriteEnrollment(Enrollment{EnrollmentID: "another", PreauthKey: "key"})
 	must(t, err)
 	u.Remove()
-	if got, err := held.LoadEnrollment(); err != nil || got.EnrollmentID != "enr" || len(unfinished()) != 1 {
+	if got, err := held.LoadEnrollment(); err != nil || got.EnrollmentID != "enr" || !slices.Equal(unfinished(), theirs) {
 		t.Errorf("LoadEnrollment = %v, %v, with %q, once another is given up", got, err, unfinished())
 	}
 
 	for name, store := range map[string]*Store{"held": held, "by its path": {Dir: dir}} {
 		leave()
 		must(t, store.ClearEnrollment())
-		if got := unfinished(); len(got) != 1 {
-			t.Errorf("%s: %q are left, want only %s", name, got, other)
+		if got := unfinished(); !slices.Equal(got, theirs) {
+			t.Errorf("%s: %q are left, want %q", name, got, theirs)
+		}
+		if _, err := os.Stat(filepath.Join(dir, ".enrollment.json.80", "in it")); err != nil {
+			t.Errorf("%s: what is in a directory that is not the store's: %v", name, err)
 		}
 	}
 }

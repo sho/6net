@@ -145,7 +145,8 @@ func (s *Store) ClearEnrollment() error {
 }
 
 // clearUnfinishedEnrollments removes what a program that was stopped as it wrote
-// an enrollment left of it, which holds the same secrets.
+// an enrollment left of it, which holds the same secrets. The store writes files:
+// a directory by such a name is not the store's, and is left with what is in it.
 func (s *Store) clearUnfinishedEnrollments() error {
 	names, err := s.names()
 	if err != nil {
@@ -153,8 +154,8 @@ func (s *Store) clearUnfinishedEnrollments() error {
 	}
 	for _, name := range names {
 		if of, ok := numbered(name); ok && of == "."+enrollmentFile {
-			if err := s.removeAll(name); err != nil {
-				return err
+			if err := s.unlink(name); err != nil {
+				return fmt.Errorf("removing %s: %w", filepath.Join(s.Dir, name), err)
 			}
 		}
 	}
