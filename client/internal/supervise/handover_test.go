@@ -465,8 +465,7 @@ func sortedLines(said string) (lines []string) {
 }
 
 // What is the account's that the directory goes to is not spoken of, nor what
-// was given. An install that gives the directory twice says a line once, and a
-// name somebody chose is fit to print.
+// was given. A line is said once, and a name somebody chose is fit to print.
 func TestWhatIsLeftIsSaidOnce(t *testing.T) {
 	opts, runner, _ := replacing(t, "linux")
 	in := func(name string) string { return filepath.Join(opts.StateDir, state.LoginDir, name) }
@@ -481,8 +480,8 @@ func TestWhatIsLeftIsSaidOnce(t *testing.T) {
 	if err := Install(t.Context(), opts, runner); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Count(strings.Join(runner.argv(), "\n"), "give 6net "); got != 2 {
-		t.Fatalf("the directory was given %d times, and the test wants two", got)
+	if got := strings.Count(strings.Join(runner.argv(), "\n"), "give 6net "); got != 1 {
+		t.Errorf("the directory was given %d times, want once", got)
 	}
 	var left []string
 	for _, line := range strings.Split(out.String(), "\n") {
@@ -496,8 +495,7 @@ func TestWhatIsLeftIsSaidOnce(t *testing.T) {
 }
 
 // However many things are left, a fixed number of them is named, and one line
-// after those says how many more there are: once, though the directory is given
-// twice.
+// after those says how many more there are.
 func TestWhatIsLeftIsNamedUpToANumber(t *testing.T) {
 	const more = "left the same way, and not named here: "
 	for name, c := range map[string]struct {
@@ -519,8 +517,8 @@ func TestWhatIsLeftIsNamedUpToANumber(t *testing.T) {
 			if err := Install(t.Context(), opts, runner); err != nil {
 				t.Fatal(err)
 			}
-			if got := strings.Count(strings.Join(runner.argv(), "\n"), "give 6net "); got != 2 {
-				t.Fatalf("the directory was given %d times, and the test wants two", got)
+			if got := strings.Count(strings.Join(runner.argv(), "\n"), "give 6net "); got != 1 {
+				t.Errorf("the directory was given %d times, want once", got)
 			}
 			if got := len(sortedLines(out.String())); got != mostLeft {
 				t.Errorf("it named %d, want %d:\n%s", got, mostLeft, out)
@@ -600,7 +598,7 @@ func TestWhatIsLeftIsKept(t *testing.T) {
 		g, dir, err := opts.withDefaults().toGive(t.Context(), &fakeRunner{}, nil)
 		must(t, err)
 		defer dir.Close()
-		must(t, g.clients(dir))
+		must(t, g.clients(dir, false))
 		slices.SortFunc(g.so.left, func(a, b leftThere) int { return strings.Compare(a.path, b.path) })
 		if !slices.Equal(g.so.left, want) {
 			t.Errorf("interface %t: kept %+v\nwant %+v", iface, g.so.left, want)
@@ -704,7 +702,7 @@ func TestADirectoryThatCannotBeListedIsNotGivenAsEmpty(t *testing.T) {
 	g, dir, err := opts.withDefaults().toGive(t.Context(), &fakeRunner{}, nil)
 	must(t, err)
 	must(t, dir.Close())
-	for name, give := range map[string]func(*os.File) error{"the state directory": g.clients, "one in it": g.below} {
+	for name, give := range map[string]func(*os.File) error{"the state directory": func(f *os.File) error { return g.clients(f, false) }, "one in it": g.below} {
 		if err := give(dir); err == nil {
 			t.Errorf("%s was given as one with nothing in it", name)
 		}
@@ -973,6 +971,7 @@ func TestALogDirectoryThatIsNotTheOneMadeIsNotGiven(t *testing.T) {
 func TestALogDirectoryIsNotMadeForAnAccountThatIsNotKnown(t *testing.T) {
 	opts, _ := onLinux(t, false)
 	must(t, os.RemoveAll(opts.LogDir))
+	must(t, os.RemoveAll(opts.StateDir)) // No daemon has run on it.
 	broken, asked, account := errors.New("the directory service does not answer"), 0, opts.Account
 	opts.Account = func(ctx context.Context, name string) (int, int, error) {
 		if asked++; asked > 1 {
@@ -1044,7 +1043,7 @@ func TestTheDirectoryThatIsGivenIsTheOneThatIsHeld(t *testing.T) {
 		names := gives(t, &opts)
 		p, err := platformFor(opts)
 		must(t, err)
-		if err := opts.handOver(t.Context(), &fakeRunner{}, p, held); !errors.Is(err, state.ErrReplaced) || len(*names) != 0 {
+		if given, err := opts.handOver(t.Context(), &fakeRunner{}, p, held); given || !errors.Is(err, state.ErrReplaced) || len(*names) != 0 {
 			t.Errorf("interface %t: handOver = %v, and gave %q", iface, err, *names)
 		}
 		if err := opts.directories(t.Context(), p, held); !errors.Is(err, state.ErrReplaced) || !errors.Is(err, ErrDirectoryUnread) {

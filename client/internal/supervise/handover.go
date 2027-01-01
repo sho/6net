@@ -12,6 +12,7 @@ import (
 	"os/user"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"syscall"
 
@@ -39,60 +40,84 @@ func PrepareDirectories(ctx context.Context, opts Options, runner Runner) error 
 	if err := opts.directories(ctx, p, nil); err != nil {
 		return err
 	}
-	// Root takes the directory with the daemon stopped, which is an install's
-	// to do.
-	change, err := opts.change(ctx, p)
+	// The directory goes from one account to another with no daemon running on
+	// it, which is an install's to see to.
+	c, err := opts.change(ctx, p, "")
 	if err != nil {
 		return err
 	}
-	if change {
-		io.WriteString(opts.Out, opts.leftToTheInstall(ctx))
+	line, err := opts.leftToTheInstall(ctx, c)
+	if err != nil {
+		return err
+	}
+	if line != "" {
+		io.WriteString(opts.Out, line)
 		return opts.makeLogDir(ctx, p)
 	}
 	return opts.makeDirectories(ctx, runner, p, true)
 }
 
-// change reports whether an install gives root a state directory that is the
-// service user's, or that has something the daemon opens in it that is
-// (state.NotRoots): the daemon is to run as root, and did not. Such an install
-// stops the daemon first, and writes the unit after (installChanged,
-// installStaged).
-func (o Options) change(ctx context.Context, p platform) (bool, error) {
-	if !p.needsServiceUser || !o.Interface {
-		return false, nil
+// leftToTheInstall is what PrepareDirectories says of a directory that it
+// leaves to an install to give, and "" for one that it gives.
+//
+// It leaves one that root is to have, and for the service user one that root's
+// daemon has run on, or runs on now: a daemon that has only just started holds
+// the directory and has written nothing in it. A directory that root made for
+// the service user, with an enrollment in it or nothing, it gives.
+func (o Options) leftToTheInstall(ctx context.Context, c change) (string, error) {
+	if !c.gives {
+		return "", nil
 	}
-	dir, err := os.OpenFile(o.StateDir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
+	info, err := os.Lstat(o.StateDir)
+	if err != nil {
+		return "", fmt.Errorf("supervise: reading %s: %w", o.StateDir, err)
 	}
-	if err == nil {
-		defer dir.Close()
-		var at string
-		if at, _, err = state.NotRoots(dir, o.looks().owner); err == nil {
-			return at != "", nil
+	top := true
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		top = (o.looks().owner(o.StateDir, st.Uid) == 0) != o.Interface
+	}
+	held := ""
+	if !o.Interface && c.from == "" {
+		if !top {
+			return "", nil
 		}
-	}
-	return false, o.daemonsAccount(ctx).sorted(err)
-}
-
-// leftToTheInstall is what PrepareDirectories says of a directory that is a
-// change.
-func (o Options) leftToTheInstall(ctx context.Context) string {
-	whose := "what is in it is in part"
-	if info, err := os.Lstat(o.StateDir); err == nil {
-		if st, ok := info.Sys().(*syscall.Stat_t); ok && o.looks().owner(o.StateDir, st.Uid) != 0 {
-			whose = "it is"
+		free, err := state.Unoccupied(o.StateDir)
+		if err != nil {
+			return "", fmt.Errorf("supervise: asking whether the state directory is free: %w", err)
 		}
+		if free {
+			return "", nil
+		}
+		held = ", a program is running on it"
 	}
-	return fmt.Sprintf("left %s to the install: %s the %s account's, and is given to root with the daemon stopped\n",
-		terminal.Text(o.StateDir), whose, o.daemonsAccount(ctx).name)
+	whose, from := "what is in it is in part", rootsName
+	if top {
+		whose = "it is"
+	}
+	if o.Interface {
+		from = o.daemonsAccount(ctx).name
+	}
+	return fmt.Sprintf("left %s to the install: %s %s's%s, and is given to %s with the daemon stopped\n",
+		terminal.Text(o.StateDir), whose, accountNamed(from), held, c.account()), nil
 }
 
 // makeDirectories makes the directories that are missing, the state directory
 // where makeState says so, and gives them to the account the daemon runs as.
+func (o Options) makeDirectories(ctx context.Context, runner Runner, p platform, makeState bool) error {
+	if err := o.makeStateDir(ctx, runner, p, makeState); err != nil {
+		return err
+	}
+	if _, err := o.handOver(ctx, runner, p, nil); err != nil {
+		return err
+	}
+	return o.makeLogDir(ctx, p)
+}
+
+// makeStateDir makes the account the daemon runs as, where there is none, and
+// the state directory where makeState says so, and gives nothing.
 //
 // The account is first: a machine that cannot make it is left as it was.
-func (o Options) makeDirectories(ctx context.Context, runner Runner, p platform, makeState bool) error {
+func (o Options) makeStateDir(ctx context.Context, runner Runner, p platform, makeState bool) error {
 	if p.needsServiceUser && !o.Interface {
 		if err := ensureServiceUser(ctx, o, runner); err != nil {
 			return err
@@ -103,10 +128,7 @@ func (o Options) makeDirectories(ctx context.Context, runner Runner, p platform,
 			return fmt.Errorf("supervise: creating %s: %w", o.StateDir, err)
 		}
 	}
-	if err := o.handOver(ctx, runner, p, nil); err != nil {
-		return err
-	}
-	return o.makeLogDir(ctx, p)
+	return nil
 }
 
 // mkStateDir makes the state directory where there is none, and the directories
@@ -510,38 +532,41 @@ func namesInside(dir *os.File) ([]string, error) {
 // as it goes (stateDirectory), and everything is changed by way of what was
 // opened, so a name that has come to lead elsewhere changes nothing there.
 //
-// An install does it before the daemon is stopped, where a machine that cannot
-// refuses with the daemon running, and again once it has staged an enrollment,
-// in the directory that is held. One that changes the daemon's account to root
-// does it once, with the daemon stopped (take). On macOS there is nobody to
-// give it to: the daemon is root, and the directories were held to being root's.
-func (o Options) handOver(ctx context.Context, runner Runner, p platform, held *os.File) error {
+// An install that gives anything the daemon opens does it once, with the daemon
+// stopped and the directory held: to the service user by this, and to root in
+// two parts (take, finish). One that gives nothing of that has this give what
+// else is the client's own. On macOS there is nobody to give it to: the daemon
+// is root, and the directories were held to being root's.
+//
+// given says whether anything had been given by the time of the error.
+func (o Options) handOver(ctx context.Context, runner Runner, p platform, held *os.File) (given bool, err error) {
 	if !p.needsServiceUser {
-		return nil
+		return false, nil
 	}
 	if o.Interface {
 		t, err := o.take(ctx, runner, held)
 		if err != nil || t == nil {
-			return err
+			return false, err
 		}
 		defer t.close()
-		return t.finish()
+		err = t.finish()
+		return t.g.so.given, err
 	}
 	g, dir, err := o.toGive(ctx, runner, held)
 	if err != nil || dir == nil {
-		return err
+		return false, err
 	}
 	defer dir.Close()
 	err = g.toTheUser(dir)
 	g.leftMore()
-	return g.failed(err)
+	return g.so.given, g.failed(err)
 }
 
 // toGive opens the state directory to give it, and answers a nil directory
 // where there is none.
 func (o Options) toGive(ctx context.Context, runner Runner, held *os.File) (giving, *os.File, error) {
 	l, d := o.looks(), o.daemonsAccount(ctx)
-	g := giving{l: l, d: d, to: d.name, out: o.Out, told: o.told, so: &soFar{}}
+	g := giving{l: l, d: d, to: d.name, out: o.Out, so: &soFar{}}
 	if d.root {
 		g.to = "root"
 	}
@@ -618,7 +643,13 @@ func (o Options) take(ctx context.Context, runner Runner, held *os.File) (*takin
 	}
 	t := &taking{g: g, dir: dir}
 	if t.from, err = g.changes(dir); err == nil && t.from {
-		if t.lock, err = g.lockFile(dir); err == nil {
+		if t.lock, err = g.lockFile(dir); err == nil && t.lock != nil {
+			if err = g.give(t.lock); err != nil {
+				t.lock.Close()
+				t.lock = nil // And so is this.
+			}
+		}
+		if err == nil {
 			err = g.give(dir)
 		}
 		if err != nil {
@@ -674,7 +705,7 @@ func (e *notGivenBack) Unwrap() error { return e.err }
 // then, or it is an error: a file that had a second name as it was given was
 // left, and may have one name by the time it is looked at.
 func (t *taking) finish() error {
-	err := t.g.clients(t.dir)
+	err := t.g.clients(t.dir, false)
 	if err == nil {
 		err = t.g.l.daemonsNames(t.dir, t.g.d, t.from)
 	}
@@ -702,9 +733,8 @@ func (t *taking) close() {
 	}
 }
 
-// lockFile gives the lock file in the open state directory dir, where it is the
-// service user's, and answers it, open. Anything else by that name is for the
-// look that comes after.
+// lockFile opens the lock file in the open state directory dir, where it is to
+// be given. Nil is none, and anything else by that name is for what comes after.
 func (g giving) lockFile(dir *os.File) (*os.File, error) {
 	f, err := openToGive(dir, state.LockFile)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -717,9 +747,7 @@ func (g giving) lockFile(dir *os.File) (*os.File, error) {
 	if err = fstat(f, &st); err == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && st.Nlink == 1 {
 		var changes bool
 		if changes, err = g.given(g.l.owner(f.Name(), st.Uid)); err == nil && changes {
-			if err = g.give(f); err == nil {
-				return f, nil
-			}
+			return f, nil
 		}
 	}
 	f.Close()
@@ -745,9 +773,7 @@ type giving struct {
 	to       string
 	uid, gid int
 	out      io.Writer
-	// told is every line said so far (left).
-	told map[string]bool
-	so   *soFar
+	so       *soFar
 }
 
 // soFar is what a giving has come to.
@@ -796,16 +822,30 @@ func (l leftThere) says() string {
 // toTheUser gives the service user the state directory: what is this program's
 // in it first, and the directory last, so that until then that account can put
 // nothing else in the place of what is looked at.
+//
+// But for the lock file, which goes after it: stopped between the two the other
+// way about, this would leave one of the service user's in root's directory, and
+// no install takes that (take).
 func (g giving) toTheUser(dir *os.File) error {
 	if err := g.l.daemonsNames(dir, g.d, false); err != nil {
 		return err
 	}
-	if err := g.clients(dir); err != nil {
+	lock, err := g.lockFile(dir)
+	if err != nil {
+		return err
+	}
+	if lock != nil {
+		defer lock.Close()
+	}
+	if err := g.clients(dir, lock != nil); err != nil {
 		return g.partWay(err)
 	}
 	changes, err := g.changes(dir)
 	if err == nil && changes {
 		err = g.give(dir)
+	}
+	if err == nil && lock != nil {
+		err = g.give(lock)
 	}
 	return g.partWay(err)
 }
@@ -871,14 +911,18 @@ type toBeGiven struct {
 }
 
 // clients gives what is this program's in the state directory, which is open as
-// dir.
-func (g giving) clients(dir *os.File) error {
+// dir, but for the lock file where butTheLock says so.
+func (g giving) clients(dir *os.File, butTheLock bool) error {
 	// The names alone: one that is not this program's is not looked at.
 	listed, err := namesInside(dir)
 	if err != nil {
 		return err
 	}
-	return g.these(dir, clientsOwn(listed))
+	own := clientsOwn(listed)
+	if butTheLock {
+		own = slices.DeleteFunc(own, func(n toBeGiven) bool { return n.name == state.LockFile })
+	}
+	return g.these(dir, own)
 }
 
 // clientsOwn is what this program owns of a state directory: everything it ever
@@ -1032,40 +1076,22 @@ func (g giving) neverGiven(at string, st *unix.Stat_t) bool {
 // can put any number of them in its directory.
 const mostLeft = 20
 
-// left keeps that what is at a path was not given, and says so: once for an
-// install, however often it gives the directory, and up to as many as are named
-// (leftMore).
+// left keeps that what is at a path was not given, and says so of as many as are
+// named (leftMore).
 func (g giving) left(at string, l leftThere) {
 	l.path, _ = filepath.Rel(g.top, at)
 	g.so.left = append(g.so.left, l)
-	if line := g.leftLine(l); !g.told[line] && len(g.told) < mostLeft {
-		g.say(line)
+	if len(g.so.left) <= mostLeft {
+		// Who named it may be anybody, so the name is made fit to print.
+		fmt.Fprintf(g.out, "left %s as it is, and did not give it to %s: %s\n", terminal.Text(path.Join(g.top, l.path)), g.to, l.says())
 	}
-}
-
-// leftLine is what is said of a thing that was left. Who named it may be
-// anybody, so the name is made fit to print.
-func (g giving) leftLine(l leftThere) string {
-	return fmt.Sprintf("left %s as it is, and did not give it to %s: %s\n", terminal.Text(path.Join(g.top, l.path)), g.to, l.says())
 }
 
 // leftMore says how many things were left and not named, where there are any.
 func (g giving) leftMore() {
-	more := 0
-	for _, l := range g.so.left {
-		if !g.told[g.leftLine(l)] {
-			more++
-		}
+	if more := len(g.so.left) - mostLeft; more > 0 {
+		fmt.Fprintf(g.out, "left the same way, and not named here: %d more\n", more)
 	}
-	line := fmt.Sprintf("left the same way, and not named here: %d more\n", more)
-	if more > 0 && !g.told[line] {
-		g.say(line)
-	}
-}
-
-func (g giving) say(line string) {
-	g.told[line] = true
-	io.WriteString(g.out, line)
 }
 
 // makeLogDir makes the log directory where there is none, and gives the one it

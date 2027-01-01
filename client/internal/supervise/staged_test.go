@@ -392,7 +392,6 @@ func TestAnInstallThatReplacesStopsTheDaemonBeforeItChangesAnything(t *testing.T
 
 			var atStop, atStart []string
 			var freeAtStart, heldAtHandOver, handedOver bool
-			given := 0
 			runner.before = func(line string) error {
 				switch {
 				case line == c.stop:
@@ -402,10 +401,8 @@ func TestAnInstallThatReplacesStopsTheDaemonBeforeItChangesAnything(t *testing.T
 					atStart = namesIn(t, opts.StateDir)
 					freeAtStart = free(t, opts.StateDir)
 				case strings.HasPrefix(line, "give "):
-					if given++; given == 2 {
-						handedOver = true
-						heldAtHandOver = !free(t, opts.StateDir)
-					}
+					handedOver = true
+					heldAtHandOver = !free(t, opts.StateDir)
 				}
 				return nil
 			}
@@ -451,13 +448,11 @@ func TestAnInstallThatStagesRunsItsStepsInOrder(t *testing.T) {
 		if err := Install(context.Background(), opts, runner); err != nil {
 			t.Fatal(err)
 		}
-		give := "give 6net " + opts.StateDir
 		runner.wants(t,
 			"getent passwd 6net",
-			give,
-			"systemctl daemon-reload",
 			"systemctl stop 6net-connector",
-			give,
+			"give 6net "+opts.StateDir,
+			"systemctl daemon-reload",
 			"systemctl enable --now 6net-connector",
 		)
 	})
@@ -821,8 +816,7 @@ func TestADirectoryHeldByTheServicesOwnDaemonIsNoRefusal(t *testing.T) {
 }
 
 // Something that takes the directory after it was asked about, with no
-// service running, is found at the lock: busy, with what was written by
-// then said.
+// service running, is found at the lock: busy, and nothing is written.
 func TestADirectoryTakenWhileAFirstInstallWritesIsBusy(t *testing.T) {
 	opts := options(t, "linux")
 	asked := 0
@@ -847,8 +841,10 @@ func TestADirectoryTakenWhileAFirstInstallWritesIsBusy(t *testing.T) {
 		t.Fatalf("Install = %v (exit code %d), want busy and %d", err, code, exitcodes.Temporary)
 	}
 	p, _ := platformFor(opts.withDefaults())
-	says(t, err, "It is not the installed service, which was not running", "io.6net.connector was not running, and was not started",
-		"the unit at "+p.unitPath, "Nothing has been enabled or started from them")
+	says(t, err, "It is not the installed service, which was not running", "io.6net.connector was not running, and was not started")
+	if _, unit := os.Lstat(p.unitPath); !errors.Is(unit, os.ErrNotExist) || strings.Contains(err.Error(), "left in place") {
+		t.Errorf("the unit: %v, want it not written, and nothing said of it:\n%v", unit, err)
+	}
 	for _, never := range []string{"systemctl stop 6net-connector", "systemctl start 6net-connector", "systemctl enable --now 6net-connector"} {
 		if wasRun(runner, never) {
 			t.Errorf("ran %q:\n%v", never, runner.argv())
@@ -947,7 +943,7 @@ func TestAnEnrollmentThatRunsOutDuringTheStopDiscardsNothing(t *testing.T) {
 	}
 	err := Install(context.Background(), opts, runner)
 	says(t, err, "runs out at 2026-09-06T11:10:00Z", "the identity of node node_01 is whole",
-		"was started again on the identity it had", "For a fresh enrollment")
+		"was started again by the unit it had", "For a fresh enrollment")
 	if !freeAtResume {
 		t.Error("the directory was still held when the service was started again: its daemon would have ended busy")
 	}
@@ -983,7 +979,7 @@ func TestADiscardRefusedAtItsFirstRemovalStartsTheServiceAgain(t *testing.T) {
 
 	err := Install(context.Background(), opts, runner)
 	says(t, err, "discarding the identity in "+opts.StateDir, "the identity of node node_01 is whole",
-		"was started again on the identity it had")
+		"was started again by the unit it had")
 	if !freeAtResume {
 		t.Error("the directory was still held when the service was started again: its daemon would have ended busy")
 	}
@@ -1120,7 +1116,7 @@ func TestStagingThatFailsWithNothingDiscardedStartsTheServiceAgain(t *testing.T)
 	}
 
 	err := Install(context.Background(), opts, runner)
-	says(t, err, "staging the enrollment in "+opts.StateDir, "Nothing in "+opts.StateDir+" was changed.", "was started again on what the directory held")
+	says(t, err, "staging the enrollment in "+opts.StateDir, "Nothing in "+opts.StateDir+" was changed.", "was started again by the unit it had")
 	if strings.Contains(err.Error(), "identity") {
 		t.Errorf("the directory held no identity, and the refusal speaks of one:\n%v", err)
 	}
@@ -1172,8 +1168,8 @@ func TestTheStateDirectoryIsMadeBeforeItIsGivenToTheDaemonsAccount(t *testing.T)
 	if err := Install(context.Background(), opts, runner); err != nil {
 		t.Fatal(err)
 	}
-	if given != 2 {
-		t.Errorf("the directories were given to the daemon's account %d times, want before the stop and after the staging:\n%v", given, runner.argv())
+	if given != 1 {
+		t.Errorf("the directory was given to the daemon's account %d times, want once it is staged in:\n%v", given, runner.argv())
 	}
 }
 
@@ -1182,12 +1178,9 @@ func TestTheStateDirectoryIsMadeBeforeItIsGivenToTheDaemonsAccount(t *testing.T)
 // started on a file it cannot read.
 func TestAnEnrollmentThatCannotBeHandedOverLeavesTheServiceStopped(t *testing.T) {
 	opts, runner, _ := replacing(t, "linux")
-	given := 0
 	runner.before = func(line string) error {
 		if strings.HasPrefix(line, "give ") {
-			if given++; given == 2 {
-				return errors.New("operation not permitted")
-			}
+			return errors.New("operation not permitted")
 		}
 		return nil
 	}
@@ -1278,51 +1271,56 @@ func TestACopyThatCannotBeClearedIsNamedAfterTheDaemonIsStarted(t *testing.T) {
 	}
 }
 
-// Before the stop, nothing has been stopped: a supervisor that will not read
-// the unit, or cannot be asked whether the service runs, ends the install
-// with the daemon running as it was.
-func TestAFailureBeforeTheStopStopsNothing(t *testing.T) {
-	t.Run("the reload fails", func(t *testing.T) {
-		opts, runner, node := replacing(t, "linux")
-		opts.Interface = true // the unit changes
-		before := everything(t, opts.StateDir)
-		runner.before = func(line string) error {
-			if line == "systemctl daemon-reload" {
-				return errors.New("Failed to reload daemon: Access denied")
-			}
-			return nil
+// A supervisor that will not read the unit has the install end with the service
+// stopped, and what is staged is what the next one starts it on.
+func TestAUnitTheSupervisorDoesNotReadLeavesTheServiceStopped(t *testing.T) {
+	opts, runner, _ := replacing(t, "linux")
+	opts.Interface = true // the unit changes
+	runner.before = func(line string) error {
+		if line == "systemctl daemon-reload" {
+			return errors.New("Failed to reload daemon: Access denied")
 		}
-		err := Install(context.Background(), opts, runner)
-		p, _ := platformFor(opts.withDefaults())
-		says(t, err, "having the supervisor read "+p.unitPath, "Access denied", "Nothing in "+opts.StateDir+" was changed, and io.6net.connector was not stopped",
-			"What this install wrote before that is left in place: the unit at "+p.unitPath,
-			"A daemon that is still running was started from what was there before, and takes them up the next time it is started")
-		for _, never := range []string{"systemctl stop 6net-connector", "systemctl start 6net-connector"} {
-			if wasRun(runner, never) {
-				t.Errorf("ran %q:\n%v", never, runner.argv())
-			}
-		}
-		if everything(t, opts.StateDir) != before {
-			t.Error("the state directory changed")
-		}
-		whole(t, opts.StateDir, node)
-	})
+		return nil
+	}
+	err := Install(context.Background(), opts, runner)
+	p, _ := platformFor(opts.withDefaults())
+	says(t, err, "having the supervisor read "+p.unitPath, "Access denied", "The enrollment is staged in "+opts.StateDir, "nothing is running",
+		"What this install wrote before that is left in place: the unit at "+p.unitPath, "Run install again before the enrollment runs out")
+	if got := ranLast(runner); got != "systemctl daemon-reload" {
+		t.Errorf("the last command was %q, want nothing started", got)
+	}
 
-	// systemd stops answering once the unit has been written: the service is
-	// not stopped on a guess.
-	t.Run("systemd cannot be asked once the unit is written", func(t *testing.T) {
+	opts.LookupEnv, opts.ReplaceIdentity = environment(nil), false
+	asked := 0
+	opts.Show = saysRunning("inactive", "0", &asked)
+	next := &stepped{fakeRunner: &fakeRunner{}}
+	must(t, Install(context.Background(), opts, next))
+	if got := ranLast(next); got != "systemctl enable --now 6net-connector" {
+		t.Errorf("the next install ran %q last, want the start", got)
+	}
+	if got := loadEnrollment(t, opts.StateDir); got != mintedEnrollment() {
+		t.Errorf("staged %+v", got)
+	}
+}
+
+// Before the stop, nothing has been stopped: a supervisor that cannot be asked
+// whether the service runs ends the install with the daemon running as it was.
+func TestAFailureBeforeTheStopStopsNothing(t *testing.T) {
+	// systemd stops answering once the install has begun to make what is missing:
+	// the service is not stopped on a guess.
+	t.Run("systemd cannot be asked just before the stop", func(t *testing.T) {
 		opts, runner, node := replacing(t, "linux")
 		asked := 0
 		answers := saysRunning("active", "4242", &asked)
-		written := false
+		begun := false
 		opts.Show = func(unit string, properties []string) (string, error) {
-			if written {
+			if begun {
 				return "", errors.New("Failed to connect to bus")
 			}
 			return answers(unit, properties)
 		}
 		runner.before = func(line string) error {
-			written = written || line == "systemctl daemon-reload"
+			begun = begun || strings.HasPrefix(line, "getent ")
 			return nil
 		}
 		before := everything(t, opts.StateDir)
@@ -1372,12 +1370,12 @@ func TestAFailureBeforeTheStopStopsNothing(t *testing.T) {
 }
 
 // What an install wrote of the service before it refused stays, and the
-// refusal says which of it, and what the service makes of it: one started
-// after runs it, one never stopped runs what it was started from, and one
-// that is down runs nothing and is not said to be running.
+// refusal says which of it, and what the service makes of it: one that is up
+// runs what it was started from, and one that is down runs nothing and is not
+// said to be running.
 func TestARefusalSaysWhatOfTheServiceWasWritten(t *testing.T) {
 	w := written{unit: "/etc/systemd/system/x.service", binary: "/usr/local/bin/x", hadUnit: true}
-	for _, now := range []service{untouched, startedAgain, down, startedHeld} {
+	for _, now := range []service{untouched, down} {
 		if got := w.stays(now); got != "" {
 			t.Errorf("nothing was written, and it says %q", got)
 		}
@@ -1385,10 +1383,8 @@ func TestARefusalSaysWhatOfTheServiceWasWritten(t *testing.T) {
 	w.changed, w.placed = true, true
 	what := "the unit at /etc/systemd/system/x.service and the binary at /usr/local/bin/x."
 	for now, want := range map[service]string{
-		startedAgain: what + " The daemon was started after that, and runs as they say.",
-		untouched:    what + " A daemon that is still running was started from what was there before",
-		down:         what + " The service takes them up when it is next started.",
-		startedHeld:  what + " Each start the supervisor makes is from them.",
+		untouched: what + " A daemon that is still running was started from what was there before",
+		down:      what + " The service takes them up when it is next started.",
 	} {
 		if got := w.stays(now); !strings.Contains(got, want) {
 			t.Errorf("stays(%v) = %q, want it to say %q", now, got, want)
@@ -1405,11 +1401,13 @@ func TestARefusalSaysWhatOfTheServiceWasWritten(t *testing.T) {
 	}
 }
 
-// After a refusal that started the service again, the service runs the unit
-// this install wrote: it was started after the supervisor read it.
-func TestAServiceStartedAgainRunsTheUnitJustWritten(t *testing.T) {
+// After a refusal that started the service again, the service runs by the unit it
+// had: this install's is not written until nothing can be refused.
+func TestAServiceStartedAgainRunsByTheUnitItHad(t *testing.T) {
 	opts, runner, _ := replacing(t, "linux")
 	opts.Interface = true
+	p, _ := platformFor(opts.withDefaults())
+	had := read(t, p.unitPath)
 	// The enrollment runs out while the daemon is being stopped.
 	clock := now
 	opts.Now = func() time.Time { return clock }
@@ -1420,20 +1418,12 @@ func TestAServiceStartedAgainRunsTheUnitJustWritten(t *testing.T) {
 		return nil
 	}
 	err := Install(context.Background(), opts, runner)
-	p, _ := platformFor(opts.withDefaults())
-	says(t, err, "was started again on the identity it had. What this install wrote before that is left in place: the unit at "+p.unitPath+". The daemon was started after that, and runs as they say.")
-	// daemon-reload came before the start that brought it back.
-	argv := runner.argv()
-	reload, resume := -1, -1
-	for i, line := range argv {
-		switch line {
-		case "systemctl daemon-reload":
-			reload = i
-		case "systemctl start 6net-connector":
-			resume = i
-		}
+	says(t, err, "was started again by the unit it had. ")
+	if strings.Contains(err.Error(), "left in place") {
+		t.Errorf("nothing was written, and the error speaks of what was:\n%v", err)
 	}
-	if reload < 0 || resume < reload {
-		t.Errorf("the reload (%d) and the start again (%d):\n%v", reload, resume, argv)
+	runner.wants(t, "systemctl stop 6net-connector", "systemctl start 6net-connector")
+	if got := read(t, p.unitPath); got != had {
+		t.Errorf("the unit was written:\n%s", got)
 	}
 }

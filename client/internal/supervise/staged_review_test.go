@@ -102,14 +102,13 @@ func TestAnInstallGivenAnotherNameForTheServicesDirectoryStages(t *testing.T) {
 
 // A unit that does not read back as one this program wrote, and names the
 // directory the install was given and no other, is gone on with. A refusal
-// that starts the service again then does not say it is back on the identity
-// it had: it says what it knows, that the service was started by the unit
-// just written, and that the unit before it was not this program's.
-func TestARefusalOverAUnitThatDoesNotReadBackClaimsNothingOfWhatRuns(t *testing.T) {
+// starts the service again by that unit, which is as it was.
+func TestARefusalOverAUnitThatDoesNotReadBackStartsTheServiceByIt(t *testing.T) {
 	opts, runner, node := replacing(t, "linux")
 	p, _ := platformFor(opts.withDefaults())
 	// One word more than this program writes.
-	if err := os.WriteFile(p.unitPath, []byte("[Service]\nExecStart=/usr/local/bin/6net serve --state-dir "+opts.StateDir+" --verbose\n"), 0o644); err != nil {
+	unit := "[Service]\nExecStart=/usr/local/bin/6net serve --state-dir " + opts.StateDir + " --verbose\n"
+	if err := os.WriteFile(p.unitPath, []byte(unit), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	opts.Process = startedWith("/usr/local/bin/6net", "serve", "--state-dir", opts.StateDir, "--verbose")
@@ -122,11 +121,9 @@ func TestARefusalOverAUnitThatDoesNotReadBackClaimsNothingOfWhatRuns(t *testing.
 		return nil
 	}
 	err := Install(context.Background(), opts, runner)
-	says(t, err, "the identity of node node_01 is whole",
-		"was started again by the unit this install wrote, which runs the daemon on "+opts.StateDir,
-		"The unit before it was not one this program wrote, so which directory its daemon ran on is not known")
-	if strings.Contains(err.Error(), "on the identity it had") {
-		t.Errorf("the refusal says the service is back on the identity it had, which nothing read:\n%v", err)
+	says(t, err, "the identity of node node_01 is whole", "was started again by the unit it had")
+	if got := read(t, p.unitPath); got != unit {
+		t.Errorf("the unit was written:\n%s", got)
 	}
 	whole(t, opts.StateDir, node)
 }
@@ -162,7 +159,7 @@ func TestAContextThatEndsDuringTheStopDiscardsNothingAndTheServiceIsStartedAgain
 
 			err := Install(ctx, opts, runner)
 			says(t, err, "the install was called off before anything in "+opts.StateDir+" was changed", "context canceled",
-				"the identity of node node_01 is whole", "which this install had stopped, was started again on the identity it had")
+				"the identity of node node_01 is whole", "which this install had stopped, was started again by the unit it had")
 			if !resumed {
 				t.Fatalf("the service was not started again:\n%v", runner.argv())
 			}
@@ -602,7 +599,7 @@ func TestABootoutThatErrsWhileItProceedsIsWaitedFor(t *testing.T) {
 			return inner(line)
 		}
 		err := Install(context.Background(), opts, runner)
-		says(t, err, "runs out at", "the identity of node node_01 is whole", "was started again on the identity it had")
+		says(t, err, "runs out at", "the identity of node node_01 is whole", "was started again by the unit it had")
 		if ranLast(runner) != c.resume {
 			t.Errorf("the last command was %q, want the bootstrap:\n%v", ranLast(runner), runner.argv())
 		}
@@ -748,7 +745,7 @@ func TestADiscardIsNotToldByAnotherProgramsFiles(t *testing.T) {
 	must(t, os.Chmod(jobs, 0))
 	t.Cleanup(func() { os.Chmod(jobs, 0o700) })
 	err = Install(t.Context(), opts, runner)
-	says(t, err, "Nothing in "+opts.StateDir+" was changed", "was started again on the identity it had")
+	says(t, err, "Nothing in "+opts.StateDir+" was changed", "was started again by the unit it had")
 	if got := ranLast(runner); got != "systemctl start 6net-connector" {
 		t.Errorf("the last command was %q, want the service started again", got)
 	}
@@ -776,7 +773,7 @@ func TestADiscardRefusedBeforeItRemovedAnythingStartsTheServiceAgain(t *testing.
 
 	err := Install(context.Background(), opts, runner)
 	says(t, err, "discarding the identity in "+opts.StateDir, "Nothing in "+opts.StateDir+" was changed",
-		"which this install had stopped, was started again on the identity it had", "Run install again once the directory can be written")
+		"which this install had stopped, was started again by the unit it had", "Run install again once the directory can be written")
 	if strings.Contains(err.Error(), "is gone") {
 		t.Errorf("nothing was removed, and the refusal says part of the identity is gone:\n%v", err)
 	}

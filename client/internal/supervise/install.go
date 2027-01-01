@@ -196,12 +196,14 @@ type Options struct {
 	// look stands in for where the look at the daemon's directories starts and
 	// whose what it finds is (directories).
 	look *rootsLook
+	// BeforeStart is called by every install, once the state directory is the
+	// daemon's account's and before the unit is written and the service started.
+	// See the public package for what it promises. Nil is nothing to do.
+	BeforeStart func(ctx context.Context, at Starting) error
 	// handing is told that the state directory is open and about to be given to
 	// an account, by name. Nothing sets it but a test. An error it answers is
 	// the giving's.
 	handing func(ctx context.Context, runner Runner, to, dir string) error
-	// told is what this install has said of things it left (giving.left).
-	told map[string]bool
 	// Account answers the uid and the gid of the service user, by its name,
 	// and a user.UnknownUserError where there is no such account. Empty means
 	// asking the system (getent), which is the only thing a real install ever
@@ -393,9 +395,6 @@ func (o Options) withDefaults() Options {
 	}
 	if o.Out == nil {
 		o.Out = io.Discard
-	}
-	if o.told == nil {
-		o.told = map[string]bool{}
 	}
 	return o
 }
@@ -1045,11 +1044,21 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 			return fmt.Errorf("%w. Nothing was written, and nothing was stopped", err)
 		}
 	}
-	change := false
-	if opts.Euid() == 0 {
-		if change, err = opts.change(ctx, p); err != nil {
-			return fmt.Errorf("%w. Nothing was written, and nothing was stopped", err)
-		}
+	// Read before anything is written, so that whether the unit changed is
+	// decided against what the supervisor was last given. No unit at all is a
+	// first install, which activation alone starts.
+	previous, err := os.ReadFile(p.unitPath)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("supervise: reading %s: %w", p.unitPath, err)
+	}
+	hadUnit := err == nil
+	changed := hadUnit && string(previous) != text
+	goes, err := opts.change(ctx, p, string(previous))
+	if opts.Euid() != 0 {
+		// Only root gives anything. Anyone else's install is a test.
+		goes.gives, goes.unit = false, false
+	} else if err != nil {
+		return fmt.Errorf("%w. Nothing was written, and nothing was stopped", err)
 	}
 
 	// An interface daemon on Linux starts behind the overlay ingress filter.
@@ -1103,25 +1112,12 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		}
 	}
 
-	// Read before anything is written, so that whether the unit changed is
-	// decided against what the supervisor was last given. No unit at all is a
-	// first install, which activation alone starts.
-	previous, err := os.ReadFile(p.unitPath)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("supervise: reading %s: %w", p.unitPath, err)
-	}
-	hadUnit := err == nil
-	changed := hadUnit && string(previous) != text
-
 	// Read, and nothing written: which enrolment this install puts in the
 	// daemon's state directory, if any, and whether an identity goes first.
 	staged, err := settleEnrollment(opts)
 	if err != nil {
 		return err
 	}
-	// Whether the unit that is installed runs the daemon on this directory:
-	// true when it reads as a unit this program wrote for it (unitRunsOn).
-	sameDir := false
 	if staged != nil {
 		defer staged.offer.close()
 		if err := staged.joinBegun(opts, &state.Store{Dir: opts.StateDir}); err != nil {
@@ -1136,18 +1132,21 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 			}
 		}
 		if hadUnit {
-			if sameDir, err = unitRunsOn(ctx, opts, runner, p, string(previous)); err != nil {
+			if err := unitRunsOn(ctx, opts, runner, p, string(previous)); err != nil {
 				return err
 			}
 		}
 	}
-	if change && staged == nil {
+	// An install that changes what the daemon has in the state directory, or
+	// whose it is, stops the daemon first.
+	stops := staged != nil || goes.stops()
+	if stops && staged == nil && opts.GOOS == "linux" {
 		// The service is stopped, and started by `systemctl enable`.
 		if err := opts.dropInsLeaveEnable(p.unitPath); err != nil {
 			return err
 		}
 	}
-	if staged != nil || change {
+	if stops {
 		// A daemon that runs on another directory than its unit names is
 		// stopped by an install with nothing to stage, which restarts it.
 		if err := opts.lockAnswers(ctx, runner, p, hadUnit); err != nil && (staged != nil || !errors.Is(err, ErrDaemonElsewhere)) {
@@ -1162,21 +1161,20 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		}
 	}
 
-	// The state directory is there before it is given to whoever the daemon
-	// runs as, a first install's included: the enrolment is staged in it
-	// later, with the daemon stopped. Staging sets the mode it is kept at
-	// (state.Store.StageEnrollment).
+	// The state directory is there before the daemon is stopped, a first
+	// install's included, and so is the account the daemon is to run as: a
+	// machine that cannot make them refuses with the daemon running. Nothing the
+	// daemon opens is given yet. The enrolment is staged in it later, which sets
+	// the mode it is kept at (state.Store.StageEnrollment).
 	//
-	// An interface unit runs as root and names no user, so it is owed none.
-	// It is owed root's directory instead: a machine switched from a
-	// userspace install has it owned by the service user, and a root daemon
-	// writing into a directory another account owns is one that account can
-	// swap a symlink into. That daemon is stopped first, so here such a
-	// directory is left as it is.
-	if change {
-		err = opts.makeLogDir(ctx, p)
+	// With no daemon to stop there is nothing to give of what the daemon opens,
+	// and what else is the client's own is given here.
+	if stops {
+		if err = opts.makeStateDir(ctx, runner, p, staged != nil); err == nil {
+			err = opts.makeLogDir(ctx, p)
+		}
 	} else {
-		err = opts.makeDirectories(ctx, runner, p, staged != nil)
+		err = opts.makeDirectories(ctx, runner, p, false)
 	}
 	if err != nil {
 		return err
@@ -1189,7 +1187,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		// 0644: launchd refuses a plist anyone but root can write, and systemd
 		// expects the same of a unit.
 		write := os.WriteFile
-		if change {
+		if stops {
 			write = replaceUnit
 		}
 		if err := write(p.unitPath, []byte(text), 0o644); err != nil {
@@ -1198,13 +1196,8 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		return nil
 	}
 
-	wrote := written{unit: p.unitPath, hadUnit: hadUnit, changed: changed, placed: placed, binary: unit.BinaryPath, sameDir: sameDir}
-	if change {
-		wrote.later = writeUnit
-	} else if err := writeUnit(); err != nil {
-		return err
-	}
-	if staged != nil || change {
+	wrote := written{unit: p.unitPath, hadUnit: hadUnit, changed: changed, placed: placed, binary: unit.BinaryPath, later: writeUnit, goes: goes}
+	if stops {
 		var done *stagedDone
 		if staged != nil {
 			done, err = installStaged(ctx, opts, runner, p, *staged, wrote)
@@ -1235,8 +1228,10 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 			fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
 		}
 		switch {
+		case done.wasUp && staged == nil && goes.unit:
+			fmt.Fprintf(opts.Out, "stopped %s before its unit was written and started it after, as %s\n", opts.Label, goes.account())
 		case done.wasUp && staged == nil:
-			fmt.Fprintf(opts.Out, "stopped %s before %s was given to root and started it after, by the unit just written\n", opts.Label, opts.StateDir)
+			fmt.Fprintf(opts.Out, "stopped %s before %s was given to %s and started it after, by the unit just written\n", opts.Label, opts.StateDir, goes.account())
 		case done.wasUp:
 			fmt.Fprintf(opts.Out, "stopped %s before anything in %s was changed and started it after, so it comes up on the enrollment just staged and nothing was changed under a daemon that was running\n", opts.Label, opts.StateDir)
 		}
@@ -1244,6 +1239,13 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		return err
 	}
 
+	if err := opts.beforeStart(ctx, goes, false); err != nil {
+		return fmt.Errorf("%w. %s was not touched, and its unit was not written. Run install again: it does this step again.%s", err, opts.Label, wrote.stays(untouched))
+	}
+	if err := writeUnit(); err != nil {
+		return err
+	}
+	wrote.later = nil
 	if isLink(opts.StateDir) {
 		return fmt.Errorf("supervise: not starting %s on %s: %w. The daemon does not start on a state directory that is named by a link. Nothing was stopped.%s",
 			opts.Label, opts.StateDir, state.ErrLinkedDir, wrote.stays(untouched))
@@ -1664,15 +1666,12 @@ var ErrUnitElsewhere = errors.New("the installed service runs on another state d
 //     what. When the service is not up there is nothing to stop, and the
 //     install goes on.
 //
-// Gone on with, the answer is false: nothing the install says afterwards
-// claims the service is back on what it had (written.sameDir).
-//
 // And the file is half of it, as it is for every other command that reads a
 // unit: what runs is what systemd started, which is the file's command only
 // if nothing was changed since. So whenever the file names the directory
 // given, a daemon the service has running must have been started on that
 // directory too (startedOn), or it is a refusal.
-func unitRunsOn(ctx context.Context, opts Options, runner Runner, p platform, text string) (bool, error) {
+func unitRunsOn(ctx context.Context, opts Options, runner Runner, p platform, text string) error {
 	dir, reads := "", false
 	if opts.GOOS == "darwin" {
 		if named, err := launchdStateDir(text); err == nil {
@@ -1682,28 +1681,24 @@ func unitRunsOn(ctx context.Context, opts Options, runner Runner, p platform, te
 		dir, reads = c.dir, true
 	}
 	if !reads || !filepath.IsAbs(dir) {
-		reads = false
 		dirs, certain := namedStateDirs(opts.GOOS, text)
 		if !certain || len(dirs) != 1 {
-			return false, opts.unreadUnit(ctx, runner, p, dirs, certain)
+			return opts.unreadUnit(ctx, runner, p, dirs, certain)
 		}
 		dir = dirs[0]
 	}
 	same, err := sameDirectory(filepath.Clean(dir), opts.StateDir)
 	if err != nil {
-		return false, fmt.Errorf("supervise: %s runs the daemon on %s, and whether that is %s, where this install has an enrollment to put, cannot be told: %w. Nothing was written, and nothing was stopped",
+		return fmt.Errorf("supervise: %s runs the daemon on %s, and whether that is %s, where this install has an enrollment to put, cannot be told: %w. Nothing was written, and nothing was stopped",
 			p.unitPath, dir, opts.StateDir, err)
 	}
 	if !same {
-		return false, fmt.Errorf("supervise: %w: %s runs the daemon on %s, and this install was given %s, with an enrollment to put there. "+
+		return fmt.Errorf("supervise: %w: %s runs the daemon on %s, and this install was given %s, with an enrollment to put there. "+
 			"It would stop the daemon on %s and start one on %s, and whatever device is in %s would have nothing running it. "+
 			"Nothing was written, and nothing was stopped. Run the install with the state directory the service runs on, or uninstall the service first if this machine is to run on %s instead",
 			ErrUnitElsewhere, p.unitPath, dir, opts.StateDir, dir, opts.StateDir, dir, opts.StateDir)
 	}
-	if err := opts.startedOn(ctx, p, dir); err != nil {
-		return false, err
-	}
-	return reads, nil
+	return opts.startedOn(ctx, p, dir)
 }
 
 // unreadUnit is what becomes of an install over a unit that does not read

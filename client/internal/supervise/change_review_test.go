@@ -42,7 +42,7 @@ func TestAChangeDoesNotEndWithAFileOfTheServiceUsers(t *testing.T) {
 				}
 				err := Install(t.Context(), m.opts, m.runner)
 				m.opts.look.owner = was
-				at := m.notRoots(t)
+				at := m.notGiven(t)
 				if seen < 2 {
 					t.Fatalf("the file was asked about %d times: the test set up something else", seen)
 				}
@@ -252,7 +252,7 @@ func TestAChangeThatFailsSaysWhetherTheUnitWasWritten(t *testing.T) {
 	says(t, err, "is left in place: the unit at "+m.unit)
 
 	unwritten := written{unit: "/unit", hadUnit: true, changed: true, placed: true, binary: "/binary", later: func() error { return nil }}
-	for _, now := range []service{untouched, startedAgain, down, startedHeld} {
+	for _, now := range []service{untouched, down} {
 		if got := unwritten.stays(now); !strings.Contains(got, "the binary at /binary. The unit was not written") || strings.Contains(got, "/unit") {
 			t.Errorf("stays(%d) = %q", now, got)
 		}

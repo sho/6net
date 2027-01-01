@@ -114,7 +114,7 @@ func TestALabelOnItsWayOutWhenTheCallerGivesUpIsWaitedForAndLoadedAgain(t *testi
 
 			err := Install(ctx, opts, runner)
 			says(t, err, "the install was called off before anything in "+opts.StateDir+" was changed", "context canceled",
-				"the identity of node node_01 is whole", "which this install had stopped, was started again on the identity it had")
+				"the identity of node node_01 is whole", "which this install had stopped, was started again by the unit it had")
 			if strings.Contains(err.Error(), "still holds") {
 				t.Errorf("the label was not waited for:\n%v", err)
 			}
@@ -857,14 +857,12 @@ func TestAUnitAReleasedClientWroteIsReadForItsDirectory(t *testing.T) {
 						t.Fatal(err)
 					}
 					runner := &fakeRunner{}
-					reads, err := unitRunsOn(context.Background(), opts, runner, p, text)
-					if err != nil {
+					if err := unitRunsOn(context.Background(), opts, runner, p, text); err != nil {
 						t.Fatalf("given the directory it names: %v", err)
 					}
-					t.Logf("reads back as a unit this program wrote: %t", reads)
 
 					opts.StateDir = "/srv/sixnet-test-no-such-directory"
-					if _, err := unitRunsOn(context.Background(), opts, runner, p, text); !errors.Is(err, ErrUnitElsewhere) {
+					if err := unitRunsOn(context.Background(), opts, runner, p, text); !errors.Is(err, ErrUnitElsewhere) {
 						t.Errorf("given another directory: %v, want ErrUnitElsewhere", err)
 					}
 					if len(runner.calls) != 0 {

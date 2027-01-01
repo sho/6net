@@ -238,13 +238,12 @@ func TestRealSystemdInstallReplacesUnderAStoppedDaemon(t *testing.T) {
 	m := machine(t).served(t, false)
 	runner := &between{}
 	var heldAtHandOver, freeAtStart bool
-	given := 0
 	runner.before = func(line string) error {
 		switch {
 		case strings.HasPrefix(line, "give "):
-			if given++; given == 2 {
-				heldAtHandOver = !free(t, m.dir)
-			}
+			heldAtHandOver = !free(t, m.dir)
+		case line == "systemctl daemon-reload":
+			heldAtHandOver = heldAtHandOver && !free(t, m.dir)
 		case line == m.c.start:
 			// The daemon takes the directory a moment after systemd starts
 			// it, so whether it would have found it held is looked at here.
@@ -263,8 +262,7 @@ func TestRealSystemdInstallReplacesUnderAStoppedDaemon(t *testing.T) {
 	if state := is(t, "active"); state != "active" {
 		t.Errorf("the service is %s: %s", state, systemdSays(t))
 	}
-	want := []string{"give root " + installDir, "systemctl daemon-reload", m.c.stop,
-		"give root " + installDir, m.c.start}
+	want := []string{m.c.stop, "give root " + installDir, "systemctl daemon-reload", m.c.start}
 	if strings.Join(runner.lines, "\n") != strings.Join(want, "\n") {
 		t.Errorf("install ran\n\t%s\nwant\n\t%s", strings.Join(runner.lines, "\n\t"), strings.Join(want, "\n\t"))
 	}
@@ -321,7 +319,7 @@ func TestRealSystemdInstallIsBusyWhenTheStopDoesNotFreeTheDirectory(t *testing.T
 		"Nothing in "+installDir+" was changed: the identity of node node_01 is whole",
 		"which this install had stopped, was told to start again. Its daemon cannot take the directory while that program holds it: it ends, and the supervisor starts it again, until the directory is free",
 		"Run install again once the directory is free")
-	if strings.Contains(err.Error(), "was started again on") {
+	if strings.Contains(err.Error(), "was started again by") {
 		t.Errorf("the refusal says the service is back on something, and its daemon cannot take the directory:\n%v", err)
 	}
 	if last := runner.lines[len(runner.lines)-1]; last != m.c.resume {
@@ -393,8 +391,7 @@ func TestRealSystemdInstallSaysWhenTheServiceCouldNotBeStartedAgain(t *testing.T
 
 // The enrollment runs out of life while the daemon is being stopped: nothing
 // is discarded for it, and the service is started again on the identity it
-// had. The daemon that is started again runs under the unit this install
-// wrote, and not the one it was stopped under.
+// had, under the unit it was stopped under.
 func TestRealSystemdInstallDiscardsNothingForAnEnrollmentThatRanOutDuringTheStop(t *testing.T) {
 	m := machine(t).served(t, true)
 	before := everything(t, m.dir)
@@ -414,22 +411,18 @@ func TestRealSystemdInstallDiscardsNothingForAnEnrollmentThatRanOutDuringTheStop
 	plainFailure(t, err)
 	says(t, err, "the enrollment from the OVERLAY_* environment runs out at", "which is less than 1m0s from now",
 		"Nothing in "+installDir+" was changed: the identity of node node_01 is whole",
-		"which this install had stopped, was started again on the identity it had",
-		"What this install wrote before that is left in place: the unit at "+m.unitPath+". The daemon was started after that, and runs as they say.")
-	m.recorded(t, "start [old] "+identity, "stop [old] "+identityRunOn, "start [] "+identityRunOn)
+		"which this install had stopped, was started again by the unit it had")
+	m.recorded(t, "start [old] "+identity, "stop [old] "+identityRunOn, "start [old] "+identityRunOn)
 	if everything(t, m.dir) != before {
 		t.Error("the state directory changed")
 	}
 	whole(t, m.dir, m.node)
 }
 
-// The stop itself is refused. The old daemon runs on, under a unit file that
-// this install has written anew and systemd has read. A restart then starts
-// the daemon as the new unit says, on the identity it had: the unit is what
-// the operator asked to have installed, and the identity is not in it.
-func TestRealSystemdInstallLeavesTheOldDaemonUnderTheNewUnitWhenTheStopIsRefused(t *testing.T) {
+// The stop itself is refused. The old daemon runs on, and its unit is as it was.
+func TestRealSystemdInstallLeavesTheOldDaemonUnderItsUnitWhenTheStopIsRefused(t *testing.T) {
 	m := machine(t).served(t, true)
-	before := everything(t, m.dir)
+	before, had := everything(t, m.dir), read(t, m.unitPath)
 	runner := &between{before: func(line string) error {
 		if line == m.c.stop {
 			return errors.New("the test's refusal of the stop")
@@ -440,24 +433,14 @@ func TestRealSystemdInstallLeavesTheOldDaemonUnderTheNewUnitWhenTheStopIsRefused
 	plainFailure(t, err)
 	says(t, err, "stopping io.6net.connector, which is done before anything in "+installDir+" is changed: the test's refusal of the stop",
 		"Nothing in "+installDir+" was changed: the identity of node node_01 is whole",
-		"was told to start again, in case the stop had ended its daemon",
-		"A daemon that is still running was started from what was there before, and takes them up the next time it is started.")
+		"was told to start again, in case the stop had ended its daemon")
 	if everything(t, m.dir) != before {
 		t.Error("the state directory changed")
 	}
-	// The daemon was never stopped, and systemd has the unit just written.
 	m.recorded(t, "start [old] "+identity)
-	if unit, err := os.ReadFile(m.unitPath); err != nil || strings.Contains(string(unit), standInUnit) {
-		t.Errorf("the unit on disk is not the one this install writes: %v", err)
+	if got := read(t, m.unitPath); got != had {
+		t.Errorf("the unit was written:\n%s", got)
 	}
-	if out, _ := exec.Command("systemctl", "show", "-p", "NeedDaemonReload", realUnit).Output(); strings.TrimSpace(string(out)) != "NeedDaemonReload=no" {
-		t.Errorf("systemd has not read the unit just written: %s", out)
-	}
-
-	if out, err := exec.Command("systemctl", "restart", realUnit).CombinedOutput(); err != nil {
-		t.Fatalf("systemctl restart: %v: %s", err, out)
-	}
-	m.recorded(t, "start [old] "+identity, "stop [old] "+identityRunOn, "start [] "+identityRunOn)
 	whole(t, m.dir, m.node)
 }
 
@@ -480,7 +463,7 @@ func TestRealSystemdInstallStartsTheServiceAgainWhenTheDiscardIsRefused(t *testi
 	plainFailure(t, err)
 	says(t, err, "discarding the identity in "+installDir, "read-only file system",
 		"Nothing in "+installDir+" was changed: the identity of node node_01 is whole",
-		"which this install had stopped, was started again on the identity it had",
+		"which this install had stopped, was started again by the unit it had",
 		"Run install again once the directory can be written")
 	m.recorded(t, "start [] "+identity, "stop [] "+identityRunOn, "start [] "+identityRunOn)
 	if state := is(t, "active"); state != "active" {
@@ -1288,7 +1271,7 @@ func TestRealSystemdInstallHandsTheStagedEnrollmentToTheServicesAccount(t *testi
 		if !strings.HasPrefix(line, "give ") {
 			return nil
 		}
-		if given++; given == 2 {
+		if given++; given == 1 {
 			// Staged by root, and not yet the daemon's. What the daemon
 			// that was stopped wrote is taken away, so that what is found
 			// later is the next one's.

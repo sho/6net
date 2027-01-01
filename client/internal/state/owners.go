@@ -30,56 +30,80 @@ func NotRoots(dir *os.File, owner func(path string, uid uint32) uint32) (at stri
 	if owner == nil {
 		owner = func(_ string, uid uint32) uint32 { return uid }
 	}
-	var st unix.Stat_t
-	if err := fstatat(int(dir.Fd()), ".", &st); err != nil {
-		return "", 0, &os.PathError{Op: "stat", Path: dir.Name(), Err: err}
+	at, err = FirstOpened(dir, append(Names(), TSNetDir), func(path string, st *unix.Stat_t) (bool, error) {
+		uid = owner(path, st.Uid)
+		return uid != 0, nil
+	})
+	if at == "" {
+		uid = 0
 	}
-	if uid := owner(dir.Name(), st.Uid); uid != 0 {
-		return dir.Name(), uid, nil
-	}
-	for _, name := range append(Names(), TSNetDir) {
-		if at, uid, err := notRootsAt(dir, name, name == TSNetDir, owner); err != nil || at != "" {
-			return at, uid, err
-		}
-	}
-	return "", 0, nil
+	return at, uid, err
 }
 
-// notRootsAt is NotRoots of name in the open directory in, and where under
-// says so, of everything below it.
-func notRootsAt(in *os.File, name string, under bool, owner func(string, uint32) uint32) (string, uint32, error) {
+// FromADaemon is every name in the state directory that a daemon has to have
+// run there for: what the daemon opens (Names, TSNetDir), but for an enrollment
+// that waits for one and the lock file, which a command leaves too.
+func FromADaemon() []string {
+	names := slices.DeleteFunc(Names(), func(name string) bool { return name == enrollmentFile || name == lockFile })
+	return append(names, TSNetDir)
+}
+
+// FirstOpened answers the path of the first thing that is answers yes for, of
+// the open state directory dir itself, what is there by names, and everything
+// under the engine's directory where that is one of them, and "" where there is
+// none. is is told of each as it is, and not of what it leads to. What is
+// missing is passed over.
+func FirstOpened(dir *os.File, names []string, is func(path string, st *unix.Stat_t) (bool, error)) (string, error) {
+	var st unix.Stat_t
+	if err := fstatat(int(dir.Fd()), ".", &st); err != nil {
+		return "", &os.PathError{Op: "stat", Path: dir.Name(), Err: err}
+	}
+	if yes, err := is(dir.Name(), &st); err != nil || yes {
+		return dir.Name(), err
+	}
+	for _, name := range names {
+		if at, err := firstAt(dir, name, name == TSNetDir, is); err != nil || at != "" {
+			return at, err
+		}
+	}
+	return "", nil
+}
+
+// firstAt is FirstOpened of name in the open directory in, and where under says
+// so, of everything below it.
+func firstAt(in *os.File, name string, under bool, is func(string, *unix.Stat_t) (bool, error)) (string, error) {
 	at := filepath.Join(in.Name(), name)
 	var st unix.Stat_t
 	switch err := fstatat(int(in.Fd()), name, &st); {
 	case errors.Is(err, os.ErrNotExist):
-		return "", 0, nil
+		return "", nil
 	case err != nil:
-		return "", 0, &os.PathError{Op: "stat", Path: at, Err: err}
+		return "", &os.PathError{Op: "stat", Path: at, Err: err}
 	}
-	if uid := owner(at, st.Uid); uid != 0 {
-		return at, uid, nil
+	if yes, err := is(at, &st); err != nil || yes {
+		return at, err
 	}
 	if !under || st.Mode&unix.S_IFMT != unix.S_IFDIR {
-		return "", 0, nil
+		return "", nil
 	}
 	fd, err := openat(int(in.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW)
 	if errors.Is(err, os.ErrNotExist) {
-		return "", 0, nil // Gone since, which is missing.
+		return "", nil // Gone since, which is missing.
 	}
 	if err != nil {
-		return "", 0, &os.PathError{Op: "open", Path: at, Err: err}
+		return "", &os.PathError{Op: "open", Path: at, Err: err}
 	}
 	dir := os.NewFile(uintptr(fd), at)
 	defer dir.Close()
 	names, err := dir.Readdirnames(-1)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", 0, err
+		return "", err
 	}
 	slices.Sort(names)
 	for _, name := range names {
-		if at, uid, err := notRootsAt(dir, name, true, owner); err != nil || at != "" {
-			return at, uid, err
+		if at, err := firstAt(dir, name, true, is); err != nil || at != "" {
+			return at, err
 		}
 	}
-	return "", 0, nil
+	return "", nil
 }

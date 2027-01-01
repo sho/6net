@@ -88,8 +88,7 @@ func TestRealSystemdGoesOnOverADaemonThatHoldsNoLock(t *testing.T) {
 	if strings.Contains(said.String(), "another directory") {
 		t.Errorf("the install printed that something is on another directory:\n%s", said)
 	}
-	want := []string{"give root " + m.dir, "systemctl daemon-reload", m.c.stop,
-		"give root " + m.dir, m.c.start}
+	want := []string{m.c.stop, "give root " + m.dir, "systemctl daemon-reload", m.c.start}
 	if strings.Join(runner.lines, "\n") != strings.Join(want, "\n") {
 		t.Errorf("install ran\n\t%s\nwant, as over a daemon that holds its directory,\n\t%s", strings.Join(runner.lines, "\n\t"), strings.Join(want, "\n\t"))
 	}

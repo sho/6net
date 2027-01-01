@@ -71,7 +71,7 @@ func TestAnEnrollmentThatIsUsedWhileAnInstallRunsIsRefusedOnceTheDirectoryIsHeld
 							remedy = "Delete " + copy + ", and run the install again"
 						}
 						says(t, err, "Nothing in "+opts.StateDir+" was changed: the identity of node "+node.NodeID+" is whole",
-							"which this install had stopped, was started again on the identity it had", remedy)
+							"which this install had stopped, was started again by the unit it had", remedy)
 						if strings.Contains(err.Error(), "nothing was stopped") {
 							t.Errorf("the refusal says nothing was stopped, and the service was:\n%v", err)
 						}
@@ -176,7 +176,7 @@ func TestAnIdentityEarnedMeanwhileWithAnotherEnrollmentIsNotStagedBeside(t *test
 					t.Errorf("the refusal carries %+v, want %+v", *would, want)
 				}
 				says(t, err, "Nothing in "+opts.StateDir+" was changed: the identity of node "+node.NodeID+" is whole",
-					"which this install had stopped, was started again on the identity it had",
+					"which this install had stopped, was started again by the unit it had",
 					"run the install again with no enrollment on offer")
 				for _, not := range []string{"nothing was stopped", "nothing was changed"} {
 					if strings.Contains(err.Error(), not) {
@@ -243,7 +243,7 @@ func TestAnIdentityThatCannotBeReadOnceTheDirectoryIsHeldIsLeft(t *testing.T) {
 					return nil
 				}
 				err := Install(context.Background(), opts, runner)
-				says(t, err, append(row.says, "Nothing in "+opts.StateDir+" was changed.", "was started again on what the directory held")...)
+				says(t, err, append(row.says, "Nothing in "+opts.StateDir+" was changed.", "was started again by the unit it had")...)
 				if row.is != nil && !errors.Is(err, row.is) {
 					t.Errorf("Install = %v, want %v", err, row.is)
 				}
@@ -317,7 +317,7 @@ func TestAJoinThatHasBegunIsNotDiscardedForTheSameEnrollment(t *testing.T) {
 						}
 					}
 					if late {
-						says(t, err, "Nothing in "+opts.StateDir+" was changed.", "was started again on what the directory held")
+						says(t, err, "Nothing in "+opts.StateDir+" was changed.", "was started again by the unit it had")
 						if ranLast(runner) != c.resume {
 							t.Errorf("the last command was %q, want %q", ranLast(runner), c.resume)
 						}

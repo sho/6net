@@ -437,11 +437,10 @@ func TestInstallOnLinuxCreatesTheServiceUserThenEnablesTheUnit(t *testing.T) {
 	runner.wants(t,
 		"getent passwd 6net",
 		"useradd --system --user-group --no-create-home --shell /usr/sbin/nologin 6net",
-		"give 6net "+opts.StateDir,
-		"systemctl daemon-reload",
-		// The enrollment is staged here, as whoever runs the install, and is
+		// The enrollment is staged by then, as whoever runs the install, and is
 		// given to the daemon's account before the daemon is started on it.
 		"give 6net "+opts.StateDir,
+		"systemctl daemon-reload",
 		"systemctl enable --now 6net-connector",
 	)
 }
@@ -497,7 +496,6 @@ func TestInstallOnLinuxWithAnInterfaceRunsAsRootAndMakesNoServiceUser(t *testing
 	runner.wants(t,
 		"give root "+opts.StateDir,
 		"systemctl daemon-reload",
-		"give root "+opts.StateDir,
 		"systemctl enable --now 6net-connector",
 	)
 }
