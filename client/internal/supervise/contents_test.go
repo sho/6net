@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"golang.org/x/sys/unix"
 
@@ -305,6 +306,91 @@ func TestAnInstallToRootIsToldWhichControlServerToExpect(t *testing.T) {
 				m.asItWas(t)
 			})
 		}
+	}
+}
+
+// What that account wrote is checked before anybody is asked about it. So what the
+// error carries may be printed as it is, and one with a control in it, or a letter
+// that looks like another, is refused by the name of its field alone.
+func TestWhatAPersonIsAskedAboutMayBePrinted(t *testing.T) {
+	type fields struct{ head, origin, node string }
+	good := fields{"https://head.example", "https://control.example", "node_01"}
+	for name, c := range map[string]struct {
+		field string
+		with  func(*fields)
+	}{
+		"a control in the address":              {"head_url", func(f *fields) { f.head += "/\x1b[2J" }},
+		"a line in the address":                 {"head_url", func(f *fields) { f.head += "/\r\nx" }},
+		"a letter of another script":            {"head_url", func(f *fields) { f.head = "https://he\u0430d.example/x" }},
+		"a control in the origin":               {"origin", func(f *fields) { f.origin += "\x1b[2J" }},
+		"a control in the node":                 {"node_id", func(f *fields) { f.node += "\x1b[2J" }},
+		"one that turns the words, in the node": {"node_id", func(f *fields) { f.node += "\u202e" }},
+	} {
+		for _, enrollment := range []bool{false, true} {
+			if enrollment && c.field == "node_id" {
+				continue // It has none.
+			}
+			for _, late := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s, enrollment %v, as the daemon stops %v", name, enrollment, late), func(t *testing.T) {
+					m := changes(t)
+					s := &state.Store{Dir: m.opts.StateDir}
+					file := "node.json"
+					if enrollment {
+						file = "enrollment.json"
+						must(t, os.Remove(filepath.Join(m.opts.StateDir, "node.json")))
+						must(t, os.RemoveAll(filepath.Join(m.opts.StateDir, state.TSNetDir)))
+					}
+					names := func(f fields) {
+						if enrollment {
+							e := mintedEnrollment()
+							e.HeadURL, e.Origin = f.head, f.origin
+							save(t, m.opts.StateDir, e)
+						} else {
+							node := m.node
+							node.HeadURL, node.Origin, node.NodeID = f.head, f.origin, f.node
+							must(t, s.SaveNode(node))
+						}
+						belongs(serviceUID, filepath.Join(m.opts.StateDir, file))
+					}
+					bad := good
+					c.with(&bad)
+					m.opts.ExpectHeadURL = ""
+					names(bad)
+					if late {
+						m.opts.ExpectHeadURL = good.head
+						names(good)
+						m.runner.before = func(line string) error {
+							if line == m.c.stop {
+								names(bad)
+							}
+							return nil
+						}
+					}
+					err := Install(t.Context(), m.opts, m.runner)
+					var head *UnconfirmedHeadError
+					if errors.As(err, &head) || !errors.Is(err, ErrUnfitIdentity) {
+						t.Fatalf("Install = %v, want ErrUnfitIdentity", err)
+					}
+					if !strings.Contains(err.Error(), "its "+c.field+" is not one this program writes") {
+						t.Errorf("it does not name %s: %v", c.field, err)
+					}
+					for _, value := range []string{bad.head, bad.origin, bad.node} {
+						if value != good.head && value != good.origin && value != good.node && strings.Contains(err.Error(), value) {
+							t.Errorf("it repeats %q: %q", value, err)
+						}
+					}
+					if strings.ContainsFunc(err.Error(), func(r rune) bool { return r != '\n' && !unicode.IsPrint(r) }) {
+						t.Errorf("it has a control in it: %q", err)
+					}
+				})
+			}
+		}
+	}
+	// And what it says is clean whatever it is made of.
+	const esc = "\x1b[2J"
+	said := (&UnconfirmedHeadError{StateDir: "/s" + esc, NodeID: "n" + esc, HeadURL: "h" + esc, Origin: "o" + esc, Expected: "e" + esc, account: "6net"}).Error()
+	if strings.Contains(said, "\x1b") || strings.Count(said, "\uFFFD[2J") != 4 {
+		t.Errorf("it says %q", said)
 	}
 }
 

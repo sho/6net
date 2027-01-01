@@ -98,6 +98,13 @@ func (e *unfitError) Unwrap() error        { return e.why }
 // an identity, or an enrollment, that the service user has kept until now, and
 // the control server it names is not one the install was told to expect
 // (Options.ExpectHeadURL).
+//
+// HeadURL, Origin and NodeID are what the service user's files name. Each was
+// checked first and is printable ASCII with no space, so it may be printed as it
+// is; a file with anything else in them is ErrUnfitIdentity, which does not repeat
+// the value. That says nothing of whose address it is: have the person compare it
+// with one they were given elsewhere. StateDir and Expected are the caller's own,
+// as it gave them. Error cleans them all.
 type UnconfirmedHeadError struct {
 	// StateDir is the daemon's state directory.
 	StateDir string

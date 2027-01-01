@@ -1879,7 +1879,9 @@ that other people may have been given too: remove the file if that will do.
 A program that embeds the client names the address in
 `supervise.Options.ExpectHeadURL`, and tells the two refusals by
 `supervise.UnconfirmedHeadError`, which carries the address that is named, and
-`supervise.ErrUnfitIdentity`.
+`supervise.ErrUnfitIdentity`. The address is printable ASCII with no space, so it
+may be printed as it is. Have the person compare it with one they were given
+elsewhere before it is passed back.
 
 ### One program on a state directory
 

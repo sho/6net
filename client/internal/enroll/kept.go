@@ -19,7 +19,8 @@ import (
 //
 // The address of the control server is one that a person can be shown, since one is
 // asked whether it is the right one (SameHead): a scheme, a host and no more than a
-// path after it, in plain ASCII.
+// path after it, in plain ASCII. Whether it is the one they mean is not to be told
+// from the address.
 
 // UnfitError is a field that is not as this program writes it.
 type UnfitError struct {
@@ -145,7 +146,7 @@ func keptOrigin(from string) (string, error) {
 		return "", nil
 	}
 	normal, err := origin.Normalize(from)
-	if err != nil || !plain(normal, maxHeadURL) {
+	if err != nil || !opaque(normal, maxHeadURL) {
 		return "", &UnfitError{"origin"}
 	}
 	return normal, nil

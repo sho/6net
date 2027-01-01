@@ -222,6 +222,13 @@ type (
 	// stopped, or, where that account changed the address while the install ran,
 	// with the daemon stopped (Late): the service is then started again.
 	//
+	// HeadURL, Origin and NodeID are what the service user's files name. Each was
+	// checked first and is printable ASCII with no space, so it may be printed as it
+	// is; a file with anything else in them is ErrUnfitIdentity, which does not
+	// repeat the value. That says nothing of whose address it is: have the person
+	// compare it with one they were given elsewhere. StateDir and Expected are the
+	// caller's own, as it gave them. Error cleans them all.
+	//
 	// An enrollment out of the install's environment, or out of a directory that is
 	// not the service user's, is not asked about.
 	UnconfirmedHeadError = internal.UnconfirmedHeadError

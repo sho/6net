@@ -75,6 +75,8 @@ func TestAFieldThisProgramDoesNotWriteIsNamed(t *testing.T) {
 		"a hostname a terminal acts on":  {"hostname", func(n *state.Node) { n.Hostname = "a\x1b[2J" }},
 		"no control server":              {"head_url", func(n *state.Node) { n.HeadURL = " / " }},
 		"a control server with a line":   {"head_url", func(n *state.Node) { n.HeadURL = "https://head.example/\nx" }},
+		"a control server with a space":  {"head_url", func(n *state.Node) { n.HeadURL = "https://head.example/ x" }},
+		"one in letters of elsewhere":    {"head_url", func(n *state.Node) { n.HeadURL = "https://he\u0430d.example/x" }},
 		"an origin that is no address":   {"origin", func(n *state.Node) { n.Origin = "nowhere" }},
 		"a gateway outside the network":  {"gateway_addr", func(n *state.Node) { n.GatewayAddr = "192.0.2.1" }},
 		"a port and no gateway":          {"gateway_addr", func(n *state.Node) { n.GatewayAddr = "" }},
