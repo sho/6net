@@ -42,7 +42,7 @@ var notKept = map[string]string{
 	"OVERLAY_UPSTREAM":        "the gateway's, which has no interface",
 	"SIXNET_ACCOUNTS_ORIGIN":  "the account commands', which run no daemon",
 	"SIXNET_CONTRACT_DIR":     "the tests'",
-	"SIXNET_UPDATE":           "`6net update`'s",
+	"SIXNET_UPDATE":           "`6net update`'s and `6net status`'s, which run no daemon",
 }
 
 // readsEnvironment is every place in the client that reads the process's
@@ -89,6 +89,9 @@ var readsEnvironment = map[string]struct {
 // a constant or a field of the product's. One that is put together as the program
 // runs is not found, and whoever adds a place that reads the environment comes by
 // here as well.
+//
+// What it does not see: os.CreateTemp and os.MkdirTemp where they are given no
+// directory, which is TMPDIR's then, a dot import of os, and what a library reads.
 func TestEveryVariableTheClientReadsIsKeptOrKnownNotToBe(t *testing.T) {
 	module, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {

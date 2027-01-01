@@ -75,7 +75,9 @@ func TestAFailedStartRanTheSystemsCommandsAlone(t *testing.T) {
 	if !slices.Contains(names, "iptables") || !slices.Contains(names, "resolvconf") {
 		t.Fatalf("with the stand-ins first in PATH the start ran %q, want iptables and resolvconf among them: the test shows too little", names)
 	}
-	if !strings.Contains(said, planted) {
+	// What sayPath says, here and below.
+	const elsewhere = "in interface mode the system's commands are run as root from this process's PATH"
+	if !strings.Contains(said, elsewhere) || !strings.Contains(said, planted) {
 		t.Errorf("a start with %s in PATH did not say so: %q", planted, said)
 	}
 	planted, ran = plant()
@@ -85,7 +87,7 @@ func TestAFailedStartRanTheSystemsCommandsAlone(t *testing.T) {
 	if len(names) != 0 {
 		t.Errorf("with the system's PATH the start still runs %q from elsewhere", names)
 	}
-	if strings.Contains(said, "UseSystemPath") {
+	if strings.Contains(said, elsewhere) {
 		t.Errorf("with the system's PATH a start said %q", said)
 	}
 }
@@ -171,7 +173,7 @@ func TestAFailedStartGivesItsCommandsNothingElse(t *testing.T) {
 			}
 			for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
 				name, _, _ := strings.Cut(line, "=")
-				engine = engine || name == "TS_LOGS_DIR"
+				engine = engine || entry.Name() == "resolvconf" && name == "TS_LOGS_DIR"
 				// Two the node sets itself (quietLibrary, and TS_LOGS_DIR while the
 				// engine is made), and the last three are of the shell that runs the
 				// stand-in.
@@ -184,7 +186,7 @@ func TestAFailedStartGivesItsCommandsNothingElse(t *testing.T) {
 			t.Errorf("%s the start ran %q, want %s and not %s", how, names, want.ran, want.not)
 		}
 		if how == "fixed" && !engine {
-			t.Errorf("the start ran %q and none with the engine made: the test shows too little", names)
+			t.Errorf("the start ran %q, and no resolvconf while the engine was made: the test shows too little", names)
 		}
 	}
 }

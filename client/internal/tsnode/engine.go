@@ -456,7 +456,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 func sayPath(warnf func(string, ...any)) {
 	if elsewhere := sysenv.Elsewhere(); len(elsewhere) != 0 {
 		warnf("in interface mode the system's commands are run as root from this process's PATH, and it has directories besides the system's own: %q. "+
-			"A program that runs a node in interface mode calls sixnet.UseSystemPath first", elsewhere)
+			"A program that runs a node in interface mode calls sixnet.SettleEnvironment first", elsewhere)
 	}
 }
 
