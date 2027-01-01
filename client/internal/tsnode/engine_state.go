@@ -242,7 +242,9 @@ type keyBlock struct {
 // nothing else of held, or a notAnIdentity.
 //
 // Where held is that already it is answered as it is, and is no reason to write
-// the file again. Prefs the engine cannot read are not want.
+// the file again. Prefs the engine cannot read are not want, and the profile's
+// entry names no user: of one that does, the engine writes another current
+// profile, that user's, at each start.
 //
 // With no current profile there is no identity yet, and only the machine's key
 // is kept. That is a first join's; a rejoin is refused.
@@ -306,9 +308,10 @@ func identityIn(held map[ipn.StateKey][]byte, rejoin bool, want *ipn.Prefs) (map
 	if err != nil {
 		return nil, err
 	}
-	if len(profiles) == 1 && len(identity) == len(held) && same {
+	if len(profiles) == 1 && len(identity) == len(held) && same && profile.LocalUserID == "" {
 		return identity, nil
 	}
+	profile.LocalUserID = ""
 	if identity[ipn.KnownProfilesStateKey], err = json.Marshal(map[ipn.ProfileID]*ipn.LoginProfile{ipn.ProfileID(id): profile}); err != nil {
 		return nil, err
 	}
