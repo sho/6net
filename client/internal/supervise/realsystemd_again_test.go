@@ -35,12 +35,12 @@ func TestRealSystemdInstallLooksAtTheStateDirectoryAgain(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			chowns := 0
+			given := 0
 			runner := &between{before: func(line string) error {
-				if strings.HasPrefix(line, "chown ") {
-					chowns++
+				if strings.HasPrefix(line, "give ") {
+					given++
 				}
-				if (!staged && line == m.c.stop) || (staged && !when.staging && chowns == 2) {
+				if (!staged && line == m.c.stop) || (staged && !when.staging && given == 2) {
 					e.swap(t)
 				}
 				return nil
@@ -52,7 +52,7 @@ func TestRealSystemdInstallLooksAtTheStateDirectoryAgain(t *testing.T) {
 			err = m.install(t, runner)
 			want, last, active := state.ErrLinkedDir, m.c.resume, "active"
 			if staged {
-				want, last, active = state.ErrReplaced, "chown -R root:root "+m.dir+" "+installLogs, "inactive"
+				want, last, active = state.ErrReplaced, "give root "+m.dir, "inactive"
 			}
 			if when.staging {
 				last = m.c.stop

@@ -196,6 +196,17 @@ type Options struct {
 	// look stands in for where the look at the daemon's directories starts and
 	// whose what it finds is (directories).
 	look *rootsLook
+	// handing is told that the state directory is open and about to be given to
+	// an account, by name. Nothing sets it but a test. An error it answers is
+	// the giving's.
+	handing func(ctx context.Context, runner Runner, to, dir string) error
+	// told is what this install has said of things it left (giving.left).
+	told map[string]bool
+	// Account answers the uid and the gid of the service user, by its name,
+	// and a user.UnknownUserError where there is no such account. Empty means
+	// asking the system (getent), which is the only thing a real install ever
+	// wants. Only Linux asks.
+	Account func(ctx context.Context, name string) (uid, gid int, err error)
 	// Euid answers who is running the install. Empty means os.Geteuid, which
 	// is the only thing a real install ever wants; naming it is how a test
 	// asks what root's install would refuse without being root.
@@ -382,6 +393,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.Out == nil {
 		o.Out = io.Discard
+	}
+	if o.told == nil {
+		o.told = map[string]bool{}
 	}
 	return o
 }
@@ -1017,10 +1031,12 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		}
 	}
 
-	// The same is asked of the directories root's daemon keeps its state and
-	// its logs in, before anything in them is read.
+	// The directories the daemon keeps its state and its logs in are asked
+	// about too, before anything in them is read: root's daemon may be given
+	// only ones root alone can change, and the service user only what is its
+	// own or root's to give.
 	if opts.Euid() == 0 {
-		if err := opts.directories(p); err != nil {
+		if err := opts.directories(ctx, p, nil); err != nil {
 			return fmt.Errorf("%w. Nothing was written, and nothing was stopped", err)
 		}
 	}
@@ -1125,33 +1141,18 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		}
 	}
 
-	// The log directory exists before the service user does, because a
-	// userspace install hands it to that user.
-	if err := os.MkdirAll(opts.LogDir, 0o755); err != nil {
-		return fmt.Errorf("supervise: creating %s: %w", opts.LogDir, err)
-	}
 	// The state directory is there before it is given to whoever the daemon
 	// runs as, a first install's included: the enrolment is staged in it
 	// later, with the daemon stopped. Staging sets the mode it is kept at
 	// (state.Store.StageEnrollment).
-	if staged != nil {
-		if err := os.MkdirAll(opts.StateDir, 0o711); err != nil {
-			return fmt.Errorf("supervise: creating %s: %w", opts.StateDir, err)
-		}
-	}
+	//
 	// An interface unit runs as root and names no user, so it is owed none.
-	// It is owed root's directories instead: a machine switched from a
-	// userspace install has them owned by the service user, and a root daemon
+	// It is owed root's directory instead: a machine switched from a
+	// userspace install has it owned by the service user, and a root daemon
 	// writing into a directory another account owns is one that account can
 	// swap a symlink into.
-	if p.needsServiceUser {
-		owner := ensureServiceUser
-		if opts.Interface {
-			owner = ownByRoot
-		}
-		if err := owner(ctx, opts, runner); err != nil {
-			return err
-		}
+	if err := opts.makeDirectories(ctx, runner, p, staged != nil); err != nil {
+		return err
 	}
 
 	if err := os.MkdirAll(filepath.Dir(p.unitPath), 0o755); err != nil {
@@ -3374,17 +3375,7 @@ func unexpired(e state.Enrollment, now time.Time) bool {
 	return err == nil && now.Before(expires)
 }
 
-// ownByRoot gives a Linux interface daemon's two directories back to root,
-// recursively, as ensureServiceUser gives them to the service user.
-func ownByRoot(ctx context.Context, opts Options, runner Runner) error {
-	if err := runner.Run(ctx, "chown", "-R", "root:root", opts.StateDir, opts.LogDir); err != nil {
-		return fmt.Errorf("supervise: giving root the interface daemon's directories: %w", err)
-	}
-	return nil
-}
-
-// ensureServiceUser makes the account the systemd unit names exist, and gives
-// it the two directories it must write.
+// ensureServiceUser makes the account the systemd unit names exist.
 //
 // getent is the question. Any answer but success is taken as "not there":
 // getent exits 2 for a key it cannot find, and a machine with no getent at all
@@ -3396,21 +3387,6 @@ func ensureServiceUser(ctx context.Context, opts Options, runner Runner) error {
 		if err := runner.Run(ctx, "useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", serviceUser); err != nil {
 			return fmt.Errorf("supervise: creating the %s service user: %w", serviceUser, err)
 		}
-	}
-
-	return ownByServiceUser(ctx, opts, runner)
-}
-
-// ownByServiceUser gives the service user the daemon's two directories.
-//
-// Recursive: the state directory holds the identity, or the enrollment an
-// install has just staged there, and a daemon that cannot read its own
-// material is a daemon that never joins.
-func ownByServiceUser(ctx context.Context, opts Options, runner Runner) error {
-	serviceUser := opts.Product.Resolve().ServiceUser
-	owner := serviceUser + ":" + serviceUser
-	if err := runner.Run(ctx, "chown", "-R", owner, opts.StateDir, opts.LogDir); err != nil {
-		return fmt.Errorf("supervise: giving %s its directories: %w", serviceUser, err)
 	}
 	return nil
 }

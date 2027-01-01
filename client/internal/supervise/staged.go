@@ -394,14 +394,18 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 		free()
 		return nil, r.elsewhere(err)
 	}
-	// And the directories are still ones only root can change, as they were
-	// when the install began. This is the last look at them. What is staged
-	// is written by root in the directory that is held, so it is root's, and
-	// there is nothing to hand over where the daemon is root too (handOver).
+	// And the directories are still what they have to be (directories), as
+	// they were when the install began. On macOS this is the last look at
+	// them: what is staged is written by root in the directory that is held,
+	// so it is root's, and the daemon is root too.
 	if opts.Euid() == 0 {
-		if err := opts.directories(p); err != nil {
+		if err := opts.directories(ctx, p, occupied.Directory()); err != nil {
 			free()
-			return nil, r.unchanged(err, "Run install again once only root can change it.")
+			advice := "Run install again once only root can change it."
+			if p.needsServiceUser {
+				advice = "Run install again once that is put right."
+			}
+			return nil, r.unchanged(err, advice)
 		}
 	}
 	// From here the install goes to its end whatever becomes of the caller.
@@ -452,9 +456,9 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 			"The enrollment is still where it came from, %s, alive until %s: run the same command again before then. After that a new enrollment is needed.%s",
 			cause, upperFirst(s.identity()), opts.Label, s.offer.origin, s.offer.enrollment.ExpiresAt, w.stays(down))
 	}
-	// The two steps that are left go by the directory's name: it is given to
-	// the daemon's account, and the daemon is started on it. So the name has to
-	// lead to what was staged, before the one and before the other.
+	// The directory that is held is given to the daemon's account, and the
+	// daemon is started on it by its name. So the name has to lead to what was
+	// staged, before the one and before the other.
 	leadsThere := func() error {
 		err := occupied.Held()
 		if err == nil {
@@ -468,7 +472,12 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	}
 	// What was staged is root's, and the daemon may not be: it is given to
 	// whoever the daemon runs as before the daemon is started on it.
-	if err := handOver(finish, opts, runner, p); err != nil {
+	if err := opts.handOver(finish, runner, p, occupied.Directory()); err != nil {
+		if errors.Is(err, state.ErrReplaced) {
+			if elsewhere := leadsThere(); elsewhere != nil {
+				return nil, elsewhere
+			}
+		}
 		return nil, fmt.Errorf("%w. The enrollment is staged in %s, where the daemon could not read it, so %s is left stopped%s. "+
 			"Run install again before the enrollment runs out at %s: it gives the directory to the daemon and starts it.%s",
 			err, opts.StateDir, opts.Label, r.discarded(), s.offer.enrollment.ExpiresAt, w.stays(down))
@@ -765,25 +774,6 @@ func (r *stagedRun) unchanged(cause error, advice string) error {
 func holds(daemon *state.Store) (string, error) {
 	names, err := state.Under(daemon)
 	return strings.Join(names, "\n"), err
-}
-
-// handOver gives the daemon's two directories, and what was just staged in
-// one of them, to the account the daemon runs as. It is the second time an
-// install does: the first is before the daemon is stopped, where a machine
-// that cannot make the account refuses with nothing changed.
-//
-// On macOS there is no such account. The daemon is root, and so is everything
-// here: the directories were held to being root's before anything was written
-// and again once the state directory was held (Options.directories), and root
-// staged what is new.
-func handOver(ctx context.Context, opts Options, runner Runner, p platform) error {
-	if !p.needsServiceUser {
-		return nil
-	}
-	if opts.Interface {
-		return ownByRoot(ctx, opts, runner)
-	}
-	return ownByServiceUser(ctx, opts, runner)
 }
 
 // upperFirst is s with its first letter a capital, for the start of a

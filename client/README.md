@@ -1172,6 +1172,9 @@ else sees, not on the one its identity was put in.
 `leave`, `logout` and `uninstall` refuse it and give the way out: run
 `sudo 6net install` again with the same `--state-dir`, which writes the
 unit without `PrivateTmp` and restarts the service on the directory itself.
+An install whose daemon runs as root takes no directory in `/tmp` or
+`/var/tmp`: there, copy the directory first and name the copy ([the daemon's
+directories on Linux](#the-daemons-directories-on-linux)).
 
 A systemd that cannot be asked, does not answer within five seconds, or
 answers something that does not parse, is a refusal. systemd 239 (RHEL 8)
@@ -1615,11 +1618,12 @@ what belongs to another account is not taken over. To put it right:
 - `attach.json` in the state directory, where it has another name as well: a
   command that was leaving an enrollment for the daemon was cut off. With no
   daemon running, remove `attach.json`, install, and run that command again.
-- A state directory that holds this machine's identity: with the daemon
-  stopped, have root copy it into a new directory in one that only root can
-  change, and install with that one:
+- A state directory that holds this machine's identity: uninstall the service,
+  which leaves the directory in place, have root copy it into a new directory in
+  one that only root can change, and install with that one:
 
   ```sh
+  sudo 6net uninstall --state-dir /path/to/old
   sudo mkdir -p /var/lib
   sudo cp -R /path/to/old /var/lib/6net
   sudo 6net install
@@ -1628,6 +1632,81 @@ what belongs to another account is not taken over. To put it right:
   The copies are new files that belong to root. Changing the owner of the old
   ones instead leaves their access lists and their other names, and whatever
   has them open.
+
+### The daemon's directories on Linux
+
+Root's install gives the state directory, with what is in it, to the account
+the daemon runs as: to root with an interface, which is how `6net install`
+installs it, and to the service user (`6net`) without one, as a program that
+embeds the client may install it. So it takes only a state directory that is
+that account's to have. It looks before it writes or stops anything, and again
+as it gives the directory.
+
+- **A daemon that runs as root.** Every directory on the way, from `/` down,
+  belongs to root and can be written by nobody else. The state directory is
+  missing, or belongs to root or to the service user and can be written by
+  nobody else. The same is asked of the files `6net` keeps its state in and of
+  everything under `tailscale`. One that is a symbolic link has to belong to
+  root, and may not be in a directory that belongs to the service user.
+- **A daemon that runs as the service user.** The state directory is that
+  account's already, wherever it is, or it is missing or root's, in directories
+  that root alone can change. The files `6net` keeps its state in and everything
+  under `tailscale` belong to root or to the service user.
+- One of those files that has another name as well is refused where its owner
+  would change, and where the directory it is in comes from the service user to
+  root.
+- A symbolic link on the way is followed when root owns it, and has to lead to a
+  directory that is there. The state directory itself may not be a link.
+
+Anything else in the state directory is given with it where it belongs to root
+or to the service user. Links and devices are left, and so are a file with
+another name as well and what belongs to another account, a directory with
+everything in it. The install prints a line for each that is not the daemon's
+account's already: it names the first 20, and then says how many more there are.
+
+The log directory is never refused, since the daemon's output goes to the
+journal. One that is there is left as it is. One the install makes belongs to
+the account the daemon runs as, and one made for the service user has mode 0755
+whatever the umask.
+
+The defaults, `/var/lib/6net` and `/var/log/6net`, are taken. `sudo 6net install
+--state-dir` with a directory under a home directory, in `/tmp` or in
+`/var/tmp`, or below any directory that somebody other than root owns or can
+write, is refused, and so is one that belongs to a person, wherever it is. An
+enrollment staged there is not used and still runs out. A service that is
+installed already on such a directory is left as it is, and runs on, until it
+is installed again.
+
+The refusal names the path and what is wrong with it. To put it right:
+
+- A state directory with nothing to keep: leave `--state-dir` out, or name a
+  directory in one that only root can change, and stage the enrollment there.
+- A state directory that holds this machine's identity, where you trust what it
+  holds: uninstall the service, which leaves the directory in place, have root
+  copy it into a new directory in one that only root can change, and install
+  with that one:
+
+  ```sh
+  sudo 6net uninstall --state-dir /path/to/old
+  sudo cp -R /path/to/old /var/lib/6net
+  sudo 6net install
+  ```
+
+  The copies belong to root, whoever wrote what is in them. A directory another
+  account can write may hold files and links that account put there, so look at
+  what is in it first, and copy none that you would not have root use.
+- A symbolic link in the state directory that you put there yourself, where the
+  link or the directory it is in belongs to the service user since the daemon ran
+  as that account: with the service stopped, see that the link leads where you
+  had it lead, and `sudo chown -h root:root` on the directory and then on the
+  link.
+- `attach.json` in the state directory, where it has another name as well: a
+  command that was leaving an enrollment for the daemon was cut off. With no
+  daemon running, remove `attach.json`, install, and run that command again.
+
+A program that embeds the client has the same by `CheckDirectories`, which only
+looks, and `PrepareDirectories`, which makes the two directories and gives them
+to the daemon's account without installing anything.
 
 ### One program on a state directory
 
@@ -3451,29 +3530,32 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   identity, staged enrollments, status snapshots, and net-check observations
   only; consuming applications keep their own login/OAuth auth store separately.
 - `sixnet/supervise` — launchd/systemd installer (`Install`, `Uninstall`,
-  `UnitInstalled`, `UnitIsInterface`, `CheckPlacement`, `CheckDirectories`)
-  plus companion unit activation (`Activation`, `Activate`). An `Install` by
-  root whose daemon will run as root takes only a binary that root owns and
-  nobody else can write, in directories of which the same is true all the way
-  up, and is refused with `ErrUntrustedBinary` otherwise. That is every
-  `Install` on macOS, with `Options.Interface` or without, and one with
-  `Options.Interface` on Linux. A binary that is missing, or cannot be read, is
-  refused with the system's own error instead. `Options.PlaceBinary` has the
-  daemon run a copy at such a path. On macOS an `Install` by root also takes the
-  state and log directories only where root alone can change them, and is
-  refused with `ErrUntrustedDirectory` otherwise ([the daemon's directories on
-  macOS](#the-daemons-directories-on-macos)). `CheckDirectories` asks the same
-  beforehand. On Linux it asks nothing and answers nil, which does not say that
-  the directories are safe. On macOS, what `Options.PlaceBinary` places, and
-  what an uninstall of a `sixnet.Service` starts to clean up, is held to the
-  running program's code signature, which works for a program built for one
-  architecture that is not the main executable of an app bundle. A program of
-  another kind is refused with `ErrUnconfirmed`, and its uninstall ends with a
-  `sixnet.ResolverError`,
-  unless it names its file: with `Options.Executable` for `Install`, and with
-  `Service.Executable` for `Service.Install` and for the cleanup of an
-  uninstall, a leave or a logout. A file that is named must be a regular file
-  to be placed, is opened once, and is not held to anything.
+  `UnitInstalled`, `UnitIsInterface`, `CheckPlacement`, `CheckDirectories`,
+  `PrepareDirectories`) plus companion unit activation (`Activation`,
+  `Activate`). An `Install` by root whose daemon will run as root takes only a
+  binary that root owns and nobody else can write, in directories of which the
+  same is true all the way up, and is refused with `ErrUntrustedBinary`
+  otherwise. That is every `Install` on macOS, with `Options.Interface` or
+  without, and one with `Options.Interface` on Linux. A binary that is missing,
+  or cannot be read, is refused with the system's own error instead.
+  `Options.PlaceBinary` has the daemon run a copy at such a path. On macOS an
+  `Install` by root also takes the state and log directories only where root
+  alone can change them, and is refused with `ErrUntrustedDirectory` otherwise
+  ([the daemon's directories on macOS](#the-daemons-directories-on-macos)). On
+  Linux it takes the state directory only where it is one the daemon's account
+  may be given, with the same error otherwise ([the daemon's directories on
+  Linux](#the-daemons-directories-on-linux)). `CheckDirectories` asks the same
+  beforehand. `PrepareDirectories` makes the two directories and gives them to
+  the daemon's account, as `Install` does, for a program that writes in them
+  before it can install. On macOS, what `Options.PlaceBinary` places, and what
+  an uninstall of a `sixnet.Service` starts to clean up, is held to the running
+  program's code signature, which works for a program built for one architecture
+  that is not the main executable of an app bundle. A program of another kind is
+  refused with `ErrUnconfirmed`, and its uninstall ends with a
+  `sixnet.ResolverError`, unless it names its file: with `Options.Executable`
+  for `Install`, and with `Service.Executable` for `Service.Install` and for the
+  cleanup of an uninstall, a leave or a logout. A file that is named must be a
+  regular file to be placed, is opened once, and is not held to anything.
 - `sixnet/exitcodes` — fatal vs retryable process exit vocabulary (`Wrap`, `Of`,
   `OK`, `Usage`, `EnrollRefused`, `MaterialExpired`, `CapverTooOld`, `Restart`,
   `Temporary`).
