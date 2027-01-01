@@ -26,10 +26,21 @@ func rootsChange(t *testing.T, changes func(*testing.T) *changing) *changing {
 	}
 	m := changes(t)
 	m.opts.look = &rootsLook{top: m.opts.look.top, owner: func(_ string, uid uint32) uint32 { return uid }, give: giveOpen}
+	t.Cleanup(state.AsRootOnLinux(m.opts.look.owner))
 	for _, path := range append(strings.Split(everything(t, m.opts.StateDir), "\n"), m.opts.StateDir) {
 		must(t, os.Lchown(path, int(m.from), map[uint32]int{0: 0, serviceUID: serviceGID}[m.from]))
 	}
 	return m
+}
+
+// watched is a lock file of the account's the directory comes from, which is given
+// to either.
+func (m *changing) watched(t *testing.T) string {
+	t.Helper()
+	lock := filepath.Join(m.opts.StateDir, ".watch.lock")
+	must(t, os.WriteFile(lock, nil, 0o600))
+	must(t, os.Lchown(lock, int(m.from), map[uint32]int{0: 0, serviceUID: serviceGID}[m.from]))
+	return lock
 }
 
 // next is the install that is run again, with the service stopped.
@@ -52,6 +63,7 @@ func TestRootGivesTheRestAfterAnInstallThatWasKilled(t *testing.T) {
 		for at, ended := 1, true; ended; at++ {
 			t.Run(fmt.Sprint(at), func(t *testing.T) {
 				m := rootsChange(t, changes)
+				m.watched(t)
 				n := 0
 				m.opts.look.give = func(f *os.File, uid, gid int) error {
 					if n++; n == at {
@@ -67,7 +79,7 @@ func TestRootGivesTheRestAfterAnInstallThatWasKilled(t *testing.T) {
 				}()
 				if ended = !<-done; ended {
 					m.next(t)
-				} else if at < 5 {
+				} else if at < 4 {
 					t.Fatalf("it gave %d things: the test set up something else", n)
 				}
 			})
@@ -105,6 +117,7 @@ func TestRootGivesTheLockFileAfterTheDirectory(t *testing.T) {
 // service user's by state.Exclusive.
 func takes(t *testing.T, uid int, dir string) error {
 	t.Helper()
+	defer state.As(uid)()
 	answer := make(chan error)
 	go func() {
 		// The account is this thread's alone, and the thread ends with the
@@ -250,10 +263,10 @@ func TestRootGivesTheRestAfterADiscardWithNothingStaged(t *testing.T) {
 // again: that account's daemon does not start on one of root's.
 func TestRootGivesTheLockFileBack(t *testing.T) {
 	m := rootsChange(t, changes)
-	n := 0
+	lock, n := m.watched(t), 0
 	m.opts.look.give = func(f *os.File, uid, gid int) error {
 		if n++; n == 2 {
-			must(t, os.Link(filepath.Join(m.opts.StateDir, "node.json"), filepath.Join(filepath.Dir(m.opts.StateDir), "second")))
+			must(t, os.Link(lock, filepath.Join(filepath.Dir(m.opts.StateDir), "second")))
 		}
 		return giveOpen(f, uid, gid)
 	}

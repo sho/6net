@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os/signal"
 	"syscall"
 
+	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/terminal"
 	"github.com/sho/6net/client/sixnet"
 	"github.com/sho/6net/client/sixnet/supervise"
@@ -22,6 +24,42 @@ import (
 var installService = func(ctx context.Context, svc sixnet.Service, placeBinary string) error {
 	signal.Ignore(syscall.SIGHUP, syscall.SIGPIPE)
 	return svc.Install(ctx, placeBinary)
+}
+
+// install is `6net install`. A device that the service user has kept until now
+// names its own control server, and root's daemon takes what that server says of
+// the network for true. So where nobody has said which to expect, the install is
+// refused, and here the person is asked at a terminal and the install is run again
+// with the address they agreed to. Off a terminal the answer is a refusal that
+// names the flag.
+func (d accountDeps) install(ctx context.Context, in io.Reader, prompt io.Writer, svc sixnet.Service, placeBinary string) error {
+	err := installService(ctx, svc, placeBinary)
+	var unconfirmed *supervise.UnconfirmedHeadError
+	if !errors.As(err, &unconfirmed) || unconfirmed.Late {
+		return installSays(err)
+	}
+	if unconfirmed.Expected != "" {
+		return exitcodes.Wrap(exitcodes.Usage, err)
+	}
+	dir, head, account := terminal.Text(unconfirmed.StateDir), terminal.Text(unconfirmed.HeadURL), svc.Product.Resolve().ServiceUser
+	what := "The enrollment in " + dir
+	if unconfirmed.NodeID != "" {
+		what = fmt.Sprintf("The device in %s, node %s,", dir, terminal.Text(unconfirmed.NodeID))
+	}
+	if d.IsTerminal == nil || !d.IsTerminal(in) {
+		return exitcodes.Wrap(exitcodes.Usage, &installRefused{cause: err, said: fmt.Sprintf(
+			"%s has been kept by the %s account until now, and names %s as its control server. "+
+				"There is no terminal to ask on whether that is the one this machine's network uses, and nothing was changed. "+
+				"Ask your admin for the address, and run `sudo 6net install` again with --expect-head and that address",
+			what, account, head)})
+	}
+	fmt.Fprintf(prompt, "%s has been kept by the %s account until now.\n  control server  %s\n", what, account, head)
+	fmt.Fprint(prompt, "Your admin can confirm the address. It is also the `head` line of `sudo 6net status` on another device of the same network.\n")
+	if err := d.consent(ctx, in, prompt, false, "Run this device as root on that control server?"); err != nil {
+		return fmt.Errorf("%w, and nothing was changed", err)
+	}
+	svc.ExpectHeadURL = unconfirmed.HeadURL
+	return installSays(installService(ctx, svc, placeBinary))
 }
 
 // installSays words what an install ended with for somebody who typed

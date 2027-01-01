@@ -50,19 +50,23 @@ var (
 	//
 	//   - with Options.Interface the daemon runs as root. Only root can change
 	//     the directories on the way, and the state directory is missing, or is
-	//     root's or the service user's and writable by nobody else. The names
-	//     this library keeps its state by, and everything under `tailscale`, are
-	//     missing, or are files of root's or the service user's that nobody else
-	//     can write, or links that root owns, in directories that are not the
-	//     service user's. `tailscale` itself is missing, or is a directory and
-	//     no link, whoever owns it;
+	//     root's or the service user's and writable by nobody else. Where
+	//     everything the client keeps in it is root's, it is one the daemon starts
+	//     on (CheckStart), and the error is that start's own. Where the
+	//     directory or any of that is the service user's, all of it is root's or
+	//     that account's, `tailscale` is missing or a directory, and what the
+	//     install reads there or gives, the identity, an enrollment, the record of
+	//     who the device was given to and the lock files, is missing or a plain
+	//     file that nobody else can write. What it removes may be anything, and so
+	//     may an enrollment beside an identity, which is removed too, unless
+	//     Options.ReplaceIdentity has the install read it;
 	//   - without it the daemon runs as the service user. The state directory is
 	//     that account's already, whatever is above it, or it is missing or
 	//     root's, where only root can change it. The same names are missing, or
 	//     are root's or the service user's;
-	//   - one of those files that has another name as well is refused where its
-	//     owner would change, and where the directory it is in comes from the
-	//     service user to root.
+	//   - one of those files that has another name as well is refused where it
+	//     would be given: any of root's that goes to the service user, and a lock
+	//     file that comes to root.
 	//
 	// A log directory is never refused on Linux. One that is there is left as
 	// it is, and one that Install makes is given to the service user where the
@@ -72,12 +76,29 @@ var (
 	// answer for. Install does not give it with the directory either: it keeps
 	// its owner, its mode and its contents, and nothing is said of it.
 	//
-	// What Install gives with the directory on Linux is the names this library
-	// keeps its state by, what it had not finished writing, and everything under
-	// `tailscale` and under `accounts`, the 6net command's login. Of those a
-	// link, a device and what is a third account's are left, and so is a file
-	// with another name as well. Options.Out is told of each that is not the
+	// What Install gives the service user with the directory on Linux is the names
+	// this library keeps its state by, what it had not finished writing, and
+	// everything under `tailscale` and under `accounts`, the 6net command's login.
+	// Of those a link, a device and what is a third account's are left, and so is a
+	// file with another name as well. Options.Out is told of each that is not the
 	// daemon's account's already.
+	//
+	// Root is given the directory and its lock files, and nothing else. What the
+	// client has in it is then made by root: Install reads what it keeps, checks
+	// each field of it, and writes it in new files. Those are the identity without
+	// the revision it was at, or else an enrollment that waits there, the record of
+	// who the device was given to, the keys it joined with, that it was changed
+	// from userspace mode, and where a release is told of. The daemon is sent its
+	// configuration again, and takes from it the origin, where a device that leaves
+	// says so. What the identity, or an enrollment of the service user's, had for
+	// one is not kept, so the origin of the first configuration is adopted
+	// unchecked: there is nothing to compare it with, and a configuration that
+	// names another is refused only from then on. Until the first the device cannot
+	// leave. Everything else of the client's there is removed: a login too, which is
+	// the service user's and not root's to act as, and Options.Out says so, and
+	// names what was dropped. ErrUnfitIdentity is an
+	// Install refused for what it was to keep, and UnconfirmedHeadError one that
+	// was not told which control server to expect.
 	//
 	// Where the daemon is to run as the other account than it did, root after
 	// the service user or the service user after root, Install stops the service
@@ -154,6 +175,21 @@ var (
 	// while the install ran, with the daemon stopped and before the state
 	// directory is changed: the service is then started again.
 	ErrJoinBegun = internal.ErrJoinBegun
+	// ErrUnfitIdentity is an Install with Options.Interface refused on Linux
+	// because the identity, or the enrollment, that the service user has kept in
+	// the state directory cannot be kept: it is not a plain file, or a field of it
+	// is not one an install takes over, which the error names, or the system did
+	// not let it be read (errors.Is finds the system's error). A field is taken over
+	// as this library writes it, but for a gateway on this machine, which is a
+	// development one. An enrollment also has to name what the daemon joins with: an
+	// https control server with no path, or an http one on loopback, a gateway and
+	// its certificates. It is made before
+	// anything is written or stopped, or, where that account changed it while the
+	// install ran, with the daemon stopped and before the client's files are
+	// changed: the service is then started again. The error says what to do: the
+	// machine is enrolled again, but for what the system did not let be read and for
+	// a record of who the device was given to that cannot be read.
+	ErrUnfitIdentity = internal.ErrUnfitIdentity
 )
 
 type (
@@ -185,6 +221,34 @@ type (
 	// before anything is written, and carries the node the machine is, if
 	// it is one (errors.As).
 	OutdatedEnrollmentError = internal.OutdatedEnrollmentError
+	// UnconfirmedHeadError is an Install with Options.Interface refused on Linux
+	// because root's daemon would run on an identity, or on an enrollment, that the
+	// service user has kept until now, and the control server it names is not the
+	// one in Options.ExpectHeadURL, or that is empty. The control server says who
+	// the device's peers are and what its routes are, so a person, or a program
+	// that knows the address, says which it is. The case of the
+	// scheme and of the host, slashes at the end, and the port where it is the
+	// scheme's own (443, or 80 for http) make no difference. Everything else does:
+	// the letters of a path, and a dot after the host's name.
+	//
+	// It carries the address that is named (errors.As), for a program that asks
+	// and calls Install again with it. It is made before anything is written or
+	// stopped, or, where that account changed the address while the install ran,
+	// with the daemon stopped (Late): the service is then started again.
+	//
+	// HeadURL and NodeID are what the service user's files name, and HeadURL is
+	// written the one way there is for that control server, which is how the install
+	// keeps it: the scheme and the host in lower case, and nothing of what makes no
+	// difference. Each was
+	// checked first and is printable ASCII with no space, so it may be printed as it
+	// is; a file with anything else in them is ErrUnfitIdentity, which does not
+	// repeat the value. That says nothing of whose address it is: have the person
+	// compare it with one they were given elsewhere. StateDir and Expected are the
+	// caller's own, as it gave them. Error cleans them all.
+	//
+	// An enrollment out of the install's environment, or out of a directory that is
+	// not the service user's, is not asked about.
+	UnconfirmedHeadError = internal.UnconfirmedHeadError
 	// Starting is what Options.BeforeStart is told of the install that calls
 	// it.
 	//
@@ -413,6 +477,9 @@ func CheckStart(opts Options) error { return internal.CheckStart(opts) }
 //     For the service user's daemon it is one with something of root's in it
 //     that a daemon leaves there, which an enrollment alone is not, and one of
 //     root's that a program holds the lock of;
+//   - and nothing is removed. What Install removes of the service user's in a
+//     directory of root's, a login or a file that was not written to its end, is
+//     left to it, and a line on Options.Out says so;
 //   - the log directory is made where there is none (mode 0755). On Linux one
 //     it made is given to the service user where the daemon runs as that
 //     account, with that mode whatever the umask, and one that was there is

@@ -174,7 +174,11 @@ func TestAServiceUsesTheProgramThatWasNamed(t *testing.T) {
 	service.Output = &out
 	service.Executable = func() (string, error) { return program, nil }
 	service = service.On(held)
+	service.ExpectHeadURL = "https://head.example"
 	opts := service.installing(service.Product.Resolve(), "/usr/local/bin/6net")
+	if opts.ExpectHeadURL != service.ExpectHeadURL {
+		t.Errorf("the install is told to expect %q", opts.ExpectHeadURL)
+	}
 	if opts.Executable == nil {
 		t.Error("the install is not told of the program")
 	} else if got, err := opts.Executable(); err != nil || got != program {

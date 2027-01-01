@@ -275,13 +275,27 @@ func (c Client) Stage(e Enrollment) error {
 	}
 	return c.exclusive(func(store *state.Store) error {
 		if store.HoldsMachine() {
-			if prior, err := store.LoadEnrollment(); err == nil && prior == e {
+			if prior, err := store.LoadEnrollment(); err == nil && sameEnrollment(prior, e) {
 				return nil
 			}
 			return errors.New("device already joined or staged, use serve to resume or leave to revoke the entire device")
 		}
 		return store.SaveEnrollment(e)
 	})
+}
+
+// sameEnrollment says whether two enrollments are one, however each is written: an
+// install to root writes what it keeps in its own form (enroll.KeptEnrollment), the
+// control server's address among it. That form has no origin, and the daemon acts on
+// it, so it is compared as it is: one that is kept without its origin is not the one
+// that is offered with it.
+func sameEnrollment(a, b Enrollment) bool {
+	if a == b {
+		return true
+	}
+	keptA, errA := enroll.KeptEnrollment(a)
+	keptB, errB := enroll.KeptEnrollment(b)
+	return errA == nil && errB == nil && keptA == keptB && a.Origin == b.Origin
 }
 
 // AttachResult is a device given to a second tenant.

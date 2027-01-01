@@ -206,7 +206,10 @@ type stagedDone struct {
 
 // stagedRun is one install's staging, from the stop to the start.
 type stagedRun struct {
-	ctx    context.Context
+	ctx context.Context
+	// caller is the context the install was called with, which ends a wait for a
+	// lease also where ctx is the install's own by then (ownTime).
+	caller context.Context
 	opts   Options
 	runner Runner
 	p      platform
@@ -220,6 +223,8 @@ type stagedRun struct {
 	// took is the state directory once root has taken it from the service
 	// user, with what is this program's in it still to be given (Options.take).
 	took *taking
+	// waits is the look with the daemon stopped, for the leases it waits for.
+	waits *leases
 	// held is the state directory, and free lets it go (occupy).
 	held *os.File
 	free func()
@@ -295,7 +300,7 @@ const finishTime = 2 * time.Minute
 // enrollment. The error beside that is the one thing that can be wrong by
 // then, a copy of the enrollment left where it came from.
 func installStaged(ctx context.Context, opts Options, runner Runner, p platform, s staging, w written) (*stagedDone, error) {
-	r := &stagedRun{ctx: ctx, opts: opts, runner: runner, p: p, w: w, s: s, done: &stagedDone{}}
+	r := &stagedRun{ctx: ctx, caller: ctx, opts: opts, runner: runner, p: p, w: w, s: s, done: &stagedDone{}}
 
 	occupied, free, err := r.occupy()
 	if err != nil {
@@ -303,6 +308,10 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	}
 	defer free()
 	defer r.letGo()
+	if err := r.noLeases(occupied.Directory()); err != nil {
+		free()
+		return nil, err
+	}
 	// The identity is read again now that no daemon is changing it. The
 	// daemon that was stopped ran until then, and one that was joining on a
 	// staged copy of this enrollment may have earned an identity with it
@@ -404,15 +413,28 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	// user, the enrollment has an unfinished file's name until it is that
 	// account's.
 	last := p.needsServiceUser && !opts.Interface
+	notStaged := func(err error) error {
+		if s.offer.inPlace() {
+			return fmt.Errorf("%w. %s is left stopped%s. %s%s", err, opts.Label, r.discarded(), s.offer.stays(opts), w.stays(down))
+		}
+		return fmt.Errorf("%w. The enrollment is not staged in %s%s, and %s is left stopped. %s%s",
+			err, opts.StateDir, r.discarded(), opts.Label, s.offer.stays(opts), w.stays(down))
+	}
 	written, err := occupied.WriteEnrollment(s.offer.enrollment)
+	dropped := false
 	if err == nil {
 		defer written.Remove()
 		if !last {
-			err = written.Stage()
+			if dropped, err = r.took.dropsKeys(); err == nil {
+				err = written.Stage()
+			}
 		}
 	}
 	if err != nil {
 		cause := fmt.Errorf("supervise: staging the enrollment in %s: %w", opts.StateDir, err)
+		if dropped {
+			return nil, notStaged(cause)
+		}
 		if !s.discard {
 			advice := "Run install again once the directory can be written."
 			if elsewhere := occupied.Held(); elsewhere != nil {
@@ -432,13 +454,6 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 	// The directory that is held is given to the daemon's account, and the
 	// daemon is started on it by its name. So the name has to lead to what was
 	// staged, before the one and before the other.
-	notStaged := func(err error) error {
-		if s.offer.inPlace() {
-			return fmt.Errorf("%w. %s is left stopped%s. %s%s", err, opts.Label, r.discarded(), s.offer.stays(opts), w.stays(down))
-		}
-		return fmt.Errorf("%w. The enrollment is not staged in %s%s, and %s is left stopped. %s%s",
-			err, opts.StateDir, r.discarded(), opts.Label, s.offer.stays(opts), w.stays(down))
-	}
 	leadsThere := func() error {
 		err := occupied.Held()
 		if err == nil {
@@ -449,6 +464,9 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 		}
 		return fmt.Errorf("supervise: before %s is started: %w. The enrollment was staged by then%s, and %s is left stopped. %s The enrollment runs out at %s.%s",
 			opts.Label, err, r.discarded(), opts.Label, theDirectoryItself(opts), s.offer.enrollment.ExpiresAt, r.w.stays(down))
+	}
+	if afterStaging != nil {
+		afterStaging()
 	}
 	if err := leadsThere(); err != nil {
 		return nil, err
@@ -540,13 +558,17 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 // directory, and the next install goes on from there. What the service user was
 // given is not given back to root: that account could have written in it since.
 func installChanged(ctx context.Context, opts Options, runner Runner, p platform, w written) (*stagedDone, error) {
-	r := &stagedRun{ctx: ctx, opts: opts, runner: runner, p: p, w: w, done: &stagedDone{}}
+	r := &stagedRun{ctx: ctx, caller: ctx, opts: opts, runner: runner, p: p, w: w, done: &stagedDone{}}
 	occupied, free, err := r.occupy()
 	if err != nil {
 		return nil, err
 	}
 	defer free()
 	defer r.letGo()
+	if err := r.noLeases(occupied.Directory()); err != nil {
+		free()
+		return nil, err
+	}
 	if err := occupied.Held(); err != nil {
 		free()
 		return nil, r.elsewhere(err)
@@ -567,7 +589,11 @@ func installChanged(ctx context.Context, opts Options, runner Runner, p platform
 		free()
 		return nil, r.unchanged(err, "Run install again once that is put right.")
 	} else if err != nil {
-		return nil, leftDown(err, fmt.Sprintf("An install that is run again once that is put right gives %s the rest and starts it.", w.goes.account()))
+		again := fmt.Sprintf("An install that is run again once that is put right gives %s the rest and starts it.", w.goes.account())
+		if r.took != nil && r.took.keeps != nil && r.took.keeps.head != nil {
+			again += " Tell it again which control server to expect."
+		}
+		return nil, leftDown(err, again)
 	}
 	leadsThere := func() error {
 		if err := occupied.Held(); err != nil {
@@ -608,8 +634,9 @@ func (r *stagedRun) startUp(leadsThere func() error, failed func(error) error) e
 		if err != nil {
 			return r.notBefore(err)
 		}
-		defer r.ownTime()()
 	}
+	// So has the start: to take away what is not kept may have taken long.
+	defer r.ownTime()()
 	if err := r.writeLate(); err != nil {
 		return failed(err)
 	}
@@ -693,6 +720,9 @@ func (r *stagedRun) occupy() (occupied *state.Store, free func(), err error) {
 		}
 		return nil, nil, r.unchanged(fmt.Errorf("supervise: taking the state directory before anything in it is changed: %w", err), "")
 	}
+	if opts.rewrites {
+		occupied = occupied.ToRewrite()
+	}
 	free = sync.OnceFunc(release)
 	r.free, r.held = free, occupied.Directory()
 	if r.ctx.Err() != nil {
@@ -737,6 +767,57 @@ func (r *stagedRun) take(occupied *state.Store) (err error) {
 		r.free()
 		return r.elsewhere(fmt.Errorf("the state directory, %s, %w", r.opts.StateDir, state.ErrReplaced))
 	}
+	if !r.took.gives {
+		return nil
+	}
+	// Nobody but root changes what is read from here on, and it is this that is
+	// kept: the daemon may have written since the first look, and so may anything
+	// else of that account's.
+	var staged *staging
+	if r.s.offer.origin != "" {
+		staged = &r.s
+	}
+	// What came by one of the names until the directory was root's may be leased too.
+	if err := r.noLeases(r.took.dir); err != nil {
+		r.free()
+		return err
+	}
+	r.took.keeps, err = r.opts.readKept(r.took.g.d, r.took.dir, staged, r.took.from, true)
+	if err == nil && r.opts.nothingToRunOn(r.took.keeps) {
+		r.free()
+		return r.unchanged(fmt.Errorf("supervise: %w in %s any more, and no identity: what the install found there has gone since, has run out, or runs out too soon for a daemon to join with", state.ErrNoEnrollment, r.opts.StateDir), anotherEnrollment(r.opts))
+	}
+	if err == nil {
+		return nil
+	}
+	r.free()
+	var unfit *unfitError
+	var head *UnconfirmedHeadError
+	switch {
+	case errors.As(err, &unfit):
+		return r.unchanged(err, unfit.remedy()+".")
+	case errors.As(err, &head):
+		return r.unchanged(err, head.remedy()+".")
+	}
+	return r.unchanged(fmt.Errorf("supervise: reading what %s holds: %w", r.opts.StateDir, err), "Run install again once that is put right.")
+}
+
+// noLeases waits for the leases on what is read in the open state directory dir,
+// with the daemon stopped. Both times it is asked it has the one limit.
+func (r *stagedRun) noLeases(dir *os.File) error {
+	if !r.opts.rewrites {
+		return nil
+	}
+	if r.waits == nil {
+		r.waits = newLeases()
+	}
+	err := r.opts.unleased(r.caller, dir, r.waits, true)
+	var unfit *unfitError
+	if errors.As(err, &unfit) {
+		return r.unchanged(err, unfit.remedy()+".")
+	} else if err != nil {
+		return r.unchanged(fmt.Errorf("supervise: waiting for what %s holds: %w", r.opts.StateDir, err), "Run install again.")
+	}
 	return nil
 }
 
@@ -750,8 +831,11 @@ func (r *stagedRun) giveIt(occupied *state.Store) (given bool, err error) {
 	return r.opts.handOver(r.ctx, r.runner, r.p, occupied.Directory())
 }
 
-// letGo closes what take opened.
+// letGo closes what take and noLeases opened.
 func (r *stagedRun) letGo() {
+	if r.waits != nil {
+		r.waits.close()
+	}
 	if r.took != nil {
 		r.took.close()
 	}
@@ -788,6 +872,10 @@ var beforeDiscard func()
 // discardFailed is told that a discard failed, with the directory listed again
 // and its name not looked at yet. Nothing sets it but a test, as beforeStaging.
 var discardFailed func()
+
+// afterStaging is told that an install to root has staged the enrollment, with what is in
+// the directory still to be given. Nothing sets it but a test, as beforeStaging.
+var afterStaging func()
 
 // beforeStaging is told that an install is about to stage the enrollment,
 // with everything asked that it asks before. Nothing sets it but a test, which

@@ -127,6 +127,16 @@ var ErrNodeNotAFile = errors.New("the identity is not a regular file in the stat
 // are a few thousand more.
 const maxNode = 1 << 20
 
+// NodeReadable says whether node, as NodeAnew writes it, is one LoadNodeInPlace
+// reads.
+func NodeReadable(node Node) bool { return fits(node, maxNode) }
+
+// fits says whether value is no longer than max as it is written.
+func fits(value any, max int) bool {
+	data, err := json.Marshal(value)
+	return err == nil && len(data) <= max
+}
+
 // LoadNodeInPlace is LoadNode for a reader that is not the account the
 // directory belongs to: an install, which runs as root and reads the identity
 // in the directory of the account the daemon runs as.

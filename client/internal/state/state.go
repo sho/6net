@@ -91,6 +91,8 @@ type Store struct {
 	// taken is the directory's lock, for a held store that has taken it
 	// (Lock). Close lets it go.
 	taken *held
+	// rewrites is ToRewrite's.
+	rewrites bool
 }
 
 func DefaultDir() string { return product.Default().UserDir() }

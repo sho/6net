@@ -164,6 +164,7 @@ func TestLeaveOfTheServicesOwnDirectoryStopsWhenTheServiceCannotBeRemoved(t *tes
 	dir := t.TempDir()
 	store := &state.Store{Dir: dir}
 	mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred", Origin: origin.URL}))
+	joinedOnce(t, store)
 
 	code, _, stderr := run6net(t, m, "leave", "--state-dir", dir)
 
@@ -541,6 +542,7 @@ func TestLeaveThatRemovedTheServiceAndCouldNotWithdrawSaysWhatIsLeft(t *testing.
 				dir := t.TempDir()
 				store := &state.Store{Dir: dir}
 				mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred", Origin: origin(t, seen)}))
+				joinedOnce(t, store)
 				code, _, stderr := run6net(t, m, "leave", "--state-dir", dir)
 				if code == 0 || !store.HoldsMachine() {
 					t.Fatalf("leave = %d, identity there %t: %s", code, store.HoldsMachine(), stderr)

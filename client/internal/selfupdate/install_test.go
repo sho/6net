@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -684,6 +685,30 @@ func TestACrashLoopIsNotAnUpdateAndThePreviousDaemonIsSeenToRecover(t *testing.T
 	started := m.started()
 	if last := started[len(started)-1]; last != "0.3.4" {
 		t.Errorf("the last daemon started was %s", last)
+	}
+}
+
+// A status file that an install wrote is no daemon's: the wait goes on as if there
+// were none, and the daemon's own ends it.
+func TestAwaitHealthyTakesNoInstallsFileForADaemons(t *testing.T) {
+	store := &state.Store{Dir: t.TempDir()}
+	dir, err := os.Open(store.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	watch := Watch{Store: store, Instance: func(context.Context) (string, bool) { return "1", true }, Sustain: time.Nanosecond}
+	said := func() string {
+		ctx, cancel := context.WithTimeout(t.Context(), 1200*time.Millisecond)
+		defer cancel()
+		return fmt.Sprint(AwaitHealthy(ctx, watch, "0.4.0", time.Time{}))
+	}
+	without := said()
+	if err := state.Opened(dir, store.Dir).UpdateAnew(state.UpdateStatus{ManifestURL: "https://releases.example/manifest.json"}); err != nil {
+		t.Fatal(err)
+	}
+	if with := said(); with != without || !strings.Contains(with, "the daemon wrote no status to say it is running 0.4.0") {
+		t.Errorf("with an install's file it says %q, and with none %q", with, without)
 	}
 }
 

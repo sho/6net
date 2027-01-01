@@ -400,6 +400,29 @@ func TestSameInstallation(t *testing.T) {
 			}
 		})
 	}
+	// The head is the same one however the enrolment writes it, and an install may
+	// have written the node's anew.
+	for _, head := range []string{"https://head.example", "HTTPS://Head.example:443/", "http://10.0.0.1:80", "HTTP://10.0.0.1", "https://Head.example:443/net/"} {
+		t.Run("a head written as "+head, func(t *testing.T) {
+			node, e := attachIdentity(), attachEnrollment()
+			node.HeadURL, e.HeadURL = head, head
+			if err := SameInstallation(node, e); err != nil {
+				t.Fatalf("as it was: %v", err)
+			}
+			kept, err := keptHead(head)
+			if err != nil {
+				t.Fatal(err)
+			}
+			node.HeadURL = kept
+			if err := SameInstallation(node, e); err != nil {
+				t.Fatalf("with the node's written %s: %v", kept, err)
+			}
+			e.HeadURL = strings.Replace(head, "//", "//other.", 1)
+			if err := SameInstallation(node, e); !errors.Is(err, ErrOtherInstallation) {
+				t.Fatalf("with %s = %v, want %v", e.HeadURL, err, ErrOtherInstallation)
+			}
+		})
+	}
 	// The origin a person gave with the enrolment is not the enrolment's, and
 	// says nothing about which 6net it is for: two tenants of one 6net have
 	// two, and a device that logged in holds the accounts service's.
