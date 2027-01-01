@@ -52,6 +52,31 @@ func TestFixLeavesNothingOfTheCallersEnvironment(t *testing.T) {
 	}
 }
 
+// FixPath is for a program that goes on with what it was told.
+func TestFixPathChangesThePathAndNothingElse(t *testing.T) {
+	keepEnvironment(t)
+	planted := t.TempDir()
+	if err := os.WriteFile(filepath.Join(planted, "resolvconf"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.Setenv("PATH", planted)
+	os.Setenv("SOMEBODYS", "kept")
+	want := slices.DeleteFunc(os.Environ(), func(entry string) bool { return strings.HasPrefix(entry, "PATH=") })
+	want = append(want, Env()[0])
+	slices.Sort(want)
+
+	FixPath()
+
+	got := os.Environ()
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("after FixPath the environment is %q, want %q", got, want)
+	}
+	if found, err := exec.LookPath("resolvconf"); err == nil && filepath.Dir(found) == planted {
+		t.Fatalf("after FixPath resolvconf is still found in the caller's PATH, at %s", found)
+	}
+}
+
 func TestEnvIsAPathOfTheSystemsDirectoriesAndALocale(t *testing.T) {
 	want := []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin", "LC_ALL=C"}
 	if got := Env(); !slices.Equal(got, want) {

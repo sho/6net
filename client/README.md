@@ -1262,8 +1262,13 @@ as a process of its own, with an environment of two variables and nothing of
 the caller's: `PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin`
 and `LC_ALL=C`. `cleanup --interface` run by hand makes its own environment
 that one before it looks for anything. The daemon does not come through
-this: at its start it runs the same restoring in the environment its
-supervisor gave it, and its stop is the engine closing.
+this: at its start it runs the same restoring itself, and its stop is the
+engine closing. In interface mode `6net serve`, `6net daemon` and a `6net join`
+that goes on to run set `PATH` to those same five directories first, whatever
+the supervisor or a shell gave them, and find every command they run there. The
+rest of the daemon's environment is what it was started with. A program that
+embeds the client does the same with `sixnet.UseSystemPath()`, before it runs
+one in interface mode.
 
 The program that is started is the build that is running, and no other. On
 Linux that is `/proc/self/exe`, which is the program itself and not a path to
@@ -3483,7 +3488,8 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   `GatewayTLS`/`NewGatewayHTTPClient`, `SanitizeTerminal`, version stamping
   (`SetVersion`, `VersionString`, `NodeCapver`, `GenscaleVersion`), and overlay
   range helpers (`OverlayRange`, `OrgPrefix`, `ReservedSubnets`,
-  `HintDefaultRoute`, `CleanUpInterface`).
+  `HintDefaultRoute`, `CleanUpInterface`), and `UseSystemPath`, which a program
+  calls before it runs a node in interface mode.
 - `sixnet/join` — headless foreground `OVERLAY_*` runner (`Run`, `Read`,
   `ReadOrRejoin`, `EnvFromEnrollment`, `EnvFromNode`, optional `Forward`). `Run`
   ends with `sixnet.ErrNodeRevoked` on a revocation, as `Client.Run` does.

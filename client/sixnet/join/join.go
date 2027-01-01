@@ -123,6 +123,9 @@ type Options struct {
 // A revoked node ends with sixnet.ErrNodeRevoked as exitcodes.EnrollRefused,
 // whether the head or the config channel said so, and status.json says it too.
 // The identity is kept.
+//
+// With Env.Interface the node runs the system's commands as root, by the
+// process's PATH: a program calls sixnet.UseSystemPath before it calls Run.
 func Run(ctx context.Context, opts Options) error {
 	if err := forward.CheckAllowed(opts.Forward); err != nil {
 		return err

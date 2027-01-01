@@ -59,6 +59,7 @@ func TestCLIJoin(t *testing.T) {
 func TestTheFilterSwitchesAreFlagsAndVariables(t *testing.T) {
 	was := runClient
 	t.Cleanup(func() { runClient = was })
+	t.Setenv("PATH", os.Getenv("PATH")) // A start in interface mode changes it.
 	var ran []sixnet.Client
 	runClient = func(_ context.Context, c sixnet.Client) error { ran = append(ran, c); return nil }
 	owner := func(sixnet.Service) error { return nil }
@@ -194,6 +195,61 @@ func TestAStagedJoinRefusesTheStrictSwitch(t *testing.T) {
 	}
 	if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("a refused staged join left its state directory: %v", statErr)
+	}
+}
+
+// A daemon in interface mode is run with a PATH of the system's directories,
+// whatever it was started with, and the rest of its environment as it was. One
+// in userspace mode, and a join that runs none, change nothing.
+func TestADaemonInInterfaceModeFindsTheSystemsCommandsAlone(t *testing.T) {
+	server := httptest.NewTLSServer(nil)
+	defer server.Close()
+	raw, err := json.Marshal(map[string]any{"enrollment": state.Enrollment{
+		EnrollmentID: "id", PreauthKey: "secret-key", Nonce: "secret-nonce", Origin: "https://ignored.example",
+		ExpiresAt: time.Now().Add(time.Hour).Format(time.RFC3339), HeadURL: "https://head.example",
+		GatewayAddr: "fd06:6e7:0:1::1", GatewayPort: 443, GatewayCA: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})),
+	}, "replaced": []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wasRun, wasEuid, wasCheck := runClient, euid, checkIngress
+	t.Cleanup(func() { runClient, euid, checkIngress = wasRun, wasEuid, wasCheck })
+	euid = func() int { return 0 }
+	checkIngress = func(sixnet.ProductConfig) error { return nil }
+	path, kept, ran := "", "", 0
+	runClient = func(context.Context, sixnet.Client) error {
+		path, kept = os.Getenv("PATH"), os.Getenv("SIXNET_TEST_KEPT")
+		ran++
+		return nil
+	}
+	t.Setenv("SIXNET_TEST_KEPT", "kept")
+
+	const given, system = "/somebody/elses:/usr/bin", "/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin"
+	join := []string{"join", "--origin", "https://control.example", "-"}
+	for _, tc := range []struct {
+		args  []string
+		runs  int
+		after string
+	}{
+		{[]string{"serve"}, 1, system},
+		{[]string{"daemon"}, 1, system},
+		{join, 1, system},
+		{[]string{"serve", "--userspace"}, 1, given},
+		{[]string{"daemon", "--userspace"}, 1, given},
+		{append([]string{"join", "--userspace"}, join[1:]...), 1, given},
+		{append([]string{"join", "--stage"}, join[1:]...), 0, given},
+	} {
+		t.Setenv("PATH", given)
+		path, kept, ran = given, "kept", 0
+		args := append([]string{tc.args[0], "--state-dir", filepath.Join(t.TempDir(), "state")}, tc.args[1:]...)
+		var output bytes.Buffer
+		if err := command(t.Context(), args, bytes.NewReader(raw), &output, &output, func(sixnet.Service) error { return nil }, defaultAccountDeps(&output)); err != nil {
+			t.Fatalf("%q: %v %s", args, err, &output)
+		}
+		if ran != tc.runs || path != tc.after || os.Getenv("PATH") != tc.after || kept != "kept" {
+			t.Errorf("%q ran the daemon %d times, with PATH %q (and %q after), and the rest %q; want %d, %q and the rest as it was",
+				tc.args, ran, path, os.Getenv("PATH"), kept, tc.runs, tc.after)
+		}
 	}
 }
 
@@ -380,6 +436,7 @@ func TestServeUserspaceWithGentilityInstalled(t *testing.T) {
 // listens only on this machine. Each refusal is made before anything is
 // joined, and is a usage error: a supervisor does not start it again.
 func TestServeRefusesUserspaceTrafficItCannotCarry(t *testing.T) {
+	t.Setenv("PATH", os.Getenv("PATH")) // A start in interface mode changes it.
 	check := func(sixnet.Service) error { return nil }
 	t.Setenv("SIXNET_STATE_DIR", t.TempDir())
 	password := filepath.Join(t.TempDir(), "password")
