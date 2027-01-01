@@ -165,6 +165,26 @@ type Options struct {
 	// directory after the identity is discarded and before the client's files
 	// are given, joins with it.
 	ReplaceIdentity bool
+	// AllowUnenrolled has Install go on where the state directory has no
+	// identity and no enrollment is on offer, for a daemon that comes by its
+	// identity in another way. Nothing is staged, and the rest is as in any
+	// install. Without it such an install is refused with state.ErrNoEnrollment
+	// before anything is written.
+	//
+	// It is for a program that embeds the client, and `6net install` does not
+	// set it. On such a machine an enrollment that has run out counts as none, and
+	// so does one on offer that is about to, with no more than a minute left: it is
+	// left where it is, with the bytes, the name and the mode it has, and a line on
+	// Out says that it was not used. One in the state directory goes to the daemon's
+	// account with the directory. Another that is on offer, or is staged, is used as
+	// if the first were not there. Any other is staged as in any install. An
+	// identity that cannot be read is refused with the option as without it.
+	//
+	// Install knows nothing of a credential that the program puts in the
+	// directory itself. Where it put a new one in, and BeforeStart was told that
+	// the service is not stopped, it restarts the service once Install has
+	// returned.
+	AllowUnenrolled bool
 	// Interface installs the daemon to run with a real network interface —
 	// `--interface`, for a person's machine. The daemon then runs as root on
 	// both platforms, so on Linux there is no service user to make. Without
@@ -1120,7 +1140,13 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 
 	// Read, and nothing written: which enrolment this install puts in the
 	// daemon's state directory, if any, and whether an identity goes first.
-	staged, err := settleEnrollment(opts)
+	//
+	// All of it is judged at one instant: an enrollment that has the life it
+	// needs at the first ask has it at the next. It is asked again once the
+	// daemon is stopped, for the time that took.
+	judged, at := opts, opts.Now()
+	judged.Now = func() time.Time { return at }
+	staged, err := settleEnrollment(judged)
 	if err != nil {
 		return err
 	}
@@ -1129,7 +1155,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		if err := staged.joinBegun(opts, &state.Store{Dir: opts.StateDir}); err != nil {
 			return fmt.Errorf("%w. Nothing was written, and nothing was stopped. %s", err, awaitTheJoin)
 		}
-		if err := staged.inTime(opts); err != nil {
+		if err := staged.inTime(judged); err != nil {
 			return fmt.Errorf("%w. Nothing was written, and nothing was stopped. %s", err, anotherEnrollment(opts))
 		}
 		if opts.GOOS == "linux" {
@@ -1175,12 +1201,16 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	//
 	// With no daemon to stop there is nothing to give of what the daemon opens,
 	// and what else is the client's own is given here.
+	//
+	// Where nothing is staged the directory is there already, since what was
+	// read was read in it, but for a machine that may be unenrolled.
+	makeState := staged != nil || opts.AllowUnenrolled
 	if stops {
-		if err = opts.makeStateDir(ctx, runner, p, staged != nil); err == nil {
+		if err = opts.makeStateDir(ctx, runner, p, makeState); err == nil {
 			err = opts.makeLogDir(ctx, p)
 		}
 	} else {
-		err = opts.makeDirectories(ctx, runner, p, false)
+		err = opts.makeDirectories(ctx, runner, p, makeState)
 	}
 	if err != nil {
 		return err
@@ -2654,6 +2684,9 @@ func settleEnrollment(opts Options) (*staging, error) {
 		return nil, err
 	}
 
+	if fromEnv != nil && opts.passesOver(fromEnv.enrollment, theEnvironment) {
+		fromEnv = nil
+	}
 	if fromEnv != nil {
 		if err := fromEnv.outdated(opts, ""); err != nil {
 			return nil, err
@@ -2686,6 +2719,9 @@ func settleEnrollment(opts Options) (*staging, error) {
 	enrolling, dir, err := loadSourceEnrollment(opts, source)
 	if err != nil {
 		if state.IsNoEnrollment(err) {
+			if opts.AllowUnenrolled {
+				return nil, nil
+			}
 			return nil, fmt.Errorf(
 				"supervise: %w in %s, and no identity in %s — %s, "+
 					"or export the OVERLAY_* variables a machine enrollment carries",
@@ -2696,6 +2732,10 @@ func settleEnrollment(opts Options) (*staging, error) {
 	// Dead material staged is a unit that comes up refusing to serve, which the
 	// supervisor will not restart into. The person's file is left where it is:
 	// it is their directory, and `net join` removes its own staging anyway.
+	if opts.passesOver(enrolling, source) {
+		closeDir(dir)
+		return nil, nil
+	}
 	if !unexpired(enrolling, opts.Now()) {
 		closeDir(dir)
 		return nil, fmt.Errorf("supervise: the enrollment in %s expired at %s — %s",
@@ -3448,7 +3488,7 @@ func settleRestage(opts Options, staged state.Enrollment) (*staging, error) {
 		if err != nil && !state.IsNoEnrollment(err) {
 			return nil, err
 		}
-		if err == nil && unexpired(fresher, opts.Now()) {
+		if err == nil && !opts.passesOver(fresher, source) && unexpired(fresher, opts.Now()) {
 			offered = &offer{enrollment: fresher, from: source, origin: source, dir: dir}
 		} else {
 			closeDir(dir)
@@ -3460,12 +3500,30 @@ func settleRestage(opts Options, staged state.Enrollment) (*staging, error) {
 			// Nothing fresher on offer, but what is staged has time on it.
 			return nil, nil
 		}
+		if opts.passesOver(staged, opts.StateDir) {
+			return nil, nil
+		}
 		return nil, fmt.Errorf(
 			"supervise: the staged enrollment in %s expired at %s and %s holds no fresh one — %s",
 			opts.StateDir, staged.ExpiresAt, source, joinAgain(opts.Product))
 	}
 
 	return &staging{offer: *offered, over: true, discard: opts.ReplaceIdentity}, nil
+}
+
+// passesOver reports whether an enrollment for a machine with no identity is
+// nothing to this install, because it has run out or has less than offerMargin
+// left (Options.AllowUnenrolled), and says so.
+func (o Options) passesOver(e state.Enrollment, from string) bool {
+	if !o.AllowUnenrolled || unexpired(e, o.Now().Add(offerMargin)) {
+		return false
+	}
+	why := "has run out"
+	if unexpired(e, o.Now()) {
+		why = "is about to run out"
+	}
+	fmt.Fprintf(o.Out, "found an enrollment in %s that %s (%s), and did not use it\n", terminal.Text(from), why, terminal.Text(e.ExpiresAt))
+	return true
 }
 
 // unexpired reports whether e still has time on it at now.

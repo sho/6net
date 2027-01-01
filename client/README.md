@@ -3804,8 +3804,9 @@ to. A link earlier in the path is followed. It is asked at step 1, before
 anything is written, and again once the directory is locked and before the
 service is started. An install with nothing to stage asks again before it
 starts the service. It stops the service and takes the lock only where the
-daemon's account changes, and then goes by the same steps, but for those that are
-about an enrollment.
+daemon's account changes, or where it gives that account something in the
+directory that the daemon opens, and then goes by the same steps, but for those
+that are about an enrollment.
 
 `Options.BeforeStart` is for a program that keeps files of its own beside the
 client's, which have to belong to the daemon's account before it starts. Every
@@ -3814,6 +3815,16 @@ before it writes the unit, and tells it which account the daemon ran as, which
 it is to run as, and whether the service is stopped and the directory held, and
 hands it the directory open.
 `supervise.Starting` in the package's documentation says what it can count on.
+
+An install over a directory with no identity, and with no enrollment on offer,
+is refused before anything is written. A program whose daemon comes by its
+identity in another way sets `Options.AllowUnenrolled`, and the install then
+does all it does elsewhere and stages nothing. An enrollment that has run out,
+or one on offer with no more than a minute left, then counts as none: another
+that is on offer, or is staged, is used. It is left where it is, with a line that
+says it was not used. One in the state directory goes to the daemon's account with
+the directory, and is as it was otherwise. Where there is no state directory the
+install makes it. `6net install` does not set the option.
 
 A state directory whose path goes through a link in `/proc` that leads each
 process to something of its own is refused on Linux at step 1, by every

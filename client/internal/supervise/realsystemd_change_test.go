@@ -24,7 +24,7 @@ import (
 // running again on its own directory. Where the caller's step fails once, the
 // service stays down, and the next install starts it.
 func TestRealSystemdInstallStopsTheDaemonBeforeItsDirectoryIsGiven(t *testing.T) {
-	type kind struct{ staged, refused, stepFails bool }
+	type kind struct{ staged, refused, stepFails, unenrolled bool }
 	for name, c := range map[string]kind{
 		"with nothing to stage":        {},
 		"with an enrollment":           {staged: true},
@@ -32,10 +32,16 @@ func TestRealSystemdInstallStopsTheDaemonBeforeItsDirectoryIsGiven(t *testing.T)
 		"with one, and refused":        {staged: true, refused: true},
 		"the step fails once":          {stepFails: true},
 		"with one, and the step fails": {staged: true, stepFails: true},
+		"with no identity":             {unenrolled: true},
+		"with none, and a step":        {unenrolled: true, stepFails: true},
 	} {
 		for _, root := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s, to root %t", name, root), func(t *testing.T) {
 				m := machine(t)
+				if c.unenrolled {
+					must(t, os.Remove(filepath.Join(m.dir, "node.json")))
+					m.opts.AllowUnenrolled = true
+				}
 				const account = "6net"
 				if exec.Command("getent", "passwd", account).Run() != nil {
 					t.Cleanup(func() {
@@ -181,6 +187,60 @@ func TestRealSystemdInstallStopsTheDaemonBeforeItsDirectoryIsGiven(t *testing.T)
 				}
 			})
 		}
+	}
+}
+
+// A machine that is not enrolled and has no state directory gets one that is the
+// daemon's account's, and a daemon that runs on it.
+func TestRealSystemdInstallMakesTheDirectoryOfAMachineThatIsNotEnrolled(t *testing.T) {
+	for _, root := range []bool{true, false} {
+		t.Run(fmt.Sprintf("root's %t", root), func(t *testing.T) {
+			m := machine(t)
+			if exec.Command("getent", "passwd", "6net").Run() != nil {
+				t.Cleanup(func() {
+					exec.Command("userdel", "6net").Run()
+					exec.Command("groupdel", "6net").Run()
+				})
+			}
+			must(t, os.RemoveAll(m.dir))
+			m.opts.Interface, m.opts.CheckIngress = root, func(string) error { return nil }
+			m.opts.LookupEnv, m.opts.ReplaceIdentity, m.opts.AllowUnenrolled = environment(nil), false, true
+			var told []Starting
+			m.opts.BeforeStart = func(_ context.Context, at Starting) error {
+				told = append(told, at)
+				return nil
+			}
+			if err := m.install(t, &between{}); err != nil {
+				t.Fatalf("Install: %v", err)
+			}
+			want := 0
+			if !root {
+				want = account6net(t)
+			}
+			if len(told) != 1 || told[0].UID != want || told[0].From != "" || told[0].Stopped {
+				t.Errorf("the step was told %+v, want uid %d's, once, from nobody, with nothing stopped", told, want)
+			}
+			// The daemon writes its witness once it holds the directory.
+			witness := filepath.Join(m.dir, "witness")
+			for range 600 {
+				if _, err := os.Lstat(witness); err == nil {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			for _, path := range []string{m.dir, witness} {
+				info, err := os.Lstat(path)
+				if err != nil {
+					t.Fatalf("%v: %s", err, systemdSays(t))
+				}
+				if got := int(info.Sys().(*syscall.Stat_t).Uid); got != want {
+					t.Errorf("%s is uid %d's, want %d", path, got, want)
+				}
+			}
+			if got := is(t, "active"); got != "active" {
+				t.Errorf("the service is %s: %s", got, systemdSays(t))
+			}
+		})
 	}
 }
 

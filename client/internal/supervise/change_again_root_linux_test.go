@@ -182,6 +182,49 @@ func TestRootRefusesItsDaemonADirectoryThatWasGivenInPart(t *testing.T) {
 	}
 }
 
+// A directory of root's under a unit that runs root's daemon, in which some of
+// what the daemon opens is the service user's, is put right by an install for
+// either account, with an identity in it and with none.
+func TestRootGivesTheRestOfADirectoryThatIsInPartTheServiceUsers(t *testing.T) {
+	for name, enrolled := range map[string]bool{"with an identity": true, "with none": false} {
+		for _, root := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, to root %t", name, root), func(t *testing.T) {
+				m := rootsChange(t, changesBack)
+				want := Starting{From: "root", To: "6net", UID: serviceUID, GID: serviceGID, Stopped: true}
+				if root {
+					m.opts.Interface, m.to = true, 0
+					m.give, m.account = "give root "+m.opts.StateDir, "root"
+					want = Starting{From: "6net", To: "root", Stopped: true}
+				}
+				if !enrolled {
+					unenrolled(t, &m.opts)
+				}
+				some := []string{"status.json", "tailscale/certs", "tailscale/certs/key"}
+				if enrolled {
+					some = append(some, "node.json")
+				}
+				must(t, os.WriteFile(filepath.Join(m.opts.StateDir, "status.json"), []byte("{}"), 0o600))
+				for _, name := range some {
+					must(t, os.Lchown(filepath.Join(m.opts.StateDir, name), serviceUID, serviceGID))
+				}
+				if got := owner(t, filepath.Join(m.opts.StateDir, "tailscale", "tailscaled.state")); got != [2]uint32{0, 0} {
+					t.Fatalf("the engine's state is %v's: the test set up something else", got)
+				}
+				s := startsOf(t, m.opts, m.runner)
+				must(t, Install(t.Context(), s.opts, s.runner))
+				m.finished(t)
+				m.ran(t, m.c.stop, m.give, "systemctl daemon-reload", m.c.start)
+				if len(s.calls) != 1 || s.calls[0] != want {
+					t.Errorf("the step was told %+v, want %+v once", s.calls, want)
+				}
+				if _, err := os.Lstat(filepath.Join(m.opts.StateDir, "node.json")); (err == nil) != enrolled {
+					t.Errorf("the identity: %v", err)
+				}
+			})
+		}
+	}
+}
+
 // Told to run again, an install that had discarded the identity and could not
 // stage the enrollment goes on.
 func TestRootGivesTheRestAfterADiscardWithNothingStaged(t *testing.T) {
