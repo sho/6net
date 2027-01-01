@@ -1618,11 +1618,12 @@ what belongs to another account is not taken over. To put it right:
 - `attach.json` in the state directory, where it has another name as well: a
   command that was leaving an enrollment for the daemon was cut off. With no
   daemon running, remove `attach.json`, install, and run that command again.
-- A state directory that holds this machine's identity: with the daemon
-  stopped, have root copy it into a new directory in one that only root can
-  change, and install with that one:
+- A state directory that holds this machine's identity: uninstall the service,
+  which leaves the directory in place, have root copy it into a new directory in
+  one that only root can change, and install with that one:
 
   ```sh
+  sudo 6net uninstall --state-dir /path/to/old
   sudo mkdir -p /var/lib
   sudo cp -R /path/to/old /var/lib/6net
   sudo 6net install
