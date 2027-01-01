@@ -225,7 +225,14 @@ func TestAStartWithAnInterfaceTakesNothingElseByAFilesName(t *testing.T) {
 				if of.Path != at || of.Fault != FaultKind || of.UID != 0 || of.Mode.Type() != mode {
 					t.Errorf("%s with %s by the name %s has %+v", how, what, name, of)
 				}
-				want := at + " is " + says + ", and a node with an interface starts only where that is " + made + ", which the client makes itself, or is missing. Remove it. Nothing in the directory was changed"
+				todo := "Remove it"
+				switch {
+				case mode == os.ModeSymlink && name == TSNetDir:
+					todo = "Put the directory itself there, or remove the link"
+				case mode == os.ModeSymlink:
+					todo = "Put the plain file itself there, or remove the link"
+				}
+				want := at + " is " + says + ", and a node with an interface starts only where that is " + made + ", which the client makes itself, or is missing. " + todo + ". Nothing in the directory was changed"
 				if got := err.Error(); got != want {
 					t.Errorf("%s with %s by the name %s says %q, want %q", how, what, name, got, want)
 				}
