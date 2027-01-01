@@ -2,10 +2,12 @@ package supervise
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/sho/6net/client/internal/product"
@@ -34,12 +36,10 @@ func TestTheDefaultDirectoriesOfThisMacAreOnesOnlyRootCanChange(t *testing.T) {
 	// Each on its own, so that what is there is seen to have been looked at.
 	l := &rootsLook{top: "/", owner: func(_ string, uid uint32) uint32 { return uid }}
 	for _, path := range []string{"/", "/var", "/private", "/private/var", "/private/var/log", "/var/log"} {
-		dir, err := l.walk(path)
-		if err != nil || dir == nil {
-			t.Errorf("%s: %v, and there %t", path, err, dir != nil)
-			continue
+		looked := false
+		if err := l.in(path, func(*os.File) error { looked = true; return nil }); err != nil || !looked {
+			t.Errorf("%s: %v, and looked at %t", path, err, looked)
 		}
-		dir.Close()
 	}
 }
 
@@ -175,5 +175,35 @@ func TestARealVolumeThatIgnoresOwnershipIsRefused(t *testing.T) {
 			}
 			says(t, err, at+": ", "ignores ownership")
 		})
+	}
+}
+
+// macOS has paths it does not take name by name. By each of them, a directory
+// that is there is no pass, and nor is one that is not there, which an install
+// would make in the directory the whole path leads to.
+func TestAPathThatMacOSTakesWholeIsNoPass(t *testing.T) {
+	here, err := filepath.EvalSymlinks(t.TempDir())
+	must(t, err)
+	at, err := os.Stat(here)
+	must(t, err)
+	st := at.Sys().(*syscall.Stat_t)
+	for _, whole := range []string{
+		fmt.Sprintf("/.vol/%d/%d", st.Dev, st.Ino), "/.nofollow" + here, "/.resolve/1" + here,
+	} {
+		if same, err := os.Stat(whole); err != nil || !os.SameFile(at, same) {
+			t.Logf("%s does not lead to the directory here (%v)", whole, err)
+			continue
+		}
+		for _, name := range []string{whole, whole + "/none", whole + "/none/deeper"} {
+			l := rootsLook{top: "/", owner: func(_ string, uid uint32) uint32 { return uid }}
+			if err := l.in(name, func(*os.File) error { return nil }); err == nil {
+				t.Errorf("the look at %s = nil", name)
+			} else {
+				says(t, err, "leads somewhere else")
+			}
+			if err := CheckDirectories(Options{GOOS: "darwin", LogDir: name}); !errors.Is(err, ErrDirectoryUnread) {
+				t.Errorf("CheckDirectories of %s = %v, want ErrDirectoryUnread", name, err)
+			}
+		}
 	}
 }

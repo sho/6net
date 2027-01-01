@@ -47,7 +47,8 @@ func CheckDirectories(opts Options) error {
 // from the root down, is root's and writable by nobody else, and so is the
 // directory itself. What is missing at the end of a path is made by the
 // install, and is root's then. A symbolic link on the way is followed when it
-// is root's, as macOS's own /var is.
+// is root's, as macOS's own /var is, and leads to what is there: no directory
+// can be made through one that does not.
 //
 // In the directories it looks at what root's daemon and its supervisor open:
 // the two log files, the names the state store uses, and everything under the
@@ -74,7 +75,7 @@ func (o Options) directories(p platform) error {
 	for _, look := range []func() error{
 		func() error { return l.in(o.StateDir, l.stateFiles) },
 		func() error {
-			return l.in(o.LogDir, func(dir *os.File) error {
+			return l.in(filepath.Dir(logs.stdoutPath()), func(dir *os.File) error {
 				return worst(l.file(dir, filepath.Base(logs.stdoutPath())), l.file(dir, filepath.Base(logs.stderrPath())))
 			})
 		},
@@ -133,28 +134,56 @@ func worst(errs ...error) error {
 	return unread
 }
 
-// in walks to the directory at name, and has files look at what is in it. A
-// directory that is not there yet has nothing in it.
+// in walks to the directory at name, which is a plain path, and has files look
+// at what is in it. A directory that is not there yet has nothing in it.
 func (l *rootsLook) in(name string, files func(dir *os.File) error) error {
-	dir, err := l.walk(name)
-	if err != nil || dir == nil {
+	dir, there, err := l.walk(name)
+	if err != nil {
 		return err
 	}
 	defer dir.Close()
+	if err := leadsTo(name, dir, there); err != nil || !there {
+		return err
+	}
 	return files(dir)
+}
+
+// leadsTo is nil when the system, given the whole of name, comes to dir too, or
+// where name is not there, comes as far as dir and no further. macOS has paths
+// it does not take name by name (below /.vol, /.nofollow and /.resolve), and
+// the install makes a directory, and the daemon and its supervisor open what is
+// in it, by the whole path.
+func leadsTo(name string, dir *os.File, there bool) error {
+	whole, err := os.Stat(name)
+	for at := name; !there && errors.Is(err, fs.ErrNotExist) && at != filepath.Dir(at); {
+		at = filepath.Dir(at)
+		whole, err = os.Stat(at)
+	}
+	if err != nil {
+		return err
+	}
+	walked, err := dir.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(whole, walked) {
+		return fmt.Errorf("%s leads somewhere else than its names do one by one", name)
+	}
+	return nil
 }
 
 // walk opens the directory at name, going down from the top through
 // directories that are open, each of which has passed before a name in it is
 // looked up: so nobody but root can change what a name leads to between the
-// look and the open. It answers nil for a directory that is not there.
-func (l *rootsLook) walk(name string) (dir *os.File, err error) {
+// look and the open. Where the directory is not there, it answers the last one
+// on the way that is.
+func (l *rootsLook) walk(name string) (dir *os.File, there bool, err error) {
 	if !filepath.IsAbs(name) {
-		return nil, fmt.Errorf("%q is not an absolute path", name)
+		return nil, false, fmt.Errorf("%q is not an absolute path", name)
 	}
 	top, err := os.Open(l.top)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	dirs := []*os.File{top}
 	defer func() {
@@ -166,20 +195,26 @@ func (l *rootsLook) walk(name string) (dir *os.File, err error) {
 	}()
 	var st unix.Stat_t
 	if err := unix.Fstat(int(top.Fd()), &st); err != nil {
-		return nil, &os.PathError{Op: "stat", Path: l.top, Err: err}
+		return nil, false, &os.PathError{Op: "stat", Path: l.top, Err: err}
 	}
 	if err := worst(l.fit(l.top, &st), l.access(top, l.top)); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	// missing counts the names gone through below the last directory that is
 	// there. The install makes them, as root.
 	links, missing := 0, 0
+	// behind is how many names come after the link that is being followed, and
+	// is -1 once what it leads to is there.
+	link, behind := "", -1
 	rest, err := l.below(name)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	for len(rest) > 0 {
+		if len(rest) <= behind {
+			behind = -1
+		}
 		part := rest[0]
 		rest = rest[1:]
 		switch {
@@ -202,45 +237,48 @@ func (l *rootsLook) walk(name string) (dir *os.File, err error) {
 		at := path.Join(in.Name(), part)
 		if err := lookAt(in, part, &st); err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
+				if behind >= 0 {
+					return nil, false, fmt.Errorf("%s is a symbolic link that leads nowhere, and no directory can be made through it: %w", link, err)
+				}
 				missing = 1
 				continue
 			}
-			return nil, err
+			return nil, false, err
 		}
 		if st.Mode&unix.S_IFMT == unix.S_IFLNK {
 			if uid := l.owner(at, st.Uid); uid != 0 {
-				return nil, &notRoots{at, fmt.Sprintf("it is a symbolic link owned by uid %d, not root, so that account could repoint it", uid)}
+				return nil, false, &notRoots{at, fmt.Sprintf("it is a symbolic link owned by uid %d, not root, so that account could repoint it", uid)}
 			}
 			if links++; links > maxLinks {
-				return nil, &os.PathError{Op: "open", Path: name, Err: unix.ELOOP}
+				return nil, false, &os.PathError{Op: "open", Path: name, Err: unix.ELOOP}
 			}
 			to, err := readlinkIn(in, part)
 			if err != nil {
-				return nil, &os.PathError{Op: "readlink", Path: at, Err: err}
+				return nil, false, &os.PathError{Op: "readlink", Path: at, Err: err}
 			}
 			parts := strings.Split(to, "/")
 			if filepath.IsAbs(to) {
 				if parts, err = l.below(to); err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				for _, d := range dirs[1:] {
 					d.Close()
 				}
 				dirs = dirs[:1]
 			}
+			if behind < 0 {
+				link, behind = at, len(rest)
+			}
 			rest = append(parts, rest...)
 			continue
 		}
 		next, err := l.open(in, part, &st)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		dirs = append(dirs, next)
 	}
-	if missing > 0 {
-		return nil, nil
-	}
-	return dirs[len(dirs)-1], nil
+	return dirs[len(dirs)-1], missing == 0, nil
 }
 
 // below is the names of an absolute path, from the top down. Everything is
@@ -385,7 +423,8 @@ func (l *rootsLook) tree(in *os.File, name string, st *unix.Stat_t) error {
 	}
 	defer dir.Close()
 	names, err := dir.Readdirnames(-1)
-	if err != nil {
+	// Linux says so of a directory that is gone since it was opened.
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	var all []error

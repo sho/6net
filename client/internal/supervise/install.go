@@ -345,6 +345,9 @@ func (o Options) withDefaults() Options {
 	if o.LogDir == "" {
 		o.LogDir = o.Product.LogDir
 	}
+	// Plain too: the files in it are named by a plain path (Unit.stdoutPath),
+	// and it is that path's directory that has to be made and looked at.
+	o.LogDir = filepath.Clean(o.LogDir)
 	if o.LookupUser == nil {
 		o.LookupUser = user.Lookup
 	}

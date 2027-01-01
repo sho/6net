@@ -10,7 +10,7 @@ import (
 
 // ignoresOwners reports whether f is on a volume that ignores ownership, as a
 // disk image or an external disk may be: what it says of an owner is not held
-// to there. A test stands one in.
+// to there. A test stands another in.
 var ignoresOwners = func(f *os.File) (bool, error) {
 	var st unix.Statfs_t
 	for {
@@ -29,8 +29,9 @@ var ignoresOwners = func(f *os.File) (bool, error) {
 //
 // A file system that keeps no access lists may answer with an error, as exFAT
 // and /dev do with EINVAL. That is an error here too and not a list that allows
-// nothing: whether nobody else can change the file could not be told.
-func listAllowsChange(f *os.File) (bool, error) {
+// nothing: whether nobody else can change the file could not be told. A test
+// stands another in.
+var listAllowsChange = func(f *os.File) (bool, error) {
 	attributes := struct {
 		count, _                        uint16
 		common, volume, dir, file, fork uint32

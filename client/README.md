@@ -1588,8 +1588,9 @@ it changes anything in a state directory that is there already.
   that lets an account only read, is no reason to refuse.
 - They are not on a volume that ignores ownership, as a disk image or an
   external disk may be.
-- A symbolic link on the way is followed when root owns it, as `/var` is. The
-  state directory itself may not be a link.
+- A symbolic link on the way is followed when root owns it, as `/var` is, and
+  has to lead to a directory that is there. The state directory itself may not
+  be a link.
 - The two log files, the files `6net` keeps its state in, and everything under
   `tailscale` in the state directory are missing, or are files that belong to
   root, can be written by nobody else, have one name, and are no links.
@@ -1609,6 +1610,8 @@ what belongs to another account is not taken over. To put it right:
   program that embeds the client may name another.
 - A state directory with nothing to keep: leave `--state-dir` out, or name a
   directory in one that only root can change, and stage the enrollment there.
+- A log file its group can write, as the system may make one where its umask
+  lets a group write: `sudo chmod go-w` on it.
 - `attach.json` in the state directory, where it has another name as well: a
   command that was leaving an enrollment for the daemon was cut off. With no
   daemon running, remove `attach.json`, install, and run that command again.

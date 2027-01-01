@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -422,5 +423,290 @@ func TestTheLookKnowsEveryNameOfTheStateStore(t *testing.T) {
 	}
 	if found != len(state.Names()) {
 		t.Errorf("%d names are in the package, and state.Names has %d", found, len(state.Names()))
+	}
+}
+
+// The log directory that is looked at and made is the one the plist names,
+// however the path to it is written.
+func TestTheLogDirectoryLookedAtIsTheOneThePlistNames(t *testing.T) {
+	opts, top := rootsInstall(t)
+	opts.BinaryPath = rootsBinary(t)
+	// Out of a link and up again is not where the names alone lead.
+	must(t, os.MkdirAll(filepath.Join(top, "private", "tmp"), 0o755))
+	must(t, os.Symlink("private/tmp", filepath.Join(top, "tmp")))
+	opts.LogDir = top + "/tmp/../logs/6net"
+
+	another(t, opts, filepath.Join(top, "logs", "6net"))
+	if err := CheckDirectories(opts); !errors.Is(err, ErrUntrustedDirectory) {
+		t.Errorf("CheckDirectories = %v, want the directory the plist names refused", err)
+	}
+	opts, top = rootsInstall(t)
+	opts.BinaryPath = rootsBinary(t)
+	must(t, os.MkdirAll(filepath.Join(top, "private", "tmp"), 0o755))
+	must(t, os.Symlink("private/tmp", filepath.Join(top, "tmp")))
+	opts.LogDir = top + "/tmp/../logs/6net"
+	must(t, os.RemoveAll(filepath.Join(top, "logs")))
+	must(t, Install(t.Context(), opts, &fakeRunner{}))
+	if _, err := os.Stat(filepath.Join(top, "logs", "6net")); err != nil {
+		t.Errorf("the directory the plist names was not made: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(top, "private", "logs")); !os.IsNotExist(err) {
+		t.Errorf("a directory was made where nothing is kept: %v", err)
+	}
+}
+
+// A label may have a slash in it, and its log files are then in a directory
+// below the one that is named.
+func TestTheDirectoryOfTheLogFilesIsLookedAtWhateverTheLabel(t *testing.T) {
+	opts, _ := rootsInstall(t)
+	opts.Label = "theirs/connector"
+	below := filepath.Join(opts.LogDir, "theirs")
+	must(t, os.Mkdir(below, 0o755))
+	must(t, CheckDirectories(opts))
+	another(t, opts, below)
+	err := CheckDirectories(opts)
+	if !errors.Is(err, ErrUntrustedDirectory) {
+		t.Fatalf("CheckDirectories = %v, want ErrUntrustedDirectory", err)
+	}
+	says(t, err, below+": it is owned by")
+}
+
+// A path leads through a link to where the system says it does: up from where
+// the link is, and on with the names that follow the link. What is another
+// account's there is refused.
+func TestTheLookEndsWhereThePathDoes(t *testing.T) {
+	for name, arrange := range map[string]func(t *testing.T, o *Options, top string) (wrong string){
+		"up, in a link's target": func(t *testing.T, o *Options, top string) string {
+			must(t, os.Symlink("../theirs", filepath.Join(top, "lib", "up")))
+			o.LogDir = filepath.Join(top, "lib", "up")
+			return filepath.Join(top, "theirs")
+		},
+		"the names after a link": func(t *testing.T, o *Options, top string) string {
+			must(t, os.Symlink("lib", filepath.Join(top, "link")))
+			o.LogDir = filepath.Join(top, "link", "theirs")
+			return filepath.Join(top, "lib", "theirs")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts, top := rootsInstall(t)
+			wrong := arrange(t, &opts, top)
+			must(t, os.MkdirAll(wrong, 0o755))
+			another(t, opts, wrong)
+			err := CheckDirectories(opts)
+			if !errors.Is(err, ErrUntrustedDirectory) {
+				t.Fatalf("CheckDirectories = %v, want ErrUntrustedDirectory", err)
+			}
+			says(t, err, wrong+": it is owned by")
+		})
+	}
+}
+
+// A name that is not there and up from it again is where it began, and the
+// names after that are looked at.
+func TestTheLookGoesUpOutOfWhatIsNotThere(t *testing.T) {
+	opts, top := rootsInstall(t)
+	another(t, opts, opts.LogDir)
+	var not *notRoots
+	dir, _, err := opts.look.walk(top + "/none/deeper/../../logs/6net")
+	if !errors.As(err, &not) || not.path != opts.LogDir {
+		t.Errorf("walk = %v, %v, want %s refused", dir, err, opts.LogDir)
+	}
+}
+
+// What everybody can write and its group cannot is refused as well.
+func TestWhatOnlyOthersCanWriteIsRefused(t *testing.T) {
+	opts, _ := rootsInstall(t)
+	for _, path := range []string{opts.StateDir, opts.LogDir, outLog(opts), filepath.Join(opts.StateDir, "status.json")} {
+		was, err := os.Stat(path)
+		must(t, err)
+		must(t, os.Chmod(path, was.Mode().Perm()|0o002))
+		err = CheckDirectories(opts)
+		if !errors.Is(err, ErrUntrustedDirectory) {
+			t.Errorf("CheckDirectories with %s = %v, want ErrUntrustedDirectory", path, err)
+		} else {
+			says(t, err, path+": ", "writable by accounts other than root")
+		}
+		must(t, os.Chmod(path, was.Mode().Perm()))
+	}
+}
+
+// everythingLookedAt is each path of an install that is asked about.
+func everythingLookedAt(o Options, top string) []string {
+	engine := filepath.Join(o.StateDir, state.TSNetDir)
+	return []string{
+		o.look.top, top, o.StateDir, o.LogDir, outLog(o), errLog(o), filepath.Join(o.StateDir, "status.json"),
+		engine, filepath.Join(engine, "tailscaled.state"), filepath.Join(engine, "profile-data/1/some"),
+	}
+}
+
+// The volume is asked about for everything that is looked at, and a volume that
+// does not answer is no pass. So is the access list, and one that cannot be
+// read.
+func TestTheVolumeAndTheAccessListOfEverythingAreAskedAbout(t *testing.T) {
+	for _, asked := range []struct {
+		what, says string
+		stand      *func(*os.File) (bool, error)
+	}{{"volume", "ignores ownership", &ignoresOwners}, {"access list", "its access list", &listAllowsChange}} {
+		t.Run(asked.what, func(t *testing.T) {
+			was := *asked.stand
+			t.Cleanup(func() { *asked.stand = was })
+			opts, top := rootsInstall(t)
+			for _, path := range everythingLookedAt(opts, top) {
+				*asked.stand = func(f *os.File) (bool, error) { return f.Name() == path, nil }
+				if err := CheckDirectories(opts); !errors.Is(err, ErrUntrustedDirectory) {
+					t.Errorf("CheckDirectories with such a one at %s = %v, want ErrUntrustedDirectory", path, err)
+				} else {
+					says(t, err, path+": ", asked.says)
+				}
+				*asked.stand = func(f *os.File) (bool, error) {
+					if f.Name() == path {
+						return false, unix.EIO
+					}
+					return false, nil
+				}
+				if err := CheckDirectories(opts); !errors.Is(err, ErrDirectoryUnread) || !errors.Is(err, unix.EIO) {
+					t.Errorf("CheckDirectories with one that does not answer at %s = %v, want ErrDirectoryUnread", path, err)
+				}
+			}
+		})
+	}
+}
+
+// CheckDirectories refuses a state directory that is named by a link, as an
+// install does, though the link is root's.
+func TestCheckDirectoriesRefusesAStateDirectoryThatIsALink(t *testing.T) {
+	opts, top := rootsInstall(t)
+	link := filepath.Join(top, "link")
+	must(t, os.Symlink(opts.StateDir, link))
+	opts.StateDir = link
+	if err := CheckDirectories(opts); !errors.Is(err, state.ErrLinkedDir) {
+		t.Errorf("CheckDirectories = %v, want ErrLinkedDir", err)
+	}
+}
+
+// An install the second look refuses has let go of the state directory when it
+// starts the daemon again, which holds it.
+func TestTheSecondLookLetsGoOfTheStateDirectory(t *testing.T) {
+	opts, runner := served(t, "darwin")
+	opts.Euid = func() int { return 0 }
+	opts.BinaryPath = rootsBinary(t)
+	writeUnit(t, opts, unitOf(opts))
+	opts.ReplaceIdentity = true
+	exchanged(t, opts.StateDir)
+	seedEnrollment(t, opts.SourceStateDir)
+	started := false
+	runner.before = func(line string) error {
+		switch {
+		case strings.HasPrefix(line, "launchctl bootout"):
+			return os.Chmod(opts.LogDir, 0o777)
+		case strings.HasPrefix(line, "launchctl bootstrap"):
+			started = true
+			if err := state.Exclusive(opts.StateDir, func(*state.Store) error { return nil }); err != nil {
+				t.Errorf("the daemon that is started again cannot hold its state directory: %v", err)
+			}
+		}
+		return nil
+	}
+	if err := Install(context.Background(), opts, runner); !errors.Is(err, ErrUntrustedDirectory) {
+		t.Fatalf("Install = %v, want ErrUntrustedDirectory", err)
+	}
+	if !started {
+		t.Error("the daemon was not started again")
+	}
+}
+
+// A daemon that runs replaces and removes files while they are looked at, and
+// a file that is gone is as one that was never there.
+func TestFilesThatComeAndGoAreNoRefusal(t *testing.T) {
+	opts, _ := rootsInstall(t)
+	dir := filepath.Join(opts.StateDir, state.TSNetDir)
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if f, err := os.CreateTemp(dir, "tailscaled.state.tmp"); err == nil {
+				f.Close()
+				os.Rename(f.Name(), filepath.Join(dir, "tailscaled.state"))
+			}
+			below := filepath.Join(dir, "profile-data", "2")
+			os.Mkdir(below, 0o700)
+			os.WriteFile(filepath.Join(below, "some"), nil, 0o600)
+			os.RemoveAll(below)
+		}
+	}()
+	for end := time.Now().Add(time.Second); time.Now().Before(end); {
+		if err := CheckDirectories(opts); err != nil {
+			t.Errorf("CheckDirectories = %v", err)
+			break
+		}
+	}
+	close(stop)
+	<-stopped
+}
+
+// No directory can be made through a link that leads nowhere, so an install
+// would not get past it, and it is said before anything is written.
+func TestALinkThatLeadsNowhereIsNoPass(t *testing.T) {
+	for _, log := range []string{"dangling", "dangling/6net", "through/6net"} {
+		opts, top := rootsInstall(t)
+		opts.BinaryPath = rootsBinary(t)
+		must(t, os.Symlink("not-there", filepath.Join(top, "dangling")))
+		must(t, os.Symlink("dangling", filepath.Join(top, "through")))
+		opts.LogDir = filepath.Join(top, log)
+		if err := CheckDirectories(opts); !errors.Is(err, ErrDirectoryUnread) {
+			t.Errorf("CheckDirectories by way of %s = %v, want ErrDirectoryUnread", log, err)
+		} else {
+			says(t, err, "leads nowhere")
+		}
+		runner := &fakeRunner{}
+		if err := Install(t.Context(), opts, runner); !errors.Is(err, ErrDirectoryUnread) || len(runner.calls) != 0 {
+			t.Errorf("Install by way of %s = %v, and ran %v", log, err, runner.argv())
+		}
+	}
+	// A link that leads to what is there is followed, and what is missing after
+	// it is made.
+	opts, top := rootsInstall(t)
+	opts.BinaryPath = rootsBinary(t)
+	must(t, os.Symlink("logs", filepath.Join(top, "there")))
+	must(t, os.Symlink("there", filepath.Join(top, "through")))
+	opts.LogDir = filepath.Join(top, "through", "new", "6net")
+	must(t, Install(t.Context(), opts, &fakeRunner{}))
+	if _, err := os.Stat(filepath.Join(top, "logs", "new", "6net")); err != nil {
+		t.Errorf("the directory after the link was not made: %v", err)
+	}
+}
+
+// A directory is what was walked to only when its whole path leads there too,
+// and one that was not found is missing only when its whole path comes no
+// further than the walk did.
+func TestTheWholePathHasToLeadWhereItsNamesDo(t *testing.T) {
+	here, other := t.TempDir(), t.TempDir()
+	dir, err := os.Open(here)
+	must(t, err)
+	defer dir.Close()
+	below := filepath.Join(here, "below")
+	must(t, os.Mkdir(below, 0o755))
+	for _, tc := range []struct {
+		name      string
+		there, ok bool
+	}{
+		{here, true, true},
+		{other, true, false},
+		{filepath.Join(here, "none"), true, false},
+		{filepath.Join(here, "none"), false, true},
+		{filepath.Join(here, "none", "deeper"), false, true},
+		{below, false, false},
+		{filepath.Join(below, "none"), false, false},
+		{filepath.Join(below, "none", "deeper"), false, false},
+		{filepath.Join(other, "none"), false, false},
+	} {
+		if err := leadsTo(tc.name, dir, tc.there); (err == nil) != tc.ok {
+			t.Errorf("leadsTo(%s, %s, %t) = %v", tc.name, here, tc.there, err)
+		}
 	}
 }

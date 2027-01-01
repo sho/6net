@@ -54,7 +54,9 @@ var (
 	ErrUntrustedDirectory = internal.ErrUntrustedDirectory
 	// ErrDirectoryUnread is the same Install refused, before anything is
 	// written or stopped, because something on the way to one of the two
-	// directories, or in it, could not be looked at. From CheckDirectories it
+	// directories, or in it, could not be looked at, because a symbolic link
+	// on the way leads nowhere, or because the system takes the path to
+	// another place than its names lead to one by one. From CheckDirectories it
 	// is no answer, and not a pass: an account that is not root cannot look
 	// into a directory that is root's alone.
 	ErrDirectoryUnread = internal.ErrDirectoryUnread

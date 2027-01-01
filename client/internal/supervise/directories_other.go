@@ -9,4 +9,4 @@ import "os"
 
 var ignoresOwners = func(*os.File) (bool, error) { return false, nil }
 
-func listAllowsChange(*os.File) (bool, error) { return false, nil }
+var listAllowsChange = func(*os.File) (bool, error) { return false, nil }
