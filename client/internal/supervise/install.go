@@ -966,6 +966,11 @@ func isLink(dir string) bool {
 // held, and only after every step that can fail without it: installStaged.
 // One that has none writes the unit and has the supervisor take it up, and
 // touches nothing in the directory.
+//
+// An install that gives root a directory that was the service user's
+// (Options.change) stops the daemon and holds the directory as well, with an
+// enrolment or without (installChanged): the service runs by the unit it has
+// until the directory is root's, and the unit is written after that.
 func Install(ctx context.Context, opts Options, runner Runner) error {
 	opts = opts.withDefaults()
 	if opts.BinaryPath != "" && opts.PlaceBinary != "" {
@@ -1037,6 +1042,12 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	// own or root's to give.
 	if opts.Euid() == 0 {
 		if err := opts.directories(ctx, p, nil); err != nil {
+			return fmt.Errorf("%w. Nothing was written, and nothing was stopped", err)
+		}
+	}
+	change := false
+	if opts.Euid() == 0 {
+		if change, err = opts.change(ctx, p); err != nil {
 			return fmt.Errorf("%w. Nothing was written, and nothing was stopped", err)
 		}
 	}
@@ -1129,7 +1140,11 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 				return err
 			}
 		}
-		if err := opts.lockAnswers(ctx, runner, p, hadUnit); err != nil {
+	}
+	if staged != nil || change {
+		// A daemon that runs on another directory than its unit names is
+		// stopped by an install with nothing to stage, which restarts it.
+		if err := opts.lockAnswers(ctx, runner, p, hadUnit); err != nil && (staged != nil || !errors.Is(err, ErrDaemonElsewhere)) {
 			return err
 		}
 	}
@@ -1150,27 +1165,46 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	// It is owed root's directory instead: a machine switched from a
 	// userspace install has it owned by the service user, and a root daemon
 	// writing into a directory another account owns is one that account can
-	// swap a symlink into.
-	if err := opts.makeDirectories(ctx, runner, p, staged != nil); err != nil {
+	// swap a symlink into. That daemon is stopped first, so here such a
+	// directory is left as it is.
+	if change {
+		err = opts.makeLogDir(ctx, p)
+	} else {
+		err = opts.makeDirectories(ctx, runner, p, staged != nil)
+	}
+	if err != nil {
 		return err
 	}
 
-	if err := os.MkdirAll(filepath.Dir(p.unitPath), 0o755); err != nil {
-		return fmt.Errorf("supervise: creating %s: %w", filepath.Dir(p.unitPath), err)
-	}
-	// 0644: launchd refuses a plist anyone but root can write, and systemd
-	// expects the same of a unit.
-	if err := os.WriteFile(p.unitPath, []byte(text), 0o644); err != nil {
-		return fmt.Errorf("supervise: writing %s: %w", p.unitPath, err)
+	writeUnit := func() error {
+		if err := os.MkdirAll(filepath.Dir(p.unitPath), 0o755); err != nil {
+			return fmt.Errorf("supervise: creating %s: %w", filepath.Dir(p.unitPath), err)
+		}
+		// 0644: launchd refuses a plist anyone but root can write, and systemd
+		// expects the same of a unit.
+		if err := os.WriteFile(p.unitPath, []byte(text), 0o644); err != nil {
+			return fmt.Errorf("supervise: writing %s: %w", p.unitPath, err)
+		}
+		return nil
 	}
 
 	wrote := written{unit: p.unitPath, hadUnit: hadUnit, changed: changed, placed: placed, binary: unit.BinaryPath, sameDir: sameDir}
-	if staged != nil {
-		done, err := installStaged(ctx, opts, runner, p, *staged, wrote)
+	if change {
+		wrote.later = writeUnit
+	} else if err := writeUnit(); err != nil {
+		return err
+	}
+	if staged != nil || change {
+		var done *stagedDone
+		if staged != nil {
+			done, err = installStaged(ctx, opts, runner, p, *staged, wrote)
+		} else {
+			done, err = installChanged(ctx, opts, runner, p, wrote)
+		}
 		if done == nil {
 			return err
 		}
-		// The daemon is up on the enrolment. What was done is said, and then
+		// The daemon was started. What was done is said, and then
 		// what was not (the person's copy that could not be cleared).
 		if placed {
 			fmt.Fprintf(opts.Out, "placed this binary at %s\n", unit.BinaryPath)
@@ -1190,7 +1224,10 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		for _, argv := range done.ran {
 			fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
 		}
-		if done.wasUp {
+		switch {
+		case done.wasUp && staged == nil:
+			fmt.Fprintf(opts.Out, "stopped %s before %s was given to root and started it after, by the unit just written\n", opts.Label, opts.StateDir)
+		case done.wasUp:
 			fmt.Fprintf(opts.Out, "stopped %s before anything in %s was changed and started it after, so it comes up on the enrollment just staged and nothing was changed under a daemon that was running\n", opts.Label, opts.StateDir)
 		}
 		fmt.Fprintf(opts.Out, "%s is now supervised and will come back after a reboot, a crash and a binary swap\n", opts.Label)
