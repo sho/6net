@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/sho/6net/client/internal/product"
 )
@@ -40,6 +42,29 @@ func Names() []string {
 		attachFile, attachTakenFile, attachOutcomeFile,
 		lockFile, attachLockFile, watchLockFile,
 	}
+}
+
+// LoginDir is the directory of the command's login to the accounts service, in
+// the state directory. The daemon opens nothing in it.
+const LoginDir = "accounts"
+
+// Unfinished reports whether name is one the store gives a file it is still
+// writing: one of its own names (Names) between a dot and a number, or an offer
+// for the daemon (OfferAttach). A program that is stopped as it writes leaves
+// one behind, and nothing opens it after.
+func Unfinished(name string) bool {
+	if name == attachOfferOnce {
+		return true
+	}
+	dot := strings.LastIndexByte(name, '.')
+	if dot < 1 || name[0] != '.' {
+		return false
+	}
+	of, number := name[1:dot], name[dot+1:]
+	if number == "" || strings.Trim(number, "0123456789") != "" {
+		return false
+	}
+	return slices.Contains(Names(), of) || of == attachOfferOnce || "."+of == attachOfferOnce
 }
 
 // Store is one state directory.

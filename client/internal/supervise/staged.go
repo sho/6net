@@ -231,7 +231,7 @@ type stagedRun struct {
 	stopped    bool
 	stopFailed bool
 	// took is the state directory once root has taken it from the service
-	// user, with what is in it still to be given (Options.take).
+	// user, with what is this program's in it still to be given (Options.take).
 	took *taking
 	// free lets the state directory go (occupy).
 	free func()
@@ -517,7 +517,7 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 //     at again;
 //  3. root takes the directory, and looks at it and the daemon's names in it
 //     once nobody else can change them (Options.take);
-//  4. root is given what is in it, and the name is looked at once more;
+//  4. root is given what is this program's in it, and the name is looked at once more;
 //  5. the unit is written, and the supervisor reads it;
 //  6. the lock is let go and the service is started.
 //

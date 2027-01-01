@@ -55,7 +55,10 @@ const (
 
 // What an earlier version of this program could leave where a command stopped
 // between writing an offer and leaving it.
-var attachOfferLeftovers = []string{".attach.offer", "..attach.offer.*", attachOfferPrefix + "*"}
+var attachOfferLeftovers = []string{attachOfferOnce, "." + attachOfferOnce + ".*", attachOfferPrefix + "*"}
+
+// attachOfferOnce is the name an earlier version wrote every offer by.
+const attachOfferOnce = ".attach.offer"
 
 // ErrAttachPending reports that a handoff is already waiting to be taken.
 var ErrAttachPending = errors.New("an enrolment is already waiting for the daemon")
