@@ -14,7 +14,17 @@ const DefaultLabel = internal.DefaultLabel
 var (
 	ErrPlaceBinaryPath      = internal.ErrPlaceBinaryPath
 	ErrBinaryAndPlaceBinary = internal.ErrBinaryAndPlaceBinary
-	ErrUntrustedBinary      = internal.ErrUntrustedBinary
+	// ErrUntrustedBinary is an Install by root refused, before anything is
+	// written or stopped, because the daemon would run as root from a binary
+	// another account could replace: one that is not a regular file root owns
+	// and nobody else can write, or that is in a directory of which the same
+	// is not true, all the way up. It is asked wherever the daemon runs as
+	// root, which is every Install on macOS, with Options.Interface or
+	// without, and an Install with Options.Interface on Linux. Install from a
+	// path that only root can change, or have a copy placed at one with
+	// Options.PlaceBinary. A binary that is missing, or cannot be read, is
+	// refused too, with the system's own error and not this one.
+	ErrUntrustedBinary = internal.ErrUntrustedBinary
 	// ErrUnconfirmed is an Install with Options.PlaceBinary refused, with
 	// nothing placed and nothing stopped, because the copy made of this
 	// program could not be confirmed as the build that is running: its file is

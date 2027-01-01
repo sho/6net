@@ -3398,16 +3398,22 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   only; consuming applications keep their own login/OAuth auth store separately.
 - `sixnet/supervise` — launchd/systemd installer (`Install`, `Uninstall`,
   `UnitInstalled`, `UnitIsInterface`, `CheckPlacement`) plus companion unit
-  activation (`Activation`, `Activate`). On macOS, what `Options.PlaceBinary`
-  places, and what an uninstall of a `sixnet.Service` starts to clean up, is
-  held to the running program's code signature, which works for a program built
-  for one architecture that is not the main executable of an app bundle. A
-  program of another kind is refused with `ErrUnconfirmed`, and its uninstall
-  ends with a `sixnet.ResolverError`, unless it names its file: with
-  `Options.Executable` for `Install`, and with `Service.Executable` for
-  `Service.Install` and for the cleanup of an uninstall, a leave or a logout.
-  A file that is named must be a regular file to be placed, is opened once, and
-  is not held to anything.
+  activation (`Activation`, `Activate`). An `Install` by root whose daemon will
+  run as root takes only a binary that root owns and nobody else can write, in
+  directories of which the same is true all the way up, and is refused with
+  `ErrUntrustedBinary` otherwise. That is every `Install` on macOS, with
+  `Options.Interface` or without, and one with `Options.Interface` on Linux. A
+  binary that is missing, or cannot be read, is refused with the system's own
+  error instead. `Options.PlaceBinary` has the daemon run a copy at such a
+  path. On macOS, what `Options.PlaceBinary` places, and what an uninstall of a
+  `sixnet.Service` starts to clean up, is held to the running program's code
+  signature, which works for a program built for one architecture that is not
+  the main executable of an app bundle. A program of another kind is refused
+  with `ErrUnconfirmed`, and its uninstall ends with a `sixnet.ResolverError`,
+  unless it names its file: with `Options.Executable` for `Install`, and with
+  `Service.Executable` for `Service.Install` and for the cleanup of an
+  uninstall, a leave or a logout. A file that is named must be a regular file
+  to be placed, is opened once, and is not held to anything.
 - `sixnet/exitcodes` — fatal vs retryable process exit vocabulary (`Wrap`, `Of`,
   `OK`, `Usage`, `EnrollRefused`, `MaterialExpired`, `CapverTooOld`, `Restart`,
   `Temporary`).

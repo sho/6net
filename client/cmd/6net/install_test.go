@@ -8,6 +8,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -182,6 +183,46 @@ func TestTheInstallCommandNeverNamesAReplaceFlag(t *testing.T) {
 	code = run(t.Context(), []string{"install", "--replace"}, nil, &out, &out)
 	if code != exitcodes.Usage || asked != 1 {
 		t.Fatalf("`6net install --replace` = exit %d after %d installs, want the usage code and nothing installed:\n%s", code, asked-1, out.String())
+	}
+}
+
+// runsNothing is a supervisor that no command is to reach.
+type runsNothing struct{ t *testing.T }
+
+func (r runsNothing) Run(_ context.Context, name string, args ...string) error {
+	r.t.Errorf("a refused install ran %s %v", name, args)
+	return errors.New("nothing is run here")
+}
+
+// The library refuses a binary another account could replace, and names the one
+// way round it that every program has. `6net install` has a second, `6net
+// join`, and says so after the library's own words. It is the same refusal
+// still, with the same exit code.
+func TestInstallOnABinaryRootDoesNotOwnNamesJoinToo(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "6net")
+	if err := os.WriteFile(binary, []byte("a person's"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	refusal := supervise.Install(t.Context(), supervise.Options{
+		GOOS: "darwin", Root: t.TempDir(), StateDir: filepath.Join(t.TempDir(), "state"), LogDir: filepath.Join(t.TempDir(), "log"),
+		BinaryPath: binary, Interface: true, Euid: func() int { return 0 }, Out: io.Discard,
+	}, runsNothing{t})
+	if !errors.Is(refusal, supervise.ErrUntrustedBinary) {
+		t.Fatalf("Install = %v, want ErrUntrustedBinary", refusal)
+	}
+	err := installSays(refusal)
+	if want := refusal.Error() + ", or use `6net join` instead"; err.Error() != want {
+		t.Errorf("installSays = %q, want %q", err, want)
+	}
+	if !strings.HasSuffix(err.Error(), "pass --place-binary /usr/local/bin/6net to have it run a copy root owns, or use `6net join` instead") {
+		t.Errorf("installSays = %q, want both ways round it", err)
+	}
+	if !errors.Is(err, supervise.ErrUntrustedBinary) {
+		t.Errorf("installSays = %v, which is no longer the refusal it was", err)
+	}
+	was, had := exitcodes.Of(refusal)
+	if code, coded := exitcodes.Of(err); code != was || coded != had {
+		t.Errorf("the exit code is %d (%t), want %d (%t)", code, coded, was, had)
 	}
 }
 
