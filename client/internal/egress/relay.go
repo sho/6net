@@ -308,16 +308,17 @@ func (r *Relay) leave(turns chan struct{}, told <-chan struct{}) []parting.Conn 
 }
 
 // cut ends one connection of a relay that is leaving. A tunnel resets its own
-// two ends.
+// two ends. A client whose request has no answer is reset here, and only then
+// does its ctx end: whoever waits for that closes the connection (ends).
 func (r *Relay) cut(l *life) {
 	r.mu.Lock()
 	_, unanswered := r.accepted[l.conn]
 	r.mu.Unlock()
-	l.cancel()
 	if unanswered {
 		carry.Reset(l.conn)
 		l.done()
 	}
+	l.cancel()
 }
 
 // ends closes a client's connection once its request is dealt with. One that got
@@ -542,7 +543,7 @@ func (r *Relay) refuse(c net.Conn, code int, reason string) {
 // is none for it. It looks and takes under one lock, so requests that arrive
 // together cannot pass the limit between them, and c is counted as one or the
 // other throughout. waits is false for a connection that has given way to
-// another: it is reset already, and is to have nothing.
+// another: it is to be reset, and is to have nothing.
 func (r *Relay) take(c net.Conn, client netip.Addr) (full string, waits bool) {
 	most, each := r.max, r.each
 	if most == 0 {
@@ -687,6 +688,8 @@ func (r *Relay) handle(client net.Conn) {
 	// read its refusal can ask again at once.
 	full, waits := r.take(client, src)
 	if !waits {
+		// Whoever had it give way resets it too, and may not have come to that.
+		carry.Reset(client)
 		return
 	}
 	if full != "" {

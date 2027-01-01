@@ -26,9 +26,40 @@ func isQuiet(t *testing.T, conn net.Conn, when string) {
 	}
 }
 
+// slow is a connection that takes its time over a reset, so that a close which
+// does not wait for the reset comes first.
+type slow struct {
+	arrived
+	once   *sync.Once
+	closed chan struct{}
+}
+
+func (c slow) Reset() error {
+	select {
+	case <-c.closed:
+	case <-time.After(100 * time.Millisecond):
+	}
+	_ = c.SetLinger(0)
+	return c.Close()
+}
+
+func (c slow) Close() error {
+	defer c.once.Do(func() { close(c.closed) })
+	return c.TCPConn.Close()
+}
+
+// slowly is a client whose connection is slow.
+func (d *door) slowly(from netip.Addr) *net.TCPConn {
+	d.t.Helper()
+	client, here := d.comes(from)
+	d.hands <- slow{here.(arrived), new(sync.Once), make(chan struct{})}
+	return client
+}
+
 // A request that has no answer when the relay leaves gets none, wherever it had
 // come to. The work for it ends at once. Its client is among those that are to
-// be told, and is reset when it is its turn and not before.
+// be told, and is reset when it is its turn and not before. Nothing closes the
+// connection ahead of the reset, however long that takes.
 func TestARequestWithNoAnswerIsResetInItsTurn(t *testing.T) {
 	held := func(set func(d *door, wait func(context.Context) error)) func(*door) (reached, ended chan struct{}) {
 		return func(d *door) (reached, ended chan struct{}) {
@@ -74,7 +105,7 @@ func TestARequestWithNoAnswerIsResetInItsTurn(t *testing.T) {
 				reached, ended = c.hold(d)
 			}
 			go d.Serve(d.hands)
-			client := d.client(clientAt(0))
+			client := d.slowly(clientAt(0))
 			say(t, client, c.says)
 			if reached != nil {
 				<-reached

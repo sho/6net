@@ -372,6 +372,24 @@ func TestAConnectionThatGaveWayGetsNoPlace(t *testing.T) {
 	}
 }
 
+// It is reset, also where its request comes to ask for a place before whoever had
+// it give way has made the reset. Nothing closes it ahead of that.
+func TestAConnectionThatGaveWayIsResetWhoeverIsFirst(t *testing.T) {
+	d := newDoor(t, 2, 2)
+	who := inquiry{asked: make(chan struct{}), told: make(chan struct{})}
+	d.Peers = who
+	go d.Serve(d.hands)
+	first := d.slowly(clientAt(0))
+	say(t, first, asks)
+	<-who.asked
+	d.client(clientAt(0))
+	d.client(clientAt(1))
+	// By now it waits no more, and its reset takes longer than what follows.
+	eventually(t, "the newest to wait", func() bool { _, from := d.waits(); return from[clientAt(1)] == 1 })
+	close(who.told)
+	wasReset(t, first, "the oldest of the address that had the most waiting")
+}
+
 // long is a CONNECT request of that many bytes. It says all that a proxy would
 // add, so it is as long when it is passed on.
 func long(size int) string {
