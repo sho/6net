@@ -2667,11 +2667,13 @@ that is not running normally. A later client can add one, as this one adds
   takes enrollments. Its log has the error.
 
 A `6net join` or `6net login` that would add the device to another organization
-then leaves it none and exits 75, as with any program that takes none, and the
-enrollment is not spent. Everything else the daemon does goes on. A later client
-can add a reason. Where there is no `enrollments`, nothing is said: the daemon may
-take them, may be from before this, or may not have written a status yet. A
-daemon that has stopped has none in either, and one that was killed has none in
+then ends with an error, and the enrollment is not spent. With `left_over` it
+leaves the daemon none and exits 75, as with any program that takes none.
+Everything else the daemon does goes on. A later client can add a reason.
+
+Where there is no `enrollments`, nothing is said: the daemon may take them, may
+be from before this, or may not have written a status yet. A daemon that has
+stopped has none in either, and one that was killed has none in
 `6net status --json` once its status is `stale`. It is not about the
 enrollment that `6net join --stage` leaves for a first start.
 
