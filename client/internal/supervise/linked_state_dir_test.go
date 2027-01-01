@@ -32,7 +32,7 @@ func TestNoInstallPutsAServiceOnALinkedStateDirectory(t *testing.T) {
 								opts.Euid = func() int { return euid }
 								opts.BinaryPath = rootsBinary(t)
 								opts.ReplaceIdentity = replace
-								real, link := filepath.Join(t.TempDir(), "real"), opts.StateDir
+								real, link := filepath.Join(filepath.Dir(opts.StateDir), "real"), opts.StateDir
 								if err := os.Mkdir(real, 0o700); err != nil {
 									t.Fatal(err)
 								}

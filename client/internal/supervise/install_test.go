@@ -135,6 +135,10 @@ var now = time.Date(2026, 9, 6, 11, 0, 0, 0, time.UTC)
 func options(t *testing.T, goos string) Options {
 	t.Helper()
 	dir := t.TempDir()
+	// Nobody else's to write, whatever the umask of whoever runs the suite.
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	return Options{
 		// A machine systemd started: `install` writes a unit on no other.
 		Booted:         func() bool { return true },
@@ -153,7 +157,19 @@ func options(t *testing.T, goos string) Options {
 		// Not root, whoever runs the suite: what root's install refuses is
 		// asked for by name, by the tests that set Euid to 0.
 		Euid: func() int { return 1000 },
+		look: ownDirectories(filepath.Dir(dir)),
 	}
+}
+
+// ownDirectories looks at a daemon's directories from top down, and takes the
+// account that runs the test for root.
+func ownDirectories(top string) *rootsLook {
+	return &rootsLook{top: top, owner: func(_ string, uid uint32) uint32 {
+		if int(uid) == os.Geteuid() {
+			return 0
+		}
+		return uid
+	}}
 }
 
 // homes is the passwd database standing still: a lookup that answers for the

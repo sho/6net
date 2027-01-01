@@ -1,0 +1,424 @@
+package supervise
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/sho/6net/client/internal/state"
+)
+
+// ErrUntrustedDirectory is an install refused because the daemon would run as
+// root on a state or log directory another account could change, or because
+// something in one of them is another account's to change. The error names the
+// path, and says what is wrong with it.
+var ErrUntrustedDirectory = errors.New("supervise: the daemon this installs runs as root, and its state and log directories must be ones only root can change")
+
+// ErrDirectoryUnread is an install refused, or a question left unanswered
+// (CheckDirectories), because something on the way to the state or the log
+// directory, or in one of them, could not be looked at. It is no pass.
+var ErrDirectoryUnread = errors.New("supervise: whether only root can change the daemon's state and log directories could not be told")
+
+// CheckDirectories says whether root's install of opts would take the state
+// and log directories opts names. See the public package for what it promises.
+func CheckDirectories(opts Options) error {
+	opts = opts.withDefaults()
+	if err := stateDirNoLink(opts.StateDir); err != nil {
+		return err
+	}
+	p, err := platformFor(opts)
+	if err != nil {
+		return err
+	}
+	return opts.directories(p)
+}
+
+// directories holds the daemon's state and log directories to being root's,
+// where the daemon runs as root and there is no service user to give them to.
+// It is the one check behind Install and CheckDirectories.
+//
+// What it asks is that only root can change them: each directory on the path,
+// from the root down, is root's and writable by nobody else, and so is the
+// directory itself. What is missing at the end of a path is made by the
+// install, and is root's then. A symbolic link on the way is followed when it
+// is root's, as macOS's own /var is.
+//
+// In the directories it looks at what root's daemon and its supervisor open:
+// the two log files, the names the state store uses, and everything under the
+// engine's directory. Each is missing, or is root's own, writable by nobody
+// else, with no other name, and no link. Any other name is left alone, and may
+// be: nobody but root can add a name to a directory that has passed, or put
+// another thing in a name's place, and nothing of this program's opens it. It
+// belongs to whoever put it there, which may be the program that embeds this
+// one.
+//
+// For the same reason one look is enough, and looking is all this does. A
+// directory that is another account's is refused and not taken over: giving it
+// to root would leave that account its access lists, the other names of its
+// files, and the files it has open.
+func (o Options) directories(p platform) error {
+	if p.needsServiceUser {
+		return nil
+	}
+	l := rootsLook{top: "/", owner: func(_ string, uid uint32) uint32 { return uid }}
+	if o.look != nil {
+		l = *o.look
+	}
+	logs := Unit{Label: o.Label, LogDir: o.LogDir}
+	for _, look := range []func() error{
+		func() error { return l.in(o.StateDir, l.stateFiles) },
+		func() error {
+			return l.in(o.LogDir, func(dir *os.File) error {
+				return worst(l.file(dir, filepath.Base(logs.stdoutPath())), l.file(dir, filepath.Base(logs.stderrPath())))
+			})
+		},
+	} {
+		if err := l.found(look()); err != nil {
+			return err
+		}
+	}
+	// Said last: a path that is known to be wrong is the better answer.
+	if l.unread != nil {
+		return fmt.Errorf("%w: %w", ErrDirectoryUnread, l.unread)
+	}
+	return nil
+}
+
+// rootsLook is one look at the two directories.
+type rootsLook struct {
+	// top is where every path starts, and owner whose a thing is. They are /
+	// and the account the system names. A test stands in a directory of its
+	// own, and root for the account that runs it.
+	top   string
+	owner func(path string, uid uint32) uint32
+	// unread is the first thing that could not be looked at.
+	unread error
+}
+
+// notRoots is a path that fails the check, and why.
+type notRoots struct{ path, why string }
+
+func (e *notRoots) Error() string { return e.path + ": " + e.why }
+
+// found sorts what a look ended with: a path that fails the check is the
+// answer, and anything else is kept as unread.
+func (l *rootsLook) found(err error) error {
+	if not, is := err.(*notRoots); is {
+		return fmt.Errorf("%w: %w", ErrUntrustedDirectory, not)
+	}
+	if err != nil && l.unread == nil {
+		l.unread = err
+	}
+	return nil
+}
+
+// worst is the answer of several looks: the first path that fails, or else the
+// first that could not be looked at.
+func worst(errs ...error) error {
+	var unread error
+	for _, err := range errs {
+		if _, not := err.(*notRoots); not {
+			return err
+		}
+		if unread == nil {
+			unread = err
+		}
+	}
+	return unread
+}
+
+// in walks to the directory at name, and has files look at what is in it. A
+// directory that is not there yet has nothing in it.
+func (l *rootsLook) in(name string, files func(dir *os.File) error) error {
+	dir, err := l.walk(name)
+	if err != nil || dir == nil {
+		return err
+	}
+	defer dir.Close()
+	return files(dir)
+}
+
+// walk opens the directory at name, going down from the top through
+// directories that are open, each of which has passed before a name in it is
+// looked up: so nobody but root can change what a name leads to between the
+// look and the open. It answers nil for a directory that is not there.
+func (l *rootsLook) walk(name string) (dir *os.File, err error) {
+	if !filepath.IsAbs(name) {
+		return nil, fmt.Errorf("%q is not an absolute path", name)
+	}
+	top, err := os.Open(l.top)
+	if err != nil {
+		return nil, err
+	}
+	dirs := []*os.File{top}
+	defer func() {
+		for _, d := range dirs {
+			if d != dir {
+				d.Close()
+			}
+		}
+	}()
+	var st unix.Stat_t
+	if err := unix.Fstat(int(top.Fd()), &st); err != nil {
+		return nil, &os.PathError{Op: "stat", Path: l.top, Err: err}
+	}
+	if err := worst(l.fit(l.top, &st), l.access(top, l.top)); err != nil {
+		return nil, err
+	}
+
+	// missing counts the names gone through below the last directory that is
+	// there. The install makes them, as root.
+	links, missing := 0, 0
+	rest, err := l.below(name)
+	if err != nil {
+		return nil, err
+	}
+	for len(rest) > 0 {
+		part := rest[0]
+		rest = rest[1:]
+		switch {
+		case part == "" || part == ".":
+			continue
+		case part == ".." && missing > 0:
+			missing--
+			continue
+		case part == "..":
+			if len(dirs) > 1 {
+				dirs[len(dirs)-1].Close()
+				dirs = dirs[:len(dirs)-1]
+			}
+			continue
+		case missing > 0:
+			missing++
+			continue
+		}
+		in := dirs[len(dirs)-1]
+		at := path.Join(in.Name(), part)
+		if err := lookAt(in, part, &st); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				missing = 1
+				continue
+			}
+			return nil, err
+		}
+		if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+			if uid := l.owner(at, st.Uid); uid != 0 {
+				return nil, &notRoots{at, fmt.Sprintf("it is a symbolic link owned by uid %d, not root, so that account could repoint it", uid)}
+			}
+			if links++; links > maxLinks {
+				return nil, &os.PathError{Op: "open", Path: name, Err: unix.ELOOP}
+			}
+			to, err := readlinkIn(in, part)
+			if err != nil {
+				return nil, &os.PathError{Op: "readlink", Path: at, Err: err}
+			}
+			parts := strings.Split(to, "/")
+			if filepath.IsAbs(to) {
+				if parts, err = l.below(to); err != nil {
+					return nil, err
+				}
+				for _, d := range dirs[1:] {
+					d.Close()
+				}
+				dirs = dirs[:1]
+			}
+			rest = append(parts, rest...)
+			continue
+		}
+		next, err := l.open(in, part, &st)
+		if err != nil {
+			return nil, err
+		}
+		dirs = append(dirs, next)
+	}
+	if missing > 0 {
+		return nil, nil
+	}
+	return dirs[len(dirs)-1], nil
+}
+
+// below is the names of an absolute path, from the top down. Everything is
+// below /. A test's path that is not below the test's top is an error.
+func (l *rootsLook) below(name string) ([]string, error) {
+	rest, ok := strings.CutPrefix(name, l.top)
+	if !ok {
+		return nil, fmt.Errorf("%s is not below %s", name, l.top)
+	}
+	return strings.Split(rest, "/"), nil
+}
+
+// open opens the directory by name in the open directory in, which st is of,
+// once it has passed.
+func (l *rootsLook) open(in *os.File, name string, st *unix.Stat_t) (*os.File, error) {
+	at := path.Join(in.Name(), name)
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return nil, &os.PathError{Op: "open", Path: at, Err: unix.ENOTDIR}
+	}
+	if err := l.fit(at, st); err != nil {
+		return nil, err
+	}
+	dir, err := openToLook(in, name, unix.O_DIRECTORY)
+	if err != nil {
+		return nil, err
+	}
+	if err := l.access(dir, at); err != nil {
+		dir.Close()
+		return nil, err
+	}
+	return dir, nil
+}
+
+// fit is whose a file or a directory is, and who may write to it by its mode.
+func (l *rootsLook) fit(at string, st *unix.Stat_t) error {
+	if uid := l.owner(at, st.Uid); uid != 0 {
+		return &notRoots{at, fmt.Sprintf("it is owned by uid %d, not root, so that account could change it", uid)}
+	}
+	if st.Mode&0o022 != 0 {
+		mode := fs.FileMode(st.Mode & 0o777)
+		if st.Mode&unix.S_IFMT == unix.S_IFDIR {
+			mode |= fs.ModeDir
+		}
+		if st.Mode&unix.S_ISVTX != 0 {
+			mode |= fs.ModeSticky
+		}
+		return &notRoots{at, fmt.Sprintf("it is %s, writable by accounts other than root", listed(mode))}
+	}
+	return nil
+}
+
+// access is what the owner and the mode of an open file or directory do not
+// say on macOS: an access list that lets somebody change it, and a volume on
+// which the owner that is shown means nothing.
+func (l *rootsLook) access(f *os.File, at string) error {
+	ignores, err := ignoresOwners(f)
+	if err != nil {
+		return &os.PathError{Op: "statfs", Path: at, Err: err}
+	}
+	if ignores {
+		return &notRoots{at, "it is on a volume that ignores ownership, so any account could change it"}
+	}
+	allows, err := listAllowsChange(f)
+	if err != nil {
+		return &os.PathError{Op: "reading the access list of", Path: at, Err: err}
+	}
+	if allows {
+		return &notRoots{at, "its access list (`ls -lde`) lets an account change it, whatever its mode says"}
+	}
+	return nil
+}
+
+// file looks at a file root's daemon or its supervisor opens by name.
+func (l *rootsLook) file(dir *os.File, name string) error {
+	var st unix.Stat_t
+	at := path.Join(dir.Name(), name)
+	switch err := lookAt(dir, name, &st); {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	}
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFREG:
+	case unix.S_IFLNK:
+		return &notRoots{at, "it is a symbolic link, where there has to be a file or nothing"}
+	default:
+		return &notRoots{at, "it is not a regular file, where there has to be one or nothing"}
+	}
+	if err := l.fit(at, &st); err != nil {
+		return err
+	}
+	if st.Nlink > 1 {
+		return &notRoots{at, "the file has another name as well, in a place that is not known"}
+	}
+	f, err := openToLook(dir, name, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return l.access(f, at)
+}
+
+// stateFiles looks at what the daemon opens in its state directory.
+func (l *rootsLook) stateFiles(dir *os.File) error {
+	var all []error
+	for _, name := range state.Names() {
+		all = append(all, l.file(dir, name))
+	}
+	var st unix.Stat_t
+	switch err := lookAt(dir, state.TSNetDir, &st); {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		all = append(all, err)
+	default:
+		all = append(all, l.tree(dir, state.TSNetDir, &st))
+	}
+	return worst(all...)
+}
+
+// tree looks at everything in the directory by name in the open directory in,
+// however deep. The engine has names of its own there, which change with its
+// releases, and nothing else keeps anything there.
+func (l *rootsLook) tree(in *os.File, name string, st *unix.Stat_t) error {
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return &notRoots{path.Join(in.Name(), name), "it is not a directory, where there has to be one or nothing"}
+	}
+	dir, err := l.open(in, name, st)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		return err
+	}
+	var all []error
+	for _, name := range names {
+		var st unix.Stat_t
+		switch err := lookAt(dir, name, &st); {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			all = append(all, err)
+		case st.Mode&unix.S_IFMT == unix.S_IFDIR:
+			all = append(all, l.tree(dir, name, &st))
+		default:
+			all = append(all, l.file(dir, name))
+		}
+	}
+	return worst(all...)
+}
+
+// lookAt is what is by name in the open directory dir, and not what it leads
+// to.
+func lookAt(dir *os.File, name string, st *unix.Stat_t) error {
+	for {
+		switch err := unix.Fstatat(int(dir.Fd()), name, st, unix.AT_SYMLINK_NOFOLLOW); err {
+		case nil:
+			return nil
+		case unix.EINTR:
+		default:
+			return &os.PathError{Op: "lstat", Path: path.Join(dir.Name(), name), Err: err}
+		}
+	}
+}
+
+// openToLook opens what is by name in the open directory dir for reading, by
+// no link, without waiting on it, and changes nothing.
+func openToLook(dir *os.File, name string, flags int) (*os.File, error) {
+	at := path.Join(dir.Name(), name)
+	for {
+		fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC|flags, 0)
+		switch err {
+		case nil:
+			return os.NewFile(uintptr(fd), at), nil
+		case unix.EINTR:
+		default:
+			return nil, &os.PathError{Op: "open", Path: at, Err: err}
+		}
+	}
+}
