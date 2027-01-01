@@ -85,7 +85,6 @@ func (s *Store) StageEnrollment(e Enrollment) error {
 	if err != nil {
 		return err
 	}
-	defer u.Remove()
 	return u.Stage()
 }
 
@@ -132,10 +131,13 @@ func (s *Store) WriteEnrollment(e Enrollment) (*UnstagedEnrollment, error) {
 	return u, nil
 }
 
-// Stage gives the file the name a daemon looks for.
+// Stage gives the file the name a daemon looks for. One that cannot have it is
+// removed here, and not left to Remove: an install that is refused lets the
+// directory go, and has the service started, before it returns.
 func (u *UnstagedEnrollment) Stage() error {
 	dir := int(u.s.held.Fd())
 	if err := unix.Renameat(dir, u.name, dir, enrollmentFile); err != nil {
+		u.Remove()
 		return fmt.Errorf("installing %s: %w", enrollmentFile, err)
 	}
 	u.name = ""

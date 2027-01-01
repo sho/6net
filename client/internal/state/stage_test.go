@@ -113,6 +113,28 @@ func TestStagingWritesThroughNoLinkAndLeavesNothingWhenRefused(t *testing.T) {
 	}
 }
 
+// One that cannot take its name is gone as Stage answers, since an install may
+// have let the directory go by the time it removes what it did not stage.
+func TestAnEnrollmentThatCannotBeStagedIsNotLeft(t *testing.T) {
+	dir := t.TempDir()
+	must(t, os.Chmod(dir, 0o700)) // Whatever the umask.
+	held, err := Hold(dir)
+	must(t, err)
+	u, err := held.WriteEnrollment(Enrollment{EnrollmentID: "enr", PreauthKey: "key"})
+	must(t, err)
+	must(t, os.Mkdir(filepath.Join(dir, enrollmentFile), 0o700))
+	if err := u.Stage(); err == nil {
+		t.Error("staged over a directory")
+	}
+	must(t, held.Close())
+	u.Remove()
+	entries, err := os.ReadDir(dir)
+	must(t, err)
+	if len(entries) != 1 || entries[0].Name() != enrollmentFile {
+		t.Errorf("the directory has %v, want only what was in the way", entries)
+	}
+}
+
 // An enrollment that is written and not staged is an unfinished file, which no
 // daemon reads. There is one at most, whoever left another, and none once an
 // enrollment is cleared.
