@@ -452,7 +452,7 @@ func TestAStandInGatewayThatStops(t *testing.T) {
 
 	say := func(format string, args ...any) { fmt.Printf(format+"\n", args...) }
 
-	os.Exit(underSignals(func(ctx context.Context) int {
+	code := underSignals(func(ctx context.Context) int {
 		defer say("node closed")
 
 		ctx, stop := context.WithCancel(ctx)
@@ -471,13 +471,20 @@ func TestAStandInGatewayThatStops(t *testing.T) {
 		say("stopping")
 
 		return 0
-	}))
+	})
+
+	// One more, as the gateway's process ends.
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		say("sending SIGTERM: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	os.Exit(code)
 }
 
 // SIGTERM comes from something with a deadline, and what is impatient sends
 // another, or SIGINT then SIGTERM. The second one must change nothing: the
 // stop still ends at its bound, the node is still closed, and the exit code
-// is still the gateway's own.
+// is still the gateway's own, also where another comes once the node is closed.
 func TestASecondSignalNeitherCutsTheStopShortNorSkipsTheNode(t *testing.T) {
 	type stopping struct {
 		signals [2]syscall.Signal

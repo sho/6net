@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -576,6 +577,9 @@ const (
 	// installAsks is the file that an install writes a line to, with the control
 	// server it was told to expect. Told of none it is refused, so that it asks.
 	installAsks = "SIXNET_TEST_INSTALL_ASKS"
+	// signalAtEnd is the number of a signal that comes once the command has ended
+	// and before the program has.
+	signalAtEnd = "SIXNET_TEST_SIGNAL_AT_END"
 )
 
 // TestTheProgramItself is main, for startProgram. By itself it is nothing.
@@ -603,6 +607,15 @@ func TestTheProgramItself(t *testing.T) {
 				return err
 			}
 			return &supervise.UnconfirmedHeadError{StateDir: svc.Product.StateDir, NodeID: joinedNode, HeadURL: "https://head.example"}
+		}
+	}
+	if number, err := strconv.Atoi(os.Getenv(signalAtEnd)); err == nil {
+		exit = func(code int) {
+			if err := syscall.Kill(os.Getpid(), syscall.Signal(number)); err != nil {
+				code = 99
+			}
+			time.Sleep(100 * time.Millisecond)
+			os.Exit(code)
 		}
 	}
 	os.Args = append([]string{"6net"}, strings.Split(args, "\n")...)
@@ -707,6 +720,21 @@ func TestAHangupClosesADaemonThatNohupDidNotStart(t *testing.T) {
 				t.Errorf("exit %d, and it came to its end: %v: %s", code, there(mark+".closed"), p.says)
 			}
 		})
+	}
+}
+
+// A command that has ended gives the program its exit code, whichever signal that
+// calls a command off comes before the program is gone.
+func TestASignalAsACommandEndsLeavesItsExitCode(t *testing.T) {
+	for _, comes := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		for command, want := range map[string]int{"version": 0, "no-such-command": 2} {
+			t.Run(command+", "+comes.String(), func(t *testing.T) {
+				p := startProgram(t, nil, func(c *exec.Cmd) { c.Env = append(c.Env, signalAtEnd+"="+strconv.Itoa(int(comes))) }, command)
+				if code := p.ends(t); code != want {
+					t.Errorf("exit %d, want the command's own %d: %v: %s", code, want, p.ProcessState, p.says)
+				}
+			})
+		}
 	}
 }
 
