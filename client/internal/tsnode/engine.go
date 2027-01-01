@@ -391,7 +391,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 		return nil, fmt.Errorf("tsnode: the local backend: %w", err)
 	}
 	// Shutdown closes the engine, and with it everything the engine owns.
-	undo[engineAt] = lb.Shutdown
+	undo[engineAt] = func() { shutDown(lb, opts.Ephemeral) }
 	lb.SetVarRoot(opts.Dir)
 	if err := ns.Start(lb); err != nil {
 		return nil, fmt.Errorf("tsnode: starting the netstack: %w", err)
@@ -427,7 +427,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	node = interfaceNode(lb, devName, func() {
 		// tsnet Server.close's order, without the LocalAPI.
 		closeInterface(func() { ns.Close() }, func() {
-			lb.Shutdown()
+			shutDown(lb, opts.Ephemeral)
 			netMon.Close()
 			dialer.Close()
 			bus.Close()
