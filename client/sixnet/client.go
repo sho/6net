@@ -24,6 +24,7 @@ import (
 	"github.com/sho/6net/client/internal/socks"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/status"
+	"github.com/sho/6net/client/internal/supervise"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/version"
 )
@@ -387,6 +388,10 @@ func (c Client) failedStart(ended error) {
 	if errors.Is(ended, state.ErrBusy) {
 		return
 	}
+	// A directory that a start in interface mode is refused is left as it is.
+	if c.Interface && state.CheckRootsStart(c.store().Dir, "") != nil {
+		return
+	}
 	if _, err := c.store().LoadNode(); err != nil {
 		return
 	}
@@ -433,7 +438,7 @@ func (c Client) daemon(ctx context.Context, deps serve.Deps, said *bool) error {
 		}
 		defer release()
 	}
-	return state.ExclusiveUntil(c.store().Dir, func(store *state.Store) (func(func()), error) {
+	return c.hold(func(store *state.Store) (func(func()), error) {
 		// The daemon before this one may have left its last word. It goes
 		// first, before anything that can fail: from here a daemon runs.
 		if err := store.ClearStopped(); err != nil && c.Log != nil {
@@ -459,6 +464,17 @@ func (c Client) daemon(ctx context.Context, deps serve.Deps, said *bool) error {
 		*said = true
 		return after, err
 	})
+}
+
+// hold takes the state directory for the daemon, until its engine is down. With
+// an interface on Linux it is one in which all that the client keeps is root's
+// (ErrStateNotRoots).
+func (c Client) hold(fn func(*state.Store) (func(func()), error)) error {
+	dir := c.store().Dir
+	if c.Interface {
+		return state.ExclusiveForRoot(dir, supervise.InstallGivesRoot(c.Product, dir), fn)
+	}
+	return state.ExclusiveUntil(dir, fn)
 }
 
 // held is the daemon from the moment it holds the state directory to the

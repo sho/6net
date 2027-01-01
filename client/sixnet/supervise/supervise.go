@@ -248,6 +248,36 @@ func CheckPlacement(path string) error { return internal.CheckPlacement(path) }
 // answer about the directories as they are now.
 func CheckDirectories(opts Options) error { return internal.CheckDirectories(opts) }
 
+// CheckStart says whether the daemon would refuse its state directory at its
+// start: what sixnet.Client.Run answers of the directory, with nothing started.
+// It answers for a daemon with an interface (Options.Interface), for root, on
+// Linux. Anywhere else, and for a directory that is not there, it is nil.
+//
+// A program that updates its own binary asks it with the new one, before it
+// restarts the daemon, and runs Install only where it refuses: Install gives
+// root the directory. Nil means that the start will not refuse the directory.
+// The look is the daemon's own. It takes no lock and makes and writes nothing,
+// and may be asked while a daemon runs on the directory.
+//
+// The directory is Options.StateDir, or the product's, made plain as Install
+// makes it. An error is the start's own, one of:
+//
+//   - sixnet.ErrStateNotRoots: the directory is not root's, or something the
+//     client keeps in it is not. Where it is the directory itself, the error is
+//     a state.OtherOwnerError too (errors.As);
+//   - state.ErrOpenDir: its group, or everybody, may write in the directory;
+//   - state.ErrLinkedDir: the directory is named by a symbolic link;
+//   - an error with no name of its own, for a path that is not absolute or is
+//     the root;
+//   - the system's own error, for a directory that could not be looked at.
+//
+// It asks nothing else that a start can end on: whether another program holds
+// the directory (state.ErrBusy), whether its file system takes locks
+// (state.ErrNoLocks), whether its lock file is one the client made
+// (state.LockFileError), whether another daemon has the interface, or what the
+// engine's state holds (sixnet.ErrEngineState).
+func CheckStart(opts Options) error { return internal.CheckStart(opts) }
+
 // PrepareDirectories makes the daemon's state and log directories and gives
 // them to the account the daemon runs as, as Install does and by the same code,
 // for a program that has to write in them before it can call Install. It is run

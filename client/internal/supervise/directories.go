@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/state"
 )
 
@@ -39,6 +40,29 @@ func CheckDirectories(opts Options) error {
 		return err
 	}
 	return opts.directories(context.Background(), p, nil)
+}
+
+// CheckStart says whether the daemon that an install of opts sets up would
+// refuse the state directory at its start. See the public package for what it
+// promises. The look is the start's own (state.CheckRootsStart).
+func CheckStart(opts Options) error {
+	opts = opts.withDefaults()
+	if !opts.Interface {
+		return nil
+	}
+	return state.CheckRootsStart(opts.StateDir, InstallGivesRoot(opts.Product, opts.StateDir))
+}
+
+// InstallGivesRoot is what a daemon with an interface says to do about a state
+// directory in which something is not root's, in a sentence without its full
+// stop.
+func InstallGivesRoot(p product.ProductConfig, dir string) string {
+	p = p.Resolve()
+	command := "sudo " + p.Name + " install"
+	if dir != p.StateDir {
+		command += " --state-dir " + shellWord(dir)
+	}
+	return "Run `" + command + "`, which gives it to root"
 }
 
 // directories holds the daemon's directories to what the daemon needs of them.

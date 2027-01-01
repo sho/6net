@@ -251,7 +251,10 @@ read, `manifest_urls.json` and `versions.json`, kept as the same bytes in
    directories of which the same is true all the way up. Two updates of one
    binary cannot run at once: the lock is `.6net-update.lock` beside the
    binary, a file of mode 0600 that only the updating account can open, so
-   no other account can hold it. It is left there.
+   no other account can hold it. It is left there. Where the service's daemon
+   would refuse its state directory at its next start, it refuses too, and says
+   what to run ([the daemon's directories on
+   Linux](#the-daemons-directories-on-linux)).
 2. An update that an earlier run began and never confirmed is finished or
    taken back first (see below).
 3. It fetches the manifest, its signature and the platform's tarball, and
@@ -1728,6 +1731,37 @@ looks, and `PrepareDirectories`, which makes the two directories and gives them
 to the daemon's account without installing anything. It stops no daemon, so for a
 daemon that runs as root it leaves a directory that an install would stop the
 service for, and prints a line that says so.
+
+A daemon with an interface asks again at its start. By root on Linux it starts
+only on a state directory that is root's and that nobody else may write in, in
+which the files `6net` keeps its state in, and everything under `tailscale`, are
+root's. A link is its own owner's, whatever it leads to. Any other name in the
+directory may be anyone's. A start that is refused names the first of them that
+is not root's and whose it is, and writes nothing in the directory: no lock
+file, and no last word for `6net status`. It ends with exit code 2, which the
+unit does not start it again on, or with 1 where it is the directory itself that
+is another account's or that others may write in. Give the directory to root by
+installing again, with the `--state-dir` the service runs on where that is not
+the default:
+
+```sh
+sudo 6net install
+```
+
+A directory that others may write in is refused by the install too, as above:
+see what is in it first, and take that away with `sudo chmod go-w`.
+
+`sudo 6net update` asks the same before it fetches anything. Where the daemon
+would not start again it replaces nothing, leaves the daemon that runs as it is,
+and says to run the install.
+
+A program that embeds the client has the same refusal, as
+`sixnet.ErrStateNotRoots`, from `Client.Run`, `join.Run`, `egress.RunRelay` and
+`egress.RunProxy` in interface mode, by root on Linux. `supervise.CheckStart`
+asks it beforehand, with nothing started and nothing written, also while a
+daemon runs on the directory. A program that updates its own binary asks with the
+new one before it restarts the daemon, and runs `supervise.Install` where that
+refuses.
 
 ### One program on a state directory
 
@@ -3468,6 +3502,10 @@ there. Where the engine's state holds no identity the engine could have
 written, or `tailscale` is a link and not a directory, Run changes nothing and
 returns `sixnet.ErrEngineState`, also with EnrollRefused.
 
+On Linux it also starts only where all that the client keeps in the state
+directory is root's, and returns `sixnet.ErrStateNotRoots` otherwise, with Usage
+([the daemon's directories on Linux](#the-daemons-directories-on-linux)).
+
 Customize a copy of ProductConfig for another product. The label determines
 the service name. A Lifecycle extension gets a new Binding on adoption and
 refresh, including the home organization, pinned client and credential.
@@ -3517,7 +3555,8 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
 - `sixnet/join` — headless foreground `OVERLAY_*` runner (`Run`, `Read`,
   `ReadOrRejoin`, `EnvFromEnrollment`, `EnvFromNode`, optional `Forward`). `Run`
   ends with `sixnet.ErrNodeRevoked` on a revocation, and with
-  `sixnet.ErrEngineState` in interface mode, as `Client.Run` does.
+  `sixnet.ErrEngineState` and `sixnet.ErrStateNotRoots` in interface mode, as
+  `Client.Run` does.
 - `sixnet/egress` — approved egress CONNECT relays (`RunRelay`, which follows
   each config document as the daemon does) and loopback
   preflight proxy (`RunProxy` with optional `SiteRuntime` forward and
@@ -3562,7 +3601,7 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   only; consuming applications keep their own login/OAuth auth store separately.
 - `sixnet/supervise` — launchd/systemd installer (`Install`, `Uninstall`,
   `UnitInstalled`, `UnitIsInterface`, `CheckPlacement`, `CheckDirectories`,
-  `PrepareDirectories`) plus companion unit activation (`Activation`,
+  `CheckStart`, `PrepareDirectories`) plus companion unit activation (`Activation`,
   `Activate`). An `Install` by root whose daemon will run as root takes only a
   binary that root owns and nobody else can write, in directories of which the
   same is true all the way up, and is refused with `ErrUntrustedBinary`

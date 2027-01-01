@@ -159,6 +159,9 @@ type updateHost struct {
 	// runs says whether that unit starts binary against the product's state
 	// directory.
 	runs func(p sixnet.ProductConfig, binary string) error
+	// starts is the error that unit's daemon would refuse its state directory
+	// with if it were started now.
+	starts func(p sixnet.ProductConfig) error
 	// service is the installed service, to restart and to watch come up.
 	service func(p sixnet.ProductConfig, out io.Writer) selfupdate.Service
 }
@@ -203,13 +206,25 @@ var host = updateHost{
 		}
 		return nil
 	},
+	starts: serviceStarts,
 	service: func(p sixnet.ProductConfig, out io.Writer) selfupdate.Service {
 		return supervised{
 			options: supervise.Options{Product: p, Out: out},
 			runner:  supervise.Exec{Stderr: out},
 			store:   &state.Store{Dir: p.StateDir},
+			starts:  func() error { return serviceStarts(p) },
 		}
 	},
+}
+
+// serviceStarts asks the daemon's own look at its state directory of the
+// installed service's (supervise.CheckStart). It takes nothing and writes
+// nothing, so the daemon runs on meanwhile.
+func serviceStarts(p sixnet.ProductConfig) error {
+	return supervise.CheckStart(supervise.Options{
+		Product:   p,
+		Interface: supervise.UnitIsInterface(runtime.GOOS, "/", p.Resolve().Label),
+	})
 }
 
 // supervised is the installed service as the updater sees it.
@@ -217,6 +232,9 @@ type supervised struct {
 	options supervise.Options
 	runner  supervise.Runner
 	store   *state.Store
+	// starts is the error the daemon would refuse its state directory with.
+	// Nil is a service that is not asked.
+	starts func() error
 	// sustain is how long the daemon must stay up; zero is the updater's own.
 	sustain time.Duration
 }
@@ -246,10 +264,12 @@ func (s supervised) RestartCommand() string { return supervise.RestartCommand(s.
 // seconds, whether the supervisor has given up spawning the daemon, which
 // launchd can do to a job whose binary was replaced under it; restarting
 // such a job once is what brings it back, and is tried before the update is
-// called a failure.
+// called a failure. A daemon that did not come up because it refuses its state
+// directory is said to, with what to do: the status is no place to read that,
+// since a daemon that refuses writes none.
 func (s supervised) Healthy(ctx context.Context, version string, since time.Time) error {
 	looks, recovered := 0, false
-	return selfupdate.AwaitHealthy(ctx, selfupdate.Watch{
+	err := selfupdate.AwaitHealthy(ctx, selfupdate.Watch{
 		Store:   s.store,
 		Sustain: s.sustain,
 		Instance: func(ctx context.Context) (string, bool) {
@@ -265,6 +285,13 @@ func (s supervised) Healthy(ctx context.Context, version string, since time.Time
 			supervise.Restart(ctx, s.options, s.runner)
 		},
 	}, version, since)
+	if err == nil || s.starts == nil {
+		return err
+	}
+	if refused := s.starts(); refused != nil {
+		return fmt.Errorf("%w. It refuses its state directory: %w", err, refused)
+	}
+	return err
 }
 
 // update is `6net update`. With --check it reports and changes nothing.
@@ -343,7 +370,8 @@ func renderCheck(notice selfupdate.Notice, canVerify bool, manifestURL string) s
 //
 // Each refusal comes before anything is fetched, in the order a person can do
 // something about it: a binary something else owns, a build that can verify
-// nothing, an account that may not, a service this binary is not the one for.
+// nothing, an account that may not, a service this binary is not the one for, a
+// state directory the daemon would not start on again.
 func install(ctx context.Context, out io.Writer, p sixnet.ProductConfig, c sixnet.Client, verify selfupdate.Verifier, pre bool) error {
 	self, err := host.self()
 	if err != nil {
@@ -384,6 +412,11 @@ func install(ctx context.Context, out io.Writer, p sixnet.ProductConfig, c sixne
 	if installed {
 		if err := host.runs(p, self); err != nil {
 			return err
+		}
+		// A daemon that runs now may be one that would not start again, and
+		// an update ends in a start.
+		if err := host.starts(p); err != nil {
+			return fmt.Errorf("nothing was updated, because the daemon would refuse its state directory when it is started again: %w", err)
 		}
 		service = host.service(p, out)
 	}

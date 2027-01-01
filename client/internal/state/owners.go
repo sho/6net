@@ -28,7 +28,7 @@ import (
 // the system's own word, which is the only one a real machine ever wants.
 func NotRoots(dir *os.File, owner func(path string, uid uint32) uint32) (at string, uid uint32, err error) {
 	if owner == nil {
-		owner = func(_ string, uid uint32) uint32 { return uid }
+		owner = whose
 	}
 	var st unix.Stat_t
 	if err := fstatat(int(dir.Fd()), ".", &st); err != nil {

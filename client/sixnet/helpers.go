@@ -10,6 +10,7 @@ import (
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/origin"
 	"github.com/sho/6net/client/internal/overlayhttp"
+	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/sysenv"
 	"github.com/sho/6net/client/internal/terminal"
 	"github.com/sho/6net/client/internal/tsnode"
@@ -60,6 +61,19 @@ var (
 	// directory. Run returns it with exitcodes.EnrollRefused,
 	// having changed nothing there; do not restart on it.
 	ErrEngineState = tsnode.ErrEngineState
+	// ErrStateNotRoots reports a start in interface mode, by root on Linux, on
+	// a state directory that is not root's, or in which one of the names the
+	// client keeps its state by, or something under `tailscale`, is not. The
+	// error names the first that is not and whose it is. Nothing was made or
+	// written there. Any other name in the directory is the caller's and is
+	// not asked about.
+	//
+	// Client.Run, join.Run, egress.RunRelay and egress.RunProxy return it with
+	// exitcodes.Usage; do not restart on it. The one exception is Client.Run
+	// on a directory that is itself another account's, whose error is also a
+	// state.OtherOwnerError (errors.As) and carries no exit code.
+	// supervise.CheckStart asks beforehand.
+	ErrStateNotRoots = state.ErrStateNotRoots
 	// ErrNodeRevoked reports that this device was revoked. Run returns it with
 	// exitcodes.EnrollRefused; do not restart on it.
 	ErrNodeRevoked = tsnode.ErrNodeRevoked

@@ -128,7 +128,10 @@ type Options struct {
 // process's PATH: a program calls sixnet.UseSystemPath before it calls Run.
 //
 // With Env.Interface, an engine's state that holds no identity to start on ends
-// it with sixnet.ErrEngineState, also as exitcodes.EnrollRefused.
+// it with sixnet.ErrEngineState, also as exitcodes.EnrollRefused. By root on
+// Linux it then starts only on a state directory that is root's and that nobody
+// else may write in (state.ErrOpenDir), in which all that the client keeps is
+// root's too (sixnet.ErrStateNotRoots, as exitcodes.Usage).
 func Run(ctx context.Context, opts Options) error {
 	if err := forward.CheckAllowed(opts.Forward); err != nil {
 		return err
@@ -166,7 +169,7 @@ func Run(ctx context.Context, opts Options) error {
 	// a second engine on one identity, and a command that changes the
 	// identity must find it in use (state.Occupy). One that is held ends
 	// this with state.ErrBusy and the exit code Temporary.
-	release, err := state.Occupy(env.StateDir)
+	release, err := enroll.Occupy(env)
 	if err != nil {
 		return err
 	}

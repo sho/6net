@@ -47,6 +47,14 @@ var (
 	// with and which the unit `6net install` writes does not start the
 	// daemon again on. An application says so to its operator and stops.
 	ErrNoLocks = internal.ErrNoLocks
+
+	// ErrOpenDir is a state directory that its group, or everybody, may
+	// write in. The daemon and the commands take none, and nor does a node
+	// with an interface that root brings up on Linux.
+	ErrOpenDir = internal.ErrOpenDir
+	// ErrLinkedDir is a state directory named by a symbolic link, which the
+	// daemon and the commands do not follow.
+	ErrLinkedDir = internal.ErrLinkedDir
 )
 
 type (
@@ -69,6 +77,9 @@ type (
 	// open. It carries the exit code exitcodes.Usage, and nothing is started
 	// again for it.
 	LockFileError = internal.LockFileError
+	// OtherOwnerError is a state directory that belongs to another account
+	// (UID) than the one the program runs as (errors.As).
+	OtherOwnerError = internal.OtherOwnerError
 
 	Store               = internal.Store
 	Node                = internal.Node
