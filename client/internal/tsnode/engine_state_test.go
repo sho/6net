@@ -586,6 +586,64 @@ func TestAnInterfaceStartWritesThePrefsOnlyWhereTheyAreOthers(t *testing.T) {
 	if !start(opts) || start(opts) {
 		t.Error("a start by another name writes the state file, and the next by that name does not")
 	}
+	opts.ControlURL = "http://localhost:1"
+	if !start(opts) || start(opts) {
+		t.Error("a start on another control URL writes the state file, and the next on that one does not")
+	}
+}
+
+// One pref that is not the start's, whichever it is, is reason enough to write
+// the state file, and what is written is the start's prefs.
+func TestAnInterfaceStartWritesThePrefsWhereAnyOneIsAnother(t *testing.T) {
+	want := interfacePrefs(Options{ControlURL: "http://127.0.0.1:1", Hostname: "device"})
+	sets := reflect.ValueOf(want).Elem()
+	for _, field := range reflect.VisibleFields(sets.Type()) {
+		// The node's keys, and a field with nothing in it.
+		if field.Name == "Persist" || field.Name == "AllowSingleHosts" {
+			continue
+		}
+		// A struct's fields are prefs of their own.
+		parts := [][]int{field.Index}
+		if field.Name == "AutoUpdate" || field.Name == "AppConnector" {
+			parts = nil
+			for i := range field.Type.NumField() {
+				parts = append(parts, append(slices.Clone(field.Index), i))
+			}
+		}
+		for _, part := range parts {
+			prefs := want.Clone()
+			fillOtherThan(t, field.Name, reflect.ValueOf(prefs).Elem().FieldByIndex(part), sets.FieldByIndex(part))
+			dir := t.TempDir()
+			writeState(t, dir, anIdentity(t, "0a9f", prefs))
+			if err := identityOnly(dir, true, want, t.Errorf); err != nil {
+				t.Fatal(err)
+			}
+			got := ipn.NewPrefs()
+			if err := ipn.PrefsFromBytes(readState(t, dir)["profile-0a9f"], got); err != nil {
+				t.Fatal(err)
+			}
+			got.Persist = nil
+			if !got.Equals(want) {
+				t.Errorf("with another %s stored, part %v, the state file is left with %s", field.Name, part, got.Pretty())
+			}
+		}
+	}
+}
+
+// With no key to join with, a start needs the identity to be there. With one it
+// is a first join, and goes on.
+func TestAnInterfaceStartWithNoKeyNeedsTheIdentity(t *testing.T) {
+	for authKey, want := range map[string]error{"": ErrEngineState, "key": nil} {
+		opts := Options{Dir: t.TempDir(), ControlURL: "http://127.0.0.1:1", Hostname: "device", AuthKey: authKey, Warnf: t.Errorf}
+		state := anIdentity(t, "0a9f", ipn.NewPrefs())
+		delete(state, ipn.CurrentProfileStateKey)
+		delete(state, ipn.KnownProfilesStateKey)
+		delete(state, "profile-0a9f")
+		writeState(t, opts.Dir, state)
+		if err := readyEngineState(opts); !errors.Is(err, want) {
+			t.Errorf("with the key %q: %v, want %v", authKey, err, want)
+		}
+	}
 }
 
 func sameJSON(t *testing.T, a, b string) bool {
