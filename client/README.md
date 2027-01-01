@@ -3537,9 +3537,12 @@ In interface mode Run starts the engine on the node's identity and on nothing
 else. The engine's directory is `tailscale` in the state directory. What is in
 it beside the identity is removed at every such start, and named in the log
 unless it is the engine's own leavings, so a program keeps nothing of its own
-there. Where the engine's state holds no identity the engine could have
-written, or `tailscale` is a link and not a directory, Run changes nothing and
-returns `sixnet.ErrEngineState`, also with EnrollRefused.
+there. Before the engine reads its settings there, Run makes them the ones
+interface mode starts with, and where they differ and the engine's state file
+cannot be written, Run fails. That is not `sixnet.ErrEngineState`, and another
+start may go well. Where the engine's state holds no identity the engine could
+have written, or `tailscale` is a link and not a directory, Run changes nothing
+and returns `sixnet.ErrEngineState`, also with EnrollRefused.
 
 On Linux it also starts only where all that the client keeps in the state
 directory is root's alone, and returns `sixnet.ErrStateNotRoots` otherwise, with
