@@ -10,3 +10,5 @@ import "os"
 func openToGive(in *os.File, name string) (*os.File, error) { return openToLook(in, name, 0) }
 
 func giveOpen(f *os.File, uid, gid int) error { return f.Chown(uid, gid) }
+
+func inheritsNothing(*os.File) error { return nil }

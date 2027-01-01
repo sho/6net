@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -307,5 +308,109 @@ func TestInstallSaysThatItsCopyWasNotConfirmed(t *testing.T) {
 	}
 	if code, coded := exitcodes.Of(err); coded {
 		t.Errorf("the refusal carries exit code %d, want none", code)
+	}
+}
+
+// installs stands in for the library's install: it answers as the library does for
+// a device the service user has kept, whose control server is head, and keeps what
+// it was told to expect, each time.
+func installs(t *testing.T, refused supervise.UnconfirmedHeadError) *[]string {
+	t.Helper()
+	var told []string
+	was := installService
+	t.Cleanup(func() { installService = was })
+	installService = func(_ context.Context, svc sixnet.Service, place string) error {
+		told = append(told, svc.ExpectHeadURL)
+		if place != "/usr/local/bin/6net" || svc.Product.StateDir != "/var/lib/other" {
+			t.Errorf("the install was given %q and %q", place, svc.Product.StateDir)
+		}
+		if svc.ExpectHeadURL == refused.HeadURL {
+			return nil
+		}
+		refusal := refused
+		refusal.Expected = svc.ExpectHeadURL
+		return fmt.Errorf("install: %w", &refusal)
+	}
+	return &told
+}
+
+// A device that the service user has kept names its own control server. At a
+// terminal the person is shown it and asked, and the install that follows is told
+// to expect that one and no other. Anything but a yes changes nothing.
+func TestInstallAsksWhichControlServerADeviceIsToUse(t *testing.T) {
+	refused := supervise.UnconfirmedHeadError{StateDir: "/var/lib/other", NodeID: "node_01", HeadURL: "https://head.example"}
+	const asks = "The device in /var/lib/other, node node_01, has been kept by the 6net account until now.\n" +
+		"  control server  https://head.example\n" +
+		"Your admin can confirm the address. It is also the `head` line of `sudo 6net status` on another device of the same network.\n" +
+		"Run this device as root on that control server? [y/N] "
+	args := []string{"install", "--state-dir", "/var/lib/other", "--place-binary", "/usr/local/bin/6net"}
+	deps := accountDeps{IsTerminal: func(io.Reader) bool { return true }}
+	for answer, want := range map[string]struct {
+		code  int
+		times int
+		ends  string
+	}{
+		"y\n":   {0, 2, ""},
+		"YES\n": {0, 2, ""},
+		"n\n":   {1, 1, "6net: declined, and nothing was changed\n"},
+		"\n":    {1, 1, "6net: declined, and nothing was changed\n"},
+		"":      {1, 1, "6net: declined, and nothing was changed\n"},
+	} {
+		told := installs(t, refused)
+		var out, stderr bytes.Buffer
+		code := runWithDeps(t.Context(), args, strings.NewReader(answer), &out, &stderr, sixnet.Service.CheckOwner, deps)
+		if code != want.code || stderr.String() != asks+want.ends || out.Len() != 0 {
+			t.Errorf("%q: exit %d, and it said\n%s%s\nwant exit %d and\n%s%s", answer, code, &out, &stderr, want.code, asks, want.ends)
+		}
+		if got := strings.Join(*told, ", "); len(*told) != want.times || want.times == 2 && got != ", https://head.example" {
+			t.Errorf("%q: the installs were told to expect %q", answer, *told)
+		}
+	}
+
+	// An enrollment is asked about too, and what another account wrote is made fit
+	// to print.
+	refused.NodeID, refused.HeadURL = "", "https://head.example/\x1b[2J"
+	installs(t, refused)
+	var stderr bytes.Buffer
+	runWithDeps(t.Context(), args, strings.NewReader("n\n"), io.Discard, &stderr, sixnet.Service.CheckOwner, deps)
+	if said := stderr.String(); !strings.HasPrefix(said, "The enrollment in /var/lib/other has been kept by the 6net account until now.\n  control server  https://head.example/") ||
+		strings.Contains(said, "\x1b") {
+		t.Errorf("it said\n%q", said)
+	}
+}
+
+// Off a terminal nobody is asked: the address is given with --expect-head, and
+// without it, or with another, the install is refused as a usage error.
+func TestInstallIsToldWhichControlServerToExpect(t *testing.T) {
+	refused := supervise.UnconfirmedHeadError{StateDir: "/var/lib/other", NodeID: "node_01", HeadURL: "https://head.example"}
+	args := []string{"install", "--state-dir", "/var/lib/other", "--place-binary", "/usr/local/bin/6net"}
+	for name, c := range map[string]struct {
+		with     []string
+		terminal bool
+		code     int
+		says     string
+	}{
+		"no terminal":                {code: exitcodes.Usage, says: "run `sudo 6net install` again with --expect-head and that address"},
+		"the address":                {with: []string{"--expect-head", "https://head.example"}},
+		"another address":            {with: []string{"--expect-head", "https://other.example"}, code: exitcodes.Usage, says: "this install was told to expect https://other.example"},
+		"another, and at a terminal": {with: []string{"--expect-head", "https://other.example"}, terminal: true, code: exitcodes.Usage, says: "this install was told to expect https://other.example"},
+	} {
+		told := installs(t, refused)
+		var stderr bytes.Buffer
+		code := runWithDeps(t.Context(), append(slices.Clone(args), c.with...), strings.NewReader("y\n"), io.Discard, &stderr, sixnet.Service.CheckOwner,
+			accountDeps{IsTerminal: func(io.Reader) bool { return c.terminal }})
+		if code != c.code || !strings.Contains(stderr.String(), c.says) || strings.Contains(stderr.String(), "[y/N]") || len(*told) != 1 {
+			t.Errorf("%s: exit %d after %d installs, and it said\n%s", name, code, len(*told), &stderr)
+		}
+	}
+
+	// One made with the daemon stopped is said as the library says it, with what
+	// became of the service, and is not asked about.
+	refused.Late = true
+	installs(t, refused)
+	var stderr bytes.Buffer
+	code := runWithDeps(t.Context(), args, strings.NewReader("y\n"), io.Discard, &stderr, sixnet.Service.CheckOwner, accountDeps{IsTerminal: func(io.Reader) bool { return true }})
+	if code != 1 || strings.Contains(stderr.String(), "[y/N]") || !strings.Contains(stderr.String(), "install: supervise:") {
+		t.Errorf("a late one: exit %d, and it said\n%s", code, &stderr)
 	}
 }

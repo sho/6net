@@ -10,23 +10,23 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/sho/6net/client/internal/state"
 )
 
-// A file the daemon opens that has a second name for just as long as it is
-// being given is left, and is the service user's still. An install that went
-// on would start root's daemon on it.
+// A lock file that has a second name for just as long as it is being given is
+// left, and is the service user's still. An install that went on would start
+// root's daemon on it. Of any other name nothing is given (treatments).
 func TestAChangeDoesNotEndWithAFileOfTheServiceUsers(t *testing.T) {
 	for _, staged := range []bool{false, true} {
-		for _, name := range []string{"node.json", "tailscale/tailscaled.state"} {
-			if staged && name != "node.json" {
-				continue // discarded
-			}
+		for _, name := range []string{".attach.lock", ".watch.lock"} {
 			t.Run(name+map[bool]string{true: ", with an enrollment"}[staged], func(t *testing.T) {
 				m := changes(t)
-				if staged { // The discard takes every other.
-					name = ".lock"
+				if staged {
 					m.stages(t)
 				}
+				must(t, os.WriteFile(filepath.Join(m.opts.StateDir, name), nil, 0o600))
+				belongs(serviceUID, filepath.Join(m.opts.StateDir, name))
 				file, second := filepath.Join(m.opts.StateDir, name), filepath.Join(filepath.Dir(m.opts.StateDir), "second")
 				was, seen := m.opts.look.owner, 0
 				m.opts.look.owner = func(at string, uid uint32) uint32 {
@@ -90,12 +90,13 @@ func TestAnotherProgramsFileThatCannotBeGivenIsNotTouched(t *testing.T) {
 	}
 }
 
-// One of this program's own that cannot be given is an error still.
+// One of this program's own that cannot be given is an error still, and so is the
+// engine's directory, which is kept.
 func TestAFileOfThisProgramsThatCannotBeGivenIsAnError(t *testing.T) {
 	m := changes(t)
 	give := m.opts.look.give
 	m.opts.look.give = func(f *os.File, uid, gid int) error {
-		if filepath.Base(f.Name()) == "certs" {
+		if filepath.Base(f.Name()) == state.TSNetDir {
 			return &os.PathError{Op: "chown", Path: f.Name(), Err: unix.EROFS}
 		}
 		return give(f, uid, gid)

@@ -105,12 +105,17 @@ func (o Options) change(ctx context.Context, p platform, unit string) (change, e
 }
 
 // isOthers reports whether the thing at a path in the state directory is the
-// account's that the daemon does not run as, and is given: not a link and not a
-// device, which are left (giving.neverGiven).
+// account's that the daemon does not run as, and keeps the install from being
+// done: for root anything at all, and for the service user what it is given, which
+// is no link and no device (giving.neverGiven).
 func (o Options) isOthers(path string, st *unix.Stat_t) bool {
+	roots := o.looks().owner(path, st.Uid) == 0
+	if o.Interface {
+		return !roots
+	}
 	switch st.Mode & unix.S_IFMT {
 	case unix.S_IFDIR, unix.S_IFREG, unix.S_IFSOCK, unix.S_IFIFO:
-		return (o.looks().owner(path, st.Uid) == 0) != o.Interface
+		return roots
 	}
 	return false
 }

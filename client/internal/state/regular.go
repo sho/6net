@@ -31,7 +31,8 @@ var errTooLarge = errors.New("the file is larger than it can be")
 //
 // It is read in place: no link by the name is followed, nothing is waited on,
 // what is there has to be a regular file with the one name, and no more than
-// max bytes of it are read. Anything else is refused.
+// max bytes of it are read. Anything else is refused. Of a store that is read
+// to be written anew (ToRewrite) the file may have other names.
 //
 // A name that is not there is os.ErrNotExist, what is no regular file is a
 // *notRegularError, and a file with more than max bytes is errTooLarge.
@@ -47,6 +48,8 @@ func (s *Store) readRegular(name string, max int) ([]byte, error) {
 		fd, err = openat(unix.AT_FDCWD, path, flags)
 	}
 	switch {
+	case err == unix.EAGAIN:
+		return nil, fmt.Errorf("a program that has %s open has a lease on it: %w", path, err)
 	case err == unix.ELOOP || err == unix.EMLINK:
 		// What an open that follows no link answers for a link, and what any
 		// open answers for a directory whose own path is a loop of links.
@@ -74,7 +77,7 @@ func (s *Store) readRegular(name string, max int) ([]byte, error) {
 		return nil, &notRegularError{path: path, kind: kindOf(info.Mode())}
 	}
 	// A file with a second name is not the store's alone.
-	if names, counted := linksTo(info); counted && names > 1 {
+	if names, counted := linksTo(info); counted && names > 1 && !s.rewrites {
 		return nil, &notRegularError{path: path, kind: fmt.Sprintf("a file with %d names", names)}
 	}
 	data, err := io.ReadAll(io.LimitReader(f, int64(max)+1))

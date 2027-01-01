@@ -58,6 +58,45 @@ func TestEnrollmentEnvelopeAndTrustedOrigin(t *testing.T) {
 	}
 }
 
+// An enrollment that is staged already is staged again with nothing done, also where
+// an install has written it in its own form since. Any other is refused.
+func TestStagingTheSameEnrollmentAgain(t *testing.T) {
+	good := fixture(t)
+	good.Origin = "https://control.example"
+	for name, c := range map[string]struct {
+		how  func(*Enrollment)
+		same bool
+	}{
+		"as it is":                        {func(*Enrollment) {}, true},
+		"with the address in capitals":    {func(e *Enrollment) { e.HeadURL = "HTTPS://HEAD.example:443/" }, true},
+		"with a line after a certificate": {func(e *Enrollment) { e.GatewayCA += "\n" }, true},
+		"for another control server":      {func(e *Enrollment) { e.HeadURL = "https://other.example" }, false},
+		"with another nonce":              {func(e *Enrollment) { e.Nonce = "another" }, false},
+		"with another origin":             {func(e *Enrollment) { e.Origin = "https://other.example" }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := good
+			c.how(&e)
+			kept, err := enroll.KeptEnrollment(good)
+			if err != nil {
+				t.Fatal(err)
+			}
+			kept.Origin = good.Origin
+			client := Client{Dir: t.TempDir()}
+			store := &state.Store{Dir: client.Dir}
+			if err := store.SaveEnrollment(kept); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Stage(e); (err == nil) != c.same {
+				t.Errorf("Stage = %v", err)
+			}
+			if got, err := store.LoadEnrollment(); err != nil || got != kept {
+				t.Errorf("what is staged was changed: %v, %v", got, err)
+			}
+		})
+	}
+}
+
 func TestEnrollmentErrorsAreRedacted(t *testing.T) {
 	raw, _ := json.Marshal(fixture(t))
 	for _, wire := range []string{

@@ -973,13 +973,17 @@ func TestLogoutAsksAgainOnceNothingElseCanWrite(t *testing.T) {
 	}
 }
 
+// joinedOnce is the record of a device that one enrollment joined.
+func joinedOnce(t *testing.T, store *state.Store) {
+	t.Helper()
+	mustDo(t, store.StartClaims(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-1"}))
+}
+
 // `6net leave` removes the device everywhere. Where more than one organization
 // or account may hold it, somebody has to say so: a person at a terminal, or
 // --yes. A machine that joined once is asked nothing, as before.
 func TestLeaveConfirmation(t *testing.T) {
-	one := func(t *testing.T, store *state.Store) {
-		mustDo(t, store.StartClaims(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-1"}))
-	}
+	one := joinedOnce
 	two := func(t *testing.T, store *state.Store) {
 		mustDo(t, store.StartClaims(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-1", NetworkID: "network-1"}))
 		addClaim(t, store, state.Claim{Via: state.ViaLogin, EnrollmentID: "enr-2"})
@@ -998,6 +1002,17 @@ func TestLeaveConfirmation(t *testing.T) {
 	}
 	unreadable := func(t *testing.T, store *state.Store) {
 		mustDo(t, os.WriteFile(filepath.Join(store.Dir, "claims.json"), []byte("{"), 0o600))
+	}
+	unreadableStatus := func(t *testing.T, store *state.Store) {
+		mustDo(t, os.WriteFile(filepath.Join(store.Dir, "status.json"), []byte("{"), 0o600))
+	}
+	onlyEnded := func(t *testing.T, store *state.Store) {
+		mustDo(t, store.MarkStopped("t", state.Stopped{At: time.Now()}))
+	}
+	noPlaceOnly := func(t *testing.T, store *state.Store) { mustDo(t, store.MarkNoPlace(time.Now(), "t")) }
+	onlyRevoked := func(t *testing.T, store *state.Store) { mustDo(t, store.MarkRevoked(time.Now(), "t")) }
+	inNone := func(t *testing.T, store *state.Store) {
+		mustDo(t, store.SaveStatus(state.Status{Revision: 3, WrittenAt: time.Now()}))
 	}
 	none := func(*testing.T, *state.Store) {}
 	in := func(n int, revoked bool) func(*testing.T, *state.Store) {
@@ -1024,28 +1039,35 @@ func TestLeaveConfirmation(t *testing.T) {
 		// refused is a script told that nothing was removed, and why.
 		refused bool
 	}{
-		"joined once: nothing to ask":                   {record: one, terminal: true, proceeds: true},
-		"joined once, a script: as before":              {record: one, status: in(1, false), proceeds: true},
-		"no record, one organization, a script":         {record: none, status: in(1, false), proceeds: true},
-		"no record, one organization, a person":         {record: none, status: in(1, false), terminal: true, proceeds: true},
-		"no record and no snapshot, a script":           {record: none, proceeds: true},
-		"no record, two organizations, a script":        {record: none, status: in(2, false), refused: true},
-		"no record, two organizations, --yes":           {record: none, status: in(2, false), yes: true, proceeds: true},
-		"no record, two organizations, a person agrees": {record: none, status: in(2, false), terminal: true, typed: "y\n", proceeds: true, asked: true},
-		"no record, revoked with an old snapshot":       {record: none, status: in(2, true), proceeds: true},
-		"one claim, two organizations, a script":        {record: one, status: in(2, false), refused: true},
-		"two holders, a person says yes":                {record: two, terminal: true, typed: "y\n", proceeds: true, asked: true},
-		"two holders, a person says no":                 {record: two, terminal: true, typed: "n\n", asked: true},
-		"two holders, a person says nothing":            {record: two, terminal: true, typed: "\n", asked: true},
-		"two holders, --yes":                            {record: two, yes: true, terminal: true, proceeds: true},
-		"two holders, a script":                         {record: two, refused: true},
-		"two holders, a script that passes --yes":       {record: two, yes: true, proceeds: true},
-		"an unconfirmed claim, a script":                {record: unconfirmed, refused: true},
-		"an unconfirmed claim, a person says no":        {record: unconfirmed, terminal: true, typed: "n\n", asked: true},
-		"a record begun late, a script":                 {record: begunLate, refused: true},
-		"a record that cannot be read, a script":        {record: unreadable, refused: true},
-		"a record that cannot be read, --yes":           {record: unreadable, yes: true, proceeds: true},
-		"a record that cannot be read, a person agrees": {record: unreadable, terminal: true, typed: "yes\n", proceeds: true, asked: true},
+		"joined once: nothing to ask":                    {record: one, terminal: true, proceeds: true},
+		"joined once, a script: as before":               {record: one, status: in(1, false), proceeds: true},
+		"no record, one organization, a script":          {record: none, status: in(1, false), proceeds: true},
+		"no record, one organization, a person":          {record: none, status: in(1, false), terminal: true, proceeds: true},
+		"no record and no snapshot, a script":            {record: none, refused: true},
+		"no record and no snapshot, --yes":               {record: none, yes: true, proceeds: true},
+		"no record and no snapshot, a person agrees":     {record: none, terminal: true, typed: "y\n", proceeds: true, asked: true},
+		"no record, and one that cannot be read":         {record: none, status: unreadableStatus, refused: true},
+		"no record, and a daemon that only ended":        {record: none, status: onlyEnded, refused: true},
+		"no record, and no place since it was told none": {record: none, status: noPlaceOnly, refused: true},
+		"no record, and in no organization":              {record: none, status: inNone, proceeds: true},
+		"no record, and revoked":                         {record: none, status: onlyRevoked, proceeds: true},
+		"no record, two organizations, a script":         {record: none, status: in(2, false), refused: true},
+		"no record, two organizations, --yes":            {record: none, status: in(2, false), yes: true, proceeds: true},
+		"no record, two organizations, a person agrees":  {record: none, status: in(2, false), terminal: true, typed: "y\n", proceeds: true, asked: true},
+		"no record, revoked with an old snapshot":        {record: none, status: in(2, true), proceeds: true},
+		"one claim, two organizations, a script":         {record: one, status: in(2, false), refused: true},
+		"two holders, a person says yes":                 {record: two, terminal: true, typed: "y\n", proceeds: true, asked: true},
+		"two holders, a person says no":                  {record: two, terminal: true, typed: "n\n", asked: true},
+		"two holders, a person says nothing":             {record: two, terminal: true, typed: "\n", asked: true},
+		"two holders, --yes":                             {record: two, yes: true, terminal: true, proceeds: true},
+		"two holders, a script":                          {record: two, refused: true},
+		"two holders, a script that passes --yes":        {record: two, yes: true, proceeds: true},
+		"an unconfirmed claim, a script":                 {record: unconfirmed, refused: true},
+		"an unconfirmed claim, a person says no":         {record: unconfirmed, terminal: true, typed: "n\n", asked: true},
+		"a record begun late, a script":                  {record: begunLate, refused: true},
+		"a record that cannot be read, a script":         {record: unreadable, refused: true},
+		"a record that cannot be read, --yes":            {record: unreadable, yes: true, proceeds: true},
+		"a record that cannot be read, a person agrees":  {record: unreadable, terminal: true, typed: "yes\n", proceeds: true, asked: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			store := &state.Store{Dir: t.TempDir()}
@@ -1072,6 +1094,30 @@ func TestLeaveConfirmation(t *testing.T) {
 		})
 	}
 
+	t.Run("an install to root dropped what the daemon said", func(t *testing.T) {
+		store := &state.Store{Dir: t.TempDir()}
+		mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred"}))
+		dir, err := os.Open(store.Dir)
+		mustDo(t, err)
+		defer dir.Close()
+		kept := state.Opened(dir, store.Dir)
+		mustDo(t, kept.UpdateAnew(state.UpdateStatus{ManifestURL: "https://releases.example/manifest.json"}))
+		var prompt bytes.Buffer
+		// Whether the install found that the node ran as the service user's until
+		// then, or as root's.
+		for _, mode := range []state.Mode{{NodeID: joinedNode, At: time.Now(), Changed: time.Now()}, {Interface: "6net0", NodeID: joinedNode, At: time.Now()}} {
+			mustDo(t, kept.ModeAnew(mode))
+			if err := confirmLeave(t.Context(), store, false, nil, &prompt, accountDeps{}); err == nil || !strings.Contains(err.Error(), "Which organizations this machine is in is not known: there is no word of it from its daemon, and nothing here records who it was added to.") {
+				t.Fatalf("a script, with %+v: %v", mode, err)
+			}
+		}
+		// Once the daemon has come up and written, one organization is as before.
+		mustDo(t, store.SaveStatus(state.Status{WrittenAt: time.Now(), Organizations: []state.OrgStatus{{Org: "a"}}}))
+		if err := confirmLeave(t.Context(), store, false, nil, &prompt, accountDeps{}); err != nil {
+			t.Fatalf("once it has: %v", err)
+		}
+	})
+
 	t.Run("an unconfirmed claim is said to be one", func(t *testing.T) {
 		store := &state.Store{Dir: t.TempDir()}
 		mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred"}))
@@ -1094,6 +1140,7 @@ func TestLeaveConfirmation(t *testing.T) {
 	t.Run("a nil standard input is a script", func(t *testing.T) {
 		store := &state.Store{Dir: t.TempDir()}
 		mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred"}))
+		joinedOnce(t, store)
 		var prompt bytes.Buffer
 		if err := confirmLeave(t.Context(), store, false, nil, &prompt, accountDeps{}); err != nil {
 			t.Fatalf("a machine that joined once, from a script: %v", err)

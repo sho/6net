@@ -38,6 +38,8 @@ func TestRealSystemdInstallStopsTheDaemonBeforeItsDirectoryIsGiven(t *testing.T)
 		for _, root := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s, to root %t", name, root), func(t *testing.T) {
 				m := machine(t)
+				m.opts.ExpectHeadURL = m.node.HeadURL
+				must(t, os.WriteFile(filepath.Join(m.dir, "tailscale/tailscaled.state"), engineState(t), 0o600))
 				if c.unenrolled {
 					must(t, os.Remove(filepath.Join(m.dir, "node.json")))
 					m.opts.AllowUnenrolled = true
@@ -124,7 +126,9 @@ func TestRealSystemdInstallStopsTheDaemonBeforeItsDirectoryIsGiven(t *testing.T)
 						gave = true
 						must(t, os.Remove(witness))
 						if c.refused && (!c.staged || root) {
-							must(t, os.Link(filepath.Join(m.dir, "node.json"), second))
+							lock := filepath.Join(m.dir, ".watch.lock")
+							must(t, os.WriteFile(lock, nil, 0o600))
+							must(t, os.Link(lock, second))
 						}
 					case line == "systemctl daemon-reload" || line == m.c.start:
 						if pid != "0" || uid == user || !written {

@@ -24,6 +24,7 @@ var makesFiles = map[string]struct {
 	times int
 }{
 	"internal/accountscli/auth.go":                  {"the state directory: the login", 4},
+	"internal/state/anew.go":                        {"the state directory: what an install writes anew", 2},
 	"internal/state/attach.go":                      {"the state directory: the store", 6},
 	"internal/state/exclusive.go":                   {"the state directory: itself", 2},
 	"internal/state/hold.go":                        {"the state directory: the store", 2},

@@ -1559,6 +1559,8 @@ a config that names another.
   says to give this service's own address.
 - A device that joined by signing in holds the origin in the first config it
   is given.
+- A device changed to run as root takes the origin of its first configuration
+  after that.
 
 A tenant whose people sign in somewhere other than `LOGIN_ORIGIN` has a
 `login_origin`: https, or http on this machine.

@@ -14,6 +14,7 @@ import (
 
 	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/terminal"
 )
 
 // ErrUntrustedDirectory is an install refused because the daemon would run as
@@ -148,7 +149,7 @@ type rootsLook struct {
 // notRoots is a path that fails the check, and why.
 type notRoots struct{ path, why string }
 
-func (e *notRoots) Error() string { return e.path + ": " + e.why }
+func (e *notRoots) Error() string { return terminal.Text(e.path) + ": " + e.why }
 
 // secondName is why a file with a second name is refused: whoever can change it
 // there changes it here.

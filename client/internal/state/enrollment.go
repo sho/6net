@@ -83,6 +83,10 @@ var ErrEnrollmentNotAFile = errors.New("the staged enrollment is not a regular f
 // few hundred bytes.
 const maxEnrollment = 64 << 10
 
+// EnrollmentReadable says whether e, as EnrollmentAnew writes it, is one
+// LoadStagedEnrollment reads.
+func EnrollmentReadable(e Enrollment) bool { return fits(e, maxEnrollment) }
+
 // LoadStagedEnrollment is LoadEnrollment for a reader that is not the
 // account the directory belongs to: an install, which runs as root and reads
 // what is staged in the directory of the account the daemon runs as.

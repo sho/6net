@@ -40,7 +40,7 @@ const usage = `6net login [--label NAME] [--accounts-origin URL] [--no-browser] 
 6net status [--json]
 6net update [--check] [--pre]
 6net net check [--json] [--endpoints]
-6net install [--place-binary /usr/local/bin/6net] [--require-ingress-filter | --allow-unfiltered-interface]
+6net install [--place-binary /usr/local/bin/6net] [--expect-head URL] [--require-ingress-filter | --allow-unfiltered-interface]
 6net uninstall
 6net leave [--yes]
 6net version
@@ -73,6 +73,9 @@ gateway is let in. It is the home organization's service unless
 KIND@ORG=/absolute/socket names another, by id or slug: a name of the form of
 an id is read as an id and never as a slug.
 
+On Linux install asks before it runs a device as root that the 6net account has
+kept until now: the device names its own control server. Off a terminal, pass the
+address this machine's network uses with --expect-head.
 On Linux a node in interface mode runs behind the overlay ingress filter.
 --require-ingress-filter (SIXNET_REQUIRE_INGRESS_FILTER) stops it wherever
 the filter is not in place. --allow-unfiltered-interface
@@ -189,7 +192,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	cmd := args[0]
 	f := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	f.SetOutput(io.Discard)
-	var path, origin, dir, place, proxy, proxyPassword, carries string
+	var path, origin, dir, place, head, proxy, proxyPassword, carries string
 	var stage, userspace, iface, asJSON, yes, check, pre, shares, forwards, requireFilter, allowUnfiltered bool
 	const requireFilterUse = "in interface mode, refuse to run without the overlay ingress filter, in every case"
 	const allowUnfilteredUse = "in interface mode, start a joined node without the overlay ingress filter where it cannot be installed, whatever is known of how it last ran"
@@ -229,6 +232,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		f.BoolVar(&pre, "pre", false, "install a pre-release too")
 	case "install":
 		f.StringVar(&place, "place-binary", "", "install a root-owned copy at this absolute path")
+		f.StringVar(&head, "expect-head", "", "the control server this device is to use, for a device the 6net account has kept until now")
 		f.BoolVar(&requireFilter, "require-ingress-filter", false, requireFilterUse)
 		f.BoolVar(&allowUnfiltered, "allow-unfiltered-interface", false, allowUnfilteredUse)
 	case "leave":
@@ -301,7 +305,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 			"--require-ingress-filter (%s) and --allow-unfiltered-interface (%s) are both set: a node runs only behind the overlay ingress filter, or is allowed to run without it, and not both",
 			p.RequireFilterEnv, p.AllowUnfilteredEnv))
 	}
-	svc := sixnet.Service{Product: p, Output: stderr, RequireIngressFilter: requireFilter, AllowUnfilteredInterface: allowUnfiltered}
+	svc := sixnet.Service{Product: p, Output: stderr, ExpectHeadURL: head, RequireIngressFilter: requireFilter, AllowUnfilteredInterface: allowUnfiltered}
 	c := sixnet.Client{Product: p, Interface: !userspace, Socks5: proxy, Socks5PasswordFile: proxyPassword, ForwardShares: shares,
 		RequireIngressFilter: requireFilter, AllowUnfilteredInterface: allowUnfiltered}
 	if forwards {
@@ -345,7 +349,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		}
 		return thisMachine.cleanup(svc)
 	case "install":
-		return installSays(installService(ctx, svc, place))
+		return deps.install(ctx, in, stderr, svc, place)
 	case "uninstall":
 		return deps.uninstallService(ctx, svc)
 	case "leave":
@@ -661,8 +665,9 @@ func networkLabel(n attach.Network) string {
 // and anything else must pass --yes. A script that means to destroy a shared
 // identity says so. A device counts as shared when the record of who it was
 // added to names more than one, when what the daemon last wrote down names
-// more than one organization that holds it, or when the record cannot be read
-// or holds a claim that was never confirmed. An organization holds the device
+// more than one organization that holds it, when the record cannot be read
+// or holds a claim that was never confirmed, or when there is no record and
+// nothing the daemon wrote either. An organization holds the device
 // while its sign-in there has lapsed and while the device has no place: both
 // take the device off the network and remove nothing (state.Status.Holders).
 func confirmLeave(ctx context.Context, store *state.Store, yes bool, in io.Reader, stderr io.Writer, deps accountDeps) error {
@@ -674,7 +679,8 @@ func confirmLeave(ctx context.Context, store *state.Store, yes bool, in io.Reade
 	// What the daemon last wrote down. A device that has been revoked is
 	// nobody's any more, whatever an older snapshot said.
 	organizations, out := 0, 0
-	if last, statusErr := store.LoadStatus(); statusErr == nil && last.State != state.StateRevoked {
+	last, statusErr := store.LoadStatus()
+	if statusErr == nil && last.State != state.StateRevoked {
 		organizations = len(last.Holders())
 		out = organizations - len(last.Organizations)
 	}
@@ -691,10 +697,14 @@ func confirmLeave(ctx context.Context, store *state.Store, yes bool, in io.Reade
 	}
 	switch {
 	case errors.Is(err, state.ErrNoClaims):
-		// An identity from before the record existed. The last config document
-		// is all there is to go on, and one organization in it is a device
-		// that joined once.
-		if organizations <= 1 {
+		// An identity from before the record existed. What a daemon last wrote
+		// down is all there is to go on, and one organization in it is a device
+		// that joined once. Where no daemon has written anything, or an install
+		// has dropped it, or a daemon ended or waits without a configuration
+		// since, nothing says so. A device that was revoked is nobody's.
+		if statusErr != nil || (last.State != state.StateRevoked && organizations == 0 && last.Revision == state.NoRevision) {
+			among = "Which organizations this machine is in is not known: there is no word of it from its daemon"
+		} else if organizations <= 1 {
 			return nil
 		}
 	case err == nil:

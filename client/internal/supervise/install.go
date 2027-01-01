@@ -175,16 +175,30 @@ type Options struct {
 	// set it. On such a machine an enrollment that has run out counts as none, and
 	// so does one on offer that is about to, with no more than a minute left: it is
 	// left where it is, with the bytes, the name and the mode it has, and a line on
-	// Out says that it was not used. One in the state directory goes to the daemon's
-	// account with the directory. Another that is on offer, or is staged, is used as
-	// if the first were not there. Any other is staged as in any install. An
-	// identity that cannot be read is refused with the option as without it.
+	// Out says that it was not used. One in the state directory goes to the service
+	// user with the directory, and is removed where the directory goes to root,
+	// which a line on Out says too.
+	// Another that is on offer, or is staged, is used as if the first were not
+	// there. Any other is staged as in any install. An identity that cannot be read
+	// is refused with the option as without it.
 	//
 	// Install knows nothing of a credential that the program puts in the
 	// directory itself. Where it put a new one in, and BeforeStart was told that
 	// the service is not stopped, it restarts the service once Install has
 	// returned.
 	AllowUnenrolled bool
+	// ExpectHeadURL is the control server that the identity in the state directory
+	// is to name where the daemon is to run as root on one the service user has kept
+	// until now, or on an enrollment that account has kept. An install is refused
+	// there (UnconfirmedHeadError) where it names another, and where this is empty.
+	// Any other install does not read it. See the public package.
+	ExpectHeadURL string
+	// rewrites says that the directory comes from the service user to root, so that
+	// what the install reads in it is written anew (readKept).
+	rewrites bool
+	// prepares says that no install is under way (PrepareDirectories), so that
+	// nothing is removed.
+	prepares bool
 	// Interface installs the daemon to run with a real network interface —
 	// `--interface`, for a person's machine. The daemon then runs as root on
 	// both platforms, so on Linux there is no service user to make. Without
@@ -1086,6 +1100,14 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	} else if err != nil {
 		return fmt.Errorf("%w. Nothing was written, and nothing was stopped", err)
 	}
+	opts.rewrites = goes.gives && opts.Interface
+	if opts.rewrites {
+		waits := newLeases()
+		defer waits.close()
+		if err := opts.noLeases(ctx, waits); err != nil {
+			return err
+		}
+	}
 
 	// An interface daemon on Linux starts behind the overlay ingress filter.
 	// Where there cannot be one, it starts in one case only: it last ran in
@@ -1103,9 +1125,15 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	if opts.Interface && opts.GOOS == "linux" {
 		if err := opts.CheckIngress(opts.Product.TunName); err != nil {
 			name := opts.Product.Name
-			store := &state.Store{Dir: opts.StateDir}
-			_, identityErr := store.LoadNode()
-			ran, evidence := store.RanOnInterface()
+			store := opts.daemons()
+			identity, identityErr := store.LoadNodeInPlace()
+			// What the service user wrote says nothing to root of how it ran.
+			ran, evidence := false, ""
+			if opts.rewrites {
+				ran, evidence = opts.ranAsRoots(ctx, identity.NodeID)
+			} else {
+				ran, evidence = store.RanOnInterface()
+			}
 			because := fmt.Sprintf("last ran in interface mode (%s)", evidence)
 			switch {
 			case opts.RequireIngressFilter:
@@ -1152,7 +1180,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	}
 	if staged != nil {
 		defer staged.offer.close()
-		if err := staged.joinBegun(opts, &state.Store{Dir: opts.StateDir}); err != nil {
+		if err := staged.joinBegun(opts, opts.daemons()); err != nil {
 			return fmt.Errorf("%w. Nothing was written, and nothing was stopped. %s", err, awaitTheJoin)
 		}
 		if err := staged.inTime(judged); err != nil {
@@ -1167,6 +1195,11 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 			if err := unitRunsOn(ctx, opts, runner, p, string(previous)); err != nil {
 				return err
 			}
+		}
+	}
+	if opts.rewrites {
+		if err := judged.toKeep(ctx, staged); err != nil {
+			return err
 		}
 	}
 	// An install that changes what the daemon has in the state directory, or
@@ -2659,7 +2692,7 @@ func configDir(goos, home string) string {
 // supervisor a service that comes up refusing to serve, forever, in a log
 // nobody is reading.
 func settleEnrollment(opts Options) (*staging, error) {
-	daemon := &state.Store{Dir: opts.StateDir}
+	daemon := opts.daemons()
 
 	fromEnv, err := environmentOffer(opts)
 	if err != nil {
@@ -3180,7 +3213,7 @@ func expiresAt(opts Options, enrollmentID string) (expires string, kept bool, er
 // or never presented, is there to be asked. That one was used is the claims
 // record's to say (UsedEnrollmentError), where the daemon keeps a record.
 func firstDate(opts Options, enrollmentID string) (first time.Time, written string, dated bool) {
-	staged, err := (&state.Store{Dir: opts.StateDir}).LoadStagedEnrollment()
+	staged, err := opts.daemons().LoadStagedEnrollment()
 	if err != nil || staged.EnrollmentID != enrollmentID {
 		return time.Time{}, "", false
 	}
@@ -3378,7 +3411,7 @@ func settleReplace(opts Options, node state.Node, fromEnv *offer) (*staging, err
 	// Before either answer: an enrollment that was used already for the
 	// identity that is here is no offer to replace it with, and no reason
 	// to tell anybody to replace it either (UsedEnrollmentError).
-	if used := offered.usedFor(opts, &state.Store{Dir: opts.StateDir}, node); used != nil {
+	if used := offered.usedFor(opts, opts.daemons(), node); used != nil {
 		offered.close()
 		return nil, used
 	}
@@ -3432,6 +3465,9 @@ func offeredEnrollment(opts Options, fromEnv *offer) (*offer, error) {
 		// directory nobody is asking after.
 		return nil, nil
 	}
+	if opts.rewrites && filepath.Clean(source) == filepath.Clean(opts.StateDir) {
+		return opts.offeredInPlace()
+	}
 
 	enrolling, dir, err := loadSourceEnrollment(opts, source)
 	switch {
@@ -3453,6 +3489,28 @@ func offeredEnrollment(opts Options, fromEnv *offer) (*offer, error) {
 		closeDir(dir)
 	}
 	return &offered, nil
+}
+
+// offeredInPlace is offeredEnrollment of a state directory that comes to root from
+// the service user. It is read as what is staged there is, and not as a person's
+// directory: an install that was ended part of the way leaves the directory root's
+// with that account's file in it. One that cannot be read is no offer and goes with
+// the rest, but for an install that was told to replace the identity with it. So is
+// one that other accounts may have written.
+func (o Options) offeredInPlace() (*offer, error) {
+	if info, err := os.Lstat(filepath.Join(o.StateDir, "enrollment.json")); err == nil && info.Mode()&0o022 != 0 && !o.ReplaceIdentity {
+		return nil, nil
+	}
+	staged, err := o.daemons().LoadStagedEnrollment()
+	switch {
+	case state.IsNoEnrollment(err), err != nil && !o.ReplaceIdentity:
+		return nil, nil
+	case err != nil:
+		return nil, err
+	case !unexpired(staged, o.Now()):
+		return nil, nil
+	}
+	return &offer{enrollment: staged, origin: o.StateDir}, nil
 }
 
 // settleRestage decides what to do about material already sitting in the
@@ -3503,13 +3561,18 @@ func settleRestage(opts Options, staged state.Enrollment) (*staging, error) {
 		if opts.passesOver(staged, opts.StateDir) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf(
+		return nil, &ranOutError{fmt.Errorf(
 			"supervise: the staged enrollment in %s expired at %s and %s holds no fresh one — %s",
-			opts.StateDir, staged.ExpiresAt, source, joinAgain(opts.Product))
+			opts.StateDir, terminal.Text(staged.ExpiresAt), source, joinAgain(opts.Product))}
 	}
 
 	return &staging{offer: *offered, over: true, discard: opts.ReplaceIdentity}, nil
 }
+
+// ranOutError is state.ErrNoEnrollment where there is one that has run out.
+type ranOutError struct{ error }
+
+func (e *ranOutError) Is(target error) bool { return target == state.ErrNoEnrollment }
 
 // passesOver reports whether an enrollment for a machine with no identity is
 // nothing to this install, because it has run out or has less than offerMargin

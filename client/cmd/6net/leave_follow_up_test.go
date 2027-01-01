@@ -66,6 +66,7 @@ func TestLeaveAndLogoutFinishWhenOnlyTheResolverWasNotRestored(t *testing.T) {
 		dir := t.TempDir()
 		store := &state.Store{Dir: dir}
 		mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred", Origin: origin.URL}))
+		joinedOnce(t, store)
 
 		code, out, stderr := run6net(t, m, "leave", "--state-dir", dir)
 
@@ -101,6 +102,7 @@ func TestLeaveAndLogoutFinishWhenOnlyTheResolverWasNotRestored(t *testing.T) {
 		dir := t.TempDir()
 		store := &state.Store{Dir: dir}
 		mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred", Origin: refusing.URL}))
+		joinedOnce(t, store)
 
 		code, out, stderr := run6net(t, m, "leave", "--state-dir", dir)
 

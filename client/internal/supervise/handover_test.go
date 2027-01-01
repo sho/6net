@@ -23,11 +23,13 @@ func onLinux(t *testing.T, iface bool) (opts Options, top string) {
 	opts.GOOS, opts.Interface = "linux", iface
 	opts.BinaryPath = rootsBinary(t)
 	opts.CheckIngress = func(string) error { return nil }
+	t.Cleanup(state.AsRootOnLinux(opts.look.owner))
 	return opts, top
 }
 
 // handsOver looks at the directories and gives them as an install does, to
 // whichever account: PrepareDirectories but for what it leaves to an install.
+// Root takes the directory first, and then reads what it keeps of it.
 func handsOver(ctx context.Context, opts Options, runner Runner) error {
 	opts = opts.withDefaults()
 	p, err := platformFor(opts)
@@ -37,12 +39,29 @@ func handsOver(ctx context.Context, opts Options, runner Runner) error {
 	if err := opts.directories(ctx, p, nil); err != nil {
 		return err
 	}
-	return opts.makeDirectories(ctx, runner, p, true)
+	if !opts.Interface {
+		return opts.makeDirectories(ctx, runner, p, true)
+	}
+	if err := opts.makeStateDir(ctx, runner, p, true); err != nil {
+		return err
+	}
+	taking, err := opts.take(ctx, runner, nil)
+	if err != nil || taking == nil {
+		return err
+	}
+	defer taking.close()
+	if taking.gives {
+		if taking.keeps, err = opts.readKept(taking.g.d, taking.dir, nil, taking.from, true); err != nil {
+			return err
+		}
+	}
+	return taking.finish()
 }
 
 // belongs makes paths an account's.
 func belongs(uid uint32, paths ...string) {
 	for _, path := range paths {
+		keepInode(path)
 		given[fileAt(path)] = uid
 	}
 }
@@ -62,17 +81,26 @@ func TestTheStateDirectoryOnLinuxIsOneTheDaemonsAccountMayHave(t *testing.T) {
 	const (
 		third   = "it is owned by uid 65534, which is neither root nor 6net"
 		copied  = third + ". If you trust what it holds, have root copy it into a new directory (cp -R) and use that one"
+		inRoots = third + ". Remove it, or make it root's if you know what it holds"
 		above   = "it is owned by uid 65534, not root, so that account could change it"
 		theirs  = "it is owned by uid 4242, not root, so that account could change it"
 		written = "writable by accounts other than root"
 		linked  = "it is a symbolic link, where there has to be a directory or nothing. Put the directory itself there"
 		second  = "the file has another name as well, in a place that is not known"
+
+		secondLock   = second + ". Remove it with no program running on the directory: each makes its own"
+		linkedState  = "is a symbolic link, and a node with an interface starts only where that is a plain file"
+		linkedFile   = "it is a symbolic link, where there has to be a file or nothing. Put the file itself there"
+		notAFile     = "it is not a regular file, where there has to be one or nothing"
+		linkedEngine = "is a symbolic link, and a node with an interface starts only where that is a directory"
 	)
 	// refused is what the refusal says for a daemon that is root, and for one
-	// that is the service user. Empty is taken.
-	type refused struct{ root, user string }
-	both := func(why string) refused { return refused{why, why} }
+	// that is the service user. Empty is taken. start is what root's daemon says
+	// at its start of a directory in which nothing is the service user's.
+	type refused struct{ root, user, start string }
+	both := func(why string) refused { return refused{root: why, user: why} }
 	status := func(o *Options) string { return filepath.Join(o.StateDir, "status.json") }
+	claims := func(o *Options) string { return filepath.Join(o.StateDir, "claims.json") }
 	engine := func(o *Options) string { return filepath.Join(o.StateDir, state.TSNetDir) }
 	for name, c := range map[string]struct {
 		refused
@@ -142,7 +170,7 @@ func TestTheStateDirectoryOnLinuxIsOneTheDaemonsAccountMayHave(t *testing.T) {
 			belongs(person, filepath.Join(top, "lib"))
 			return filepath.Join(top, "lib")
 		}},
-		"with a state file of a third account's": {both(third), func(t *testing.T, o *Options, top string) string {
+		"with a state file of a third account's": {refused{root: inRoots, user: third}, func(t *testing.T, o *Options, top string) string {
 			belongs(person, status(o))
 			return status(o)
 		}},
@@ -150,21 +178,52 @@ func TestTheStateDirectoryOnLinuxIsOneTheDaemonsAccountMayHave(t *testing.T) {
 			belongs(serviceUID, status(o))
 			return ""
 		}},
-		"with a state file that is a link of root's": {arrange: func(t *testing.T, o *Options, top string) string {
+		"with a state file that is a link of root's": {refused{start: linkedState}, func(t *testing.T, o *Options, top string) string {
 			replace(t, status(o), filepath.Join(top, "anything"))
-			return ""
+			return status(o)
 		}},
-		"with a state file that is a link of the service user's": {refused{root: "it is a symbolic link owned by uid 4242, not root, so that account could repoint it"}, func(t *testing.T, o *Options, top string) string {
+		// Anything of that account's makes the directory one that comes from it.
+		"with a state file that is a link of the service user's": {arrange: func(t *testing.T, o *Options, top string) string {
 			replace(t, status(o), filepath.Join(top, "anything"))
 			belongs(serviceUID, status(o))
 			return status(o)
 		}},
-		"the service user's, with a state file that is a link of root's": {refused{root: "it is a symbolic link in a directory that is 6net's, and that account may have put it there"}, func(t *testing.T, o *Options, top string) string {
+		"with a link of the service user's beside the engine's state": {arrange: func(t *testing.T, o *Options, top string) string {
+			link := filepath.Join(engine(o), "link")
+			must(t, os.Symlink(filepath.Join(top, "anything"), link))
+			belongs(serviceUID, link)
+			return link
+		}},
+		// What comes from that account is removed, or is a file the install
+		// reads, which is a plain one.
+		"the service user's, with a state file that is a link of root's": {arrange: func(t *testing.T, o *Options, top string) string {
 			replace(t, status(o), filepath.Join(top, "anything"))
 			belongs(serviceUID, o.StateDir)
-			return status(o)
+			return ""
 		}},
-		"with a link of root's for the engine's directory": {refused{root: linked}, func(t *testing.T, o *Options, top string) string {
+		"the service user's, with a record that is a link of root's": {refused{root: linkedFile}, func(t *testing.T, o *Options, top string) string {
+			replace(t, claims(o), filepath.Join(top, "anything"))
+			belongs(serviceUID, o.StateDir)
+			return claims(o)
+		}},
+		"the service user's, with a record that is a pipe": {refused{root: notAFile}, func(t *testing.T, o *Options, top string) string {
+			must(t, unix.Mkfifo(claims(o), 0o600))
+			belongs(serviceUID, o.StateDir, claims(o))
+			return claims(o)
+		}},
+		"the service user's, with a directory for a record": {refused{root: notAFile}, func(t *testing.T, o *Options, top string) string {
+			must(t, os.Mkdir(claims(o), 0o700))
+			belongs(serviceUID, o.StateDir, claims(o))
+			return claims(o)
+		}},
+		"the service user's, with a lock file with a second name": {refused{root: secondLock}, func(t *testing.T, o *Options, top string) string {
+			at := filepath.Join(o.StateDir, ".watch.lock")
+			must(t, os.WriteFile(at, nil, 0o600))
+			must(t, os.Link(at, filepath.Join(top, "second")))
+			belongs(serviceUID, o.StateDir, at)
+			return at
+		}},
+		"with a link of root's for the engine's directory": {refused{start: linkedEngine}, func(t *testing.T, o *Options, top string) string {
 			must(t, os.Rename(engine(o), filepath.Join(top, "engine")))
 			must(t, os.Symlink(filepath.Join(top, "engine"), engine(o)))
 			return engine(o)
@@ -175,11 +234,23 @@ func TestTheStateDirectoryOnLinuxIsOneTheDaemonsAccountMayHave(t *testing.T) {
 			belongs(serviceUID, engine(o))
 			return engine(o)
 		}},
-		"with a link of root's for the engine's directory, to nothing": {refused{root: linked}, func(t *testing.T, o *Options, top string) string {
+		"the service user's, with a link for the engine's directory": {refused{root: linked}, func(t *testing.T, o *Options, top string) string {
+			must(t, os.Rename(engine(o), filepath.Join(top, "engine")))
+			must(t, os.Symlink(filepath.Join(top, "engine"), engine(o)))
+			belongs(serviceUID, o.StateDir, engine(o))
+			return engine(o)
+		}},
+		"with a link of root's for the engine's directory, to nothing": {refused{start: linkedEngine}, func(t *testing.T, o *Options, top string) string {
 			replace(t, engine(o), filepath.Join(top, "nothing"))
 			return engine(o)
 		}},
-		"with a file for the engine's directory": {refused{root: "it is not a directory, where there has to be one or nothing"}, func(t *testing.T, o *Options, top string) string {
+		"the service user's, with a file for the engine's directory": {refused{root: "it is not a directory, where there has to be one or nothing"}, func(t *testing.T, o *Options, top string) string {
+			must(t, os.RemoveAll(engine(o)))
+			must(t, os.WriteFile(engine(o), nil, 0o600))
+			belongs(serviceUID, o.StateDir, engine(o))
+			return engine(o)
+		}},
+		"with a file for the engine's directory": {refused{start: "is a plain file, and a node with an interface starts only where that is a directory"}, func(t *testing.T, o *Options, top string) string {
 			must(t, os.RemoveAll(engine(o)))
 			must(t, os.WriteFile(engine(o), nil, 0o600))
 			return engine(o)
@@ -192,22 +263,21 @@ func TestTheStateDirectoryOnLinuxIsOneTheDaemonsAccountMayHave(t *testing.T) {
 			must(t, os.Symlink(top, filepath.Join(engine(o), "link")))
 			return ""
 		}},
-		"with an engine's directory of the service user's, and a link of root's in it": {refused{root: "it is a symbolic link in a directory that is 6net's, and that account may have put it there"}, func(t *testing.T, o *Options, top string) string {
-			at := filepath.Join(engine(o), "link")
-			must(t, os.Symlink(top, at))
+		"with an engine's directory of the service user's, and a link of root's in it": {arrange: func(t *testing.T, o *Options, top string) string {
+			must(t, os.Symlink(top, filepath.Join(engine(o), "link")))
 			belongs(serviceUID, engine(o))
-			return at
+			return ""
 		}},
-		"with a state file everybody can write": {refused{root: written}, func(t *testing.T, o *Options, top string) string {
+		"with a state file everybody can write": {refused{start: "may be written by more than root (mode 0666)"}, func(t *testing.T, o *Options, top string) string {
 			must(t, os.Chmod(status(o), 0o666))
 			return status(o)
 		}},
-		"with a state file that is a pipe": {refused{root: "it is not a regular file, where there has to be one or nothing"}, func(t *testing.T, o *Options, top string) string {
+		"with a state file that is a pipe": {refused{start: "is a pipe, and a node with an interface starts only where that is a plain file"}, func(t *testing.T, o *Options, top string) string {
 			at := filepath.Join(o.StateDir, state.Names()[len(state.Names())-1])
 			must(t, unix.Mkfifo(at, 0o600))
 			return at
 		}},
-		"with a directory for a state file": {refused{root: "it is not a regular file, where there has to be one or nothing"}, func(t *testing.T, o *Options, top string) string {
+		"with a directory for a state file": {refused{start: "is a directory, and a node with an interface starts only where that is a plain file"}, func(t *testing.T, o *Options, top string) string {
 			must(t, os.Remove(status(o)))
 			must(t, os.Mkdir(status(o), 0o700))
 			return status(o)
@@ -217,27 +287,27 @@ func TestTheStateDirectoryOnLinuxIsOneTheDaemonsAccountMayHave(t *testing.T) {
 			must(t, os.Link(status(o), filepath.Join(top, "second")))
 			return status(o)
 		}},
-		"with a file of the service user's with a second name": {refused{root: second}, func(t *testing.T, o *Options, top string) string {
+		"with a file of the service user's with a second name": {arrange: func(t *testing.T, o *Options, top string) string {
 			must(t, os.Link(status(o), filepath.Join(top, "second")))
 			belongs(serviceUID, status(o))
-			return status(o)
+			return ""
 		}},
-		"the service user's, with a file of root's with a second name": {both(second), func(t *testing.T, o *Options, top string) string {
+		"the service user's, with a file of root's with a second name": {refused{user: second}, func(t *testing.T, o *Options, top string) string {
 			must(t, os.Link(status(o), filepath.Join(top, "second")))
 			belongs(serviceUID, o.StateDir)
 			return status(o)
 		}},
-		"with an engine's directory of the service user's, and a file of root's in it with a second name": {both(second), func(t *testing.T, o *Options, top string) string {
+		"with an engine's directory of the service user's, and a file of root's in it with a second name": {refused{user: second}, func(t *testing.T, o *Options, top string) string {
 			must(t, os.Link(filepath.Join(engine(o), "tailscaled.state"), filepath.Join(top, "second")))
 			belongs(serviceUID, engine(o))
 			return filepath.Join(engine(o), "tailscaled.state")
 		}},
-		"with an engine's file of a third account's": {both(third), func(t *testing.T, o *Options, top string) string {
+		"with an engine's file of a third account's": {refused{root: inRoots, user: third}, func(t *testing.T, o *Options, top string) string {
 			at := filepath.Join(engine(o), "profile-data/1/some")
 			belongs(person, at)
 			return at
 		}},
-		"with an engine's directory of a third account's": {both(third), func(t *testing.T, o *Options, top string) string {
+		"with an engine's directory of a third account's": {refused{root: inRoots, user: third}, func(t *testing.T, o *Options, top string) string {
 			belongs(person, filepath.Join(engine(o), "profile-data"))
 			return filepath.Join(engine(o), "profile-data")
 		}},
@@ -268,6 +338,10 @@ func TestTheStateDirectoryOnLinuxIsOneTheDaemonsAccountMayHave(t *testing.T) {
 				if iface {
 					why, says = c.root, "supervise: the daemon this installs runs as root, and its state directory must be one only root can change: "
 				}
+				starts := iface && c.start != "" // What the daemon's own start says.
+				if starts {
+					why = c.start
+				}
 				changed := 0
 				give := opts.look.give
 				opts.look.give = func(f *os.File, uid, gid int) error { changed++; return give(f, uid, gid) }
@@ -291,12 +365,19 @@ func TestTheStateDirectoryOnLinuxIsOneTheDaemonsAccountMayHave(t *testing.T) {
 					if got := whose(t, opts, opts.StateDir); got != want {
 						t.Errorf("the state directory is uid %d's, want %d", got, want)
 					}
+					if iface {
+						must(t, state.CheckRootsStart(opts.StateDir, ""))
+					}
 					return
 				}
 				if !errors.Is(asked, ErrUntrustedDirectory) || errors.Is(asked, ErrDirectoryUnread) {
 					t.Fatalf("CheckDirectories = %v, want ErrUntrustedDirectory", asked)
 				}
-				if got := asked.Error(); !strings.HasPrefix(got, says+path+": ") || !strings.HasSuffix(got, why) {
+				if got := asked.Error(); starts {
+					if !errors.Is(asked, state.ErrStateNotRoots) || !strings.HasPrefix(got, path+" "+why) {
+						t.Errorf("CheckDirectories says\n%s\nwant\n%s %s…", got, path, why)
+					}
+				} else if !strings.HasPrefix(got, says+path+": ") || !strings.HasSuffix(got, why) {
 					t.Errorf("CheckDirectories says\n%s\nwant\n%s%s: … %s", got, says, path, why)
 				}
 				if err := PrepareDirectories(t.Context(), prepared, runner); !errors.Is(err, ErrUntrustedDirectory) || err.Error() != asked.Error() {
@@ -382,64 +463,83 @@ func mixed(t *testing.T, opts Options, top string) {
 
 const unfinished = ".node.json.4021"
 
-// What is given is everything of this program's that is root's or the service
-// user's, however deep. Links, a third account's things with what is in them, and a file with
-// a second name are left, and a line says so of each. To root the directory goes
-// first, and to the service user it goes last: while anything in it is looked
-// at and changed, it is root's.
+// What the service user is given is everything of this program's that is root's,
+// however deep. Links, a third account's things with what is in them, and a file
+// with a second name are left, and a line says so of each. The directory goes
+// last: while anything in it is looked at and changed, it is root's.
 func TestTheStateDirectoryIsGivenWithWhatIsInIt(t *testing.T) {
-	for _, iface := range []bool{true, false} {
-		t.Run(fmt.Sprintf("interface %t", iface), func(t *testing.T) {
-			opts, top := onLinux(t, iface)
-			mixed(t, opts, top)
-			from, to, name := uint32(0), uint32(serviceUID), "6net"
-			if iface {
-				from, to, name = serviceUID, 0, "root"
-				belongs(serviceUID, append(strings.Split(everything(t, opts.StateDir), "\n"), opts.StateDir)...)
-			}
-			in := func(name string) string { return filepath.Join(opts.StateDir, name) }
-			belongs(person, in("accounts/person"), in("accounts/theirs"))
-			names := gives(t, &opts)
-			out := &strings.Builder{}
-			opts.Out = out
+	opts, top := onLinux(t, false)
+	mixed(t, opts, top)
+	in := func(name string) string { return filepath.Join(opts.StateDir, name) }
+	belongs(person, in("accounts/person"), in("accounts/theirs"))
+	names := gives(t, &opts)
+	out := &strings.Builder{}
+	opts.Out = out
 
-			if err := handsOver(t.Context(), opts, &fakeRunner{}); err != nil {
-				t.Fatalf("handsOver = %v", err)
-			}
-			order := *names
-			want := []string{".", ".status.json.77", "accounts", "accounts/auth.json", "accounts/deep", "accounts/deep/file", "status.json", "tailscale", "tailscale/profile-data",
-				"tailscale/profile-data/1", "tailscale/profile-data/1/some", "tailscale/tailscaled.state"}
-			got := slices.Sorted(slices.Values(order))
-			if !slices.Equal(got, want) {
-				t.Errorf("gave %q\nwant %q", got, want)
-			}
-			for _, name := range want[1:] {
-				parent := slices.Index(order, filepath.Dir(name))
-				if child := slices.Index(order, name); (parent < child) != iface {
-					t.Errorf("%s was given at %d and the directory it is in at %d, to %s", name, child, parent, map[bool]string{true: "root", false: "the service user"}[iface])
-				}
-			}
-			for path, uid := range map[string]uint32{"accounts/person": person, "accounts/theirs": person, "accounts/theirs/deep/file": from, unfinished: from, "accounts/link": from, "accounts/deep/file": to} {
-				if got := whose(t, opts, in(path)); got != uid {
-					t.Errorf("%s is uid %d's, want %d", path, got, uid)
-				}
-			}
-			said := leftLines(opts, name, map[string]string{
-				unfinished:        "it has another name as well",
-				"accounts/person": "it is owned by uid 65534",
-				"accounts/theirs": "it is a directory owned by uid 65534, and nothing in it was given either",
-				"accounts/link":   "it is a symbolic link",
-			})
-			if got := sortedLines(out.String()); !slices.Equal(got, said) {
-				t.Errorf("it said:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(said, "\n"))
-			}
+	if err := handsOver(t.Context(), opts, &fakeRunner{}); err != nil {
+		t.Fatalf("handsOver = %v", err)
+	}
+	order := *names
+	want := []string{".", ".status.json.77", "accounts", "accounts/auth.json", "accounts/deep", "accounts/deep/file", "status.json", "tailscale", "tailscale/profile-data",
+		"tailscale/profile-data/1", "tailscale/profile-data/1/some", "tailscale/tailscaled.state"}
+	got := slices.Sorted(slices.Values(order))
+	if !slices.Equal(got, want) {
+		t.Errorf("gave %q\nwant %q", got, want)
+	}
+	for _, name := range want[1:] {
+		if child, parent := slices.Index(order, name), slices.Index(order, filepath.Dir(name)); parent < child {
+			t.Errorf("%s was given at %d and the directory it is in at %d", name, child, parent)
+		}
+	}
+	for path, uid := range map[string]uint32{"accounts/person": person, "accounts/theirs": person, "accounts/theirs/deep/file": 0, unfinished: 0, "accounts/link": 0, "accounts/deep/file": serviceUID} {
+		if got := whose(t, opts, in(path)); got != uid {
+			t.Errorf("%s is uid %d's, want %d", path, got, uid)
+		}
+	}
+	said := leftLines(opts, "6net", map[string]string{
+		unfinished:        "it has another name as well",
+		"accounts/person": "it is owned by uid 65534",
+		"accounts/theirs": "it is a directory owned by uid 65534, and nothing in it was given either",
+		"accounts/link":   "it is a symbolic link",
+	})
+	if got := sortedLines(out.String()); !slices.Equal(got, said) {
+		t.Errorf("it said:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(said, "\n"))
+	}
 
-			// What is right already is not touched.
-			*names = nil
-			if err := handsOver(t.Context(), opts, &fakeRunner{}); err != nil || len(*names) != 0 {
-				t.Errorf("handsOver again = %v, and gave %q", err, *names)
-			}
-		})
+	// What is right already is not touched.
+	*names = nil
+	if err := handsOver(t.Context(), opts, &fakeRunner{}); err != nil || len(*names) != 0 {
+		t.Errorf("handsOver again = %v, and gave %q", err, *names)
+	}
+}
+
+// Root is given the directory alone. With no identity in it and no enrollment,
+// what is this program's there is removed, whatever it is and whatever is below
+// it, and a line says so. What is outside that a name there leads to stays.
+func TestRootTakesTheDirectoryWithNothingInIt(t *testing.T) {
+	opts, top := onLinux(t, true)
+	mixed(t, opts, top)
+	in := func(name string) string { return filepath.Join(opts.StateDir, name) }
+	belongs(serviceUID, append(strings.Split(everything(t, opts.StateDir), "\n"), opts.StateDir)...)
+	belongs(person, in("accounts/person"), in("accounts/theirs"))
+	must(t, os.Symlink(top, in(state.TSNetDir+"/link")))
+	names, out := gives(t, &opts), &strings.Builder{}
+	opts.Out = out
+
+	must(t, handsOver(t.Context(), opts, &fakeRunner{}))
+	if left, err := os.ReadDir(opts.StateDir); err != nil || len(left) != 0 || strings.Join(*names, " ") != "." {
+		t.Errorf("gave %q, and there is %v, %v, want the directory given and nothing in it", *names, left, err)
+	}
+	if _, err := os.Lstat(filepath.Join(top, "second")); err != nil {
+		t.Errorf("the other name of a file in it: %v", err)
+	}
+	if want := "removed the login in " + in(state.LoginDir) + ", which was the 6net account's: log in again as root\n" +
+		"dropped what this program had kept there: status.json, tailscale\n"; out.String() != want {
+		t.Errorf("it said\n%s\nwant\n%s", out, want)
+	}
+	*names = nil
+	if err := handsOver(t.Context(), opts, &fakeRunner{}); err != nil || len(*names) != 0 {
+		t.Errorf("handsOver again = %v, and gave %q", err, *names)
 	}
 }
 
@@ -547,23 +647,28 @@ func TestWhatIsLeftIsCountedWhereTheGivingFails(t *testing.T) {
 		for i := range mostLeft + 2 {
 			must(t, os.Symlink("anywhere", filepath.Join(opts.StateDir, state.LoginDir, fmt.Sprintf("link-%d", i))))
 		}
-		// To the service user the directory goes last, and to root a state file
-		// goes after the login.
-		last := opts.StateDir
-		if iface {
-			last = filepath.Join(opts.StateDir, "status.json")
-			belongs(serviceUID, append(strings.Split(everything(t, opts.StateDir), "\n"), opts.StateDir)...)
-		}
-		out := &strings.Builder{}
+		out, want := &strings.Builder{}, error(unix.EIO)
 		opts.Out = out
+		if iface {
+			// Root's own login, with links of a third account's, in a directory
+			// root's daemon then does not start on.
+			want = ErrUntrustedDirectory
+			for i := range mostLeft + 2 {
+				belongs(person, filepath.Join(opts.StateDir, state.LoginDir, fmt.Sprintf("link-%d", i)))
+			}
+			opts.handing = func(context.Context, Runner, string, string) error {
+				return os.Chmod(filepath.Join(opts.StateDir, "status.json"), 0o666)
+			}
+		}
+		// To the service user the directory goes last.
 		opts.look.give = func(f *os.File, uid, gid int) error {
-			if f.Name() == last {
+			if f.Name() == opts.StateDir {
 				return unix.EIO
 			}
 			return nil
 		}
-		if err := handsOver(t.Context(), opts, &fakeRunner{}); !errors.Is(err, unix.EIO) {
-			t.Fatalf("interface %t: handsOver = %v, want EIO", iface, err)
+		if err := handsOver(t.Context(), opts, &fakeRunner{}); !errors.Is(err, want) {
+			t.Fatalf("interface %t: handsOver = %v, want %v", iface, err, want)
 		}
 		if !strings.HasSuffix(out.String(), "\nleft the same way, and not named here: 2 more\n") {
 			t.Errorf("interface %t: it said:\n%s", iface, out)
@@ -682,8 +787,12 @@ func TestAnotherProgramsNamesAreLeftAsTheyAre(t *testing.T) {
 					t.Fatalf("handsOver = %v", err)
 				}
 				opts.look.owner = was
-				if want := []string{".", "status.json", "tailscale", "tailscale/profile-data", "tailscale/profile-data/1",
-					"tailscale/profile-data/1/some", "tailscale/tailscaled.state"}; !slices.Equal(slices.Sorted(slices.Values(*gave)), want) {
+				want := []string{".", "status.json", "tailscale", "tailscale/profile-data", "tailscale/profile-data/1",
+					"tailscale/profile-data/1/some", "tailscale/tailscaled.state"}
+				if iface {
+					want = want[:1] // What is in it is removed.
+				}
+				if !slices.Equal(slices.Sorted(slices.Values(*gave)), want) {
 					t.Errorf("gave %q\nwant %q", *gave, want)
 				}
 				asTheyWere()
@@ -741,7 +850,10 @@ func TestANameThatIsGoneIsSkipped(t *testing.T) {
 						dir := filepath.Join(opts.StateDir, where)
 						must(t, os.MkdirAll(dir, 0o700))
 						if iface {
-							belongs(serviceUID, opts.StateDir, dir)
+							belongs(serviceUID, opts.StateDir)
+						}
+						if iface && where != "accounts/42" { // One of that account's would say enough.
+							belongs(serviceUID, dir)
 						}
 						// Whichever is come to first, the other was listed.
 						one, other := filepath.Join(dir, ".node.json.1"), filepath.Join(dir, ".node.json.2")
@@ -902,32 +1014,34 @@ func TestAnInstallLooksAtAndGivesTheDirectoryItHolds(t *testing.T) {
 	}
 }
 
-// A directory of the engine's that was the service user's is looked at once
-// more when it is root's: what that account put in it last is found then, and
-// the next time.
-func TestWhatTheServiceUserPutThereLastIsFound(t *testing.T) {
-	opts, top := onLinux(t, true)
-	engines := filepath.Join(opts.StateDir, state.TSNetDir)
-	belongs(serviceUID, opts.StateDir, engines)
-	elsewhere, late := filepath.Join(top, "elsewhere"), filepath.Join(engines, "late")
-	must(t, os.WriteFile(elsewhere, nil, 0o600))
-	give := opts.look.give
-	opts.look.give = func(f *os.File, uid, gid int) error {
+// The engine's directory is the service user's until root has it, and what that
+// account puts in it last is gone from it after, whatever it leads to. What it
+// led to is as it was.
+func TestWhatTheServiceUserPutThereLastIsGone(t *testing.T) {
+	m := changes(t)
+	top, engines := filepath.Dir(m.opts.StateDir), filepath.Join(m.opts.StateDir, state.TSNetDir)
+	elsewhere := filepath.Join(top, "elsewhere")
+	must(t, os.Mkdir(elsewhere, 0o700))
+	must(t, os.WriteFile(filepath.Join(elsewhere, "file"), []byte("another's"), 0o604))
+	give, last := m.opts.look.give, 0
+	m.opts.look.give = func(f *os.File, uid, gid int) error {
 		if f.Name() == engines {
-			must(t, os.Link(elsewhere, late))
+			last++
+			must(t, os.Link(filepath.Join(elsewhere, "file"), filepath.Join(engines, "late")))
+			must(t, os.Symlink(elsewhere, filepath.Join(engines, "later")))
+			replace(t, filepath.Join(engines, "tailscaled.state"), filepath.Join(elsewhere, "file"))
 		}
 		return give(f, uid, gid)
 	}
-	// And the next time too: the directory is the service user's again.
-	for range 2 {
-		err := handsOver(t.Context(), opts, &fakeRunner{})
-		if !errors.Is(err, ErrUntrustedDirectory) {
-			t.Fatalf("handsOver = %v, want ErrUntrustedDirectory", err)
-		}
-		says(t, err, late+": the file has another name as well, in a place that is not known")
-		if got := whose(t, opts, opts.StateDir); got != serviceUID {
-			t.Errorf("the state directory is uid %d's, want it given back", got)
-		}
+	must(t, Install(t.Context(), m.opts, m.runner))
+	m.finished(t)
+	names, err := os.ReadDir(engines)
+	if last != 1 || err != nil || len(names) != 1 || names[0].Name() != "tailscaled.state" || !names[0].Type().IsRegular() {
+		t.Errorf("given %d times, and the engine's directory has %v, %v, want its state file alone", last, names, err)
+	}
+	info, err := os.Stat(filepath.Join(elsewhere, "file"))
+	if got := read(t, filepath.Join(elsewhere, "file")); err != nil || got != "another's" || info.Mode().Perm() != 0o604 {
+		t.Errorf("what it led to is %q, %v, %v", got, info, err)
 	}
 }
 
@@ -998,11 +1112,12 @@ func TestWhatTheServiceUserDidLastIsRefusedEveryTime(t *testing.T) {
 		"everybody can write the directory": {func(t *testing.T, o Options, top string) {
 			must(t, os.Chmod(o.StateDir, 0o777))
 		}, "writable by accounts other than root"},
-		"a link of root's moved to a daemon's name": {func(t *testing.T, o Options, top string) {
-			replace(t, filepath.Join(o.StateDir, "status.json"), top)
-		}, "it is a symbolic link in a directory that is 6net's"},
-		"a file of root's with a second name": {func(t *testing.T, o Options, top string) {
-			must(t, os.Link(filepath.Join(o.StateDir, "status.json"), filepath.Join(top, "second")))
+		"a link for the identity": {func(t *testing.T, o Options, top string) {
+			replace(t, filepath.Join(o.StateDir, "node.json"), top)
+		}, "it is a symbolic link, where there has to be a file or nothing"},
+		"a lock file with a second name": {func(t *testing.T, o Options, top string) {
+			must(t, os.WriteFile(filepath.Join(o.StateDir, ".watch.lock"), nil, 0o600))
+			must(t, os.Link(filepath.Join(o.StateDir, ".watch.lock"), filepath.Join(top, "second")))
 		}, "the file has another name as well"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1221,7 +1336,11 @@ func TestWhatCouldNotBeGivenIsAnError(t *testing.T) {
 	for _, iface := range []bool{true, false} {
 		opts, _ := onLinux(t, iface)
 		opts.handing = nil
+		some := "some"
 		if iface {
+			// The lock files are all that root is given of what is in it.
+			some = ".watch.lock"
+			must(t, os.WriteFile(filepath.Join(opts.StateDir, some), nil, 0o600))
 			belongs(serviceUID, append(strings.Split(everything(t, opts.StateDir), "\n"), opts.StateDir)...)
 		}
 		names := gives(t, &opts)
@@ -1232,7 +1351,7 @@ func TestWhatCouldNotBeGivenIsAnError(t *testing.T) {
 		}
 		give := opts.look.give
 		opts.look.give = func(f *os.File, uid, gid int) error {
-			if filepath.Base(f.Name()) == "some" {
+			if filepath.Base(f.Name()) == some {
 				return &os.PathError{Op: "chown", Path: f.Name(), Err: unix.EPERM}
 			}
 			return give(f, uid, gid)
@@ -1270,7 +1389,8 @@ func TestAGivingThatFailsPartWaySaysSo(t *testing.T) {
 			}
 		}
 	}
-	inside := fails(func(name string, _ int) bool { return name == "some" })
+	// Of what is in it root is given the lock files alone.
+	inside := fails(func(name string, _ int) bool { return name == ".watch.lock" })
 	refuses := func(t *testing.T, o *Options) {
 		o.handing = func(context.Context, Runner, string, string) error {
 			belongs(person, filepath.Join(o.StateDir, "status.json"))
@@ -1292,7 +1412,7 @@ func TestAGivingThatFailsPartWaySaysSo(t *testing.T) {
 		"to root, something in it":                        {iface: true, how: inside, want: true},
 		"to root, something in a directory that is its":   {iface: true, roots: true, how: inside, want: true},
 		"to root, the directory itself":                   {iface: true, how: fails(func(name string, _ int) bool { return name == "6net" })},
-		"to root, and the directory cannot be given back": {iface: true, how: fails(func(name string, uid int) bool { return name == "some" || name == "6net" && uid != 0 })},
+		"to root, and the directory cannot be given back": {iface: true, how: fails(func(name string, uid int) bool { return name == ".watch.lock" || name == "6net" && uid != 0 })},
 		"to root, and a path in it is refused":            {iface: true, refused: true, how: refuses},
 		"to root, a path in it is refused, and the directory cannot be given back": {iface: true, refused: true, how: func(t *testing.T, o *Options) {
 			refuses(t, o)
@@ -1302,6 +1422,7 @@ func TestAGivingThatFailsPartWaySaysSo(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			opts, _ := onLinux(t, c.iface)
 			if c.iface {
+				must(t, os.WriteFile(filepath.Join(opts.StateDir, ".watch.lock"), nil, 0o600))
 				belongs(serviceUID, strings.Split(everything(t, opts.StateDir), "\n")...)
 				if c.roots {
 					belongs(0, opts.StateDir)

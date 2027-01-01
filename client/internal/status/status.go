@@ -262,6 +262,11 @@ func load(store *state.Store, now time.Time) (Snapshot, error) {
 		snapshot.State = Unreadable
 		return snapshot, nil
 	case state.IsNoStatus(err):
+		// An install may have kept where a release is told of (state.UpdateAnew),
+		// which is all such a file says. One that cannot be read says nothing.
+		if update, err := store.LoadUpdate(); err == nil {
+			snapshot.Update = advert.Sound(update)
+		}
 		return snapshot, nil
 	case err != nil:
 		return Snapshot{}, err

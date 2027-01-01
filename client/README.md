@@ -1696,9 +1696,9 @@ what belongs to another account is not taken over. To put it right:
 
 ### The daemon's directories on Linux
 
-Root's install gives the state directory, and the client's own files in it, to
-the account the daemon runs as: to root with an interface, which is how
-`6net install` installs it, and to the service user (`6net`) without one, as a
+Root's install sees that the state directory, and the client's own files in it,
+are the account's the daemon runs as: root's with an interface, which is how
+`6net install` installs it, and the service user's (`6net`) without one, as a
 program that embeds the client may install it. So it takes only a state
 directory that is that account's to have. It looks before it writes or stops
 anything, and again as it gives the directory.
@@ -1706,28 +1706,31 @@ anything, and again as it gives the directory.
 - **A daemon that runs as root.** Every directory on the way, from `/` down,
   belongs to root and can be written by nobody else. The state directory is
   missing, or belongs to root or to the service user and can be written by
-  nobody else. The same is asked of the files `6net` keeps its state in and of
-  everything under `tailscale`. One that is a symbolic link has to belong to
-  root, and may not be in a directory that belongs to the service user.
-  `tailscale` is the directory itself or is missing: a symbolic link by that
-  name is refused, whoever it belongs to.
+  nobody else, and the files `6net` keeps its state in and everything under
+  `tailscale` belong to one of the two. Where all of it is root's, the install
+  asks what the daemon asks at its start, as said below, and refuses what the
+  daemon would refuse. Where any of it is the service user's, the install makes
+  the client's files there anew ([next section](#what-root-keeps-of-the-service-users-directory)):
+  what it reads for that is a plain file that nobody else can write, or is
+  missing, and `tailscale` is a directory or is missing. What it removes may be
+  anything.
 - **A daemon that runs as the service user.** The state directory is that
   account's already, wherever it is, or it is missing or root's, in directories
   that root alone can change. The files `6net` keeps its state in and everything
   under `tailscale` belong to root or to the service user.
-- One of those files that has another name as well is refused where its owner
-  would change, and where the directory it is in comes from the service user to
-  root.
+- One of those files that has another name as well is refused where it would be
+  given to the other account: any of them that goes to the service user, and a
+  lock file that comes to root.
 - A symbolic link on the way is followed when root owns it, and has to lead to a
   directory that is there. The state directory itself may not be a link.
 
 The client's own files are those `6net` keeps its state in, any it had not
 finished writing, and everything under `tailscale` and under `accounts`, which
-holds the login of `6net login`. Of these, links and devices are left, and so
-are a file with another name as well and what belongs to another account, a
-directory with everything in it. The install prints a line for each that is not
-the daemon's account's already: it names the first 20, and then says how many
-more there are.
+holds the login of `6net login`. Of those that are given to the service user,
+links and devices are left, and so are a file with another name as well and what
+belongs to another account, a directory with everything in it. The install prints
+a line for each that is not the daemon's account's already: it names the first
+20, and then says how many more there are.
 
 Another program's files in the same directory are left as they are. The install
 does not look at them or print anything of them, and they keep their owner,
@@ -1738,9 +1741,9 @@ first and takes the directory's lock. Whose the directory is and the files the
 daemon opens in it (those with its state, and everything under `tailscale`) says
 whether it is one, and where they are all the account's already, the unit that
 is installed does. With the lock taken it looks at them again. Root takes the
-directory, looks once more, and then takes the client's own files in it. The
-service user is given the client's own files first and then the directory. Only
-after that is the unit written and the service started.
+directory, looks once more, reads what it keeps, and then makes the client's own
+files in it anew. The service user is given the client's own files first and then
+the directory. Only after that is the unit written and the service started.
 
 An install that is refused before any of it is given leaves the directory and
 the unit as they were, and starts the service again if it stopped it. One that
@@ -1794,19 +1797,17 @@ The refusal names the path and what is wrong with it. To put it right:
 - A symbolic link by the name `tailscale`, or of one of the client's own files,
   for a daemon that runs as root: with the service stopped, remove the link and
   put the directory or the file itself there, as root's.
-- A symbolic link under `tailscale` that you put there yourself, where the link
-  or the directory it is in belongs to the service user since the daemon ran as
-  that account: with the service stopped, see that the link leads where you had
-  it lead, and `sudo chown -h root:root` on the directory and then on the link.
-- `attach.json` in the state directory, where it has another name as well: a
-  command that was leaving an enrollment for the daemon was cut off. With no
-  daemon running, remove `attach.json`, install, and run that command again.
+- `attach.json` in the state directory, where it has another name as well and the
+  daemon is to run as the service user: a command that was leaving an enrollment
+  for the daemon was cut off. With no daemon running, remove `attach.json`,
+  install, and run that command again.
 
 A program that embeds the client has the same by `CheckDirectories`, which only
 looks, and `PrepareDirectories`, which makes the two directories and gives them
 to the daemon's account without installing anything. It stops no daemon, so for a
 daemon that runs as root it leaves a directory that an install would stop the
-service for, and prints a line that says so.
+service for, and prints a line that says so. It removes nothing: what an install
+removes of the service user's it leaves, and says so too.
 
 A daemon with an interface asks again at its start. By root on Linux it starts
 only on a state directory that is root's and that nobody else may write in, in
@@ -1814,8 +1815,6 @@ which the files `6net` keeps its state in, and everything under `tailscale`, are
 root's and nobody else's to write. Each of those files is a plain file or is
 missing, and `tailscale` is a directory or is missing: a link in the place of one
 is refused, whoever owns it and wherever it leads, and so is a pipe or a device.
-The install refuses no link of root's by the name of a file, so see to one before
-you install.
 Under `tailscale` a link is its own owner's, whatever it leads to. Any other name
 in the directory may be anyone's. The look is of what is in the directory, and
 not of who may rename the directory itself: keep it where only root can.
@@ -1862,6 +1861,80 @@ beforehand, with nothing started and nothing written, also while a daemon runs o
 the directory. A program that updates its own binary asks with the
 new one before it restarts the daemon, and runs `supervise.Install` where that
 refuses.
+
+### What root keeps of the service user's directory
+
+Where the daemon ran as the service user and is to run as root, no file that
+account made is one root's daemon runs on. The install reads what it keeps with
+the daemon stopped and the directory root's, checks each field of it, and writes
+it in new files of root's. What it does not know is not carried over.
+
+| Name | What the install does |
+| --- | --- |
+| `node.json` | Keeps the identity, its keys, its addresses and the control server. The network's configuration is sent to the daemon again, and [the origin](#the-origin-must-match) is taken from the first one, unchecked: whatever text the file holds for one is not read for keeping, so there is nothing to compare it with. `6net leave` needs it, and is refused until then |
+| `enrollment.json` | Keeps an enrollment that waits for a daemon, where there is no identity. Its origin is not kept either, but for an enrollment that is root's own in a directory that is root's. Removes one that has run out, and says so. Beside an identity whatever has the name is removed, where the install is not refused for it (below) |
+| `claims.json` | Keeps the record of who the device was given to |
+| `mode.json` | Records that the node ran in userspace mode until now. A record that is root's own, in a directory that is root's, is kept |
+| `status.json` | Keeps the address a release is told of, and nothing of how the daemon was. `6net status` says that the daemon has not written a status yet until root's has |
+| `tailscale/` | Keeps the keys the device joined with, and the settings the daemon starts with |
+| `.lock`, `.attach.lock`, `.watch.lock` | Gives them to root |
+| `accounts/` | Removes it: the login was the service user's. Log in again as root |
+| Everything else of the client's | Removes it. The install names what it dropped |
+
+Where something cannot be removed the install ends with the service stopped, and
+names it. Remove what is left of it by hand, and run the install again.
+
+An identity that is kept names its own control server, and that server says who
+the device's peers are and what its routes are. So the install asks before it
+runs one as root that the service user has kept until now. `6net install` asks at
+a terminal. Off one, name the address this machine's network uses:
+
+```sh
+sudo 6net install --expect-head https://head.example.com
+```
+
+Off a terminal an install that is told of no address changes nothing and ends
+with exit code 2. So does any install that is told of another address than the
+identity names. The case of `https` and of the host, slashes at the end, and the
+port where it is the usual one (443 for `https`, 80 for `http`) make no
+difference. Everything else does: the letters of a path, and a dot after the
+host's name. Your admin can say which address it is, and `sudo 6net status` shows
+it as `head` on another device of the same network. It is the same for an
+enrollment the service user has kept. One from the install's environment, or from
+a directory that is not that account's, is not asked about.
+
+The install is refused where an identity or an enrollment cannot be kept: it is
+not a plain file, or a field of it is not one an install takes over. The client
+does not write such a one, or the gateway it names is not in the network but on
+this machine, as a development gateway is. An enrollment also has to name what
+the daemon joins with: an `https` control server with no path, a gateway and its
+certificates. The refusal names the field. Enroll the machine again there.
+
+Where `claims.json` is what cannot be read, put the record's own file there.
+Without one the device is taken for one that other people may have been given
+too: remove the file if that will do. Where the system did not let a file be
+read, the refusal says what the system answered: put that right, and run the
+install again. The install waits for a program that has a lease on one of the
+files, and a line says so while it waits.
+
+An enrollment that waits there with no more than a minute left is refused as one
+that has run out is, before anything is stopped: a daemon would not join with it in
+time.
+
+An enrollment beside an identity is not kept, whatever it is. It is a reason to
+refuse in two cases. One that can be read, has not run out and is in the directory
+the install takes an enrollment from, which for `6net install` is the state
+directory, is refused as on any machine: an install does not choose between the
+two. And an install that is told to replace the identity
+(`supervise.Options.ReplaceIdentity`) reads it.
+
+A program that embeds the client names the address in
+`supervise.Options.ExpectHeadURL`, and tells the two refusals by
+`supervise.UnconfirmedHeadError`, which carries the address that is named, and
+`supervise.ErrUnfitIdentity`. The address is `http` or `https`, a host,
+and no more than a port and a path after it, in printable ASCII with no space, so
+it may be printed as it is. Have the person compare it with one they were given
+elsewhere before it is passed back.
 
 ### One program on a state directory
 
@@ -2573,10 +2646,11 @@ The one given (https://control.example) is not used.`
   when that is more than one place.** On a device that joined once it does
   what it always did, asked nothing. Where the record or the device's last
   config shows more than one organization, or the record cannot be read or
-  holds a claim that was never confirmed, a person at a terminal is asked,
-  and anything else is refused with exit 2 until it passes `--yes`. A script
-  that means to remove a shared device everywhere passes `--yes`. Nothing in
-  this repository runs `6net leave`.
+  holds a claim that was never confirmed, or there is no record and the daemon
+  has not written down either which organizations the device is in, a person
+  at a terminal is asked, and anything else is refused with exit 2 until it
+  passes `--yes`. A script that means to remove a shared device everywhere
+  passes `--yes`. Nothing in this repository runs `6net leave`.
 
 What the tests here prove is the command, the daemon and the state directory,
 against a control plane that is a test double, and the control plane's own
@@ -2594,8 +2668,12 @@ given to `6net join --origin` (`SIXNET_ORIGIN` in the container) when the
 device first joined: one given to a later `6net join` that [adds the device to
 another organization](#one-device-more-than-one-organization) is not kept. A
 device that joined with `6net login` is given none, and holds the one in the
-first config it receives. `6net leave` sends the device's credential there, so
-nothing a device is told later may change it. For a device that joined with
+first config it receives. So does one that an install [changed to run as
+root](#what-root-keeps-of-the-service-users-directory), however it joined. The
+origin of that first config is adopted unchecked: there is nothing kept to
+compare it with, and a config that names another is refused only from then on.
+`6net leave` sends the device's credential there, so nothing a device is told
+later may change it. For a device that joined with
 `6net login` that origin is the accounts service, which passes the request on
 to the control plane and keeps nothing of it (`accounts/README.md`, "A device
 that leaves").
@@ -3858,9 +3936,10 @@ identity in another way sets `Options.AllowUnenrolled`, and the install then
 does all it does elsewhere and stages nothing. An enrollment that has run out,
 or one on offer with no more than a minute left, then counts as none: another
 that is on offer, or is staged, is used. It is left where it is, with a line that
-says it was not used. One in the state directory goes to the daemon's account with
-the directory, and is as it was otherwise. Where there is no state directory the
-install makes it. `6net install` does not set the option.
+says it was not used. One in the state directory goes to the service user with the
+directory, and is as it was otherwise. Where the directory goes from that account
+to root, one that has run out is removed, with a line that says so. Where there is
+no state directory the install makes it. `6net install` does not set the option.
 
 A state directory whose path goes through a link in `/proc` that leads each
 process to something of its own is refused on Linux at step 1, by every

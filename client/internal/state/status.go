@@ -332,6 +332,20 @@ func (s *Store) LoadStatus() (Status, error) {
 	return status, nil
 }
 
+// LoadUpdate reads what the status file says of a release, also where no daemon
+// has written a snapshot there yet and an install has kept it (UpdateAnew). Nil
+// is a file that says nothing of one. It is ErrNoStatus where there is no file.
+func (s *Store) LoadUpdate() (*UpdateStatus, error) {
+	var status Status
+	if err := s.readJSON(statusFile, &status); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNoStatus
+		}
+		return nil, err
+	}
+	return status.Update, nil
+}
+
 // MarkRevoked replaces the snapshot with one that says this device was revoked
 // at now. It keeps the revision and the name, and drops what the device no
 // longer has: its addresses, organizations, services and peers. The identity
@@ -398,6 +412,9 @@ func (s *Store) MarkStopped(connector string, word Stopped) error {
 			return nil
 		}
 		marked = last
+	} else if update, err := s.LoadUpdate(); err == nil {
+		// An install kept it (UpdateAnew), and no daemon has written since.
+		marked.Update = update
 	}
 	marked.Stopped = &word
 	return s.SaveStatus(marked)
@@ -406,11 +423,15 @@ func (s *Store) MarkStopped(connector string, word Stopped) error {
 // ClearStopped takes the last word out of the snapshot, for a daemon that is
 // starting, and changes nothing else in it: the file is again the snapshot
 // the daemon before it last wrote. Where the word was all there was, the
-// file goes with it.
+// file goes with it, and where an install had kept where a release is told of,
+// that stays (UpdateAnew).
 func (s *Store) ClearStopped() error {
 	last, err := s.LoadStatus()
 	if err != nil || last.Stopped == nil {
 		return nil
+	}
+	if last.WrittenAt.IsZero() && last.Update != nil {
+		return s.SaveStatus(Status{Revision: NoRevision, Update: last.Update})
 	}
 	if last.WrittenAt.IsZero() {
 		if err := s.remove(statusFile); err != nil && !errors.Is(err, os.ErrNotExist) {
