@@ -182,6 +182,12 @@ type (
 // A state directory that is itself a symbolic link is refused before anything
 // is written or stopped, as the daemon refuses one. The directory is looked at
 // again once it is locked, and before the service is started.
+//
+// An install that stages an enrollment, or that gives root a directory of the
+// service user's (ErrUntrustedDirectory), stops the service and has it to start
+// again. The session the program runs in may arrive by way of that service, and
+// end with it, so a program that calls this from a terminal ignores a hangup and
+// a closed pipe first (SIGHUP and SIGPIPE), as `6net install` does.
 func Install(ctx context.Context, opts Options, runner Runner) error {
 	return internal.Install(ctx, opts, runner)
 }

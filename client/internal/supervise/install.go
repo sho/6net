@@ -1141,6 +1141,12 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 			}
 		}
 	}
+	if change && staged == nil {
+		// The service is stopped, and started by `systemctl enable`.
+		if err := opts.dropInsLeaveEnable(p.unitPath); err != nil {
+			return err
+		}
+	}
 	if staged != nil || change {
 		// A daemon that runs on another directory than its unit names is
 		// stopped by an install with nothing to stage, which restarts it.
@@ -1182,7 +1188,11 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		}
 		// 0644: launchd refuses a plist anyone but root can write, and systemd
 		// expects the same of a unit.
-		if err := os.WriteFile(p.unitPath, []byte(text), 0o644); err != nil {
+		write := os.WriteFile
+		if change {
+			write = replaceUnit
+		}
+		if err := write(p.unitPath, []byte(text), 0o644); err != nil {
 			return fmt.Errorf("supervise: writing %s: %w", p.unitPath, err)
 		}
 		return nil
@@ -1266,6 +1276,35 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	}
 	fmt.Fprintf(opts.Out, "%s is now supervised and will come back after a reboot, a crash and a binary swap\n", opts.Label)
 	return nil
+}
+
+// replaceUnit writes a unit whole or not at all. The service is stopped by then,
+// and a unit that was emptied and not written is one systemd takes for a mask,
+// which the next install refuses. A unit that is a link is written through it,
+// as os.WriteFile does.
+func replaceUnit(path string, text []byte, mode os.FileMode) error {
+	if isLink(path) {
+		return os.WriteFile(path, text, mode)
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(text)
+	if err == nil {
+		err = f.Chmod(mode)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if closed := f.Close(); err == nil {
+		err = closed
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 // noDaemonWithoutUnit is nil unless there is no unit file at unitPath and
@@ -1569,6 +1608,20 @@ func (o Options) dropInsLeaveCommand(unitPath string) error {
 		"so an install that put an enrollment in %s and started the service could not say which daemon it had started, or on which directory. "+
 		"Nothing was written, and nothing was stopped. Remove the drop-in, or take ExecStart out of it and make it readable, run `systemctl daemon-reload`, and run the install again",
 		ErrUnitDropIn, unit, err, o.StateDir)
+}
+
+// dropInsLeaveEnable is the part of dropInsLeaveCommand that is asked of an
+// install that stops the service with no enrollment to stage: nil unless a
+// drop-in of the unit's own is one that systemd does not enable the unit with.
+func (o Options) dropInsLeaveEnable(unitPath string) error {
+	unit := filepath.Base(unitPath)
+	err := ownDropInsEnable(o.Root, unit)
+	if !errors.Is(err, errDropInNoFile) && !errors.Is(err, errDropInHeading) {
+		return nil
+	}
+	return fmt.Errorf("supervise: %w: of the unit %s, %v. `systemctl enable` refuses a unit with such a drop-in, so an install that stopped the service could not start it again. "+
+		"Nothing was written, and nothing was stopped. Remove or mend the drop-in, run `systemctl daemon-reload`, and run the install again",
+		ErrUnitDropIn, unit, err)
 }
 
 // ErrUnitElsewhere is an install refused because the service that is

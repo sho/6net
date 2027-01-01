@@ -34,6 +34,10 @@ const (
 	publicFilePerm = 0o644
 )
 
+// LockFile is the name of the directory's lock file, for an install that gives
+// the directory to another account.
+const LockFile = lockFile
+
 // Names is every name a store keeps something by in its directory, the locks
 // included. What the engine keeps is under TSNetDir, and is not among them.
 func Names() []string {

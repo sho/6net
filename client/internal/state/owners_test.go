@@ -102,3 +102,31 @@ func TestNotRootsOfWhatIsMissingOrCannotBeRead(t *testing.T) {
 		t.Errorf("NotRoots with an engine's directory nobody can read = %q, want an error", at)
 	}
 }
+
+// A name that cannot be looked at is an error, and not root's.
+func TestNotRootsOfANameThatCannotBeLookedAt(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root looks at every name")
+	}
+	dir := t.TempDir()
+	engines := filepath.Join(dir, TSNetDir)
+	if err := os.Mkdir(engines, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(engines, "some"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Its names can be read, and not looked up.
+	if err := os.Chmod(engines, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(engines, 0o700) })
+	d, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if at, _, err := NotRoots(d, func(string, uint32) uint32 { return 0 }); err == nil {
+		t.Errorf("NotRoots = %q, want an error", at)
+	}
+}
