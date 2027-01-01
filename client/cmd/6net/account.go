@@ -98,6 +98,9 @@ func until(ctx context.Context, r io.Reader) io.Reader {
 // was called off.
 const settles = 50 * time.Millisecond
 
+// errTerminalGone is the end of what a person typed on a terminal that is gone.
+var errTerminalGone = errors.New("the terminal is gone")
+
 type untilReader struct {
 	ctx      context.Context
 	r        io.Reader
@@ -125,7 +128,7 @@ func (u untilReader) Read(p []byte) (int, error) {
 			return 0, err
 		}
 		if got.err == io.EOF && u.terminal && hungUp(u.r) {
-			return 0, errors.New("the terminal is gone")
+			return 0, errTerminalGone
 		}
 		if got.err == io.EOF && !u.terminal {
 			select {
@@ -466,6 +469,23 @@ func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, l
 	// Already-joined device: re-login rebinds on the server without re-enrolling.
 	if existingNodeID != "" {
 		me, err := client.Me(ctx)
+		if ctx.Err() != nil {
+			// Called off since it was approved. Where the account has this machine,
+			// the approval ended the login that is saved here, and the new one is in
+			// its place: that is written down as it would have been a moment later.
+			// Any other is ended, and the saved one stays.
+			ending, cancel := afterCallOff(ctx)
+			defer cancel()
+			if err != nil {
+				me, err = client.Me(ending)
+			}
+			if err == nil {
+				creds.NodeID = me.Token.NodeID
+			}
+			if err != nil || me.Token.NodeID != existingNodeID {
+				return fmt.Errorf("the login was called off: %w; %s", ctx.Err(), endLogin(ending, client, authStore, creds))
+			}
+		}
 		if err != nil {
 			// The login was approved and what it is for is not known yet. It is
 			// kept, so that running the command again finds out.
@@ -496,6 +516,14 @@ func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, l
 			_ = authStore.Save(creds)
 			return fmt.Errorf("logged in, but this login is for another device (%s) and not for this machine's (%s); run `6net logout`, then `6net login` again", terminal.Text(me.Token.NodeID), terminal.Text(existingNodeID))
 		}
+	}
+
+	// Called off since it was approved: nothing was made with it, and a login that
+	// was saved here before stays.
+	if ctx.Err() != nil {
+		ending, cancel := afterCallOff(ctx)
+		defer cancel()
+		return fmt.Errorf("the login was called off: %w; %s", ctx.Err(), endLogin(ending, client, authStore, creds))
 	}
 
 	// Fresh device: enroll, perform in-memory Join+Exchange (never writing enrollment.json), and bind token.
@@ -550,6 +578,29 @@ func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, l
 	return nil
 }
 
+// afterCallOff is ctx for what a login still has to ask of the account when it was
+// called off, which is not for long.
+func afterCallOff(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+}
+
+// endLogin ends a new login that nothing has written down, creds, and says what
+// became of it.
+func endLogin(ctx context.Context, client *accountscli.Client, authStore *accountscli.AuthStore, creds accountscli.Credentials) string {
+	if err := client.EndToken(ctx); err == nil {
+		return "the new login was ended"
+	}
+	// The only copy of the token is this one. Where this machine had no login it
+	// is written down, so that `6net logout` can end it. Where it had one, that
+	// one is not replaced by a login nobody agreed to.
+	if _, err := authStore.Load(); err != nil {
+		if err := authStore.Save(creds); err == nil {
+			return "the new login could not be ended at the accounts service; run `6net logout` to end it"
+		}
+	}
+	return "the new login could not be ended at the accounts service; end it from the account's page, or it expires on its own"
+}
+
 // loginAttach adds a machine that is on 6net already to the account that just
 // logged in. The machine keeps its key, its credential and whatever it belongs
 // to, and gains an address in each of the account's organisations.
@@ -599,20 +650,9 @@ func loginAttach(
 		// login this machine had before, if it had one, is untouched.
 		// That is asked of the account also when this command was called off
 		// at the question, and not for long then.
-		ending, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		ending, cancel := afterCallOff(ctx)
 		defer cancel()
-		undone := "the new login was ended"
-		if endErr := client.EndToken(ending); endErr != nil {
-			// The only copy of the token is this one. Where this machine had no
-			// login it is written down, so that `6net logout` can end it. Where
-			// it had one, that one is not replaced by a login nobody agreed to.
-			undone = "the new login could not be ended at the accounts service; end it from the account's page, or it expires on its own"
-			if _, loadErr := authStore.Load(); loadErr != nil {
-				if saveErr := authStore.Save(creds); saveErr == nil {
-					undone = "the new login could not be ended at the accounts service; run `6net logout` to end it"
-				}
-			}
-		}
+		undone := endLogin(ending, client, authStore, creds)
 		if errors.Is(err, errDeclined) {
 			return fmt.Errorf("this machine was not added to %s, and nothing about it was changed; %s", account, undone)
 		}
@@ -1380,11 +1420,13 @@ func cmdLink(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag str
 }
 
 // namedReader is a file that its first read opens, for until: the name may be a
-// pipe's, as a shell's <(command) is, and to open one waits for its writer. The
-// file is closed at its end, or with the program.
+// pipe's, as a shell's <(command) is, and to open one waits for its writer. Or it
+// is a terminal's, as /dev/stdin may be, and that may be gone. The file is closed
+// at its end, or with the program.
 type namedReader struct {
-	path string
-	file *os.File
+	path     string
+	file     *os.File
+	terminal bool
 }
 
 func (n *namedReader) Read(p []byte) (int, error) {
@@ -1393,9 +1435,12 @@ func (n *namedReader) Read(p []byte) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		n.file = file
+		n.file, n.terminal = file, isTerminalReader(file)
 	}
 	read, err := n.file.Read(p)
+	if err == io.EOF && n.terminal && hungUp(n.file) {
+		err = errTerminalGone
+	}
 	if err != nil {
 		n.file.Close()
 	}

@@ -41,6 +41,8 @@ type accounts struct {
 	// the service unable to end one.
 	ended     string
 	refuseEnd bool
+	// fresh is a login from a machine that is not on 6net.
+	fresh bool
 	// binds counts the asks to bind the login, and bind, when set, is what
 	// the service answers the nth of them: a status, and an error code when
 	// the status is not 200.
@@ -64,7 +66,7 @@ func newAccounts(t *testing.T) *accounts {
 		case "POST /oauth/device_authorization":
 			var body map[string]string
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			if body["node_id"] != joinedNode {
+			if !a.fresh && body["node_id"] != joinedNode {
 				t.Errorf("the login did not say which device this is: %q", body["node_id"])
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{

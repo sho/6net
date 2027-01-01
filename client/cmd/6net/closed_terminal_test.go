@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -137,13 +138,19 @@ func withStateDir(args []string, dir string) []string {
 // What was typed on a terminal before it was gone is not taken for all that was
 // to be typed. Ctrl-D on one that is there is.
 func TestWhatWasTypedOnATerminalThatIsGoneIsNotAnAnswer(t *testing.T) {
-	for name, gone := range map[string]bool{"gone": true, "there": false} {
+	for name, is := range map[string]struct{ gone, named bool }{
+		"gone": {gone: true}, "there": {}, "gone, and given by name": {gone: true, named: true}, "there, and given by name": {named: true},
+	} {
 		t.Run(name, func(t *testing.T) {
+			gone, named := is.gone, is.named
 			window, program := openTerminal(t)
 			defer program.Close()
 			_, err := window.WriteString("half of it\n")
 			mustDo(t, err)
 			in := until(t.Context(), program)
+			if named {
+				in = until(t.Context(), &namedReader{path: program.Name()})
+			}
 			line := make([]byte, 64)
 			if n, err := in.Read(line); err != nil || string(line[:n]) != "half of it\n" {
 				t.Fatalf("read %q, %v", line[:n], err)
@@ -252,6 +259,108 @@ func TestACalledOffLoginDoesNotWaitLongForTheAccount(t *testing.T) {
 		}
 	default:
 		t.Error("the account was not asked to end the login")
+	}
+}
+
+// callsOffAt calls a command off at its first request for path: before it is sent,
+// or as it is answered. What is asked after that has to be given a limit.
+type callsOffAt struct {
+	t        *testing.T
+	path     string
+	answered bool
+	callOff  context.CancelFunc
+	off      *atomic.Bool
+}
+
+func (c callsOffAt) RoundTrip(r *http.Request) (*http.Response, error) {
+	if c.off.Load() {
+		if at, limited := r.Context().Deadline(); !limited || time.Until(at) > 10*time.Second {
+			c.t.Errorf("%s %s was asked after the command was called off, and may take until %v", r.Method, r.URL.Path, at)
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	}
+	if r.URL.Path != c.path {
+		return http.DefaultTransport.RoundTrip(r)
+	}
+	c.off.Store(true)
+	if !c.answered {
+		c.callOff()
+		return nil, r.Context().Err()
+	}
+	answer, err := http.DefaultTransport.RoundTrip(r)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := io.ReadAll(answer.Body)
+	answer.Body.Close()
+	answer.Body = callsOffAtItsEnd{bytes.NewReader(raw), c.callOff}
+	return answer, err
+}
+
+// callsOffAtItsEnd is an answer that has been read whole as the command is called
+// off.
+type callsOffAtItsEnd struct {
+	io.Reader
+	callOff context.CancelFunc
+}
+
+func (c callsOffAtItsEnd) Close() error { c.callOff(); return nil }
+
+// A login that is called off after it was approved is ended, and the one that was
+// saved stays. Where the account has this machine the approval ended the saved one,
+// and the new one is saved.
+func TestALoginCalledOffAfterItsApprovalLeavesALoginThatWorks(t *testing.T) {
+	const me, token = "/cli/v1/me", "/oauth/token"
+	for name, tc := range map[string]struct {
+		at                    string
+		answered, fresh, mute bool
+		bound                 string
+		none                  bool // with no login saved before
+		saved, says           string
+		ends                  bool
+	}{
+		"asked whose the machine is":               {at: me, saved: "6nc_before", says: "the new login was ended", ends: true},
+		"told whose it is":                         {at: me, answered: true, saved: "6nc_before", says: "the new login was ended", ends: true},
+		"asked, and the account has it":            {at: me, bound: joinedNode, saved: "6nc_tok", says: "Logged in as"},
+		"told, and the account has it":             {at: me, answered: true, bound: joinedNode, saved: "6nc_tok", says: "Logged in as"},
+		"the account does not end it":              {at: me, mute: true, saved: "6nc_before", says: "end it from the account's page", ends: true},
+		"nor is there another":                     {at: me, mute: true, none: true, saved: "6nc_tok", says: "run `6net logout` to end it", ends: true},
+		"on a machine that is not on 6net":         {at: token, answered: true, fresh: true, saved: "6nc_before", says: "the new login was ended", ends: true},
+		"on one that is not, with no login before": {at: token, answered: true, fresh: true, none: true, says: "the new login was ended", ends: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newAccounts(t)
+			a.bound, a.refuseEnd, a.fresh = tc.bound, tc.mute, tc.fresh
+			dir := t.TempDir()
+			if !tc.fresh {
+				dir, _, _ = onSixnet(t)
+			}
+			store := &accountscli.AuthStore{Dir: dir}
+			if !tc.none {
+				mustDo(t, store.Save(accountscli.Credentials{Origin: a.URL, Token: "6nc_before", NodeID: tc.bound}))
+			}
+			ctx, callOff := context.WithCancel(t.Context())
+			defer callOff()
+			spy := &attachSpy{}
+			deps := loginDeps(t, spy, true)
+			deps.HTTPClient = &http.Client{Transport: callsOffAt{t, tc.at, tc.answered, callOff, new(atomic.Bool)}}
+			var out bytes.Buffer
+			code := runWithDeps(ctx, []string{"login", "--no-browser", "--yes", "--state-dir", dir, "--accounts-origin", a.URL}, strings.NewReader(""), &out, &out,
+				func(sixnet.Service) error { return nil }, deps)
+			if (code == 0) != (tc.bound != "") || !strings.Contains(out.String(), tc.says) {
+				t.Errorf("exit %d, want it to say %q: %s", code, tc.says, &out)
+			}
+			creds, err := store.Load()
+			if creds.Token != tc.saved || (err != nil) != (tc.saved == "") {
+				t.Errorf("the saved login is %q (%v), want %q", creds.Token, err, tc.saved)
+			}
+			if got := a.called("DELETE /cli/v1/token"); got != tc.ends {
+				t.Errorf("the account was asked to end the new login: %t", got)
+			}
+			if spy.count() != 0 || a.called("POST /cli/v1/devices") {
+				t.Error("the machine was added")
+			}
+		})
 	}
 }
 
