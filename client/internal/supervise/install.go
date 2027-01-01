@@ -173,9 +173,11 @@ type Options struct {
 	//
 	// It is for a program that embeds the client, and `6net install` does not
 	// set it. On such a machine an enrollment that has run out counts as none, and
-	// so does one on offer that is about to, with less than a minute left: it is
-	// left where it is, and a line on Out says that it was not used. Any other is
-	// staged as in any install. An identity that cannot be read is refused with
+	// so does one on offer that is about to, with no more than a minute left: it is
+	// left where it is, with the bytes, the name and the mode it has, and a line on
+	// Out says that it was not used. One in the state directory goes to the daemon's
+	// account with the directory. Another that is on offer, or is staged, is used as
+	// if the first were not there. Any other is staged as in any install. An identity that cannot be read is refused with
 	// the option as without it.
 	//
 	// Install knows nothing of a credential that the program puts in the
@@ -1138,7 +1140,13 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 
 	// Read, and nothing written: which enrolment this install puts in the
 	// daemon's state directory, if any, and whether an identity goes first.
-	staged, err := settleEnrollment(opts)
+	//
+	// All of it is judged at one instant: an enrollment that has the life it
+	// needs at the first ask has it at the next. It is asked again once the
+	// daemon is stopped, for the time that took.
+	judged, at := opts, opts.Now()
+	judged.Now = func() time.Time { return at }
+	staged, err := settleEnrollment(judged)
 	if err != nil {
 		return err
 	}
@@ -1147,7 +1155,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		if err := staged.joinBegun(opts, &state.Store{Dir: opts.StateDir}); err != nil {
 			return fmt.Errorf("%w. Nothing was written, and nothing was stopped. %s", err, awaitTheJoin)
 		}
-		if err := staged.inTime(opts); err != nil {
+		if err := staged.inTime(judged); err != nil {
 			return fmt.Errorf("%w. Nothing was written, and nothing was stopped. %s", err, anotherEnrollment(opts))
 		}
 		if opts.GOOS == "linux" {
@@ -2676,7 +2684,7 @@ func settleEnrollment(opts Options) (*staging, error) {
 		return nil, err
 	}
 
-	if fromEnv != nil && opts.passesOver(fromEnv.enrollment, "the OVERLAY_* environment") {
+	if fromEnv != nil && opts.passesOver(fromEnv.enrollment, theEnvironment) {
 		fromEnv = nil
 	}
 	if fromEnv != nil {

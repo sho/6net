@@ -190,6 +190,60 @@ func TestRealSystemdInstallStopsTheDaemonBeforeItsDirectoryIsGiven(t *testing.T)
 	}
 }
 
+// A machine that is not enrolled and has no state directory gets one that is the
+// daemon's account's, and a daemon that runs on it.
+func TestRealSystemdInstallMakesTheDirectoryOfAMachineThatIsNotEnrolled(t *testing.T) {
+	for _, root := range []bool{true, false} {
+		t.Run(fmt.Sprintf("root's %t", root), func(t *testing.T) {
+			m := machine(t)
+			if exec.Command("getent", "passwd", "6net").Run() != nil {
+				t.Cleanup(func() {
+					exec.Command("userdel", "6net").Run()
+					exec.Command("groupdel", "6net").Run()
+				})
+			}
+			must(t, os.RemoveAll(m.dir))
+			m.opts.Interface, m.opts.CheckIngress = root, func(string) error { return nil }
+			m.opts.LookupEnv, m.opts.ReplaceIdentity, m.opts.AllowUnenrolled = environment(nil), false, true
+			var told []Starting
+			m.opts.BeforeStart = func(_ context.Context, at Starting) error {
+				told = append(told, at)
+				return nil
+			}
+			if err := m.install(t, &between{}); err != nil {
+				t.Fatalf("Install: %v", err)
+			}
+			want := 0
+			if !root {
+				want = account6net(t)
+			}
+			if len(told) != 1 || told[0].UID != want || told[0].From != "" || told[0].Stopped {
+				t.Errorf("the step was told %+v, want uid %d's, once, from nobody, with nothing stopped", told, want)
+			}
+			// The daemon writes its witness once it holds the directory.
+			witness := filepath.Join(m.dir, "witness")
+			for range 600 {
+				if _, err := os.Lstat(witness); err == nil {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			for _, path := range []string{m.dir, witness} {
+				info, err := os.Lstat(path)
+				if err != nil {
+					t.Fatalf("%v: %s", err, systemdSays(t))
+				}
+				if got := int(info.Sys().(*syscall.Stat_t).Uid); got != want {
+					t.Errorf("%s is uid %d's, want %d", path, got, want)
+				}
+			}
+			if got := is(t, "active"); got != "active" {
+				t.Errorf("the service is %s: %s", got, systemdSays(t))
+			}
+		})
+	}
+}
+
 // account6net is the service user's uid on this machine.
 func account6net(t *testing.T) int {
 	t.Helper()

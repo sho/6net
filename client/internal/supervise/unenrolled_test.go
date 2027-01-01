@@ -2,6 +2,7 @@ package supervise
 
 import (
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -162,6 +163,13 @@ func TestWhatIsOnOfferIsNoDifferentWhereAnUnenrolledMachineIsAllowed(t *testing.
 			offered.ExpiresAt = now.Add(offerMargin - time.Second).Format(time.RFC3339)
 			must(t, (&state.Store{Dir: opts.SourceStateDir}).SaveEnrollment(offered))
 		}},
+		"an account sudo was run from that the machine does not know": {refusal: "$SUDO_USER names", has: unknownPerson},
+		"the same, with one staged that has run out": {refusal: "$SUDO_USER names", has: func(t *testing.T, opts *Options) {
+			unknownPerson(t, opts)
+			staged := mintedEnrollment()
+			staged.ExpiresAt = "2026-01-01T00:00:00Z"
+			must(t, (&state.Store{Dir: opts.StateDir}).SaveEnrollment(staged))
+		}},
 		"an identity that is a link": {refusal: "node.json", has: func(t *testing.T, opts *Options) {
 			must(t, os.Symlink("elsewhere", filepath.Join(opts.StateDir, "node.json")))
 		}},
@@ -197,17 +205,19 @@ func TestWhatIsOnOfferIsNoDifferentWhereAnUnenrolledMachineIsAllowed(t *testing.
 // refused.
 func TestAnEnrollmentThatHasRunOutIsPassedOverWhereAnUnenrolledMachineIsAllowed(t *testing.T) {
 	old := mintedEnrollment()
+	odd := func(opts Options) string { return filepath.Join(filepath.Dir(opts.SourceStateDir), "odd\x1b[2J") }
 	aboutTo := now.Add(offerMargin - time.Second).Format(time.RFC3339)
 	for name, c := range map[string]struct {
 		in   func(opts Options) string
 		date string
 	}{
-		"in a person's directory":              {func(opts Options) string { return opts.SourceStateDir }, "2026-01-01T00:00:00Z"},
-		"in the daemon's":                      {func(opts Options) string { return opts.StateDir }, "2026-01-01T00:00:00Z"},
-		"with a date that cannot be read":      {func(opts Options) string { return opts.SourceStateDir }, "soon\x1b[2J"},
-		"in the environment, and nothing else": {nil, "2026-01-01T00:00:00Z"},
-		"about to, in a person's directory":    {func(opts Options) string { return opts.SourceStateDir }, aboutTo},
-		"about to, in the environment":         {nil, aboutTo},
+		"in a person's directory":               {func(opts Options) string { return opts.SourceStateDir }, "2026-01-01T00:00:00Z"},
+		"in the daemon's":                       {func(opts Options) string { return opts.StateDir }, "2026-01-01T00:00:00Z"},
+		"with a date that cannot be read":       {func(opts Options) string { return opts.SourceStateDir }, "soon\x1b[2J"},
+		"in one with a name a terminal acts on": {odd, "2026-01-01T00:00:00Z"},
+		"in the environment, and nothing else":  {nil, "2026-01-01T00:00:00Z"},
+		"about to, in a person's directory":     {func(opts Options) string { return opts.SourceStateDir }, aboutTo},
+		"about to, in the environment":          {nil, aboutTo},
 	} {
 		bothWays(t, name, func(t *testing.T, changes func(*testing.T) *changing) {
 			for _, same := range []bool{false, true} {
@@ -225,6 +235,9 @@ func TestAnEnrollmentThatHasRunOutIsPassedOverWhereAnUnenrolledMachineIsAllowed(
 				} else {
 					old.ExpiresAt = c.date
 					from = c.in(m.opts)
+					if from != m.opts.StateDir {
+						m.opts.SourceStateDir = from
+					}
 					must(t, (&state.Store{Dir: from}).SaveEnrollment(old))
 					file = filepath.Join(from, "enrollment.json")
 					if from == m.opts.StateDir {
@@ -245,7 +258,7 @@ func TestAnEnrollmentThatHasRunOutIsPassedOverWhereAnUnenrolledMachineIsAllowed(
 				m.said.Reset()
 
 				must(t, Install(t.Context(), s.opts, s.runner))
-				if got, want := m.said.String(), "found an enrollment in "+from+" that "+map[bool]string{true: "is about to run out", false: "has run out"}[c.date == aboutTo]+" ("+terminal.Text(c.date)+"), and did not use it\n"; strings.Count(got, want) != 1 {
+				if got, want := m.said.String(), "found an enrollment in "+terminal.Text(from)+" that "+map[bool]string{true: "is about to run out", false: "has run out"}[c.date == aboutTo]+" ("+terminal.Text(c.date)+"), and did not use it\n"; strings.Count(got, want) != 1 {
 					t.Errorf("it said\n%s\nwant once\n%s", got, want)
 				}
 				if file != "" && read(t, file) != had {
@@ -283,6 +296,102 @@ func TestAnEnrollmentAboutToRunOutLeavesTheOneThatIsStaged(t *testing.T) {
 	}
 }
 
+// Where the one that is staged has run out as well, neither is used, each is said,
+// and the install goes on.
+func TestTwoEnrollmentsThatAreNoUseAreBothPassedOver(t *testing.T) {
+	s, out := firstInstall(t, "linux", true), &strings.Builder{}
+	unenrolled(t, &s.opts)
+	s.opts.Out = out
+	staged, offered := mintedEnrollment(), mintedEnrollment()
+	staged.EnrollmentID, staged.ExpiresAt = "enr_staged", now.Add(-time.Second).Format(time.RFC3339)
+	offered.ExpiresAt = now.Add(offerMargin - time.Second).Format(time.RFC3339)
+	files := map[string]string{}
+	for dir, e := range map[string]state.Enrollment{s.opts.StateDir: staged, s.opts.SourceStateDir: offered} {
+		must(t, (&state.Store{Dir: dir}).SaveEnrollment(e))
+		file := filepath.Join(dir, "enrollment.json")
+		files[file] = read(t, file)
+	}
+	must(t, Install(t.Context(), s.opts, s.runner))
+	for file, had := range files {
+		if read(t, file) != had {
+			t.Errorf("%s was changed", file)
+		}
+	}
+	for _, want := range []string{
+		"found an enrollment in " + s.opts.StateDir + " that has run out (" + staged.ExpiresAt + "), and did not use it\n",
+		"found an enrollment in " + s.opts.SourceStateDir + " that is about to run out (" + offered.ExpiresAt + "), and did not use it\n",
+	} {
+		if strings.Count(out.String(), want) != 1 {
+			t.Errorf("it said\n%s\nwant once\n%s", out, want)
+		}
+	}
+	if len(s.calls) != 1 {
+		t.Errorf("the step was called %d times, want once", len(s.calls))
+	}
+}
+
+// One that is staged and is about to run out is the daemon's still, and nothing is
+// said of it. One on offer that is good for longer takes its place.
+func TestAnEnrollmentThatIsStagedAndAboutToRunOutIsReplacedOrKept(t *testing.T) {
+	for _, offers := range []bool{false, true} {
+		s, out := firstInstall(t, "linux", true), &strings.Builder{}
+		unenrolled(t, &s.opts)
+		s.opts.Out = out
+		staged, want := mintedEnrollment(), "enr_staged"
+		staged.EnrollmentID, staged.ExpiresAt = want, now.Add(offerMargin-time.Second).Format(time.RFC3339)
+		must(t, (&state.Store{Dir: s.opts.StateDir}).SaveEnrollment(staged))
+		if offers {
+			must(t, (&state.Store{Dir: s.opts.SourceStateDir}).SaveEnrollment(mintedEnrollment()))
+			want = mintedEnrollment().EnrollmentID
+		}
+		must(t, Install(t.Context(), s.opts, s.runner))
+		if got := loadEnrollment(t, s.opts.StateDir); got.EnrollmentID != want {
+			t.Errorf("another on offer %t: the daemon has %q, want %q", offers, got.EnrollmentID, want)
+		}
+		if strings.Contains(out.String(), "did not use it") {
+			t.Errorf("another on offer %t: it said\n%s", offers, out)
+		}
+	}
+}
+
+// What is on offer is judged at one instant, however long the judging takes: one
+// that is good at the first ask is not refused at the next.
+func TestWhatIsOnOfferIsJudgedAtOneInstant(t *testing.T) {
+	for name, put := range map[string]func(t *testing.T, opts *Options, e state.Enrollment){
+		"in a person's directory": func(t *testing.T, opts *Options, e state.Enrollment) {
+			must(t, (&state.Store{Dir: opts.SourceStateDir}).SaveEnrollment(e))
+		},
+		"beside one that is staged": func(t *testing.T, opts *Options, e state.Enrollment) {
+			must(t, (&state.Store{Dir: opts.SourceStateDir}).SaveEnrollment(e))
+			e.EnrollmentID = "enr_staged"
+			must(t, (&state.Store{Dir: opts.StateDir}).SaveEnrollment(e))
+		},
+		"in the environment": func(t *testing.T, opts *Options, e state.Enrollment) {
+			vars := minted(t)
+			vars["OVERLAY_EXPIRES_AT"] = e.ExpiresAt
+			opts.LookupEnv = environment(vars)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := firstInstall(t, "linux", true)
+			unenrolled(t, &s.opts)
+			asked := 0
+			s.opts.Now = func() time.Time { asked++; return now.Add(time.Duration(asked-1) * time.Second) }
+			e := mintedEnrollment()
+			// Enough for one ask before the service is stopped, and for one after.
+			e.ExpiresAt = now.Add(offerMargin + 2*time.Second).Format(time.RFC3339)
+			put(t, &s.opts, e)
+			must(t, Install(t.Context(), s.opts, s.runner))
+			if got := loadEnrollment(t, s.opts.StateDir); got.EnrollmentID != e.EnrollmentID {
+				t.Errorf("staged %q, want %q", got.EnrollmentID, e.EnrollmentID)
+			}
+			if asked != 2 {
+				t.Errorf("the time was asked %d times, want once before the service is stopped and once after", asked)
+			}
+		})
+	}
+}
+
 // Nor is it anything of a daemon's to PrepareDirectories, which gives a directory
 // of root's with one in it to the service user, as with any enrollment.
 func TestPrepareDirectoriesGivesADirectoryWithAnEnrollmentThatHasRunOut(t *testing.T) {
@@ -295,6 +404,15 @@ func TestPrepareDirectoriesGivesADirectoryWithAnEnrollmentThatHasRunOut(t *testi
 	if at := (&changing{opts: s.opts}).firstNot(t, serviceUID); at != "" {
 		t.Errorf("%s was not given", at)
 	}
+}
+
+// unknownPerson has the install run with sudo by an account that there is not.
+func unknownPerson(t *testing.T, opts *Options) {
+	t.Helper()
+	t.Setenv("SUDO_USER", "nobody-here")
+	t.Setenv("SIXNET_STATE_DIR", "")
+	opts.SourceStateDir = ""
+	opts.LookupUser = func(name string) (*user.User, error) { return nil, user.UnknownUserError(name) }
 }
 
 // unreadableOffer puts an enrollment that does not parse in the person's directory.
