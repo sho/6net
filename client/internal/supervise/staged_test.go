@@ -1404,26 +1404,72 @@ func TestARefusalSaysWhatOfTheServiceWasWritten(t *testing.T) {
 // After a refusal that started the service again, the service runs by the unit it
 // had: this install's is not written until nothing can be refused.
 func TestAServiceStartedAgainRunsByTheUnitItHad(t *testing.T) {
-	opts, runner, _ := replacing(t, "linux")
-	opts.Interface = true
-	p, _ := platformFor(opts.withDefaults())
-	had := read(t, p.unitPath)
-	// The enrollment runs out while the daemon is being stopped.
-	clock := now
-	opts.Now = func() time.Time { return clock }
-	runner.before = func(line string) error {
-		if line == "systemctl stop 6net-connector" {
-			clock = clock.Add(9*time.Minute + 30*time.Second)
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Run(goos, func(t *testing.T) {
+			opts, runner, _ := replacing(t, goos)
+			unit, c := older(t, opts), commandsOf(t, opts)
+			had := read(t, unit)
+			// The enrollment runs out while the daemon is being stopped.
+			clock := now
+			opts.Now = func() time.Time { return clock }
+			runner.before = func(line string) error {
+				if line == c.stop {
+					clock = clock.Add(9*time.Minute + 30*time.Second)
+				}
+				return nil
+			}
+			err := Install(context.Background(), opts, runner)
+			says(t, err, "was started again by the unit it had. ")
+			if strings.Contains(err.Error(), "left in place") {
+				t.Errorf("nothing was written, and the error speaks of what was:\n%v", err)
+			}
+			if !wasRun(runner, c.stop) || ranLast(runner) != c.resume {
+				t.Errorf("it ran %q, want the stop, and the start of what was there last", runner.argv())
+			}
+			if got := read(t, unit); got != had {
+				t.Errorf("the unit was written:\n%s", got)
+			}
+		})
+	}
+}
+
+// And the service an install starts runs by the unit that install writes, a
+// first install's too: it is there, whole, when the supervisor is told to start
+// the service.
+func TestTheServiceIsStartedByTheUnitTheInstallWrites(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		for name, first := range map[string]bool{"a first install": true, "over another unit": false} {
+			t.Run(goos+", "+name, func(t *testing.T) {
+				opts, runner, _ := replacing(t, goos)
+				unit, c := older(t, opts), commandsOf(t, opts)
+				had := read(t, unit)
+				if first {
+					s := firstInstall(t, goos, true)
+					opts, runner, unit, c, had = s.opts, s.runner, s.unit, s.c, ""
+				}
+				by := ""
+				runner.before = func(line string) error {
+					if line == c.start {
+						text, _ := os.ReadFile(unit)
+						by = string(text)
+					}
+					return nil
+				}
+				must(t, Install(t.Context(), opts, runner))
+				if wrote := read(t, unit); by != wrote || by == had || by == "" {
+					t.Errorf("it was started by\n%s\nwant what the install wrote\n%s", by, wrote)
+				}
+			})
 		}
-		return nil
 	}
-	err := Install(context.Background(), opts, runner)
-	says(t, err, "was started again by the unit it had. ")
-	if strings.Contains(err.Error(), "left in place") {
-		t.Errorf("nothing was written, and the error speaks of what was:\n%v", err)
-	}
-	runner.wants(t, "systemctl stop 6net-connector", "systemctl start 6net-connector")
-	if got := read(t, p.unitPath); got != had {
-		t.Errorf("the unit was written:\n%s", got)
-	}
+}
+
+// older has the installed unit be another text than an install writes, and
+// answers its path.
+func older(t *testing.T, opts Options) string {
+	t.Helper()
+	p, err := platformFor(opts.withDefaults())
+	must(t, err)
+	must(t, os.WriteFile(p.unitPath, []byte(read(t, p.unitPath)+"\n"), 0o644))
+	return p.unitPath
 }
