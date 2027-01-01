@@ -86,7 +86,7 @@ Accounts origin defaults to https://login.6net.io. Override with SIXNET_ACCOUNTS
 `
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), callsOff()...)
+	ctx, stop := signal.NotifyContext(context.Background(), callsOff(os.Args[1:])...)
 	code := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
@@ -95,7 +95,14 @@ func main() {
 // callsOff is what calls a command off: Ctrl-C, a SIGTERM, and the hangup its
 // terminal sends as it closes. A program started with hangups ignored, as nohup
 // starts one, goes on ignoring them: to ask to be told of one would undo that.
-func callsOff() []os.Signal {
+//
+// An install and an uninstall ignore them from here, before anything is told of
+// one. Told first, a hangup that came just before they did would call them off a
+// moment later, wherever they had got to: a binary placed, and no unit.
+func callsOff(args []string) []os.Signal {
+	if len(args) > 0 && (args[0] == "install" || args[0] == "uninstall") {
+		signal.Ignore(syscall.SIGHUP)
+	}
 	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
 	if !signal.Ignored(syscall.SIGHUP) {
 		signals = append(signals, syscall.SIGHUP)

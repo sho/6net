@@ -84,9 +84,19 @@ func (d accountDeps) attach(ctx context.Context, opts attach.Options) (attach.Re
 //
 // A terminal that is gone reads as one where the person ended what they typed.
 // What was typed by then is not all of it, so that is an error here.
+//
+// A pipe ends when the program that writes to it does, and what calls a command
+// off in a terminal ends that program as well. The end of the pipe may be seen
+// first, so it is taken for one only once nothing has called the command off for
+// a moment after it (settles). A writer that is gone for a reason of its own
+// cannot be told from one that has finished.
 func until(ctx context.Context, r io.Reader) io.Reader {
 	return untilReader{ctx: ctx, r: r, terminal: isTerminalReader(r)}
 }
+
+// settles is how long after the end of its input a command waits to hear that it
+// was called off.
+const settles = 50 * time.Millisecond
 
 type untilReader struct {
 	ctx      context.Context
@@ -116,6 +126,13 @@ func (u untilReader) Read(p []byte) (int, error) {
 		}
 		if got.err == io.EOF && u.terminal && hungUp(u.r) {
 			return 0, errors.New("the terminal is gone")
+		}
+		if got.err == io.EOF && !u.terminal {
+			select {
+			case <-u.ctx.Done():
+				return 0, u.ctx.Err()
+			case <-time.After(settles):
+			}
 		}
 		return copy(p, got.b), got.err
 	}
@@ -1362,19 +1379,34 @@ func cmdLink(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag str
 	}
 }
 
-func readPolicySource(ctx context.Context, path string, in io.Reader) (string, error) {
-	var r io.Reader
-	if path == "-" {
-		r = until(ctx, in)
-	} else {
-		f, err := os.Open(path)
+// namedReader is a file that its first read opens, for until: the name may be a
+// pipe's, as a shell's <(command) is, and to open one waits for its writer. The
+// file is closed at its end, or with the program.
+type namedReader struct {
+	path string
+	file *os.File
+}
+
+func (n *namedReader) Read(p []byte) (int, error) {
+	if n.file == nil {
+		file, err := os.Open(n.path)
 		if err != nil {
-			return "", err
+			return 0, err
 		}
-		defer f.Close()
-		r = f
+		n.file = file
 	}
-	raw, err := io.ReadAll(io.LimitReader(r, maxPolicyFileBytes+1))
+	read, err := n.file.Read(p)
+	if err != nil {
+		n.file.Close()
+	}
+	return read, err
+}
+
+func readPolicySource(ctx context.Context, path string, in io.Reader) (string, error) {
+	if path != "-" {
+		in = &namedReader{path: path}
+	}
+	raw, err := io.ReadAll(io.LimitReader(until(ctx, in), maxPolicyFileBytes+1))
 	if err != nil {
 		return "", err
 	}

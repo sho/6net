@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -18,6 +19,7 @@ import (
 	"github.com/sho/6net/client/internal/accountscli"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/sixnet"
+	"golang.org/x/sys/unix"
 )
 
 // mute is a terminal, or a pipe, that nothing arrives on.
@@ -171,6 +173,125 @@ func TestWhatIsReadAsACommandIsCalledOffIsNotUsed(t *testing.T) {
 	n, err := until(justCalledOff{t.Context()}, strings.NewReader("half")).Read(make([]byte, 8))
 	if n != 0 || !errors.Is(err, context.Canceled) {
 		t.Fatalf("read %d, %v", n, err)
+	}
+}
+
+// What calls a command off in a terminal ends the program that pipes to it too,
+// and the end of the pipe may be seen first.
+func TestAPipeThatEndsAsTheCommandIsCalledOffIsNotItsInput(t *testing.T) {
+	r, w, err := os.Pipe()
+	mustDo(t, err)
+	defer r.Close()
+	_, err = w.WriteString("half")
+	mustDo(t, err)
+	ctx, callOff := context.WithCancel(t.Context())
+	defer callOff()
+	mustDo(t, w.Close())
+	time.AfterFunc(settles/10, callOff)
+	if got, err := io.ReadAll(until(ctx, r)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("read %q, %v, as if it were all there was", got, err)
+	}
+}
+
+// A pipe whose writer has finished is not a terminal that is gone: what came by
+// it is all of it.
+func TestAPipeWhoseWriterHasFinishedIsReadToItsEnd(t *testing.T) {
+	r, w, err := os.Pipe()
+	mustDo(t, err)
+	defer r.Close()
+	_, err = w.WriteString("all of it")
+	mustDo(t, err)
+	mustDo(t, w.Close())
+	if got, err := io.ReadAll(until(t.Context(), r)); err != nil || string(got) != "all of it" {
+		t.Fatalf("read %q, %v", got, err)
+	}
+}
+
+// deadlines is the accounts service as login asks it, and how long each request
+// to end a login was given.
+type deadlines struct{ ends chan time.Duration }
+
+func (d deadlines) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodDelete {
+		at, limited := r.Context().Deadline()
+		if !limited {
+			at = time.Now().Add(time.Hour)
+		}
+		d.ends <- time.Until(at)
+	}
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// A "y" that was given without Enter (Ctrl-D sends one on) is not an answer when
+// the command is then called off.
+func TestAnAnswerThatWasNotEnteredIsNone(t *testing.T) {
+	over := make(chan struct{})
+	t.Cleanup(func() { close(over) })
+	waits := mute{asked: make(chan struct{}), once: new(sync.Once), over: over}
+	ctx, callOff := context.WithCancel(t.Context())
+	defer callOff()
+	go func() { <-waits.asked; callOff() }()
+	deps := accountDeps{IsTerminal: func(io.Reader) bool { return true }}
+	if err := deps.consent(ctx, io.MultiReader(strings.NewReader("y"), waits), io.Discard, false, "?"); !errors.Is(err, errDeclined) {
+		t.Fatalf("consent = %v", err)
+	}
+}
+
+// An account that does not answer does not hold a command that was called off.
+func TestACalledOffLoginDoesNotWaitLongForTheAccount(t *testing.T) {
+	a := newAccounts(t)
+	dir, _, _ := onSixnet(t)
+	deps := loginDeps(t, &attachSpy{}, true)
+	ends := make(chan time.Duration, 1)
+	deps.HTTPClient = &http.Client{Transport: deadlines{ends}}
+	calledOffWhileItReads(t, nil, deps, []string{"login", "--no-browser", "--state-dir", dir, "--accounts-origin", a.URL})
+	select {
+	case given := <-ends:
+		if given > 10*time.Second {
+			t.Errorf("the account was given %v to end the login", given)
+		}
+	default:
+		t.Error("the account was not asked to end the login")
+	}
+}
+
+// A policy may be given by the name of a pipe, as a shell's <(command) is. To
+// wait for its writer, and then for what it writes, ends with the command too.
+func TestAPolicyFromANamedPipeEndsWithTheCommand(t *testing.T) {
+	for name, writer := range map[string]bool{"nobody has opened it to write": false, "nothing is written": true} {
+		t.Run(name, func(t *testing.T) {
+			pipe := filepath.Join(t.TempDir(), "policy")
+			mustDo(t, unix.Mkfifo(pipe, 0o600))
+			// Open at both ends, which waits for nobody; by the end of the test, so
+			// that the read left behind ends.
+			open := func() *os.File {
+				f, err := os.OpenFile(pipe, os.O_RDWR, 0)
+				mustDo(t, err)
+				return f
+			}
+			if writer {
+				defer open().Close()
+			} else {
+				defer func() { open().Close() }()
+			}
+			ctx, callOff := context.WithCancel(t.Context())
+			defer callOff()
+			ended := make(chan error, 1)
+			go func() {
+				_, err := readPolicySource(ctx, pipe, nil)
+				ended <- err
+			}()
+			time.Sleep(50 * time.Millisecond)
+			callOff()
+			select {
+			case err := <-ended:
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("it ended with %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("still waiting 5 seconds after it was called off")
+			}
+		})
 	}
 }
 
