@@ -74,6 +74,7 @@ var readsEnvironment = map[string]struct {
 	"internal/sysenv/sysenv.go Fix":                    {2, "a command's own settling"},
 	"internal/tsnode/environment.go SettleEnvironment": {1, "the settling itself"},
 	"internal/tsnode/engine.go upInterface":            {2, "TS_LOGS_DIR, which the node sets itself, and the debug variable, which is kept"},
+	"internal/tsnode/overlayonly.go setFor":            {1, "the router's kind of packet filter, which the node sets itself and puts back"},
 	"internal/tsnode/up.go up":                         {1, "the debug variable, which is kept"},
 	"release/sign/main.go run":                         {2, "a program of the release's"},
 	"sixnet/egress/egress.go ProxyListenAddr":          {1, "the proxy's port, which is kept"},

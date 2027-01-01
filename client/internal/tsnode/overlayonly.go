@@ -1,9 +1,13 @@
 package tsnode
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"net/netip"
+	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 
 	"tailscale.com/net/dns"
@@ -48,9 +52,23 @@ type overlayRouter struct {
 	// up says that Up has succeeded. Close may come from another goroutine
 	// than Up: the engine closes itself on one of its own when its device goes.
 	up atomic.Bool
+	// has is the addresses that the interface has, and nil where nobody asks.
+	has func() ([]netip.Addr, error)
+	// lacks is what Set found last: why the interface has not every address it was
+	// to have, or nil.
+	lacks atomic.Pointer[error]
 }
 
+// Up brings the router up with nftables for its kind of packet filter. The engine
+// adds no rules to the machine's (interfacePrefs), so the kind decides one thing
+// alone: how the router learns whether the machine has IPv6. This kind asks the
+// kernel. The other wants ip6tables to be installed as well, and without it leaves
+// the overlay's addresses and routes out.
+//
+// The engine takes the kind from the environment, and only here, where the router
+// makes what it works with.
 func (r *overlayRouter) Up() error {
+	defer setFor("TS_DEBUG_FIREWALL_MODE", "nftables")()
 	err := r.Router.Up()
 	if err == nil {
 		r.up.Store(true)
@@ -58,8 +76,95 @@ func (r *overlayRouter) Up() error {
 	return err
 }
 
+// setFor sets a variable of this process's environment until what it answers is
+// called.
+func setFor(name, value string) (restore func()) {
+	was, had := os.LookupEnv(name)
+	os.Setenv(name, value)
+	return func() {
+		if had {
+			os.Setenv(name, was)
+		} else {
+			os.Unsetenv(name)
+		}
+	}
+}
+
+// ErrNoOverlayAddress is an overlay interface that has not an address of the node's.
+var ErrNoOverlayAddress = errors.New("the overlay interface has not this node's address")
+
+// Set is the router's, and then asks the interface itself for the addresses: the
+// router leaves out without a word what it takes the machine not to support, and the
+// engine goes on to Running whatever Set answers. Lacks has it for the start.
 func (r *overlayRouter) Set(cfg *router.Config) error {
-	return r.Router.Set(overlayConfig(cfg))
+	only := overlayConfig(cfg)
+	err := r.Router.Set(only)
+	var lacks error
+	if only != nil && len(only.LocalAddrs) != 0 && r.has != nil {
+		lacks = r.missing(only.LocalAddrs, err)
+	}
+	if lacks == nil {
+		r.lacks.Store(nil)
+		return err
+	}
+	r.lacks.Store(&lacks)
+	r.logf("tsnode: %v", lacks)
+	return lacks
+}
+
+// Lacks is why the interface has not every address of the node's, or nil.
+func (r *overlayRouter) Lacks() error {
+	if lacks := r.lacks.Load(); lacks != nil {
+		return *lacks
+	}
+	return nil
+}
+
+// missing is the error for those of want that the interface has not. set is what the
+// router answered when it was given them.
+func (r *overlayRouter) missing(want []netip.Prefix, set error) error {
+	has, err := r.has()
+	if err != nil {
+		return errors.Join(fmt.Errorf("%w: what it has cannot be read: %w", ErrNoOverlayAddress, err), set)
+	}
+	var not []string
+	for _, p := range want {
+		if !slices.Contains(has, p.Addr()) {
+			not = append(not, p.Addr().String())
+		}
+	}
+	if len(not) == 0 {
+		return nil
+	}
+	lacks := fmt.Errorf("%w %s", ErrNoOverlayAddress, strings.Join(not, ", "))
+	switch why := noIPv6(); {
+	case why != nil:
+		return fmt.Errorf("%w: this system's IPv6 cannot be used: %w", lacks, why)
+	case set != nil:
+		return fmt.Errorf("%w: %w", lacks, set)
+	}
+	return lacks
+}
+
+// addressesOf answers the addresses that the interface of that name has.
+func addressesOf(name string) func() ([]netip.Addr, error) {
+	return func() ([]netip.Addr, error) {
+		iface, err := net.InterfaceByName(name)
+		if err != nil {
+			return nil, err
+		}
+		held, err := iface.Addrs()
+		if err != nil {
+			return nil, err
+		}
+		var out []netip.Addr
+		for _, a := range held {
+			if p, err := netip.ParsePrefix(a.String()); err == nil {
+				out = append(out, p.Addr().WithZone("").Unmap())
+			}
+		}
+		return out, nil
+	}
 }
 
 // Close closes the router. A start that fails closes one that has not come up,

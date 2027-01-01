@@ -915,6 +915,15 @@ func TestAnOrdinaryJoinFailureStaysRetryable(t *testing.T) {
 	}
 }
 
+// An interface that has not the node's address yet is a start to try again: the
+// system's IPv6 may be turned on again, and nothing of the node is lost.
+func TestAnInterfaceWithoutTheNodesAddressIsTriedAgain(t *testing.T) {
+	err := upRefusal(fmt.Errorf("tsnode: 6net0: %w fd06:6e7:0:1::a", tsnode.ErrNoOverlayAddress))
+	if code, fatal := exitcodes.Of(err); fatal || !errors.Is(err, tsnode.ErrNoOverlayAddress) {
+		t.Errorf("upRefusal = %v, exit code %d: want no code of its own, which is to start again", err, code)
+	}
+}
+
 // A node.json written before 6net left Tailscale's range names its gateway
 // there, and the config document that would correct it arrives through that
 // gateway. Both stored doors read it as the same interface under the new

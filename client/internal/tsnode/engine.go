@@ -313,7 +313,8 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	}
 	// Not tailscaled's: only the overlay's own addresses, routes and resolver
 	// reach the machine, whatever the head names (overlayonly.go).
-	rtr = &overlayRouter{Router: rtr, logf: logf}
+	onInterface := &overlayRouter{Router: rtr, logf: logf, has: addressesOf(devName)}
+	rtr = onInterface
 	undo = append(undo, func() { rtr.Close() })
 
 	osDNS, err := dns.NewOSConfigurator(logf, sys.HealthTracker.Get(), bus, sys.PolicyClientOrDefault(), sys.ControlKnobs(), devName)
@@ -431,6 +432,12 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 			err = ErrNodeRevoked
 		}
 		return nil, fmt.Errorf("tsnode: joining %s: %w", opts.ControlURL, err)
+	}
+	// Not tailscaled's: the engine is Running whether the router put the node's
+	// addresses on the interface or not, and without them nothing reaches the
+	// overlay.
+	if err := onInterface.Lacks(); err != nil {
+		return nil, fmt.Errorf("tsnode: %s: %w", devName, err)
 	}
 
 	var node *Node
