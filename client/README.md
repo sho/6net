@@ -3692,7 +3692,8 @@ about an enrollment.
 client's, which have to belong to the daemon's account before it starts. Every
 install that comes so far calls it once, at step 9 or, where it stops nothing,
 before it writes the unit, and tells it which account the daemon ran as, which
-it is to run as, and whether the service is stopped and the directory held.
+it is to run as, and whether the service is stopped and the directory held, and
+hands it the directory open.
 `supervise.Starting` in the package's documentation says what it can count on.
 
 A state directory whose path goes through a link in `/proc` that leads each

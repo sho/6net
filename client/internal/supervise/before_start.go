@@ -25,6 +25,9 @@ type Starting struct {
 	// Stopped says that no daemon of the service runs and that the install
 	// holds the state directory's lock.
 	Stopped bool
+	// Dir is the state directory, open for reading, for as long as the call
+	// lasts. Where Stopped is true it is the one the install holds.
+	Dir *os.File
 }
 
 const rootsName = "root"
@@ -127,15 +130,20 @@ func runsAs(unit string) string {
 }
 
 // beforeStart calls what the caller has to do before the service is started
-// (Options.BeforeStart).
-func (o Options) beforeStart(ctx context.Context, c change, stopped bool) error {
+// (Options.BeforeStart). held is the state directory an install that stopped the
+// service holds, and nil for one that stops nothing, which holds none.
+func (o Options) beforeStart(ctx context.Context, p platform, c change, held *os.File) error {
 	if o.BeforeStart == nil {
 		return nil
 	}
-	at := Starting{From: c.from, To: c.to, Stopped: stopped}
+	dir, err := o.forTheStep(ctx, p, held)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	at := Starting{From: c.from, To: c.to, Stopped: held != nil, Dir: dir}
 	if c.to != rootsName {
 		d := o.daemonsAccount(ctx)
-		var err error
 		if at.UID, at.GID, err = d.ids(); err != nil {
 			return fmt.Errorf("supervise: looking up the %s service user: %w", d.name, err)
 		}
@@ -144,4 +152,29 @@ func (o Options) beforeStart(ctx context.Context, c change, stopped bool) error 
 		return fmt.Errorf("supervise: before %s is started: %w", o.Label, err)
 	}
 	return nil
+}
+
+// forTheStep opens the state directory for the caller's step. It is opened once
+// more where it is held, so that what the caller does with it, reading what is in
+// it to the end or closing it, is nothing to the install. Where it is not, it is
+// opened by its name, and looked at as it was when the install began.
+func (o Options) forTheStep(ctx context.Context, p platform, held *os.File) (*os.File, error) {
+	if held != nil {
+		dir, err := openToLook(held, ".", unix.O_DIRECTORY)
+		if err != nil {
+			return nil, fmt.Errorf("supervise: opening the state directory before %s is started: %w", o.Label, err)
+		}
+		return dir, nil
+	}
+	dir, err := os.OpenFile(o.StateDir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, fmt.Errorf("supervise: opening the state directory before %s is started: %w", o.Label, err)
+	}
+	if o.Euid() == 0 {
+		if err := o.directories(ctx, p, dir); err != nil {
+			dir.Close()
+			return nil, err
+		}
+	}
+	return dir, nil
 }

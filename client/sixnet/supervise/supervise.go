@@ -193,27 +193,54 @@ type (
 	// install that is refused before that place does not call it, and no other
 	// starts the service by the unit it had.
 	//
-	// From is "" where no daemon has run on the directory. Where it is not To,
-	// the daemon's account changes. Stopped says that no daemon of the service
-	// runs and that the install holds the directory's lock. It is so wherever the
-	// account changes and wherever Install stages an enrollment. Otherwise the
-	// service is as it was found, and a daemon of To's may be running on the
-	// directory: it is restarted after, if the unit or the binary changed.
+	// To is what Options say: the service user on Linux without
+	// Options.Interface, and root otherwise. From is decided as the install
+	// begins, before anything is given, by the first of these that holds:
 	//
-	// The function brings the program's files to To every time, whatever From
-	// says: an uninstall between two installs leaves nothing that says whose
-	// daemon it was. Going to root, it looks for links and for files with
-	// another name before it gives root anything: the service user could make
-	// them until now. Going to the service user, that account can rename what is
+	//   - the other account, where a daemon has left something in the state
+	//     directory and the directory, or any of what a daemon leaves there, is
+	//     that account's. An enrollment and the lock file are not among that;
+	//   - the other account, where the unit file that is installed runs the
+	//     daemon as it (User=, and root without one). The file is read and no
+	//     drop-in of it is;
+	//   - To, where a daemon has left something there, or there is a unit file;
+	//   - "", where there is neither: no daemon has run on the directory.
+	//
+	// An install that is run again after one that failed, or was killed, in the
+	// function is told the same From and To: the directory is To's by then, and
+	// the unit file is the old one. With no unit file, as after an uninstall, it
+	// is not: the files are To's, and nothing says any more that they were not.
+	//
+	// So the function brings the program's files to To every time, whatever From
+	// says.
+	//
+	// Stopped says that no daemon of the service runs and that the install holds
+	// the directory's lock. It is so wherever From is the other account and
+	// wherever Install stages an enrollment. Otherwise the service is as it was
+	// found, and a daemon of To's may be running on the directory: it is
+	// restarted after, if the unit or the binary changed.
+	//
+	// Dir is the state directory, open for reading. It is for the time of the
+	// call only, and the install closes it. Where Stopped is true it is the
+	// directory the install holds. Otherwise the install holds none, and it is
+	// the one by the directory's name as the function is called. The function
+	// reaches the program's files through it (openat, fchownat and the like),
+	// and not by a path: what the path leads to can change under it.
+	//
+	// Going to root, the function looks for links and for files with another
+	// name before it gives root anything: the service user could make them until
+	// now. Going to the service user, that account can rename and replace what is
 	// in the directory by then: the function changes what it has opened, and
 	// follows no link.
 	//
 	// Where Stopped is true the function has two minutes, on a context that does
 	// not end with the caller's. Otherwise the context is the caller's. An error
 	// ends the install. Where Stopped is true the service is left stopped, with
-	// its unit as it was, and what was given stays given. Otherwise the service
-	// is not touched. The error Install answers wraps it and says to run the
-	// install again, which calls the function again. A panic is not caught: the
+	// its unit as it was, and what was given and staged stays so. Otherwise the
+	// service is not touched. The error Install answers wraps it and says to run the
+	// install again, which goes on with what was staged, and calls the function
+	// again. That is so for the same call with the same enrollment, and for one
+	// with no enrollment on offer. A panic is not caught: the
 	// directory is let go, and nothing is started.
 	//
 	// The function calls none of Install, Uninstall and PrepareDirectories.
@@ -227,9 +254,10 @@ type (
 // again once it is locked, and before the service is started.
 //
 // An install that stages an enrollment, or that changes the account the daemon
-// runs as (ErrUntrustedDirectory), stops the service and has it to start again. The session the program runs in may arrive by way of that service, and
-// end with it, so a program that calls this from a terminal ignores a hangup and
-// a closed pipe first (SIGHUP and SIGPIPE), as `6net install` does.
+// runs as (ErrUntrustedDirectory), stops the service and has it to start again.
+// The session the program runs in may arrive by way of that service, and end with
+// it, so a program that calls this from a terminal ignores a hangup and a closed
+// pipe first (SIGHUP and SIGPIPE), as `6net install` does.
 func Install(ctx context.Context, opts Options, runner Runner) error {
 	return internal.Install(ctx, opts, runner)
 }

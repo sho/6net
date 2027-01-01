@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -37,6 +38,8 @@ func startsOf(t *testing.T, opts Options, runner *stepped) *starts {
 	must(t, err)
 	s := &starts{opts: opts, runner: runner, c: commandsOf(t, opts), unit: p.unitPath}
 	s.opts.BeforeStart = func(_ context.Context, at Starting) error {
+		s.isTheDirectory(t, at.Dir)
+		at.Dir = nil // Another each time.
 		s.calls = append(s.calls, at)
 		unit, err := os.ReadFile(s.unit)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -48,6 +51,24 @@ func startsOf(t *testing.T, opts Options, runner *stepped) *starts {
 		return s.answers
 	}
 	return s
+}
+
+// isTheDirectory fails unless the step is given the state directory, open, and
+// reads it from its beginning.
+func (s *starts) isTheDirectory(t *testing.T, dir *os.File) {
+	t.Helper()
+	want, err := os.Stat(s.opts.StateDir)
+	must(t, err)
+	got, err := dir.Stat()
+	must(t, err)
+	if !os.SameFile(got, want) || dir.Name() != s.opts.StateDir {
+		t.Errorf("it was given %s, which is not the state directory", dir.Name())
+	}
+	there, err := os.ReadDir(s.opts.StateDir)
+	must(t, err)
+	if names, err := dir.Readdirnames(-1); err != nil || len(names) != len(there) {
+		t.Errorf("it reads %q in it, %v, want %d names", names, err, len(there))
+	}
 }
 
 // root is the install as root's.
@@ -230,6 +251,122 @@ func TestAStepThatFailsLeavesTheServiceStoppedAndIsDoneAgain(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An install that is run again after one that failed in the step goes on with
+// what that one staged, whatever it is offered: the same enrollment, from where
+// it came the first time, or none.
+func TestAnInstallAfterAStepThatFailedGoesOnWithWhatIsStaged(t *testing.T) {
+	for name, c := range map[string]struct{ person, none bool }{
+		"the same from the environment":        {},
+		"the same from a person's directory":   {person: true},
+		"none, after one from the environment": {none: true},
+	} {
+		bothWays(t, name, func(t *testing.T, changes func(*testing.T) *changing) {
+			m := changes(t)
+			m.stages(t)
+			want := mintedEnrollment()
+			if c.person {
+				m.opts.LookupEnv, m.opts.SourceStateDir = environment(nil), t.TempDir()
+				must(t, (&state.Store{Dir: m.opts.SourceStateDir}).SaveEnrollment(want))
+			}
+			s := startsOf(t, m.opts, m.runner)
+			s.answers = errors.New("not yet")
+			if err := Install(t.Context(), s.opts, s.runner); !errors.Is(err, s.answers) {
+				t.Fatalf("Install = %v, want %v", err, s.answers)
+			}
+			was := loadEnrollment(t, s.opts.StateDir)
+
+			s.answers = nil
+			asked := 0
+			s.opts.Show = saysRunning("inactive", "0", &asked)
+			if c.none {
+				s.opts.LookupEnv, s.opts.ReplaceIdentity = environment(nil), false
+			}
+			must(t, Install(t.Context(), s.opts, s.runner))
+			m.finished(t)
+			if len(s.calls) != 2 || s.calls[0] != s.calls[1] || s.calls[0].From == s.calls[0].To {
+				t.Errorf("it was told %+v, want the same change twice", s.calls)
+			}
+			if got := loadEnrollment(t, s.opts.StateDir); got != was || got.EnrollmentID != want.EnrollmentID {
+				t.Errorf("staged %+v, want %+v still", got, was)
+			}
+			if got := ranLast(s.runner); got != s.c.start {
+				t.Errorf("the last command was %q, want the start", got)
+			}
+		})
+	}
+}
+
+// An install that is killed in the step is told from the unit, which is the old
+// one still, whose daemon it was: the next calls the step again, and tells it the
+// same. With no unit nothing says so.
+func TestAnInstallAfterOneThatWasKilledInTheStepIsToldTheSame(t *testing.T) {
+	for name, c := range map[string]struct{ staged, noUnit bool }{
+		"nothing staged": {}, "an enrollment staged": {staged: true}, "no unit": {noUnit: true},
+	} {
+		bothWays(t, name, func(t *testing.T, changes func(*testing.T) *changing) {
+			m := changes(t)
+			if c.staged {
+				m.stages(t)
+			}
+			asked := 0
+			if c.noUnit {
+				must(t, os.Remove(m.unit))
+				m.runner.letGo()
+				m.opts.Show = saysRunning("inactive", "0", &asked)
+			}
+			s := startsOf(t, m.opts, m.runner)
+			step, kill := s.opts.BeforeStart, true
+			s.opts.BeforeStart = func(ctx context.Context, at Starting) error {
+				err := step(ctx, at)
+				if kill {
+					runtime.Goexit()
+				}
+				return err
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				Install(t.Context(), s.opts, s.runner)
+				t.Error("the install was not ended")
+			}()
+			<-done
+			if len(s.calls) != 1 || s.calls[0].From == s.calls[0].To {
+				t.Fatalf("it was told %+v, want a change", s.calls)
+			}
+
+			kill = false
+			s.opts.Show = saysRunning("inactive", "0", &asked)
+			s.opts.LookupEnv, s.opts.ReplaceIdentity = environment(nil), false
+			must(t, Install(t.Context(), s.opts, s.runner))
+			m.finished(t)
+			want := s.calls[0]
+			if c.noUnit {
+				want.From, want.Stopped = want.To, false
+			}
+			if len(s.calls) != 2 || s.calls[1] != want {
+				t.Errorf("it was told %+v, want %+v the second time", s.calls, want)
+			}
+		})
+	}
+}
+
+// What the step is given is its own: closed by the step, it is nothing to the
+// install, which holds the directory still.
+func TestTheStepMayCloseTheDirectoryItIsGiven(t *testing.T) {
+	bothWays(t, "closed", func(t *testing.T, changes func(*testing.T) *changing) {
+		m := changes(t)
+		m.opts.BeforeStart = func(_ context.Context, at Starting) error {
+			must(t, at.Dir.Close())
+			if free(t, m.opts.StateDir) {
+				t.Error("the directory is not held any more")
+			}
+			return nil
+		}
+		must(t, Install(t.Context(), m.opts, m.runner))
+		m.finished(t)
+	})
 }
 
 // In an install that stops nothing, the service is as it was found, and the unit

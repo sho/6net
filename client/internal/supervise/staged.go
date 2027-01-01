@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -219,7 +220,8 @@ type stagedRun struct {
 	// took is the state directory once root has taken it from the service
 	// user, with what is this program's in it still to be given (Options.take).
 	took *taking
-	// free lets the state directory go (occupy).
+	// held is the state directory, and free lets it go (occupy).
+	held *os.File
 	free func()
 }
 
@@ -562,7 +564,7 @@ func (r *stagedRun) startUp(leadsThere func() error, failed func(error) error) e
 		// The caller's step and those after it each have the whole time: one
 		// that is slow does not take it from the start.
 		cancel := r.ownTime()
-		err := r.opts.beforeStart(r.ctx, r.w.goes, true)
+		err := r.opts.beforeStart(r.ctx, r.p, r.w.goes, r.held)
 		cancel()
 		if err != nil {
 			return r.notBefore(err)
@@ -653,7 +655,7 @@ func (r *stagedRun) occupy() (occupied *state.Store, free func(), err error) {
 		return nil, nil, r.unchanged(fmt.Errorf("supervise: taking the state directory before anything in it is changed: %w", err), "")
 	}
 	free = sync.OnceFunc(release)
-	r.free = free
+	r.free, r.held = free, occupied.Directory()
 	if r.ctx.Err() != nil {
 		free()
 		return nil, nil, r.unchanged(fmt.Errorf("supervise: the install was called off before anything in %s was changed (%w)", opts.StateDir, context.Cause(r.ctx)),

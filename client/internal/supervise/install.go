@@ -1239,7 +1239,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		return err
 	}
 
-	if err := opts.beforeStart(ctx, goes, false); err != nil {
+	if err := opts.beforeStart(ctx, p, goes, nil); err != nil {
 		return fmt.Errorf("%w. %s was not touched, and its unit was not written. Run install again: it does this step again.%s", err, opts.Label, wrote.stays(untouched))
 	}
 	if err := writeUnit(); err != nil {
