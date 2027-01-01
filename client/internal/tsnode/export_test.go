@@ -4,6 +4,9 @@ import (
 	"net"
 	"net/netip"
 	"time"
+
+	"tailscale.com/ipn/ipnlocal"
+	"tailscale.com/tsnet"
 )
 
 // What the tests outside this package (tsnode_test), which bring a real
@@ -32,3 +35,14 @@ func (n *Node) HoldAccepted(conn net.Conn, src, dst netip.Addr, port uint16) net
 func (n *Node) Admits(src, dst netip.Addr, port uint16) bool {
 	return n.standing.asks(flow{src: src, dst: dst, port: port})
 }
+
+// WatchClosing has look called with each server that a node is closed with, and
+// with what closes it, in place of that. What it returns puts that back.
+func WatchClosing(look func(srv *tsnet.Server, closes func())) (restore func()) {
+	was := closeServer
+	closeServer = func(srv *tsnet.Server) { look(srv, func() { was(srv) }) }
+	return func() { closeServer = was }
+}
+
+// ShutDown closes an engine as interface mode does.
+func ShutDown(lb *ipnlocal.LocalBackend) { shutDown(lb, false) }

@@ -13,6 +13,7 @@ import (
 
 	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tsnet"
 )
@@ -296,7 +297,7 @@ func up(ctx context.Context, opts Options) (*Node, error) {
 	}
 
 	if err := startOwn(srv); err != nil {
-		srv.Close()
+		closeServer(srv)
 		return nil, fmt.Errorf("tsnode: joining %s: %w", opts.ControlURL, err)
 	}
 
@@ -316,7 +317,7 @@ func up(ctx context.Context, opts Options) (*Node, error) {
 	if opts.AuthKey == "" {
 		watched, err := watchForLogin(ctx, srv, cancel)
 		if err != nil {
-			srv.Close()
+			closeServer(srv)
 			return nil, fmt.Errorf("tsnode: joining %s: %w", opts.ControlURL, err)
 		}
 		refused = watched
@@ -335,7 +336,7 @@ func up(ctx context.Context, opts Options) (*Node, error) {
 		_, err = srv.Up(ctx)
 	}
 	if err != nil {
-		srv.Close()
+		closeServer(srv)
 
 		// The channel is closed before the context is cancelled, so an Up that
 		// ended because of the watcher always finds it closed here.
@@ -368,10 +369,10 @@ func up(ctx context.Context, opts Options) (*Node, error) {
 
 	node, err := New(srv)
 	if err != nil {
-		srv.Close()
+		closeServer(srv)
 		return nil, err
 	}
-	node.close = func() { srv.Close() }
+	node.close = func() { closeServer(srv) }
 	node.closeWithin = closeLimit
 	node.revoked = revoked.ch
 
@@ -393,6 +394,37 @@ func startOwn(srv *tsnet.Server) error {
 	}
 	client.OmitAuth = true
 	return nil
+}
+
+// closeServer is closeOwn, where a test can look at what it leaves.
+var closeServer = closeOwn
+
+// closeOwn closes srv, which a node was brought up on or was to be. The engine
+// leaves its head first, and takes on nothing the head said from then on.
+//
+// The library's close does not wait for a netmap that came as it began. That one
+// would be taken on by an engine that is closed already, and written to a state
+// directory that may be another node's by then: this same program can start one
+// there as soon as this has returned (AfterClose).
+//
+// An ephemeral node is the exception. It tells its head that it goes as it is
+// closed, for which it needs the head, and nobody comes back on its directory.
+func closeOwn(srv *tsnet.Server) {
+	if client, err := srv.LocalClient(); err == nil && !srv.Ephemeral {
+		ctx, cancel := context.WithTimeout(context.Background(), closeLimit)
+		defer cancel()
+		_ = client.DisconnectControl(ctx)
+	}
+	srv.Close()
+}
+
+// shutDown is closeOwn for the engine of interface mode, which has no server
+// around it.
+func shutDown(lb *ipnlocal.LocalBackend, ephemeral bool) {
+	if !ephemeral {
+		lb.DisconnectControl()
+	}
+	lb.Shutdown()
 }
 
 // checkJoin refuses the two joins that cannot work in either mode: no head to
