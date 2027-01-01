@@ -754,21 +754,24 @@ func TestAPipeIsNotWaitedOn(t *testing.T) {
 // What the install found can be gone once the daemon is stopped: an enrollment that
 // ran out, or has not the minute left that a daemon is given to join in, and an
 // identity the daemon gave up. There is nothing to run on then, and the install is
-// refused as one that found nothing is, with the directory as it was. A machine that
-// may be unenrolled is installed.
+// refused as one that found nothing is, with the directory as it was. What is so at the
+// first look is refused before anything is stopped. A machine that may be unenrolled is
+// installed.
 func TestNothingLeftToKeepIsRefused(t *testing.T) {
 	for _, unenrolled := range []bool{false, true} {
 		for name, c := range map[string]struct {
 			waiting bool
 			// left is the life the enrollment has once the daemon is stopped.
 			left time.Duration
-			kept bool
+			// early is one that has no more at the first look.
+			early, kept bool
 		}{
-			"an enrollment that runs out":   {waiting: true},
-			"one with less than a minute":   {waiting: true, left: offerMargin - time.Second},
-			"one with a minute and no more": {waiting: true, left: offerMargin},
-			"one with more than that":       {waiting: true, left: offerMargin + time.Second, kept: true},
-			"an identity that goes":         {},
+			"an enrollment that runs out":         {waiting: true},
+			"one with less than a minute":         {waiting: true, left: offerMargin - time.Second},
+			"one with a minute and no more":       {waiting: true, left: offerMargin},
+			"one with a minute at the first look": {waiting: true, left: offerMargin, early: true},
+			"one with more than that":             {waiting: true, left: offerMargin + time.Second, kept: true},
+			"an identity that goes":               {},
 		} {
 			t.Run(fmt.Sprintf("%s, %t", name, unenrolled), func(t *testing.T) {
 				m := changes(t)
@@ -781,6 +784,10 @@ func TestNothingLeftToKeepIsRefused(t *testing.T) {
 					save(t, m.opts.StateDir, mintedEnrollment())
 					belongs(serviceUID, filepath.Join(m.opts.StateDir, "enrollment.json"))
 				}
+				if c.early {
+					at = runsOut.Add(-c.left)
+				}
+				before := everything(t, m.opts.StateDir)
 				m.opts.Now = func() time.Time { return at }
 				m.runner.before = func(line string) error {
 					if line == m.c.stop {
@@ -796,6 +803,17 @@ func TestNothingLeftToKeepIsRefused(t *testing.T) {
 					if _, err := (&state.Store{Dir: m.opts.StateDir}).LoadEnrollment(); (err == nil) != (c.left > 0) {
 						t.Errorf("LoadEnrollment = %v", err)
 					}
+					return
+				}
+				if c.early {
+					if !errors.Is(err, state.ErrNoEnrollment) || len(m.runner.calls) != 0 {
+						t.Fatalf("Install = %v, and ran %q", err, m.runner.argv())
+					}
+					says(t, err, "supervise: no enrollment in "+m.opts.StateDir+", and no identity", "Nothing was written, and nothing was stopped. For a fresh enrollment, ")
+					if after := everything(t, m.opts.StateDir); after != before {
+						t.Errorf("there is\n%s\nwas\n%s", after, before)
+					}
+					m.asItWas(t)
 					return
 				}
 				if !errors.Is(err, state.ErrNoEnrollment) || ranLast(m.runner) != m.c.resume {

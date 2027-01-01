@@ -1899,8 +1899,12 @@ Where `claims.json` is what cannot be read, put the record's own file there.
 Without one the device is taken for one that other people may have been given
 too: remove the file if that will do. Where the system did not let a file be
 read, the refusal says what the system answered: put that right, and run the
-install again. A file that another program has a lease on is waited for, up to a
-minute each time the install looks, and a line says so.
+install again. The install waits for a program that has a lease on one of the
+files, and a line says so while it waits.
+
+An enrollment that waits there with no more than a minute left is refused as one
+that has run out is, before anything is stopped: a daemon would not join with it in
+time.
 
 An enrollment beside an identity is not kept and is no reason to refuse, but for
 an install that is told to replace the identity

@@ -779,7 +779,7 @@ func (r *stagedRun) take(occupied *state.Store) (err error) {
 		return err
 	}
 	r.took.keeps, err = r.opts.readKept(r.took.g.d, r.took.dir, staged, r.took.from, true)
-	if err == nil && staged == nil && !r.opts.AllowUnenrolled && r.took.keeps.node == nil && r.took.keeps.enrollment == nil {
+	if err == nil && r.opts.nothingToRunOn(r.took.keeps) {
 		r.free()
 		return r.unchanged(fmt.Errorf("supervise: %w in %s any more, and no identity: what the install found there has gone since, has run out, or runs out too soon for a daemon to join with", state.ErrNoEnrollment, r.opts.StateDir), anotherEnrollment(r.opts))
 	}

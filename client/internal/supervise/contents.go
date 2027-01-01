@@ -187,9 +187,19 @@ func (o Options) toKeep(ctx context.Context, staged *staging) error {
 		if err != nil {
 			return err
 		}
-		_, err = o.readKept(d, dir, staged, users, false)
+		kept, err := o.readKept(d, dir, staged, users, false)
+		if err == nil && o.nothingToRunOn(kept) {
+			return fmt.Errorf("supervise: %w in %s, and no identity: what waits there has run out, or runs out too soon for a daemon to join with. Nothing was written, and nothing was stopped. %s",
+				state.ErrNoEnrollment, terminal.Text(o.StateDir), anotherEnrollment(o))
+		}
 		return err
 	})
+}
+
+// nothingToRunOn says that root's daemon would have neither an identity nor an
+// enrollment in time to join with, and that this is not an install that allows it.
+func (o Options) nothingToRunOn(kept *whatIsKept) bool {
+	return !o.AllowUnenrolled && !kept.staged && kept.node == nil && kept.enrollment == nil
 }
 
 // noLeases is unleased by the state directory's name, before anything is stopped.
@@ -268,7 +278,7 @@ func (o Options) readKept(d *daemonsAccount, dir *os.File, staged *staging, user
 		if !waits || c.ranOut {
 			break
 		}
-		if late && !o.AllowUnenrolled && !unexpired(waiting, o.Now().Add(offerMargin)) {
+		if !o.AllowUnenrolled && !unexpired(waiting, o.Now().Add(offerMargin)) {
 			break // The daemon would not have joined with it by then.
 		}
 		if waiting, err = enroll.KeptEnrollment(waiting); err != nil {
