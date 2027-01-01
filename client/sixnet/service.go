@@ -15,6 +15,7 @@ import (
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/supervise"
 	"github.com/sho/6net/client/internal/sysenv"
+	"github.com/sho/6net/client/internal/thisbuild"
 	"github.com/sho/6net/client/internal/tsnode"
 )
 
@@ -47,8 +48,8 @@ type Service struct {
 	// cleanup stands in for the resolver cleanup after an uninstall, which
 	// is this machine's resolver and no test's to restore.
 	cleanup func() error
-	// self stands in for os.Executable: the program whose `cleanup
-	// --interface` that cleanup is run as.
+	// self stands in for the program that is running (thisbuild.Program):
+	// the one whose `cleanup --interface` that cleanup is run as.
 	self func() (string, error)
 
 	// held is the state directory a leave holds open, as the system knows
@@ -457,26 +458,28 @@ func (e *ResolverError) Unwrap() error { return e.Err }
 //
 // The command is the one the unit's ExecStopPost names, which every program
 // that installs an interface service therefore has, and it is this program
-// that is run: the one whose service was just removed (running).
+// that is run: the build that is running, and not whatever is at the path it
+// was started from by now (thisbuild.Program).
 //
-// One that cannot be started, or that fails, is a ResolverError.
+// One that is not that build, that cannot be started, or that fails, is a
+// ResolverError.
 //
 // It is the last of an uninstall that has begun, and is not called off with
 // the caller's context (supervise.Finishing), nor by a Ctrl-C, which does not
 // reach it (supervise.Apart): the service is gone by then, and nothing else
 // would restore the resolver after it.
 func (s Service) cleanUpApart(ctx context.Context) error {
-	self := s.self
-	if self == nil {
-		self = running
-	}
+	own, done := supervise.Finishing(ctx)
+	defer done()
 	name := s.Product.Resolve().Name
-	program, err := self()
+	program, remove, err := s.program(own, name)
+	if errors.Is(err, thisbuild.ErrReplaced) {
+		return &ResolverError{Product: name, Err: fmt.Errorf("%w, and what is there now was not run", err)}
+	}
 	if err != nil {
 		return &ResolverError{Product: name, Err: fmt.Errorf("this program could not find itself to run its cleanup: %w", err)}
 	}
-	own, done := supervise.Finishing(ctx)
-	defer done()
+	defer remove()
 	cmd := exec.CommandContext(own, program, "cleanup", "--interface")
 	cmd.Env = sysenv.Env()
 	cmd.Stdout, cmd.Stderr = s.Output, s.Output
@@ -487,19 +490,17 @@ func (s Service) cleanUpApart(ctx context.Context) error {
 	return nil
 }
 
-// running is the program this process is running, as something that can be
-// started again.
-//
-// On Linux it is /proc/self/exe, which is the program itself and not a path
-// to it: it starts what this process is running whatever has become of the
-// file since, replaced by an update or removed. Elsewhere it is the path the
-// program was started from (os.Executable), which starts whatever is at
-// that path now, and nothing when nothing is.
-func running() (string, error) {
-	if runtime.GOOS == "linux" {
-		return "/proc/self/exe", nil
+// program is what cleanUpApart starts, and what to call once it has ended.
+func (s Service) program(ctx context.Context, name string) (program string, done func(), err error) {
+	if s.self != nil {
+		program, err = s.self()
+		return program, func() {}, err
 	}
-	return os.Executable()
+	out := s.Output
+	if out == nil {
+		out = io.Discard
+	}
+	return thisbuild.Program(ctx, name, out)
 }
 
 // Cleanup restores resolver state after an unclean interface shutdown. It is

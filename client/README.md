@@ -1262,11 +1262,17 @@ that one before it looks for anything. The daemon does not come through
 this: at its start it runs the same restoring in the environment its
 supervisor gave it, and its stop is the engine closing.
 
-The program that is started is the one that is running. On Linux that is
-`/proc/self/exe`, which is the program itself and not a path to it: it is
-the same program when its file was replaced by an update, or removed, after
-the command began. On macOS it is the path the program was started from,
-which starts whatever is at that path by then, and fails when nothing is.
+The program that is started is the build that is running, and no other. On
+Linux that is `/proc/self/exe`, which is the program itself and not a path to
+it: it is the same program when its file was replaced by an update, or removed,
+after the command began. On macOS it is a copy of the file the program was
+started from, in a directory under `/private/tmp` that only root can enter,
+which goes when the cleanup has ended. The copy is held to the running
+program's code signature before it is started, as [an install](#join-and-reconnect)
+holds what it places. When it is another build, or that cannot be asked, it is
+not run, and the cleanup counts as one that cannot be started. A build without
+a code signature, which only an Intel Mac runs, is started with a note that it
+could not be confirmed.
 
 When the cleanup cannot be started, or ends with an error, the service is
 gone all the same, and nothing else the command had to do is given up.
