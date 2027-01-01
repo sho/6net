@@ -57,7 +57,9 @@ var (
 	//     that account's, `tailscale` is missing or a directory, and what the
 	//     install reads there or gives, the identity, an enrollment, the record of
 	//     who the device was given to and the lock files, is missing or a plain
-	//     file that nobody else can write. What it removes may be anything;
+	//     file that nobody else can write. What it removes may be anything, and so
+	//     may an enrollment beside an identity, which is removed too, unless
+	//     Options.ReplaceIdentity has the install read it;
 	//   - without it the daemon runs as the service user. The state directory is
 	//     that account's already, whatever is above it, or it is missing or
 	//     root's, where only root can change it. The same names are missing, or
@@ -214,8 +216,9 @@ type (
 	// service user has kept until now, and the control server it names is not the
 	// one in Options.ExpectHeadURL, or that is empty. The control server says who
 	// the device's peers are and what its routes are, so a person, or a program
-	// that knows the address, says which it is. Two ways to write one address are
-	// one address.
+	// that knows the address, says which it is. For an https address with no path the
+	// case of its letters, the port 443 and slashes at its end make no difference.
+	// Any other is to be written the same, but for slashes at its end.
 	//
 	// It carries the address that is named (errors.As), for a program that asks
 	// and calls Install again with it. It is made before anything is written or
@@ -458,6 +461,9 @@ func CheckStart(opts Options) error { return internal.CheckStart(opts) }
 //     For the service user's daemon it is one with something of root's in it
 //     that a daemon leaves there, which an enrollment alone is not, and one of
 //     root's that a program holds the lock of;
+//   - and nothing is removed. What Install removes of the service user's in a
+//     directory of root's, a login or a file that was not written to its end, is
+//     left to it, and a line on Options.Out says so;
 //   - the log directory is made where there is none (mode 0755). On Linux one
 //     it made is given to the service user where the daemon runs as that
 //     account, with that mode whatever the umask, and one that was there is

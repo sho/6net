@@ -1791,7 +1791,8 @@ A program that embeds the client has the same by `CheckDirectories`, which only
 looks, and `PrepareDirectories`, which makes the two directories and gives them
 to the daemon's account without installing anything. It stops no daemon, so for a
 daemon that runs as root it leaves a directory that an install would stop the
-service for, and prints a line that says so.
+service for, and prints a line that says so. It removes nothing: what an install
+removes of the service user's it leaves, and says so too.
 
 A daemon with an interface asks again at its start. By root on Linux it starts
 only on a state directory that is root's and that nobody else may write in, in
@@ -1844,7 +1845,7 @@ it in new files of root's. What it does not know is not carried over.
 | Name | What the install does |
 | --- | --- |
 | `node.json` | Keeps the identity, its keys, its addresses and the control server. The network's configuration is sent to the daemon again |
-| `enrollment.json` | Keeps an enrollment that waits for a daemon, where there is no identity. Removes one that has run out, and says so |
+| `enrollment.json` | Keeps an enrollment that waits for a daemon, where there is no identity. Removes one that has run out, and says so. Beside an identity whatever has the name is removed |
 | `claims.json` | Keeps the record of who the device was given to |
 | `mode.json` | Records that the node ran in userspace mode until now |
 | `status.json` | Keeps the address a release is told of, and nothing of how the daemon was. `6net status` says that the daemon has not written a status yet until root's has |
@@ -1852,6 +1853,9 @@ it in new files of root's. What it does not know is not carried over.
 | `.lock`, `.attach.lock`, `.watch.lock` | Gives them to root |
 | `accounts/` | Removes it: the login was the service user's. Log in again as root |
 | Everything else of the client's | Removes it. The install names what it dropped |
+
+Where something cannot be removed the install ends with the service stopped, and
+names it. Remove what is left of it by hand, and run the install again.
 
 An identity that is kept names its own control server, and that server says who
 the device's peers are and what its routes are. So the install asks before it
@@ -1864,7 +1868,9 @@ sudo 6net install --expect-head https://head.example.com
 
 Off a terminal an install that is told of no address changes nothing and ends
 with exit code 2. So does any install that is told of another address than the
-identity names. Your admin can say which address it
+identity names. Write it as the network does: for an `https` address with no path
+the case of its letters, the port 443 and slashes at its end make no difference,
+and any other is to be written the same, but for slashes at its end. Your admin can say which address it
 is, and `sudo 6net status` shows it as `head` on another device of the same
 network. It is the same for an enrollment the service user has kept. One from the
 install's environment, or from a directory that is not that account's, is not
@@ -1872,15 +1878,18 @@ asked about.
 
 The install is refused where an identity or an enrollment cannot be kept: it is
 not a plain file, or a field of it is not one the client writes. The refusal names
-the field. Enroll the machine again there. Where `claims.json` is what cannot be
+the field. An enrollment beside an identity is not kept and is no reason to refuse,
+but for an install that is told to replace the identity
+(`supervise.Options.ReplaceIdentity`), which reads it. Enroll the machine again there. Where `claims.json` is what cannot be
 read, put the record's own file there. Without one the device is taken for one
 that other people may have been given too: remove the file if that will do.
 
 A program that embeds the client names the address in
 `supervise.Options.ExpectHeadURL`, and tells the two refusals by
 `supervise.UnconfirmedHeadError`, which carries the address that is named, and
-`supervise.ErrUnfitIdentity`. The address is printable ASCII with no space, so it
-may be printed as it is. Have the person compare it with one they were given
+`supervise.ErrUnfitIdentity`. The address is `http` or `https`, a host,
+and no more than a port and a path after it, in printable ASCII with no space, so
+it may be printed as it is. Have the person compare it with one they were given
 elsewhere before it is passed back.
 
 ### One program on a state directory
