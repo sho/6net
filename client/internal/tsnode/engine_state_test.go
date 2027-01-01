@@ -246,6 +246,64 @@ func TestAnInterfaceStartListsTheCurrentProfileAlone(t *testing.T) {
 	engineStartsOn(t, dir, "0a9f")
 }
 
+// A profile's entry names no user of this machine, and the rest of it is as it
+// was. The engine writes that user's current profile beside the node's at every
+// start, so with one named each start would find something to take out.
+func TestAnInterfaceStartTakesTheUserOutOfTheProfilesEntry(t *testing.T) {
+	entry := func(state engineKeys) ipn.LoginProfile {
+		t.Helper()
+		var profiles map[string]ipn.LoginProfile
+		if err := json.Unmarshal(state[ipn.KnownProfilesStateKey], &profiles); err != nil || len(profiles) != 1 {
+			t.Fatalf("the profiles are %+v (%v)", profiles, err)
+		}
+		return profiles["0a9f"]
+	}
+	for name, others := range map[string]engineKeys{
+		"the entry alone":                 nil,
+		"and that user's current profile": {ipn.CurrentProfileKey("S-1-5-21"): []byte("profile-0a9f")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, said := t.TempDir(), ""
+			opts := Options{Dir: dir, ControlURL: "http://127.0.0.1:1", Hostname: "device",
+				Warnf: func(format string, args ...any) { said += fmt.Sprintf(format, args...) }}
+			state := anIdentity(t, "0a9f", interfacePrefs(Options{ControlURL: "http://127.0.0.1:1", Hostname: "device"}))
+			was := entry(state)
+			owned := was
+			owned.LocalUserID = "S-1-5-21"
+			state[ipn.KnownProfilesStateKey] = asJSON(t, map[string]ipn.LoginProfile{"0a9f": owned})
+			maps.Copy(state, others)
+			writeState(t, dir, state)
+
+			path := filepath.Join(dir, stateFile)
+			for start := range 3 {
+				before, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				said = ""
+				if err := readyEngineState(opts); err != nil {
+					t.Fatal(err)
+				}
+				after, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if wrote := !os.SameFile(before, after); wrote != (start == 0) || (said != "") != (start == 0 && others != nil) {
+					t.Errorf("start %d wrote the state file: %t, and said %q", start, wrote, said)
+				}
+				if got := entry(readState(t, dir)); start == 0 && !reflect.DeepEqual(got, was) || got.LocalUserID != "" {
+					t.Errorf("start %d left the entry %+v, want %+v", start, got, was)
+				}
+				lb := engineStartsOn(t, dir, "0a9f")
+				if err := startBackend(lb, opts); err != nil {
+					t.Fatal(err)
+				}
+				lb.Shutdown() // It writes to the file no more.
+			}
+		})
+	}
+}
+
 // Nothing is said of more than the first few.
 func TestWhatIsRemovedIsNamedUpToALimit(t *testing.T) {
 	dir := t.TempDir()
