@@ -364,6 +364,79 @@ func TestALoginCalledOffAfterItsApprovalLeavesALoginThatWorks(t *testing.T) {
 	}
 }
 
+// mutePart is callsOffAt for the first ask whose the machine is, and an account
+// that answers no such ask after it.
+type mutePart struct{ callsOffAt }
+
+func (m mutePart) RoundTrip(r *http.Request) (*http.Response, error) {
+	if m.off.Load() && r.URL.Path == m.path {
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+	}
+	return m.callsOffAt.RoundTrip(r)
+}
+
+// What a login that is called off cannot know it says, and it does not replace a
+// saved login that its approval did not end, nor advise a logout that may remove
+// the machine.
+func TestALoginCalledOffSaysWhatItDoesNotKnow(t *testing.T) {
+	const again = "run `6net login` again"
+	for name, tc := range map[string]struct {
+		origin          string // of the login saved before: empty for this account's
+		none, mute, end bool
+		saved, says     string
+	}{
+		"the saved one is another service's": {origin: "https://accounts.other.example", end: true, saved: "6nc_before", says: "the new login was ended"},
+		"whose the machine is":               {mute: true, end: true, saved: "6nc_before", says: again},
+		"and the new one is not ended":       {mute: true, saved: "6nc_before", says: again},
+		"nor is there another":               {mute: true, none: true, saved: "6nc_tok", says: again},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newAccounts(t)
+			a.bound, a.refuseEnd = joinedNode, !tc.end
+			dir, _, _ := onSixnet(t)
+			store := &accountscli.AuthStore{Dir: dir}
+			if !tc.none {
+				origin := tc.origin
+				if origin == "" {
+					origin = a.URL
+				}
+				mustDo(t, store.Save(accountscli.Credentials{Origin: origin, Token: "6nc_before", NodeID: joinedNode}))
+			}
+			ctx, callOff := context.WithCancel(t.Context())
+			defer callOff()
+			deps := loginDeps(t, &attachSpy{}, true)
+			at := callsOffAt{t, "/cli/v1/me", false, callOff, new(atomic.Bool)}
+			deps.HTTPClient = &http.Client{Transport: at}
+			if tc.mute {
+				deps.HTTPClient.Transport = mutePart{at}
+			}
+			var out bytes.Buffer
+			code := runWithDeps(ctx, []string{"login", "--no-browser", "--state-dir", dir, "--accounts-origin", a.URL}, strings.NewReader(""), &out, &out,
+				func(sixnet.Service) error { return nil }, deps)
+			if code == 0 || !strings.Contains(out.String(), tc.says) || strings.Contains(out.String(), "logout") {
+				t.Errorf("exit %d, want it to say %q: %s", code, tc.says, &out)
+			}
+			if creds, err := store.Load(); err != nil || creds.Token != tc.saved {
+				t.Errorf("the saved login is %q (%v), want %q", creds.Token, err, tc.saved)
+			}
+			if (a.ended != "") != tc.end {
+				t.Errorf("the new login was ended: %q", a.ended)
+			}
+		})
+	}
+}
+
+// A pipe given by name that its writer has finished with is no terminal that is
+// gone, though the kernel says of both that the other end is.
+func TestAPolicyFromANamedPipeIsReadToItsEnd(t *testing.T) {
+	pipe := filepath.Join(t.TempDir(), "policy")
+	mustDo(t, syscall.Mkfifo(pipe, 0o600))
+	go func() { _ = os.WriteFile(pipe, []byte("all of it"), 0o600) }()
+	if got, err := readPolicySource(t.Context(), pipe, nil); err != nil || got != "all of it" {
+		t.Fatalf("read %q, %v", got, err)
+	}
+}
+
 // A policy may be given by the name of a pipe, as a shell's <(command) is. To
 // wait for its writer, and then for what it writes, ends with the command too.
 func TestAPolicyFromANamedPipeEndsWithTheCommand(t *testing.T) {

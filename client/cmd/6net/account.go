@@ -473,7 +473,8 @@ func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, l
 			// Called off since it was approved. Where the account has this machine,
 			// the approval ended the login that is saved here, and the new one is in
 			// its place: that is written down as it would have been a moment later.
-			// Any other is ended, and the saved one stays.
+			// Any other is ended, and the saved one stays. So does one saved here
+			// from another accounts service, which this approval did not end.
 			ending, cancel := afterCallOff(ctx)
 			defer cancel()
 			if err != nil {
@@ -482,8 +483,14 @@ func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, l
 			if err == nil {
 				creds.NodeID = me.Token.NodeID
 			}
-			if err != nil || me.Token.NodeID != existingNodeID {
-				return fmt.Errorf("the login was called off: %w; %s", ctx.Err(), endLogin(ending, client, authStore, creds))
+			saved, loadErr := authStore.Load()
+			elsewhere := loadErr == nil && saved.Origin != baseOrigin
+			if err != nil || me.Token.NodeID != existingNodeID || elsewhere {
+				undone := endLogin(ending, client, authStore, creds)
+				if err != nil && loadErr == nil && !elsewhere {
+					undone += ". The account did not say whether it has this machine. If it has, the approval ended the login saved here: run `6net login` again"
+				}
+				return fmt.Errorf("the login was called off: %w; %s", ctx.Err(), undone)
 			}
 		}
 		if err != nil {
@@ -595,6 +602,10 @@ func endLogin(ctx context.Context, client *accountscli.Client, authStore *accoun
 	// one is not replaced by a login nobody agreed to.
 	if _, err := authStore.Load(); err != nil {
 		if err := authStore.Save(creds); err == nil {
+			// A logout removes the device its login is bound to, which this may be.
+			if creds.NodeID != "" {
+				return "the new login could not be ended at the accounts service, and was saved; run `6net login` again to settle it"
+			}
 			return "the new login could not be ended at the accounts service; run `6net logout` to end it"
 		}
 	}

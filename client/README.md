@@ -2421,11 +2421,13 @@ The one given (https://control.example) is not used.`
   the terminal the command was typed at (`/dev/tty`) when it has one, and
   needs `--yes` when it has none. Declining changes nothing. A declined
   `6net login` ends the login that was just approved and keeps the one the
-  machine had. So does one that is called off after the approval, and it waits
-  ten seconds at most for the account then. Where the account has this machine
-  already, the approval itself ended the login the machine had, and the new one
-  is saved in its place. An account that does not answer in that time leaves the
-  new login as it is: the command says so and where to end it, and `6net login`
+  machine had. So does one that is called off after the approval and before it
+  begins to add the machine, and it waits ten seconds at most for the account
+  then. Called off later, it leaves the new login saved. Where the account has
+  this machine already, the approval itself ended the login the machine had from
+  that accounts service, and the new one is saved in its place. A new login that
+  the account does not end in that time is left as it is, and saved only where
+  the machine had none: the command says so and what to do, and `6net login`
   again settles which login this machine has.
 - **`6net login` waits for the account to see the machine.** Adding the
   machine is answered before it is finished: its address in the account's
