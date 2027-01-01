@@ -4,11 +4,13 @@ package tsnode
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -69,8 +71,8 @@ func TestAFailedStartHasTheFilterFirstAndLast(t *testing.T) {
 }
 
 // Where the packet-filter tools give no usable answer the OS router does not
-// come up. The start ends with the router's error, and takes its interface
-// with it.
+// come up. The start ends with the router's error, closes the router, and takes
+// its interface with it.
 func TestAFailedStartSaysWhatStoppedTheRouter(t *testing.T) {
 	if os.Geteuid() != 0 || !JoinAsked {
 		t.Skip("needs root, and OVERLAY_INGRESS_JOIN=1 on a machine that is thrown away")
@@ -84,10 +86,17 @@ func TestAFailedStartSaysWhatStoppedTheRouter(t *testing.T) {
 	}
 	t.Setenv("PATH", tools+":"+os.Getenv("PATH"))
 
+	// The engine logs from its own goroutines, and goes on after the test.
+	var said atomic.Bool
+	logf := func(format string, args ...any) {
+		if strings.Contains(fmt.Sprintf(format, args...), "closing a router that did not come up") {
+			said.Store(true)
+		}
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	node, err := Up(ctx, Options{
-		ControlURL: "http://127.0.0.1:1", AuthKey: "test", Hostname: "node", Dir: t.TempDir(), Interface: true, Warnf: t.Logf,
+		ControlURL: "http://127.0.0.1:1", AuthKey: "test", Hostname: "node", Dir: t.TempDir(), Interface: true, Warnf: t.Logf, Logf: logf,
 		// The start is asked for no filter where there can be none.
 		RanOnInterface: NoTablesHere,
 	})
@@ -98,8 +107,9 @@ func TestAFailedStartSaysWhatStoppedTheRouter(t *testing.T) {
 	if !strings.Contains(err.Error(), "router.Up") || !strings.Contains(err.Error(), "netfilter") {
 		t.Errorf("the start failed with %v, want the router's own error", err)
 	}
-	// The engine closes the router on a goroutine of its own as well.
-	time.Sleep(time.Second)
+	if !said.Load() {
+		t.Error("the engine's log does not say what closing the router tripped over")
+	}
 	if _, err := net.InterfaceByName("6net0"); err == nil {
 		t.Error("6net0 is still there after a start that failed")
 	}

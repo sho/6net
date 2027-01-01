@@ -65,9 +65,9 @@ func (r *overlayRouter) Set(cfg *router.Config) error {
 // Close closes the router. A start that fails closes one that has not come up,
 // and on Linux the engine's router makes what its Close works with in Up. So a
 // Close that panics then is an error, and the start ends with what stopped it.
-// Nothing is left by it: a router that has not come up has added no address and
-// no route, and the interface goes with its device. One that did come up has
-// what it needs, and its panic is not caught.
+// Where it panics, Up stopped before it added a rule, an address or a route, and
+// the interface goes with its device. One that did come up has what it needs,
+// and its panic is not caught.
 func (r *overlayRouter) Close() (err error) {
 	if !r.up.Load() {
 		defer func() {

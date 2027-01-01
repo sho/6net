@@ -152,6 +152,15 @@ func TestARouterThatDidNotComeUpCanBeClosed(t *testing.T) {
 	}
 }
 
+// Close may come while Up is still being answered. For the race detector.
+func TestARouterCanBeClosedAsItComesUp(t *testing.T) {
+	r := &overlayRouter{Router: startingRouter{close: func() error { return nil }}, logf: t.Logf}
+	var wg sync.WaitGroup
+	wg.Go(func() { r.Up() })
+	wg.Go(func() { r.Close() })
+	wg.Wait()
+}
+
 type startingRouter struct {
 	router.Router
 	up    error

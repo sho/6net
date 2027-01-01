@@ -332,8 +332,8 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 		OnNoPeer: onNoPeer,
 	})
 	if err != nil {
-		// A failed engine has closed its TUN wrapper, and with it dev; the undo
-		// closes dev again, which wireguard-go's closeOnce makes harmless.
+		// A failed engine closes nothing that it was given. The undo closes the
+		// router and dev, and the interface goes with dev.
 		return nil, fmt.Errorf("tsnode: the engine: %w", err)
 	}
 	sys.Set(engine)
