@@ -162,10 +162,14 @@ func TestRootMakesTheDirectoriesThatAreMissing(t *testing.T) {
 		if iface {
 			want = [2]uint32{0, 0}
 		}
-		for path, mode := range map[string]os.FileMode{opts.StateDir: 0o711, opts.LogDir: 0o755} {
+		logs := 0o755 &^ umask()
+		if !iface {
+			logs = 0o755
+		}
+		for path, mode := range map[string]os.FileMode{opts.StateDir: 0o711 &^ umask(), opts.LogDir: logs} {
 			info, err := os.Lstat(path)
 			must(t, err)
-			if got := owner(t, path); got != want || info.Mode().Perm() != mode&^umask() {
+			if got := owner(t, path); got != want || info.Mode().Perm() != mode {
 				t.Errorf("interface %t: %s is %v's with mode %v, want %v and %o", iface, path, got, info.Mode(), want, mode)
 			}
 			if got := owner(t, filepath.Dir(path)); got != [2]uint32{0, 0} {

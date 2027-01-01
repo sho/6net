@@ -8,6 +8,26 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// The log directory that is made is given, and has its mode, whatever the umask
+// and in a directory that hands its setgid bit down.
+func TestTheLogDirectoryThatIsMadeHasItsModeWhereverItIs(t *testing.T) {
+	for name, above := range map[string]os.FileMode{"a plain directory": 0o755, "a setgid directory": 0o755 | os.ModeSetgid} {
+		t.Run(name, func(t *testing.T) {
+			opts, _ := onLinux(t, false)
+			must(t, os.RemoveAll(opts.LogDir))
+			must(t, os.Chmod(filepath.Dir(opts.LogDir), above))
+			was := unix.Umask(0o077)
+			defer unix.Umask(was)
+			must(t, PrepareDirectories(t.Context(), opts, &fakeRunner{}))
+			info, err := os.Stat(opts.LogDir)
+			must(t, err)
+			if got := whose(t, opts, opts.LogDir); got != serviceUID || info.Mode() != os.ModeDir|0o755 {
+				t.Errorf("the log directory is uid %d's with mode %v, want uid %d's with 0755", got, info.Mode(), serviceUID)
+			}
+		})
+	}
+}
+
 // What is opened to be given is what has the name, and not what it leads to,
 // and a pipe is not waited for.
 func TestWhatIsOpenedToBeGivenIsWhatHasTheName(t *testing.T) {

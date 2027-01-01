@@ -1666,7 +1666,8 @@ account's already: it names the first 20, and then says how many more there are.
 
 The log directory is never refused, since the daemon's output goes to the
 journal. One that is there is left as it is. One the install makes belongs to
-the account the daemon runs as.
+the account the daemon runs as, and one made for the service user has mode 0755
+whatever the umask.
 
 The defaults, `/var/lib/6net` and `/var/log/6net`, are taken. `sudo 6net install
 --state-dir` with a directory under a home directory, in `/tmp` or in

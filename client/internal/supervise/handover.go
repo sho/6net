@@ -821,13 +821,14 @@ func (o Options) makeLogDir(ctx context.Context, p platform) error {
 const logDirMade = 0o500
 
 // justMade reports whether dir is a log directory that was made and not yet
-// given: root's, empty, and with the mode it is made with.
+// given: root's, empty, and with the mode it is made with. In a directory with
+// the setgid bit, Linux makes it with that bit as well.
 func (l *rootsLook) justMade(dir *os.File) (bool, error) {
 	var st unix.Stat_t
 	if err := fstat(dir, &st); err != nil {
 		return false, err
 	}
-	if l.owner(dir.Name(), st.Uid) != 0 || st.Mode&0o7777 != logDirMade {
+	if l.owner(dir.Name(), st.Uid) != 0 || st.Mode&0o7777&^unix.S_ISGID != logDirMade {
 		return false, nil
 	}
 	names, err := namesInside(dir)

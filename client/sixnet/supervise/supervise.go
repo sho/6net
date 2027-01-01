@@ -257,7 +257,8 @@ func CheckDirectories(opts Options) error { return internal.CheckDirectories(opt
 //     daemon's from then on. A mode is never changed;
 //   - the log directory is made where there is none (mode 0755). On Linux one
 //     it made is given to the service user where the daemon runs as that
-//     account, and one that was there is left as it is.
+//     account, with that mode whatever the umask, and one that was there is
+//     left as it is.
 //
 // What was left as it was, and is not the daemon's account's already, is said
 // on Options.Out, a line each: what is a third account's (a directory once, and
