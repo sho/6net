@@ -257,6 +257,59 @@ func TestAStartWithAnInterfaceTakesNothingElseByAFilesName(t *testing.T) {
 	}
 }
 
+// A relay or a proxy may be given its directory with a slash at the end, or from
+// where the program stands. What is asked of it is the same: a link by the name of
+// a file is refused, and one under the engine's directory is not.
+func TestAStartWithAnInterfaceAsksTheSameHoweverTheDirectoryIsWritten(t *testing.T) {
+	defer AsRootOnLinux(func(string, uint32) uint32 { return 0 })()
+	dir := kept(t)
+	if err := os.Symlink("nowhere", filepath.Join(dir, TSNetDir, nodeFile)); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	written := []string{dir, dir + "/", dir + "/./", ".", "./", "../" + filepath.Base(dir) + "/"}
+	for _, as := range written {
+		release, err := OccupyForRoot(as, remedy)
+		if err != nil {
+			t.Errorf("OccupyForRoot(%q) = %v", as, err)
+			continue
+		}
+		release()
+	}
+	if err := errors.Join(os.Remove(nodeFile), os.Symlink("nowhere", nodeFile)); err != nil {
+		t.Fatal(err)
+	}
+	for _, as := range written {
+		release, err := OccupyForRoot(as, remedy)
+		if err == nil {
+			release()
+		}
+		if of := new(NotRootsError); !errors.As(err, &of) || of.Fault != FaultKind {
+			t.Errorf("OccupyForRoot(%q) with a link for %s = %v, want it refused for what that is", as, nodeFile, err)
+		}
+	}
+}
+
+// Each kind of thing the system has is told as what it is.
+func TestTheModeOfARefusalIsTheThings(t *testing.T) {
+	for _, tc := range []struct {
+		st   unix.Stat_t
+		mode os.FileMode
+		kind string
+	}{
+		{unix.Stat_t{Mode: unix.S_IFREG | 0o640}, 0o640, "a plain file"},
+		{unix.Stat_t{Mode: unix.S_IFDIR | 0o711}, os.ModeDir | 0o711, "a directory"},
+		{unix.Stat_t{Mode: unix.S_IFLNK | 0o777}, os.ModeSymlink | 0o777, "a symbolic link"},
+		{unix.Stat_t{Mode: unix.S_IFIFO | 0o600}, os.ModeNamedPipe | 0o600, "a pipe"},
+		{unix.Stat_t{Mode: unix.S_IFSOCK | 0o600}, os.ModeSocket | 0o600, "a socket"},
+		{unix.Stat_t{Mode: unix.S_IFBLK | 0o660}, os.ModeDevice | 0o660, "a device"},
+	} {
+		if mode := modeOf(&tc.st); mode != tc.mode || kindOf(mode) != tc.kind {
+			t.Errorf("modeOf(%o) = %v, %s, want %v, %s", tc.st.Mode, mode, kindOf(mode), tc.mode, tc.kind)
+		}
+	}
+}
+
 // What is at fault can be told from the error, for each fault, by a program
 // that writes its own sentence.
 func TestTheRefusalSaysWhatIsAtFault(t *testing.T) {
@@ -268,7 +321,9 @@ func TestTheRefusalSaysWhatIsAtFault(t *testing.T) {
 		other bool
 	}{
 		"another account's file": {at: nodeFile, uid: 4242, want: NotRootsError{Fault: FaultOwner, UID: 4242}},
-		"the directory":          {at: "", uid: 4242, want: NotRootsError{Fault: FaultOwner, UID: 4242}, other: true},
+		"another account's file that others may write to": {at: nodeFile, uid: 4242, mode: 0o666,
+			want: NotRootsError{Fault: FaultOwner, UID: 4242}},
+		"the directory": {at: "", uid: 4242, want: NotRootsError{Fault: FaultOwner, UID: 4242}, other: true},
 		"a file others may write to": {at: "tailscale/tailscaled.state", mode: 0o662,
 			want: NotRootsError{Fault: FaultWritable, Mode: 0o662}},
 		"a directory others may write in": {at: "tailscale/profile-data", mode: 0o770,
