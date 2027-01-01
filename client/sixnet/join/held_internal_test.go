@@ -166,3 +166,22 @@ func TestRunHoldsItsStateDirectoryUntilItsEngineIsDown(t *testing.T) {
 		}
 	})
 }
+
+// So it does where its node did not come up.
+func TestRunHoldsItsStateDirectoryUntilTheEngineOfAFailedJoinIsDown(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	join := joinOverlay
+	t.Cleanup(func() { joinOverlay = join })
+	unjoined := errors.New("the node did not come up")
+	tsnodetest.HeldAfterFailing(t, dir, unjoined, func(failed error) {
+		joinOverlay = func(context.Context, enroll.Env, func(string, ...any), func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+			return nil, nil, failed
+		}
+		if err := Run(t.Context(), Options{Env: Env{StateDir: dir, Hostname: "box"}}); !errors.Is(err, unjoined) {
+			t.Fatalf("Run = %v", err)
+		}
+	})
+}

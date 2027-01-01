@@ -10,8 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 )
 
 // nothingLeft fails the test when a handoff, or any part of one, is in dir.
@@ -199,4 +202,20 @@ func TestALockFileADaemonLeftBehindIsNotADaemon(t *testing.T) {
 		t.Fatalf("run = %v, want %v", err, ErrNoWatcher)
 	}
 	nothingLeft(t, store.Dir)
+}
+
+// A node brought up for an attach that did not come up keeps the directory until
+// its engine is down, in a program that goes on after Run.
+func TestAnAttachHoldsTheDirectoryUntilTheEngineOfAFailedJoinIsDown(t *testing.T) {
+	store := joined(t)
+	unjoined := errors.New("the node did not come up")
+	tsnodetest.HeldAfterFailing(t, store.Dir, unjoined, func(failed error) {
+		_, err := Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment},
+			Deps{Session: func(context.Context, enroll.Env, state.Node) (string, overlayhttp.Client, func(), error) {
+				return "", nil, nil, failed
+			}})
+		if !errors.Is(err, unjoined) {
+			t.Fatalf("Run = %v", err)
+		}
+	})
 }

@@ -337,3 +337,28 @@ func TestANodeLetsItsStateDirectoryGoWhenItCloses(t *testing.T) {
 		}
 	})
 }
+
+// An embedded node that did not come up keeps its directory until its engine is
+// down. A Rejoin before that is busy, and is told that the holder is this same
+// program.
+func TestADirectoryIsHeldUntilTheEngineOfAFailedJoinIsDown(t *testing.T) {
+	real := join
+	t.Cleanup(func() { join = real })
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	identityIn(t, dir)
+	unjoined := errors.New("the node did not come up")
+	tsnodetest.HeldAfterFailing(t, dir, unjoined, func(failed error) {
+		join = func(context.Context, enroll.Env, func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+			return nil, nil, failed
+		}
+		if _, _, err := Rejoin(t.Context(), Options{StateDir: dir}); !errors.Is(err, unjoined) {
+			t.Fatalf("Rejoin = %v", err)
+		}
+		if _, _, err := Rejoin(t.Context(), Options{StateDir: dir}); !errors.Is(err, state.ErrBusy) || !strings.Contains(err.Error(), "The holder is this same program") {
+			t.Errorf("Rejoin beside the engine of the last = %v, want state.ErrBusy, saying that this program holds the directory", err)
+		}
+	})
+}

@@ -259,6 +259,13 @@ func forgetNetmap(dir string) error {
 //
 // opts.Interface takes the other way up, upInterface; everything above holds
 // for it too.
+//
+// A node in userspace mode that Up gives up on is closed as Close closes one: Up
+// returns after CloseLimit more whether the engine is down or not, and says so in
+// the same words. What is left then is what Close leaves, and it is still at work in
+// opts.Dir. AfterFailed, given the error, is for what must not be given to another
+// node before it has gone. Interface mode returns once what it did to the machine is
+// undone, however long that takes.
 func Up(ctx context.Context, opts Options) (*Node, error) {
 	quietLibrary()
 	node, err := up(ctx, opts)
@@ -276,7 +283,7 @@ func Up(ctx context.Context, opts Options) (*Node, error) {
 var interfaceUp = upInterface
 
 // up is Up, with the node not yet holding its connections to its rules.
-func up(ctx context.Context, opts Options) (*Node, error) {
+func up(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	if opts.Interface {
 		return interfaceUp(ctx, opts)
 	}
@@ -298,8 +305,19 @@ func up(ctx context.Context, opts Options) (*Node, error) {
 		UserLogf:   opts.Logf,
 	}
 
+	// Said where an operator reads it, as a node that came up has it said
+	// (SayClosed), where the caller gave such a place.
+	say := opts.Warnf
+	if say == nil {
+		say = opts.Logf
+	}
+	closes := closeServer
+	var down <-chan struct{}
+	closeNow := func() { down = giveUpOn(func() { closes(srv) }, CloseLimit, say) }
+	defer func() { reterr = whileClosing(reterr, down) }()
+
 	if err := startOwn(srv); err != nil {
-		closeServer(srv)
+		closeNow()
 		return nil, fmt.Errorf("tsnode: joining %s: %w", opts.ControlURL, err)
 	}
 
@@ -313,7 +331,7 @@ func up(ctx context.Context, opts Options) (*Node, error) {
 	// for those: it is ended first.
 	giveUp := func() {
 		cancel()
-		closeServer(srv)
+		closeNow()
 	}
 
 	// Armed on a REJOIN only. On a first join the backend passes through

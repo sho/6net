@@ -191,6 +191,9 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 		if errors.Is(err, tsnode.ErrNodeRevoked) {
 			enroll.MarkRevoked(store, say)
 		}
+		// The engine of a join that failed may still be closing too.
+		free := release
+		release = func() { tsnode.AfterFailed(err, free) }
 		return err
 	}
 	node.SayClosed(say)
@@ -405,6 +408,9 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 		if errors.Is(err, tsnode.ErrNodeRevoked) {
 			enroll.MarkRevoked(store, say)
 		}
+		// The engine of a join that failed may still be closing too.
+		free := release
+		release = func() { tsnode.AfterFailed(err, free) }
 		return err
 	}
 	node.SayClosed(say)

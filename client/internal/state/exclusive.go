@@ -265,10 +265,11 @@ func Exclusive(dir string, fn func(*Store) error) error {
 	return ExclusiveUntil(dir, func(store *Store) (func(func()), error) { return nil, fn(store) })
 }
 
-// ExclusiveUntil is Exclusive for a daemon, whose engine may still be running
-// in the directory when fn returns. What fn answers beside its error is given
-// what lets the directory go, to call once the engine is down
-// (tsnode.Node.AfterClose). With nil the directory is let go as fn returns.
+// ExclusiveUntil is Exclusive for an fn that brings a node up, whose engine may
+// still be running in the directory when fn returns. What fn answers beside its
+// error is given what lets the directory go, to call once the engine is down
+// (tsnode.Node.AfterClose, and tsnode.AfterFailed for a join that failed). With nil
+// the directory is let go as fn returns.
 //
 // Whoever wants the directory after fn has returned and before that finds it
 // held, and in this same program is told so, as by Occupy.

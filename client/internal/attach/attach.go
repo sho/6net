@@ -35,6 +35,7 @@ import (
 	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/terminal"
+	"github.com/sho/6net/client/internal/tsnode"
 )
 
 // DefaultWait is how long a running daemon is given to take an enrolment and
@@ -142,7 +143,7 @@ func Default(logf func(string, ...any)) Deps {
 			base, client, err := enroll.Mothership(env, identity, node, addresses)
 			if err != nil {
 				node.Close()
-				return "", nil, nil, err
+				return "", nil, nil, node.WhileClosing(err)
 			}
 			return base, client, func() {
 				client.CloseIdleConnections()
@@ -246,10 +247,12 @@ func Run(ctx context.Context, opts Options, deps Deps) (Result, error) {
 	}
 	for began := time.Now(); ; {
 		var result Result
-		err = state.Exclusive(opts.Dir, func(store *state.Store) error {
+		err = state.ExclusiveUntil(opts.Dir, func(store *state.Store) (func(func()), error) {
 			var err error
 			result, err = inline(ctx, store, opts, deps)
-			return err
+			// The engine of a node that did not come up for this may still be
+			// closing, and the directory is its own until it is down.
+			return func(letGo func()) { tsnode.AfterFailed(err, letGo) }, err
 		})
 		if !errors.Is(err, state.ErrBusy) {
 			return result, err

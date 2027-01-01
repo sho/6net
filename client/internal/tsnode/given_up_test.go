@@ -1,0 +1,142 @@
+package tsnode_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
+	"tailscale.com/tsnet"
+)
+
+// A node that Up gives up on is closed as Close closes one. Up waits for an engine
+// that does not end as long as Close does and no longer, says so in the same words,
+// and answers what it would have. What waits for the engine is told once it is down.
+func TestUpDoesNotWaitForAnEngineThatDoesNotEnd(t *testing.T) {
+	for name, c := range map[string]struct {
+		opts func(t *testing.T, ctx context.Context) tsnode.Options
+		want func(err error) bool
+	}{
+		"a node that the head gives no address": {func(t *testing.T, ctx context.Context) tsnode.Options {
+			head, dir := tsnodetest.NewHead(t), t.TempDir()
+			head.Enroll(t, ctx, dir)
+			head.NoAddress()
+			return tsnode.Options{ControlURL: head.URL, Dir: dir, NoAddress: func(context.Context) bool { return false }}
+		}, func(err error) bool { return errors.Is(err, tsnode.ErrNoAddress) }},
+		"a node that does not start": {func(t *testing.T, _ context.Context) tsnode.Options {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "tailscaled.state"), []byte("no state"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return tsnode.Options{ControlURL: "http://127.0.0.1:1", AuthKey: "test", Dir: dir}
+		}, func(err error) bool { return strings.Contains(err.Error(), "starting the node") }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+			defer cancel()
+			opts := c.opts(t, ctx)
+			opts.Hostname = "device"
+			var mu sync.Mutex
+			var said []string
+			opts.Warnf = func(format string, args ...any) {
+				mu.Lock()
+				defer mu.Unlock()
+				said = append(said, fmt.Sprintf(format, args...))
+			}
+
+			closing, ending, ended := make(chan time.Time, 1), make(chan struct{}), make(chan struct{})
+			restore := tsnode.WatchClosing(func(_ *tsnet.Server, closes func()) {
+				defer close(ended)
+				closing <- time.Now()
+				<-ending
+				closes()
+			})
+			defer restore()
+			end := sync.OnceFunc(func() { close(ending); <-ended })
+			defer end()
+
+			failed := make(chan error, 1)
+			go func() {
+				node, err := tsnode.Up(ctx, opts)
+				if node != nil {
+					node.Close()
+				}
+				failed <- err
+			}()
+			var began time.Time
+			select {
+			case began = <-closing:
+			case err := <-failed:
+				close(ended)
+				t.Fatalf("Up = %v, and closed nothing", err)
+			}
+			var err error
+			select {
+			case err = <-failed:
+			case <-time.After(tsnode.CloseLimit + 15*time.Second):
+				t.Fatal("Up waits for an engine that does not end")
+			}
+			if took := time.Since(began); took < tsnode.CloseLimit-100*time.Millisecond {
+				t.Errorf("Up waited %s for the engine, want %s", took, tsnode.CloseLimit)
+			}
+			if err == nil || !c.want(err) {
+				t.Errorf("Up = %v, want what it ended with", err)
+			}
+			mu.Lock()
+			if want := fmt.Sprintf("had not closed after %s", tsnode.CloseLimit); len(said) != 1 || !strings.Contains(said[0], want) {
+				t.Errorf("Up said %q, want one line that the engine %s", said, want)
+			}
+			mu.Unlock()
+
+			// As a caller passes it on.
+			down := make(chan struct{})
+			tsnode.AfterFailed(fmt.Errorf("joining: %w", err), func() { close(down) })
+			select {
+			case <-down:
+				t.Fatal("the engine was taken for down while it was closing")
+			case <-time.After(50 * time.Millisecond):
+			}
+			end()
+			select {
+			case <-down:
+			case <-time.After(10 * time.Second):
+				t.Fatal("never told that the engine was down")
+			}
+		})
+	}
+}
+
+// Where the engine of a join that failed is down when the join ends, and where
+// there was none, what waits for it runs before AfterFailed returns.
+func TestAfterFailedRunsAtOnceWhereNoEngineIsLeft(t *testing.T) {
+	joining := errors.New("joining")
+	for name, err := range map[string]error{
+		"an engine that is down": tsnode.SeamedGivenUp(joining, func() {}, time.Minute),
+		"no engine":              joining,
+		"no error":               nil,
+	} {
+		ran := false
+		tsnode.AfterFailed(err, func() { ran = true })
+		if !ran {
+			t.Errorf("%s: it had not run when AfterFailed returned", name)
+		}
+	}
+
+	// And an engine that was still closing when its join ended.
+	ending := make(chan struct{})
+	err := tsnode.SeamedGivenUp(joining, func() { <-ending }, time.Millisecond)
+	if !errors.Is(err, joining) || err.Error() != joining.Error() {
+		t.Errorf("the join ended with %v, want %v", err, joining)
+	}
+	close(ending)
+	done := make(chan struct{})
+	tsnode.AfterFailed(err, func() { close(done) })
+	<-done
+}

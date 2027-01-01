@@ -242,6 +242,7 @@ func bringHeld(ctx context.Context, env enroll.Env, stored state.Node, enrolled 
 		if errors.Is(err, tsnode.ErrNodeRevoked) {
 			markRevoked(store, logf)
 		}
+		letGo = func() { tsnode.AfterFailed(err, release) }
 		return nil, JoinMetrics{}, fmt.Errorf("join: %w", err)
 	}
 	// Every way out below that is an error closes the node first.
