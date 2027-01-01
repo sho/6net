@@ -646,11 +646,14 @@ func TestFilesThatComeAndGoAreNoRefusal(t *testing.T) {
 // No directory can be made through a link that leads nowhere, so an install
 // would not get past it, and it is said before anything is written.
 func TestALinkThatLeadsNowhereIsNoPass(t *testing.T) {
-	for _, log := range []string{"dangling", "dangling/6net", "through/6net"} {
+	for _, log := range []string{"dangling", "dangling/6net", "through/6net", "half", "half/6net"} {
 		opts, top := rootsInstall(t)
 		opts.BinaryPath = rootsBinary(t)
 		must(t, os.Symlink("not-there", filepath.Join(top, "dangling")))
 		must(t, os.Symlink("dangling", filepath.Join(top, "through")))
+		// By a link that leads to what is there, and on to what is not.
+		must(t, os.Symlink("logs", filepath.Join(top, "there")))
+		must(t, os.Symlink("there/not-there", filepath.Join(top, "half")))
 		opts.LogDir = filepath.Join(top, log)
 		if err := CheckDirectories(opts); !errors.Is(err, ErrDirectoryUnread) {
 			t.Errorf("CheckDirectories by way of %s = %v, want ErrDirectoryUnread", log, err)
@@ -685,6 +688,7 @@ func TestTheWholePathHasToLeadWhereItsNamesDo(t *testing.T) {
 	defer dir.Close()
 	below := filepath.Join(here, "below")
 	must(t, os.Mkdir(below, 0o755))
+	must(t, os.Symlink("loop", filepath.Join(here, "loop")))
 	for _, tc := range []struct {
 		name      string
 		there, ok bool
@@ -698,9 +702,26 @@ func TestTheWholePathHasToLeadWhereItsNamesDo(t *testing.T) {
 		{filepath.Join(below, "none"), false, false},
 		{filepath.Join(below, "none", "deeper"), false, false},
 		{filepath.Join(other, "none"), false, false},
+		// What could not be told is not missing.
+		{filepath.Join(here, "loop", "none"), false, false},
 	} {
-		if err := leadsTo(tc.name, dir, tc.there); (err == nil) != tc.ok {
+		err := leadsTo(tc.name, dir, tc.there)
+		if (err == nil) != tc.ok {
 			t.Errorf("leadsTo(%s, %s, %t) = %v", tc.name, here, tc.there, err)
 		}
+		// Who can change that other place was not looked at.
+		if _, not := err.(*notRoots); not {
+			t.Errorf("leadsTo(%s, %s, %t) = %v, which says whose it is", tc.name, here, tc.there, err)
+		}
 	}
+}
+
+// A directory that is not there has nothing in it: what is in the one it would
+// be made in is not the daemon's, whatever its name.
+func TestADirectoryThatIsNotThereHasNothingInIt(t *testing.T) {
+	opts, _ := rootsInstall(t)
+	above := outLog(opts)
+	opts.LogDir = filepath.Join(opts.LogDir, "not", "there")
+	must(t, os.Chmod(above, 0o666))
+	must(t, CheckDirectories(opts))
 }

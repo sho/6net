@@ -41,6 +41,54 @@ func TestTheDefaultDirectoriesOfThisMacAreOnesOnlyRootCanChange(t *testing.T) {
 			t.Errorf("%s: %v, and looked at %t", path, err, looked)
 		}
 	}
+	// These may be another account's on a Mac, or not there. Two of them are on
+	// another volume than / is, and the names lead where the whole path does.
+	for _, path := range []string{"/usr/local", "/Users", "/opt"} {
+		if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+			t.Logf("%s is not there", path)
+			continue
+		}
+		looked := false
+		err := l.in(path, func(*os.File) error { looked = true; return nil })
+		var not *notRoots
+		switch {
+		case errors.As(err, &not):
+			t.Logf("%s is not one only root can change here: %v", path, err)
+		case err != nil || !looked:
+			t.Errorf("%s: %v, and looked at %t", path, err, looked)
+		}
+	}
+}
+
+// Below a path macOS takes whole, where it finds nothing either way, there is
+// nobody's directory an install could make one in, and that is no refusal. Where
+// it says anything else of a part of the path, that is no pass.
+func TestAPathThatMacOSTakesWholeAndFindsNothingBy(t *testing.T) {
+	l := rootsLook{top: "/", owner: func(_ string, uid uint32) uint32 { return uid }}
+	for _, name := range []string{"/.nofollow/6net-none/deeper", "/.vol/1/2/none", "/.resolve/1/6net-none/deeper"} {
+		// What the system answers of the longest part of the path it does not
+		// say is missing.
+		at, err := name, fs.ErrNotExist
+		for errors.Is(err, fs.ErrNotExist) {
+			at = filepath.Dir(at)
+			_, err = os.Stat(at)
+		}
+		looked := l.in(name, func(*os.File) error { return errors.New("it was looked into") })
+		asked := CheckDirectories(Options{GOOS: "darwin", LogDir: name})
+		switch {
+		case err != nil:
+			var why syscall.Errno
+			if !errors.As(err, &why) || !errors.Is(looked, why) || !errors.Is(asked, ErrDirectoryUnread) {
+				t.Errorf("%s, of which the system says %v: the look = %v and CheckDirectories = %v", name, err, looked, asked)
+			}
+		case at == "/" || filepath.Dir(at) == "/":
+			if looked != nil {
+				t.Errorf("%s, of which there is %s: the look = %v, want nil", name, at, looked)
+			}
+		default:
+			t.Logf("%s is there on this Mac", at)
+		}
+	}
 }
 
 // An access list that lets somebody change a directory, or a file in it, is

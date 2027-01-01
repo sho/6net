@@ -23,8 +23,13 @@ func TestAPathThatIsNotTakenNameByNameIsNoPass(t *testing.T) {
 	defer os.Remove(gone + " (deleted)")
 	// Whose /proc is, is not the question: in a container it may be nobody's.
 	l := rootsLook{top: "/", owner: func(string, uint32) uint32 { return 0 }}
-	err = l.in(fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), held.Fd()), func(*os.File) error { return nil })
-	if err == nil || !strings.Contains(err.Error(), "leads somewhere else") {
-		t.Errorf("the look = %v, want it refused", err)
+	whole := fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), held.Fd())
+	// And so is what is not there below it, which an install would make where
+	// the whole path leads.
+	for _, name := range []string{whole, whole + "/none", whole + "/none/deeper"} {
+		err := l.in(name, func(*os.File) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "leads somewhere else") {
+			t.Errorf("the look at %s = %v, want it refused", name, err)
+		}
 	}
 }
