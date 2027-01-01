@@ -79,9 +79,8 @@ var (
 	// can put another in its place.
 	//
 	// Client.Run, join.Run, egress.RunRelay and egress.RunProxy return it with
-	// exitcodes.Usage; do not restart on it. The one exception is Client.Run
-	// on a directory that is itself another account's, whose error is also a
-	// state.OtherOwnerError (errors.As) and carries no exit code.
+	// exitcodes.Usage; do not restart on it. On a directory that is itself
+	// another account's the error is also a state.OtherOwnerError (errors.As).
 	//
 	// It is said before anything else a start could be refused the directory
 	// for. So where something in the directory is at fault, the start returns

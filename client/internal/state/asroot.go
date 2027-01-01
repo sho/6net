@@ -223,6 +223,24 @@ func openForRoot(dir, remedy string) (*os.File, error) {
 	return d, nil
 }
 
+// ForSupervisor is err, which a daemon is refused its state directory with, with
+// the exit code that says not to start it again, where only a person can mend the
+// directory: its group or others may write in it (ErrOpenDir), it is named by a
+// link (ErrLinkedDir), or it is another account's (OtherOwnerError) and the daemon
+// has an interface.
+//
+// Without an interface another account's directory is left without a code, for
+// the daemon to be started again: a volume that is mounted after the service has
+// started is not there yet, and the directory in its place is root's. A daemon with
+// an interface runs as root on Linux, and is not refused that one.
+func ForSupervisor(err error, iface bool) error {
+	var other *OtherOwnerError
+	if !errors.Is(err, ErrOpenDir) && !errors.Is(err, ErrLinkedDir) && !(iface && errors.As(err, &other)) {
+		return err
+	}
+	return exitcodes.Wrap(exitcodes.Usage, err)
+}
+
 // CheckRootsStart is the error that ExclusiveForRoot would refuse the
 // directory with, lock aside, found by the same look. It takes no lock and
 // makes and writes nothing, so it may be asked while a daemon runs on the

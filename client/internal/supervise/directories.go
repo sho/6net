@@ -44,13 +44,14 @@ func CheckDirectories(opts Options) error {
 
 // CheckStart says whether the daemon that an install of opts sets up would
 // refuse the state directory at its start. See the public package for what it
-// promises. The look is the start's own (state.CheckRootsStart).
+// promises. The look is the start's own (state.CheckRootsStart), and so is the
+// exit code (state.ForSupervisor).
 func CheckStart(opts Options) error {
 	opts = opts.withDefaults()
 	if !opts.Interface {
 		return nil
 	}
-	return state.CheckRootsStart(opts.StateDir, InstallGivesRoot(opts.Product, opts.StateDir))
+	return state.ForSupervisor(state.CheckRootsStart(opts.StateDir, InstallGivesRoot(opts.Product, opts.StateDir)), true)
 }
 
 // InstallGivesRoot is what a daemon with an interface says to do about a state

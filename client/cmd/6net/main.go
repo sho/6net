@@ -140,7 +140,7 @@ func help(out io.Writer, name string, f *flag.FlagSet) int {
 }
 
 func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer) int {
-	return runWithDeps(ctx, args, in, out, stderr, sixnet.Service.CheckOwner, defaultAccountDeps(stderr))
+	return runWithDeps(ctx, args, in, out, stderr, thisMachine.owner, defaultAccountDeps(stderr))
 }
 
 func runWithDeps(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer, checkOwner func(sixnet.Service) error, acctDeps accountDeps) int {
@@ -325,7 +325,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		if !iface {
 			return bad
 		}
-		return svc.Cleanup()
+		return thisMachine.cleanup(svc)
 	case "install":
 		return installSays(installService(ctx, svc, place))
 	case "uninstall":
@@ -453,7 +453,19 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 			logger.Printf("with an interface the system's commands run as root, so the daemon keeps no variable it does not know. Not kept: %q", dropped)
 		}
 	}
-	return runClient(ctx, c)
+	return toStartAgain(runClient(ctx, c))
+}
+
+// toStartAgain adds to a daemon's refusal of its state directory, where that has
+// the code a service is not started again on, that it is to be started by hand. An
+// install, which is the other way to mend one, starts the service itself.
+func toStartAgain(err error) error {
+	var other *state.OtherOwnerError
+	refused := errors.Is(err, state.ErrStateNotRoots) || errors.Is(err, state.ErrOpenDir) || errors.Is(err, state.ErrLinkedDir) || errors.As(err, &other)
+	if code, _ := exitcodes.Of(err); !refused || code != exitcodes.Usage {
+		return err
+	}
+	return fmt.Errorf("%w. Where a service runs this daemon, start it again once that is mended by hand", err)
 }
 
 // ownVariables are the variables `6net` has read for its daemon by the time it

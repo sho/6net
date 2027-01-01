@@ -18,13 +18,23 @@ import (
 
 // asked counts the questions this package's tests put to the machine they
 // run on about its installed service.
-var asked struct{ installed, supervises, uninstall atomic.Int64 }
+var asked struct{ installed, supervises, uninstall, owner, cleanup atomic.Int64 }
+
+// realMachine, realInstall and realHost are what TestMain put a machine of
+// nobody's in the place of. They are for a test on a machine that is thrown away,
+// one that ends before the machine is asked anything, and one that has the unit in
+// a directory of its own.
+var (
+	realMachine = thisMachine
+	realInstall = installService
+	realHost    = host
+)
 
 // TestMain runs this package's tests on a machine that has no service
 // installed, whatever the machine they run on has.
 //
 // A command that is handed no service to ask (accountDeps with nothing in
-// it, which most tests here pass) asks the machine: on Linux it reads
+// it, which most tests here pass, and defaultAccountDeps) asks the machine: on Linux it reads
 // /etc/systemd/system/6net-connector.service, on macOS the property list in
 // /Library/LaunchDaemons. On a machine with a 6net service installed, a
 // first `join` in a test was then refused with "6net already installed",
@@ -65,7 +75,40 @@ func TestMain(m *testing.M) {
 		asked.uninstall.Add(1)
 		return errors.New("a test reached the machine's own service to uninstall it")
 	}
+	thisMachine.owner = func(sixnet.Service) error {
+		asked.owner.Add(1)
+		return nil
+	}
+	thisMachine.cleanup = func(sixnet.Service) error {
+		asked.cleanup.Add(1)
+		return errors.New("a test reached the machine's own resolver to put it back")
+	}
+	installService = func(context.Context, sixnet.Service, string) error {
+		return errors.New("a test reached the machine itself to install on it")
+	}
+	host = updateHost{self: func() (string, error) { return "", errors.New("a test reached the machine itself to update it") }}
 	os.Exit(m.Run())
+}
+
+// A command as a person runs it asks the machine in one place, thisMachine, and
+// so in a test it asks the one TestMain put there.
+func TestACommandAsksTheMachineInOnePlace(t *testing.T) {
+	was := runClient
+	t.Cleanup(func() { runClient = was })
+	runClient = func(context.Context, sixnet.Client) error { return nil }
+	putBackTheEnvironment(t) // A start in interface mode settles it.
+
+	owner, cleanup := asked.owner.Load(), asked.cleanup.Load()
+	var out bytes.Buffer
+	if code := run(t.Context(), []string{"serve", "--state-dir", filepath.Join(t.TempDir(), "state")}, nil, &out, &out); code != 0 || asked.owner.Load() != owner+1 {
+		t.Errorf("serve = exit %d, and it asked whose the host is %d times: %s", code, asked.owner.Load()-owner, &out)
+	}
+	if code := run(t.Context(), []string{"cleanup", "--interface", "--state-dir", t.TempDir()}, nil, &out, &out); code != 1 || asked.cleanup.Load() != cleanup+1 {
+		t.Errorf("cleanup = exit %d, and it was asked to clean up %d times: %s", code, asked.cleanup.Load()-cleanup, &out)
+	}
+	if deps := defaultAccountDeps(&out); deps.ServiceInstalled != nil || deps.ServiceSupervises != nil || deps.UninstallService != nil {
+		t.Error("a person's command is handed a service, and does not ask thisMachine")
+	}
 }
 
 // A first `join` is refused on a machine that has the service installed,

@@ -42,6 +42,11 @@ func TestRealSystemdLogoutBesideADaemonRunByHandAsksTheAccountNothing(t *testing
 		t.Skipf("no flock(1) to hold the directory from another process: %v", err)
 	}
 
+	// What the command asks the machine is the machine's own answer.
+	was := thisMachine
+	t.Cleanup(func() { thisMachine = was })
+	thisMachine = realMachine
+
 	seen := &events{}
 	accounts := (&account{seen: seen, removes: joinedNode}).server(t)
 	dir, node, auth := signedIn(t, accounts.URL)
