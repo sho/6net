@@ -455,6 +455,12 @@ func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, l
 
 	tok, err := client.WaitForToken(ctx, auth)
 	if err != nil {
+		// Called off with a poll on its way that got no answer: whether that gave a
+		// token, and ended the login that is saved here, is not known.
+		var answer *accountscli.APIError
+		if ctx.Err() != nil && err != ctx.Err() && !errors.As(err, &answer) {
+			return fmt.Errorf("the login was called off: %w; the accounts service did not say whether it had been approved. If it had, run `6net login` again", ctx.Err())
+		}
 		return err
 	}
 

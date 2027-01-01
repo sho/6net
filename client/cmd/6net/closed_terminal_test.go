@@ -184,8 +184,10 @@ func TestWhatWasTypedOnATerminalThatIsGoneIsNotAnAnswer(t *testing.T) {
 func TestATerminalGivenByNameIsNotTheProgramsOwn(t *testing.T) {
 	program := exec.Command(os.Args[0], "-test.run=^TestWhatWasTypedOnATerminalThatIsGoneIsNotAnAnswer$", "-test.v", "-test.timeout=30s")
 	program.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	out, err := program.CombinedOutput()
-	if err != nil || !strings.Contains(string(out), "--- PASS: TestWhatWasTypedOnATerminalThatIsGoneIsNotAnAnswer") {
+	out := &said{}
+	program.Stdout, program.Stderr = out, out
+	mustDo(t, startToldOfHangups(program))
+	if err := program.Wait(); err != nil || !strings.Contains(out.String(), "--- PASS: TestWhatWasTypedOnATerminalThatIsGoneIsNotAnAnswer") {
 		t.Errorf("in a session of its own: %v\n%s", err, out)
 	}
 }
@@ -461,6 +463,41 @@ func TestALoginCalledOffSaysWhatItDoesNotKnow(t *testing.T) {
 	}
 }
 
+// unanswered calls a command off at its first poll, whose answer never comes.
+type unanswered struct{ callOff context.CancelFunc }
+
+func (u unanswered) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path != "/oauth/token" {
+		return http.DefaultTransport.RoundTrip(r)
+	}
+	u.callOff()
+	return nil, io.ErrUnexpectedEOF
+}
+
+// A poll that got no answer may have given a token, and ended the login saved here:
+// the command says so. One that was not sent gave none, and there is nothing to say.
+func TestALoginCalledOffSaysThatItsPollGotNoAnswer(t *testing.T) {
+	for name, sent := range map[string]bool{"sent": true, "not sent": false} {
+		t.Run(name, func(t *testing.T) {
+			a := newAccounts(t)
+			dir, _, _ := onSixnet(t)
+			ctx, callOff := context.WithCancel(t.Context())
+			defer callOff()
+			deps := loginDeps(t, &attachSpy{}, true)
+			deps.HTTPClient = &http.Client{Transport: unanswered{callOff}}
+			if !sent {
+				deps.Sleep = func(ctx context.Context, _ time.Duration) error { callOff(); return ctx.Err() }
+			}
+			var out bytes.Buffer
+			code := runWithDeps(ctx, []string{"login", "--no-browser", "--state-dir", dir, "--accounts-origin", a.URL}, strings.NewReader(""), &out, &out,
+				func(sixnet.Service) error { return nil }, deps)
+			if code == 0 || strings.Contains(out.String(), "run `6net login` again") != sent {
+				t.Errorf("exit %d, want it to say that it got no answer: %t: %s", code, sent, &out)
+			}
+		})
+	}
+}
+
 // A pipe given by name that its writer has finished with is no terminal that is
 // gone, though the kernel says of both that the other end is.
 func TestAPolicyFromANamedPipeIsReadToItsEnd(t *testing.T) {
@@ -622,6 +659,16 @@ func TestTheProgramItself(t *testing.T) {
 	main()
 }
 
+// startToldOfHangups starts a program that a hangup ends, unless it says otherwise.
+// A program ignores what the one that starts it ignores, and this one may: a
+// removal ignores a hangup from there on, and other tests here run one. A signal
+// that is waited for is not ignored.
+func startToldOfHangups(c *exec.Cmd) error {
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGHUP)
+	defer signal.Reset(syscall.SIGHUP)
+	return c.Start()
+}
+
 func startProgram(t *testing.T, under []string, set func(*exec.Cmd), args ...string) *program {
 	t.Helper()
 	command := append(append([]string{}, under...), os.Args[0], "-test.run=^TestTheProgramItself$", "-test.timeout=60s")
@@ -631,14 +678,7 @@ func startProgram(t *testing.T, under []string, set func(*exec.Cmd), args ...str
 	if set != nil {
 		set(p.Cmd)
 	}
-	// A program ignores what the one that starts it ignores, and this one may:
-	// a removal ignores a hangup from there on, and other tests here run one. A
-	// signal that is waited for is not ignored.
-	hangups := make(chan os.Signal, 1)
-	signal.Notify(hangups, syscall.SIGHUP)
-	err := p.Start()
-	signal.Reset(syscall.SIGHUP)
-	mustDo(t, err)
+	mustDo(t, startToldOfHangups(p.Cmd))
 	go func() { _ = p.Wait(); close(p.ended) }()
 	t.Cleanup(func() { _ = p.Process.Kill(); <-p.ended })
 	return p
