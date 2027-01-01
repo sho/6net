@@ -165,6 +165,23 @@ type Options struct {
 	// directory after the identity is discarded and before the client's files
 	// are given, joins with it.
 	ReplaceIdentity bool
+	// AllowUnenrolled has Install go on where the state directory has no
+	// identity and no enrollment is on offer, for a daemon that comes by its
+	// identity in another way. Nothing is staged, and the rest is as in any
+	// install. Without it such an install is refused with state.ErrNoEnrollment
+	// before anything is written.
+	//
+	// It is for a program that embeds the client, and `6net install` does not
+	// set it. On such a machine an enrollment that has run out counts as none:
+	// it is left where it is, and a line on Out says that it was not used. One
+	// that has not is staged as in any install. An identity that cannot be read
+	// is refused with the option as without it.
+	//
+	// Install knows nothing of a credential that the program puts in the
+	// directory itself. Where it put a new one in, and BeforeStart was told that
+	// the service is not stopped, it restarts the service once Install has
+	// returned.
+	AllowUnenrolled bool
 	// Interface installs the daemon to run with a real network interface —
 	// `--interface`, for a person's machine. The daemon then runs as root on
 	// both platforms, so on Linux there is no service user to make. Without
@@ -2654,6 +2671,9 @@ func settleEnrollment(opts Options) (*staging, error) {
 		return nil, err
 	}
 
+	if fromEnv != nil && opts.passesOver(fromEnv.enrollment, "the OVERLAY_* environment") {
+		fromEnv = nil
+	}
 	if fromEnv != nil {
 		if err := fromEnv.outdated(opts, ""); err != nil {
 			return nil, err
@@ -2686,6 +2706,9 @@ func settleEnrollment(opts Options) (*staging, error) {
 	enrolling, dir, err := loadSourceEnrollment(opts, source)
 	if err != nil {
 		if state.IsNoEnrollment(err) {
+			if opts.AllowUnenrolled {
+				return nil, nil
+			}
 			return nil, fmt.Errorf(
 				"supervise: %w in %s, and no identity in %s — %s, "+
 					"or export the OVERLAY_* variables a machine enrollment carries",
@@ -2696,6 +2719,10 @@ func settleEnrollment(opts Options) (*staging, error) {
 	// Dead material staged is a unit that comes up refusing to serve, which the
 	// supervisor will not restart into. The person's file is left where it is:
 	// it is their directory, and `net join` removes its own staging anyway.
+	if opts.passesOver(enrolling, source) {
+		closeDir(dir)
+		return nil, nil
+	}
 	if !unexpired(enrolling, opts.Now()) {
 		closeDir(dir)
 		return nil, fmt.Errorf("supervise: the enrollment in %s expired at %s — %s",
@@ -3460,12 +3487,25 @@ func settleRestage(opts Options, staged state.Enrollment) (*staging, error) {
 			// Nothing fresher on offer, but what is staged has time on it.
 			return nil, nil
 		}
+		if opts.passesOver(staged, opts.StateDir) {
+			return nil, nil
+		}
 		return nil, fmt.Errorf(
 			"supervise: the staged enrollment in %s expired at %s and %s holds no fresh one — %s",
 			opts.StateDir, staged.ExpiresAt, source, joinAgain(opts.Product))
 	}
 
 	return &staging{offer: *offered, over: true, discard: opts.ReplaceIdentity}, nil
+}
+
+// passesOver reports whether an enrollment for a machine with no identity has run
+// out and is nothing to this install (Options.AllowUnenrolled), and says so.
+func (o Options) passesOver(e state.Enrollment, from string) bool {
+	if !o.AllowUnenrolled || unexpired(e, o.Now()) {
+		return false
+	}
+	fmt.Fprintf(o.Out, "found an enrollment in %s that has run out (%s), and did not use it\n", terminal.Text(from), terminal.Text(e.ExpiresAt))
+	return true
 }
 
 // unexpired reports whether e still has time on it at now.

@@ -209,7 +209,9 @@ type (
 	//     daemon as it (User=, and root without one). The file is read and no
 	//     drop-in of it is;
 	//   - To, where a daemon has left something there, or there is a unit file;
-	//   - "", where there is neither: no daemon has run on the directory.
+	//   - "", where there is neither: nothing shows that a daemon of the client's
+	//     has run on the directory. Files of the program's own can be there all
+	//     the same, and whose they are is for the function to look at.
 	//
 	// Those two are all it is read from: the files first, and then the unit
 	// file's own User=. Neither systemd nor a process is asked. Where a drop-in
@@ -224,16 +226,19 @@ type (
 	// says.
 	//
 	// Stopped says that no daemon of the service runs and that the install holds
-	// the directory's lock. It is so wherever From is the other account and
-	// wherever Install stages an enrollment. Otherwise the service is as it was
-	// found, and a daemon of To's may be running on the directory: it is
-	// restarted after, if the unit or the binary changed.
+	// the directory's lock. It is so wherever From is the other account, wherever
+	// Install stages an enrollment, and wherever it gives To the directory or
+	// something in it that the daemon opens, as one that root made for the
+	// service user. Otherwise the service is as it was found, and a daemon of
+	// To's may be running on the directory: it is restarted after, if the unit or
+	// the binary changed.
 	//
 	// Dir is the state directory, open for reading. It is for the time of the
 	// call only, and the install closes it. Where Stopped is true it is the
-	// directory the install holds. Otherwise the install holds none, and it is
-	// the one by the directory's name as the function is called. The function
-	// reaches the program's files through it (openat, fchownat and the like),
+	// directory the install holds. Otherwise the install holds nothing: it is the
+	// one by the directory's name as the function is called, and a program that
+	// has to keep others out of its files takes a lock of its own. The function
+	// reaches the program's files through Dir (openat, fchownat and the like),
 	// and not by a path: what the path leads to can change under it.
 	//
 	// A process of the service user's that is not the service's may be running all
@@ -270,6 +275,12 @@ type (
 // The session the program runs in may arrive by way of that service, and end with
 // it, so a program that calls this from a terminal ignores a hangup and a closed
 // pipe first (SIGHUP and SIGPIPE), as `6net install` does.
+//
+// Any other install stops nothing, and starts the service if it is not running.
+// It restarts one that is running where the text of its unit changed or
+// Options.PlaceBinary put in other bytes, and leaves it alone otherwise. A binary
+// that was replaced at the same path in another way is not noticed, and restarts
+// nothing.
 func Install(ctx context.Context, opts Options, runner Runner) error {
 	return internal.Install(ctx, opts, runner)
 }

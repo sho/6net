@@ -24,7 +24,7 @@ import (
 // running again on its own directory. Where the caller's step fails once, the
 // service stays down, and the next install starts it.
 func TestRealSystemdInstallStopsTheDaemonBeforeItsDirectoryIsGiven(t *testing.T) {
-	type kind struct{ staged, refused, stepFails bool }
+	type kind struct{ staged, refused, stepFails, unenrolled bool }
 	for name, c := range map[string]kind{
 		"with nothing to stage":        {},
 		"with an enrollment":           {staged: true},
@@ -32,10 +32,16 @@ func TestRealSystemdInstallStopsTheDaemonBeforeItsDirectoryIsGiven(t *testing.T)
 		"with one, and refused":        {staged: true, refused: true},
 		"the step fails once":          {stepFails: true},
 		"with one, and the step fails": {staged: true, stepFails: true},
+		"with no identity":             {unenrolled: true},
+		"with none, and a step":        {unenrolled: true, stepFails: true},
 	} {
 		for _, root := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s, to root %t", name, root), func(t *testing.T) {
 				m := machine(t)
+				if c.unenrolled {
+					must(t, os.Remove(filepath.Join(m.dir, "node.json")))
+					m.opts.AllowUnenrolled = true
+				}
 				const account = "6net"
 				if exec.Command("getent", "passwd", account).Run() != nil {
 					t.Cleanup(func() {

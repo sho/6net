@@ -3783,6 +3783,13 @@ it is to run as, and whether the service is stopped and the directory held, and
 hands it the directory open.
 `supervise.Starting` in the package's documentation says what it can count on.
 
+An install over a directory with no identity, and with no enrollment on offer,
+is refused before anything is written. A program whose daemon comes by its
+identity in another way sets `Options.AllowUnenrolled`, and the install then
+does all it does elsewhere and stages nothing. An enrollment that has run out is
+then left where it is, with a line that says it was not used. `6net install`
+does not set the option.
+
 A state directory whose path goes through a link in `/proc` that leads each
 process to something of its own is refused on Linux at step 1, by every
 install: `/proc/self/cwd/state`, or a path with a link in it that leads there
