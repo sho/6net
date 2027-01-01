@@ -3494,7 +3494,8 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   `HintDefaultRoute`, `CleanUpInterface`).
 - `sixnet/join` — headless foreground `OVERLAY_*` runner (`Run`, `Read`,
   `ReadOrRejoin`, `EnvFromEnrollment`, `EnvFromNode`, optional `Forward`). `Run`
-  ends with `sixnet.ErrNodeRevoked` on a revocation, as `Client.Run` does.
+  ends with `sixnet.ErrNodeRevoked` on a revocation, and with
+  `sixnet.ErrEngineState` in interface mode, as `Client.Run` does.
 - `sixnet/egress` — approved egress CONNECT relays (`RunRelay`, which follows
   each config document as the daemon does) and loopback
   preflight proxy (`RunProxy` with optional `SiteRuntime` forward and
