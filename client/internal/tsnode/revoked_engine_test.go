@@ -97,7 +97,7 @@ func TestUpDoesNotRejoinOnACachedNetmap(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer node.Close()
+		defer tsnodetest.Close(t, node)
 		held, err := node.Addresses(ctx)
 		if err != nil {
 			t.Fatal(err)
