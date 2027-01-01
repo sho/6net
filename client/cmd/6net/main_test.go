@@ -52,6 +52,263 @@ func TestCLIJoin(t *testing.T) {
 	}
 }
 
+// The two switches for a node whose overlay ingress filter is missing are
+// each a flag and a variable, and off without either: the daemon is run with
+// what they say. A variable takes a yes or a no, and anything else is a usage
+// error, so that a switch somebody meant to set is never quietly off.
+func TestTheFilterSwitchesAreFlagsAndVariables(t *testing.T) {
+	was := runClient
+	t.Cleanup(func() { runClient = was })
+	var ran []sixnet.Client
+	runClient = func(_ context.Context, c sixnet.Client) error { ran = append(ran, c); return nil }
+	owner := func(sixnet.Service) error { return nil }
+	try := func(args ...string) (sixnet.Client, error) {
+		t.Helper()
+		ran = nil
+		var output bytes.Buffer
+		args = append([]string{"serve", "--state-dir", filepath.Join(t.TempDir(), "state")}, args...)
+		err := command(t.Context(), args, strings.NewReader(""), &output, &output, owner, defaultAccountDeps(&output))
+		if err != nil {
+			if len(ran) != 0 {
+				t.Fatalf("%q was refused (%v) and ran the daemon all the same", args, err)
+			}
+			return sixnet.Client{}, err
+		}
+		if len(ran) != 1 {
+			t.Fatalf("%q ran the daemon %d times", args, len(ran))
+		}
+		return ran[0], nil
+	}
+	serve := func(args ...string) sixnet.Client {
+		t.Helper()
+		c, err := try(args...)
+		if err != nil {
+			t.Fatalf("%q: %v", args, err)
+		}
+		return c
+	}
+	p := sixnet.DefaultProduct()
+	if p.RequireFilterEnv != "SIXNET_REQUIRE_INGRESS_FILTER" || p.AllowUnfilteredEnv != "SIXNET_ALLOW_UNFILTERED_INTERFACE" {
+		t.Fatalf("the variables are %q and %q", p.RequireFilterEnv, p.AllowUnfilteredEnv)
+	}
+	t.Setenv(p.RequireFilterEnv, "")
+	t.Setenv(p.AllowUnfilteredEnv, "")
+	if c := serve(); c.RequireIngressFilter || c.AllowUnfilteredInterface {
+		t.Errorf("with neither flag nor variable: required %v, allowed %v", c.RequireIngressFilter, c.AllowUnfilteredInterface)
+	}
+	if c := serve("--require-ingress-filter"); !c.RequireIngressFilter || c.AllowUnfilteredInterface {
+		t.Errorf("with --require-ingress-filter: required %v, allowed %v", c.RequireIngressFilter, c.AllowUnfilteredInterface)
+	}
+	if c := serve("--allow-unfiltered-interface"); c.RequireIngressFilter || !c.AllowUnfilteredInterface {
+		t.Errorf("with --allow-unfiltered-interface: required %v, allowed %v", c.RequireIngressFilter, c.AllowUnfilteredInterface)
+	}
+
+	// Each variable alone, with every value it takes and some it does not.
+	for _, variable := range []string{p.RequireFilterEnv, p.AllowUnfilteredEnv} {
+		is := func(c sixnet.Client) bool {
+			if variable == p.RequireFilterEnv {
+				return c.RequireIngressFilter && !c.AllowUnfilteredInterface
+			}
+			return c.AllowUnfilteredInterface && !c.RequireIngressFilter
+		}
+		for _, yes := range []string{"1", "true", "TRUE", "yes", "on", " On "} {
+			t.Setenv(variable, yes)
+			if !is(serve()) {
+				t.Errorf("%s=%q does not turn its switch on, and only it", variable, yes)
+			}
+		}
+		for _, no := range []string{"", "0", "false", "no", "OFF"} {
+			t.Setenv(variable, no)
+			if c := serve(); c.RequireIngressFilter || c.AllowUnfilteredInterface {
+				t.Errorf("%s=%q turns a switch on", variable, no)
+			}
+		}
+		for _, neither := range []string{"2", "enabled", "y", " ", "1 yes"} {
+			t.Setenv(variable, neither)
+			_, err := try()
+			if code, _ := exitcodes.Of(err); err == nil || code != exitcodes.Usage || !strings.Contains(err.Error(), fmt.Sprintf("%s=%q", variable, neither)) {
+				t.Errorf("%s=%q: %v (exit %d), want a usage error naming it", variable, neither, err, code)
+			}
+			// A command that has no such flag does not read the variable.
+			var output bytes.Buffer
+			if err := command(t.Context(), []string{"version"}, strings.NewReader(""), &output, &output, owner, defaultAccountDeps(&output)); err != nil {
+				t.Errorf("%s=%q: `6net version` is refused: %v", variable, neither, err)
+			}
+		}
+		t.Setenv(variable, "")
+	}
+
+	// The two together are refused, however each was said.
+	for what, set := range map[string]func() []string{
+		"both flags": func() []string { return []string{"--require-ingress-filter", "--allow-unfiltered-interface"} },
+		"the strict flag and the other's variable": func() []string {
+			t.Setenv(p.AllowUnfilteredEnv, "yes")
+			return []string{"--require-ingress-filter"}
+		},
+		"the strict variable and the other's flag": func() []string {
+			t.Setenv(p.RequireFilterEnv, "true")
+			return []string{"--allow-unfiltered-interface"}
+		},
+		"both variables": func() []string {
+			t.Setenv(p.RequireFilterEnv, "1")
+			t.Setenv(p.AllowUnfilteredEnv, "1")
+			return nil
+		},
+	} {
+		t.Setenv(p.RequireFilterEnv, "")
+		t.Setenv(p.AllowUnfilteredEnv, "")
+		_, err := try(set()...)
+		if code, _ := exitcodes.Of(err); err == nil || code != exitcodes.Usage || !strings.Contains(err.Error(), "and not both") {
+			t.Errorf("%s: %v (exit %d), want a usage error", what, err, code)
+		}
+	}
+
+	for _, line := range []string{
+		"6net join --origin https://control.example [--stage] [--userspace] [--yes] [--require-ingress-filter] [--file] PATH|-\n",
+		"[--forward-shares | --forward KIND[@ORG]=SOCKET]] [--require-ingress-filter | --allow-unfiltered-interface]\n",
+		"[--require-ingress-filter | --allow-unfiltered-interface]\n6net uninstall",
+		"SIXNET_REQUIRE_INGRESS_FILTER", "SIXNET_ALLOW_UNFILTERED_INTERFACE",
+	} {
+		if !strings.Contains(usage, line) {
+			t.Errorf("the usage does not say %q", line)
+		}
+	}
+}
+
+// A staged join runs no node, so the strict switch given to it would be taken
+// and do nothing. It is refused as a usage error, before anything is read or
+// written, naming the commands the switch belongs to.
+func TestAStagedJoinRefusesTheStrictSwitch(t *testing.T) {
+	t.Setenv(sixnet.DefaultProduct().RequireFilterEnv, "")
+	dir := filepath.Join(t.TempDir(), "state")
+	var output bytes.Buffer
+	err := command(t.Context(), []string{"join", "--stage", "--require-ingress-filter", "--origin", "https://control.example", "--state-dir", dir, "-"},
+		strings.NewReader("not read"), &output, &output, func(sixnet.Service) error { return nil }, defaultAccountDeps(&output))
+	if code, _ := exitcodes.Of(err); err == nil || code != exitcodes.Usage {
+		t.Fatalf("join --stage --require-ingress-filter: %v (exit %d), want a usage error", err, code)
+	}
+	for _, want := range []string{"does nothing with --stage", "`6net install` or `6net serve`"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not say %q: %v", want, err)
+		}
+	}
+	if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("a refused staged join left its state directory: %v", statErr)
+	}
+}
+
+// A node in userspace mode has no filter, so the strict switch given to it
+// would be taken and do nothing. It is refused as a usage error, by join and
+// serve alike, before anything is read, written or run. The variable, which
+// may be set for the whole machine, is not refused.
+func TestTheStrictSwitchIsRefusedInUserspaceMode(t *testing.T) {
+	variable := sixnet.DefaultProduct().RequireFilterEnv
+	t.Setenv(variable, "")
+	was := runClient
+	t.Cleanup(func() { runClient = was })
+	ran := 0
+	runClient = func(context.Context, sixnet.Client) error { ran++; return nil }
+	dir := filepath.Join(t.TempDir(), "state")
+	try := func(args ...string) error {
+		var output bytes.Buffer
+		return command(t.Context(), append(args, "--userspace", "--state-dir", dir), strings.NewReader("not read"), &output, &output,
+			func(sixnet.Service) error { return nil }, defaultAccountDeps(&output))
+	}
+	for _, args := range [][]string{
+		{"serve", "--require-ingress-filter"},
+		{"daemon", "--require-ingress-filter"},
+		{"join", "--require-ingress-filter", "--origin", "https://control.example", "--file", "-"},
+	} {
+		err := try(args...)
+		if code, _ := exitcodes.Of(err); err == nil || code != exitcodes.Usage || !strings.Contains(err.Error(), "--require-ingress-filter does nothing with --userspace") {
+			t.Errorf("%q --userspace: %v (exit %d), want a usage error saying so", args, err, code)
+		}
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) || ran != 0 {
+		t.Fatalf("a refused command left its state directory (%v) or ran the node (%d)", err, ran)
+	}
+	t.Setenv(variable, "yes")
+	if err := try("serve"); err != nil || ran != 1 {
+		t.Errorf("serve --userspace with %s set: %v, and ran %d times; want it run", variable, err, ran)
+	}
+}
+
+// A join in interface mode on a system that cannot have the overlay ingress
+// filter is refused before anything is written: no enrollment is left in the
+// state directory for a daemon to be refused over again, and what it says
+// names what can be done. Where the filter can be had, the same join gets as
+// far as writing the enrollment.
+func TestJoinRefusedForWantOfTheIngressFilterWritesNothing(t *testing.T) {
+	if (sixnet.Service{Product: sixnet.DefaultProduct()}).Installed() {
+		t.Skip("6net is installed on this machine, and a join here is refused for that first")
+	}
+	server := httptest.NewTLSServer(nil)
+	defer server.Close()
+	raw, err := json.Marshal(map[string]any{"enrollment": state.Enrollment{
+		EnrollmentID: "id", PreauthKey: "secret-key", Nonce: "secret-nonce", Origin: "https://ignored.example",
+		ExpiresAt: time.Now().Add(time.Hour).Format(time.RFC3339), HeadURL: "https://head.example",
+		GatewayAddr: "fd06:6e7:0:1::1", GatewayPort: 443, GatewayCA: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})),
+	}, "replaced": []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wasEuid, wasCheck := euid, checkIngress
+	t.Cleanup(func() { euid, checkIngress = wasEuid, wasCheck })
+	euid = func() int { return 0 }
+	owner := func(sixnet.Service) error { return nil }
+	join := func(dir string) (string, error) {
+		var output bytes.Buffer
+		err := command(t.Context(), []string{"join", "--origin", "https://control.example", "--state-dir", dir, "-"},
+			bytes.NewReader(raw), &output, &output, owner, defaultAccountDeps(&output))
+		return output.String(), err
+	}
+
+	asked := ""
+	checkIngress = func(p sixnet.ProductConfig) error {
+		asked = p.Resolve().TunName
+		return errors.New("the overlay ingress filter cannot be installed: this kernel has no nf_tables")
+	}
+	dir := filepath.Join(t.TempDir(), "state")
+	out, err := join(dir)
+	if err == nil {
+		t.Fatalf("the join was not refused: %s", out)
+	}
+	if code, ok := exitcodes.Of(err); !ok || code != exitcodes.Usage {
+		t.Errorf("the refusal's exit code is %d (%v), want %d", code, ok, exitcodes.Usage)
+	}
+	// It names the mode that works for the join and for every start after
+	// it, so that the node is not then started in interface mode.
+	for _, want := range []string{"interface mode is refused", "this kernel has no nf_tables", "Nothing was written", "A node is not joined in interface mode while that check fails", "mend what it names and join again", "join with --userspace", "`6net serve --userspace` every time after"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal %q does not say %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error()+out, "secret") {
+		t.Errorf("the refusal repeats the enrollment: %v %s", err, out)
+	}
+	if asked != sixnet.DefaultProduct().Resolve().TunName {
+		t.Errorf("the filter was asked about for %q", asked)
+	}
+	if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+		entries, _ := os.ReadDir(dir)
+		t.Fatalf("a refused join left its state directory (%v), holding %v", statErr, entries)
+	}
+
+	// A staged join, and one in userspace mode, start no interface: neither
+	// asks, and the first writes the enrollment as it always has.
+	if out, err := func() (string, error) {
+		var output bytes.Buffer
+		err := command(t.Context(), []string{"join", "--origin", "https://control.example", "--state-dir", dir, "--stage", "-"},
+			bytes.NewReader(raw), &output, &output, owner, defaultAccountDeps(&output))
+		return output.String(), err
+	}(); err != nil {
+		t.Fatalf("a staged join where there is no filter: %v %s", err, out)
+	}
+	if _, err := (&state.Store{Dir: dir}).LoadEnrollment(); err != nil {
+		t.Fatalf("a staged join wrote no enrollment: %v", err)
+	}
+}
+
 func TestCLIRejectsUnsafeInputsWithoutEcho(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("SIXNET_STATE_DIR", dir)

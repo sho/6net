@@ -58,6 +58,14 @@ type Unit struct {
 	// and pointing the machine's DNS at the overlay is root's work, so the unit
 	// gives up the hardening that would forbid it.
 	Interface bool
+	// RequireIngressFilter has the daemon refuse to run in interface mode
+	// without the overlay ingress filter, in every case
+	// (`--require-ingress-filter`).
+	RequireIngressFilter bool
+	// AllowUnfilteredInterface has the daemon start in interface mode
+	// without the filter where it cannot be installed, whatever is written
+	// down of how the node last ran (`--allow-unfiltered-interface`).
+	AllowUnfilteredInterface bool
 }
 
 // stateInTmp reports whether the state directory is in /tmp or /var/tmp, as
@@ -75,6 +83,13 @@ func (u Unit) stateInTmp() bool {
 	}
 	return false
 }
+
+// The two flags of a unit that say how it starts where the overlay ingress
+// filter cannot be installed.
+const (
+	requireFilterFlag   = "--require-ingress-filter"
+	allowUnfilteredFlag = "--allow-unfiltered-interface"
+)
 
 // validate refuses a Unit that would render a unit file the supervisor
 // accepts but the operator did not mean: a relative binary path starts
@@ -111,6 +126,12 @@ func (u Unit) args() []string {
 	args := []string{u.BinaryPath, "serve", "--state-dir", u.StateDir}
 	if u.Interface {
 		args = append(args, "--interface")
+	}
+	if u.RequireIngressFilter {
+		args = append(args, requireFilterFlag)
+	}
+	if u.AllowUnfilteredInterface {
+		args = append(args, allowUnfilteredFlag)
 	}
 	return args
 }

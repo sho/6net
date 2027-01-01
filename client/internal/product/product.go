@@ -14,6 +14,16 @@ type ProductConfig struct {
 	Name, Label, ServiceUser          string
 	StateDir, LogDir                  string
 	TunName, StateDirEnv, NetDebugEnv string
+	// RequireFilterEnv names the variable that, set to a yes, makes a
+	// missing overlay ingress filter fatal for an interface-mode node in
+	// every case (the --require-ingress-filter flag). Empty is no such
+	// variable.
+	RequireFilterEnv string
+	// AllowUnfilteredEnv names the variable that, set to a yes, starts an
+	// interface-mode node that has joined without the overlay ingress filter
+	// where it cannot be installed, whatever is written down of how it last
+	// ran (the --allow-unfiltered-interface flag). Empty is no such variable.
+	AllowUnfilteredEnv string
 }
 
 func Default() ProductConfig {
@@ -21,6 +31,8 @@ func Default() ProductConfig {
 		Name: "6net", Label: DefaultLabel, ServiceUser: "6net",
 		StateDir: "/var/lib/6net", LogDir: "/var/log/6net",
 		TunName: "6net0", StateDirEnv: "SIXNET_STATE_DIR", NetDebugEnv: "SIXNET_NET_DEBUG",
+		RequireFilterEnv:   "SIXNET_REQUIRE_INGRESS_FILTER",
+		AllowUnfilteredEnv: "SIXNET_ALLOW_UNFILTERED_INTERFACE",
 	}
 }
 

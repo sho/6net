@@ -16,6 +16,7 @@ import (
 	"github.com/sho/6net/client/internal/product"
 
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tstun"
 	"tailscale.com/tsd"
 	"tailscale.com/types/logger"
@@ -142,7 +143,8 @@ func TestTheRouterPutsTheOverlayOnARealInterfaceAndTakesItOff(t *testing.T) {
 // Interface mode's own start puts the rule of service_address.go in front of
 // the engine: a node brought up on a real TUN, and the kernel's own sockets
 // asking the service address what TestOnlyDNSIsLetThroughToTheServiceAddress
-// asks it.
+// asks it. It is the address in the overlay's range, which is the one an
+// interface has a route to (overlayonly.go).
 func TestInterfaceModeLetsOnlyDNSThroughToTheServiceAddress(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
@@ -165,7 +167,7 @@ func TestInterfaceModeLetsOnlyDNSThroughToTheServiceAddress(t *testing.T) {
 	onlyDNSAnswers(t, ctx, func(ctx context.Context, network string, to netip.AddrPort) (net.Conn, error) {
 		var dialer net.Dialer
 		return dialer.DialContext(ctx, network, to.String())
-	})
+	}, tsaddr.TailscaleServiceIPv6())
 }
 
 // The cleanup the engine runs at every start, and `cleanup --interface` after

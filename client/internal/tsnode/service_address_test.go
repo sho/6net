@@ -67,7 +67,7 @@ func TestOnlyDNSIsLetThroughToTheServiceAddress(t *testing.T) {
 				waitForAttribute(t, ctx, srv, tailcfg.NodeAttrDisableWebClient)
 			}
 			m := machineBehind(t, ctx, dev, status.TailscaleIPs)
-			onlyDNSAnswers(t, ctx, m.dial)
+			onlyDNSAnswers(t, ctx, m.dial, serviceAddresses()...)
 			for _, service := range serviceAddresses() {
 				m.ping(t, ctx, service)
 			}
@@ -156,14 +156,14 @@ func serviceAddresses() []netip.Addr {
 	return []netip.Addr{tsaddr.TailscaleServiceIP(), tsaddr.TailscaleServiceIPv6()}
 }
 
-// onlyDNSAnswers asks the service address, on both families, for a name over
+// onlyDNSAnswers asks each of the service addresses given for a name over
 // UDP and over TCP, which are answered, and for a connection to other ports,
 // none of which opens. The names are asked last, so that they also say that
 // the machine could reach the address all the while.
-func onlyDNSAnswers(t *testing.T, ctx context.Context, dial func(ctx context.Context, network string, to netip.AddrPort) (net.Conn, error)) {
+func onlyDNSAnswers(t *testing.T, ctx context.Context, dial func(ctx context.Context, network string, to netip.AddrPort) (net.Conn, error), services ...netip.Addr) {
 	t.Helper()
 	var closed sync.WaitGroup
-	for _, service := range serviceAddresses() {
+	for _, service := range services {
 		for _, port := range []uint16{80, 8080, 5252, 443, 54321} {
 			closed.Go(func() {
 				to := netip.AddrPortFrom(service, port)
@@ -177,7 +177,7 @@ func onlyDNSAnswers(t *testing.T, ctx context.Context, dial func(ctx context.Con
 		}
 	}
 	closed.Wait()
-	for _, service := range serviceAddresses() {
+	for _, service := range services {
 		for _, network := range []string{"udp", "tcp"} {
 			if err := askAName(ctx, dial, network, netip.AddrPortFrom(service, 53)); err != nil {
 				t.Errorf("DNS over %s at %v: %v", network, service, err)

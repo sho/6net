@@ -476,6 +476,22 @@ func TestAnInstallThatStagesRunsItsStepsInOrder(t *testing.T) {
 	})
 }
 
+// An install that stages an enrollment says how its unit starts the node where
+// the overlay ingress filter cannot be installed, as one that stages none does.
+func TestAnInstallThatStagesSaysWhichFilterFlagItsUnitHas(t *testing.T) {
+	opts, runner, _ := replacing(t, "linux")
+	opts.Interface, opts.RequireIngressFilter = true, true
+	opts.CheckIngress = func(string) error { return nil }
+	var out strings.Builder
+	opts.Out = &out
+	if err := Install(context.Background(), opts, runner); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if want := "the unit runs the node only behind the overlay ingress filter (--require-ingress-filter)\n"; strings.Count(out.String(), want) != 1 {
+		t.Errorf("the install does not say once %q:\n%s", want, out.String())
+	}
+}
+
 // Every install that stages goes the same way, and not `--replace` alone: a
 // second install that puts a fresh enrollment in the place of a dead one
 // stops the daemon that is waiting on the dead one first.

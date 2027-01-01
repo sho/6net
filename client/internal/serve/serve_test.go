@@ -1260,3 +1260,252 @@ func assertFatal(t *testing.T, err error, code int, says string) {
 		t.Fatalf("Run = %q, want it to say %q", err, says)
 	}
 }
+
+// Whether a node last came up in interface mode is read from what the daemon
+// wrote down, and carried to the join with the switch that makes a missing
+// overlay ingress filter fatal: the node decides on the two whether it may
+// start without the filter. A first start has no identity, and so no record.
+func TestRunTellsTheJoinWhetherTheNodeLastRanInInterfaceMode(t *testing.T) {
+	at := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		what  string
+		write func(*state.Store)
+		want  bool
+	}{
+		{"an identity and nothing else", func(*state.Store) {}, false},
+		{"last up on an interface", func(s *state.Store) {
+			if err := s.SaveMode(state.Mode{Interface: "6net0", NodeID: "node-1", At: at}); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+		{"last up in userspace mode", func(s *state.Store) {
+			if err := s.SaveMode(state.Mode{NodeID: "node-1", At: at}); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"no mode file, and a status on an interface", func(s *state.Store) {
+			if err := s.SaveStatus(state.Status{WrittenAt: at, Interface: "6net0"}); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+	} {
+		store := enrolledStore(t)
+		c.write(store)
+		allowed, spy := &spy{}, &spy{}
+		opts := Options{StateDir: store.Dir, Interface: true, RequireIngressFilter: c.want}
+		if err := Run(context.Background(), opts, spy.deps()); err != nil {
+			t.Fatalf("%s: Run = %v", c.what, err)
+		}
+		if spy.joined.RanOnInterface != c.want || spy.joined.RequireIngressFilter != c.want {
+			t.Errorf("%s: joined with RanOnInterface %v and RequireIngressFilter %v, want both %v",
+				c.what, spy.joined.RanOnInterface, spy.joined.RequireIngressFilter, c.want)
+		}
+		if spy.joined.AllowUnfilteredInterface {
+			t.Errorf("%s: joined as a node allowed to run without the filter, which nobody said", c.what)
+		}
+
+		// The switch that allows a start without the filter is carried as
+		// it is given, and changes nothing of what is read of the last run.
+		// In a state directory of its own: the run above has written down
+		// how its stand-in for a node came up.
+		store = enrolledStore(t)
+		c.write(store)
+		if err := Run(context.Background(), Options{StateDir: store.Dir, Interface: true, AllowUnfilteredInterface: true}, allowed.deps()); err != nil {
+			t.Fatalf("%s, allowed to run without the filter: Run = %v", c.what, err)
+		}
+		if !allowed.joined.AllowUnfilteredInterface || allowed.joined.RequireIngressFilter || allowed.joined.RanOnInterface != c.want {
+			t.Errorf("%s: joined with AllowUnfilteredInterface %v, RequireIngressFilter %v and RanOnInterface %v, want true, false and %v",
+				c.what, allowed.joined.AllowUnfilteredInterface, allowed.joined.RequireIngressFilter, allowed.joined.RanOnInterface, c.want)
+		}
+	}
+
+	dir := t.TempDir()
+	if err := (&state.Store{Dir: dir}).SaveEnrollment(enrollment()); err != nil {
+		t.Fatal(err)
+	}
+	first := &spy{}
+	if err := Run(context.Background(), Options{StateDir: dir, Hostname: "relay-1", Interface: true}, first.deps()); err != nil {
+		t.Fatal(err)
+	}
+	if first.joined.RanOnInterface {
+		t.Error("a first start joined as a node that last ran in interface mode")
+	}
+}
+
+// Once the node is up and has its identity, how it came up is written down,
+// for the next start to read: on both doors. A node that came up in userspace
+// mode is then not one that last ran in interface mode, whatever it wrote
+// before.
+func TestRunWritesDownTheModeTheNodeCameUpIn(t *testing.T) {
+	// The reconnect door, over a record of interface mode.
+	store := enrolledStore(t)
+	if err := store.SaveMode(state.Mode{Interface: "6net0", NodeID: "node-1", At: time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)}); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := Run(context.Background(), Options{StateDir: store.Dir}, (&spy{}).deps()); err != nil {
+		t.Fatal(err)
+	}
+	// The spy's node is on no interface, as a userspace node is.
+	if mode, err := store.LoadMode(); err != nil || mode.Interface != "" || mode.NodeID != "node-1" || mode.At.Before(start) {
+		t.Fatalf("after a start in userspace mode the record is %+v, %v", mode, err)
+	}
+	if ran, _ := store.RanOnInterface(); ran {
+		t.Error("a node that came up in userspace mode is still taken for one that last ran in interface mode")
+	}
+
+	// The first-start door: written under the identity the exchange earned.
+	dir := t.TempDir()
+	fresh := &state.Store{Dir: dir}
+	if err := fresh.SaveEnrollment(enrollment()); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(context.Background(), Options{StateDir: dir, Hostname: "relay-1"}, (&spy{}).deps()); err != nil {
+		t.Fatal(err)
+	}
+	if mode, err := fresh.LoadMode(); err != nil || mode.NodeID != "node-1" {
+		t.Fatalf("after a first start the record is %+v, %v", mode, err)
+	}
+
+	// And on an interface, its name.
+	if err := store.SaveMode(state.Mode{Interface: "6net0", NodeID: "node-1", At: start}); err != nil {
+		t.Fatal(err)
+	}
+	if ran, evidence := store.RanOnInterface(); !ran || !strings.Contains(evidence, "6net0") {
+		t.Errorf("after coming up on 6net0: %v (%s)", ran, evidence)
+	}
+}
+
+// Where a missing filter is to be fatal, a node stops when its filter is
+// lost: no table of it in force and none put back, or unreadable for three
+// checks running, which is what the filter says with Lost. Not for one that
+// is out of place and not said to be lost: a table found gone for the moment
+// a removal takes while the other is in force, or one unanswered read.
+func TestARequiredFilterThatIsLostStopsTheNode(t *testing.T) {
+	gone := tsnode.Ingress{Applies: true, Lost: true, Reason: "its table is gone, and it could not be put back: operation not permitted"}
+	out := tsnode.Ingress{Applies: true, Reason: "its rules cannot be read: operation not permitted"}
+	for _, c := range []struct {
+		what    string
+		require bool
+		in      tsnode.Ingress
+		lost    bool
+	}{
+		{"required, and lost", true, gone, true},
+		{"required, and out of place for now", true, out, false},
+		{"not required, and lost", false, gone, false},
+		{"required, and in place", true, tsnode.Ingress{Applies: true, Installed: true, Tables: "both"}, false},
+		{"required, with its second table only", true, tsnode.Ingress{Applies: true, Installed: true, Tables: "owned", Lacking: "the lock is held"}, false},
+		{"required, on a node with no filter", true, tsnode.Ingress{}, false},
+	} {
+		err := ingressLost(c.require, c.in)
+		if (err != nil) != c.lost {
+			t.Errorf("%s: %v, want lost %v", c.what, err, c.lost)
+		}
+		if err != nil && (!errors.Is(err, ErrIngressFilterLost) || !strings.Contains(err.Error(), "operation not permitted")) {
+			t.Errorf("%s: %v, want ErrIngressFilterLost saying why", c.what, err)
+		}
+	}
+}
+
+// A required filter that is lost ends the daemon with ErrIngressFilterLost
+// whatever the daemon is doing then: spending its enrollment, which it keeps
+// for the next start, or attending.
+func TestARequiredFilterThatIsLostEndsRunAtAnyStage(t *testing.T) {
+	was := watchIngress
+	t.Cleanup(func() { watchIngress = was })
+	watchIngress = func(_ enroll.IngressWatched, fn func(tsnode.Ingress)) {
+		fn(tsnode.Ingress{Applies: true, Lost: true, Reason: "its table is gone"})
+	}
+	until := func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+
+	t.Run("the exchange", func(t *testing.T) {
+		dir := t.TempDir()
+		store := &state.Store{Dir: dir}
+		if err := store.SaveEnrollment(enrollment()); err != nil {
+			t.Fatal(err)
+		}
+		deps := (&spy{}).deps()
+		deps.Exchange = func(ctx context.Context, _ enroll.Env, _ *state.Store, _ Session) (state.Node, error) {
+			return state.Node{}, until(ctx)
+		}
+		err := Run(t.Context(), Options{StateDir: dir, Hostname: "relay-1", Interface: true, RequireIngressFilter: true}, deps)
+		if !errors.Is(err, ErrIngressFilterLost) {
+			t.Errorf("Run = %v, want ErrIngressFilterLost", err)
+		}
+		if _, err := store.LoadEnrollment(); err != nil {
+			t.Errorf("the enrollment is not there for the next start: %v", err)
+		}
+	})
+	t.Run("attending", func(t *testing.T) {
+		dir := t.TempDir()
+		store := &state.Store{Dir: dir}
+		if err := store.SaveNode(state.Node{NodeID: "node-1", NodeCredential: "cred", HeadURL: "https://head.example", Hostname: "relay-1"}); err != nil {
+			t.Fatal(err)
+		}
+		deps := (&spy{}).deps()
+		deps.Attend = func(ctx context.Context, _ Options, _ Attendance) error { return until(ctx) }
+		err := Run(t.Context(), Options{StateDir: dir, Interface: true, RequireIngressFilter: true}, deps)
+		if !errors.Is(err, ErrIngressFilterLost) {
+			t.Errorf("Run = %v, want ErrIngressFilterLost", err)
+		}
+	})
+}
+
+// The filter's status is there while the daemon runs and gone when Run has
+// returned: no node is then behind what it says.
+func TestTheFiltersStatusGoesWhenRunEnds(t *testing.T) {
+	was := watchIngress
+	t.Cleanup(func() { watchIngress = was })
+	watchIngress = func(_ enroll.IngressWatched, fn func(tsnode.Ingress)) {
+		fn(tsnode.Ingress{Applies: true, Installed: true, Tables: "both"})
+	}
+	store := enrolledStore(t)
+	deps := (&spy{}).deps()
+	attended := false
+	deps.Attend = func(context.Context, Options, Attendance) error {
+		attended = true
+		if in, err := store.LoadIngress(); err != nil || !in.Installed {
+			t.Errorf("while the daemon runs the filter's status is %+v, %v, want it installed", in, err)
+		}
+		return nil
+	}
+	if err := Run(t.Context(), Options{StateDir: store.Dir, Interface: true}, deps); err != nil || !attended {
+		t.Fatalf("Run = %v, attended %v", err, attended)
+	}
+	if in, err := store.LoadIngress(); !errors.Is(err, state.ErrNoIngress) {
+		t.Errorf("after Run the filter's status is %+v, %v, want none", in, err)
+	}
+}
+
+// changing is a filter that is lost between the first question asked of it
+// and the second, and tells its watcher, if it has one by then.
+type changing struct {
+	asked bool
+	fn    func(tsnode.Ingress)
+}
+
+func (c *changing) state() tsnode.Ingress {
+	return tsnode.Ingress{Applies: true, Installed: !c.asked, Lost: c.asked}
+}
+
+func (c *changing) change() {
+	if !c.asked {
+		c.asked = true
+		if c.fn != nil {
+			c.fn(c.state())
+		}
+	}
+}
+
+func (c *changing) Ingress() tsnode.Ingress { defer c.change(); return c.state() }
+
+func (c *changing) WatchIngress(fn func(tsnode.Ingress)) { c.fn = fn; c.change() }
+
+// A change in the filter while the daemon begins to watch it is told.
+func TestAChangeAsTheWatchBeginsIsTold(t *testing.T) {
+	var last tsnode.Ingress
+	watchIngress(&changing{}, func(in tsnode.Ingress) { last = in })
+	if !last.Lost {
+		t.Errorf("the last state told is %+v, want the filter lost", last)
+	}
+}

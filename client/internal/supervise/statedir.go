@@ -463,7 +463,8 @@ func launchdUnit(plist string) (Unit, error) {
 	if err != nil {
 		return Unit{}, err
 	}
-	u := Unit{Label: read["Label"], BinaryPath: words[0], StateDir: dir, Interface: len(words) == 5}
+	u := Unit{Label: read["Label"], BinaryPath: words[0], StateDir: dir}
+	u.Interface, u.RequireIngressFilter, u.AllowUnfilteredInterface = modeOf(words)
 	// The log files are <LogDir>/<Label>.out.log and .err.log.
 	logDir, named := strings.CutSuffix(read["StandardOutPath"], "/"+u.Label+".out.log")
 	if !named || u.Label == "" {
@@ -471,7 +472,7 @@ func launchdUnit(plist string) (Unit, error) {
 	}
 	u.LogDir = logDir
 	if !slices.Equal(words, u.args()) {
-		return Unit{}, errors.New("its ProgramArguments are not the command this program writes: the daemon's binary, then `serve --state-dir` and the directory, and `--interface` or nothing after")
+		return Unit{}, errors.New("its ProgramArguments are not the command this program writes: the daemon's binary, then `serve --state-dir` and the directory, and nothing after, or `--interface` with at most the overlay ingress filter's flag")
 	}
 	// As it is written, with nothing refused for what it names: a directory
 	// that is not a plain path is one a client before this one wrote, and
@@ -494,14 +495,29 @@ func (e *notAsRendered) Error() string {
 
 // command is the one command a unit RenderSystemd wrote starts the daemon
 // with: `<binary> serve --state-dir <dir>`, and `--interface` after it for an
-// interface unit.
+// interface unit, with the flag that says how it starts where the overlay
+// ingress filter cannot be installed, if it has one.
 type command struct {
 	binary, dir string
 	iface       bool
+	// require and allow are requireFilterFlag and allowUnfilteredFlag.
+	require, allow bool
 }
 
 func (c command) argv() []string {
-	return Unit{BinaryPath: c.binary, StateDir: c.dir, Interface: c.iface}.args()
+	return Unit{BinaryPath: c.binary, StateDir: c.dir, Interface: c.iface,
+		RequireIngressFilter: c.require, AllowUnfilteredInterface: c.allow}.args()
+}
+
+// modeOf says which of the flags a unit may have after its state directory
+// words has: --interface, and after that the overlay ingress filter's. What
+// it does not know it passes over: whoever asks renders the command again
+// from the answer and compares it word for word (Unit.args).
+func modeOf(words []string) (iface, require, allow bool) {
+	if len(words) < 5 || words[4] != "--interface" {
+		return false, false, false
+	}
+	return true, slices.Contains(words[5:], requireFilterFlag), slices.Contains(words[5:], allowUnfilteredFlag)
 }
 
 // systemdCommand reads a unit RenderSystemd wrote: the words of ExecStart,
@@ -518,9 +534,9 @@ func (c command) argv() []string {
 // The words must then be the command the renderer writes and nothing else:
 // a program by its absolute path, with nothing before it that systemd reads
 // as an instruction (`-`, `@`, `+`, `!`, `:`), then `serve --state-dir <dir>`
-// and at most `--interface`. So a shell that is handed the daemon's command
-// as words, with a `--state-dir` after it for this to find, is not read as
-// the daemon.
+// and at most `--interface` and the overlay ingress filter's flag. So a shell
+// that is handed the daemon's command as words, with a `--state-dir` after it
+// for this to find, is not read as the daemon.
 func systemdCommand(unit string) (command, error) {
 	line, found, section := "", 0, ""
 	for _, text := range strings.Split(unit, "\n") {
@@ -560,7 +576,8 @@ func systemdCommand(unit string) (command, error) {
 	if err != nil {
 		return command{}, err
 	}
-	c := command{binary: words[0], dir: dir, iface: len(words) == 5}
+	c := command{binary: words[0], dir: dir}
+	c.iface, c.require, c.allow = modeOf(words)
 	if !filepath.IsAbs(c.binary) {
 		return command{}, errors.New("its ExecStart does not start with a program's absolute path")
 	}
@@ -568,7 +585,7 @@ func systemdCommand(unit string) (command, error) {
 		return command{}, errors.New("its ExecStart starts a program from a path this program does not write")
 	}
 	if !slices.Equal(words, c.argv()) {
-		return command{}, errors.New("its ExecStart is not the command this program writes: the daemon's binary, then `serve --state-dir` and the directory, and `--interface` or nothing after")
+		return command{}, errors.New("its ExecStart is not the command this program writes: the daemon's binary, then `serve --state-dir` and the directory, and nothing after, or `--interface` with at most the overlay ingress filter's flag")
 	}
 	return c, nil
 }

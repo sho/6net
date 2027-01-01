@@ -23,6 +23,16 @@ import (
 type Service struct {
 	Product ProductConfig
 	Output  io.Writer
+	// RequireIngressFilter installs a daemon that refuses to run in interface
+	// mode without the overlay ingress filter, in every case, and refuses
+	// the install where the filter could not be installed.
+	RequireIngressFilter bool
+	// AllowUnfilteredInterface installs a daemon that starts in interface
+	// mode without the overlay ingress filter where it cannot be installed,
+	// whatever is written down of how the node last ran
+	// (Client.AllowUnfilteredInterface). With RequireIngressFilter the
+	// install is refused.
+	AllowUnfilteredInterface bool
 
 	// show and property stand in for the machine's systemd, in a test whose
 	// unit is a file under a directory of its own (supervise.Options.Show).
@@ -355,7 +365,8 @@ func (s Service) Install(ctx context.Context, placeBinary string) error {
 	p := s.Product.Resolve()
 	// Accept only the explicitly staged identity. Never import environment
 	// enrollment or the invoking user's files into a privileged daemon.
-	opts := supervise.Options{Product: p, Interface: true, PlaceBinary: placeBinary, SourceStateDir: p.StateDir, Out: s.Output, LookupEnv: func(string) (string, bool) { return "", false }}
+	opts := supervise.Options{Product: p, Interface: true, PlaceBinary: placeBinary, SourceStateDir: p.StateDir, Out: s.Output, LookupEnv: func(string) (string, bool) { return "", false },
+		RequireIngressFilter: s.RequireIngressFilter, AllowUnfilteredInterface: s.AllowUnfilteredInterface}
 	return supervise.Install(ctx, opts, supervise.Exec{Stderr: s.Output})
 }
 

@@ -14,6 +14,7 @@ import (
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/report"
 	"github.com/sho/6net/client/internal/state"
+	shown "github.com/sho/6net/client/internal/status"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/version"
 )
@@ -432,5 +433,83 @@ func TestRecordWritesDownTheSignInsExpiry(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "sign_in") {
 		t.Fatalf("status.json names a sign-in nobody gave an expiry:\n%s", raw)
+	}
+}
+
+// The filter's state is written to a file of its own, whether or not a config
+// document has been applied, and that file is removed where there is no
+// filter: userspace mode, a system that is not Linux.
+func TestTheIngressFilterIsRecordedWithoutAConfigDocument(t *testing.T) {
+	store := &state.Store{Dir: t.TempDir()}
+	at := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+
+	// No document applied: the snapshot is not written, and the filter is.
+	if err := record(store, state.Status{Revision: state.NoRevision}, tsnode.Report{}, nil, at); err != nil {
+		t.Fatal(err)
+	}
+	in := tsnode.Ingress{Applies: true, Installed: true, DroppedToOverlay: 4, DroppedFromOverlay: 1, DroppedAboutOverlay: 3, DroppedLeaving: 5, Restored: 2}
+	if err := recordIngress(store, in, at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LoadStatus(); !state.IsNoStatus(err) {
+		t.Fatalf("a status snapshot was written with no document applied: %v", err)
+	}
+	got, err := store.LoadIngress()
+	want := state.IngressStatus{WrittenAt: at, Installed: true, DroppedToOverlay: 4, DroppedFromOverlay: 1, DroppedAboutOverlay: 3, DroppedLeaving: 5, Restored: 2}
+	if err != nil || got != want {
+		t.Fatalf("ingress = %+v, %v, want %+v", got, err, want)
+	}
+
+	if err := recordIngress(store, tsnode.Ingress{Applies: true, Reason: "operation not permitted"}, at); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := store.LoadIngress(); got.Installed || got.Reason != "operation not permitted" {
+		t.Fatalf("ingress = %+v, want one that is not installed and says why", got)
+	}
+
+	if err := recordIngress(store, tsnode.Ingress{}, at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LoadIngress(); !errors.Is(err, state.ErrNoIngress) {
+		t.Fatalf("a node with no filter left a filter's status behind: %v", err)
+	}
+}
+
+// A node started without the filter because it was told to says so where a
+// person looks: what the node reports of its filter is written down as it is,
+// and `status` reads it back as the line in capitals, with why the filter is
+// not there and why the node runs all the same. Once the filter is in, the
+// line says that and nothing of the start.
+func TestStatusSaysANodeWasToldToStartWithoutTheFilter(t *testing.T) {
+	store := &state.Store{Dir: t.TempDir()}
+	if err := store.SaveNode(state.Node{NodeID: "node-1", NodeCredential: "cred", HeadURL: "https://head.example", Hostname: "relay-1"}); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+	const told = "it was told to (--allow-unfiltered-interface), whatever is known of how it last ran"
+	in := tsnode.Ingress{Applies: true, Reason: "this kernel has no nf_tables", Lost: true, StartedWithout: told}
+	if err := recordIngress(store, in, at); err != nil {
+		t.Fatal(err)
+	}
+	read := func() string {
+		t.Helper()
+		got, err := shown.Load(store, at.Add(time.Second))
+		if err != nil || got.Ingress == nil {
+			t.Fatalf("status.Load = %+v, %v, want the filter's status", got, err)
+		}
+		return shown.Render(got)
+	}
+	out := read()
+	want := "NOT INSTALLED: traffic for the overlay's addresses is accepted from every interface, not only the overlay's" +
+		" (this kernel has no nf_tables); the node was started without it because " + told
+	if !strings.Contains(out, want) {
+		t.Fatalf("status does not say %q:\n%s", want, out)
+	}
+
+	if err := recordIngress(store, tsnode.Ingress{Applies: true, Installed: true, Tables: "both"}, at); err != nil {
+		t.Fatal(err)
+	}
+	if out := read(); !strings.Contains(out, "installed, both tables") || strings.Contains(out, "started without") || strings.Contains(out, "NOT INSTALLED") {
+		t.Fatalf("with the filter in, status still speaks of a start without it:\n%s", out)
 	}
 }

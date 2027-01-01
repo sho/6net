@@ -33,6 +33,8 @@ import (
 // answer to testcontrol over a session of its own.
 type Head struct {
 	URL string
+	// DERP is the relay map the head gives its nodes: one relay, on loopback.
+	DERP *tailcfg.DERPMap
 
 	control   *testcontrol.Server
 	noAddress atomic.Bool
@@ -76,7 +78,7 @@ func NewHead(t *testing.T) *Head {
 	control.HTTPTestServer = httptest.NewServer(control)
 	t.Cleanup(control.HTTPTestServer.Close)
 
-	h := &Head{control: control, polls: make(chan struct{}, 1024)}
+	h := &Head{control: control, polls: make(chan struct{}, 1024), DERP: control.DERPMap}
 	h.changed, h.change = context.WithCancel(context.Background())
 	private := key.NewMachine()
 	pass := passTo(t, control.HTTPTestServer.URL)
@@ -175,6 +177,14 @@ func (h *Head) Answer(fn http.HandlerFunc) {
 // Asked is how many requests the node has made of the head, of every kind:
 // registrations, map polls and what it sends beside them.
 func (h *Head) Asked() int64 { return h.asked.Load() }
+
+// Resolves makes the head give its nodes a resolver configuration, as the
+// real head does: names under the overlay's own suffix, answered by the
+// engine. A node in interface mode then writes the machine's resolver
+// configuration. Call it before a node joins.
+func (h *Head) Resolves() {
+	h.control.DNSConfig = &tailcfg.DNSConfig{Proxied: true, Domains: []string{"overlay.example"}}
+}
 
 // NoAddress makes every netmap the head sends its node from now on give the
 // node no address, which is what the real head sends a node that is in no

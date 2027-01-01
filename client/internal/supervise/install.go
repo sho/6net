@@ -24,6 +24,7 @@ import (
 
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/overlayingress"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/terminal"
 )
@@ -240,6 +241,21 @@ type Options struct {
 	// which is the only thing a real install ever wants; naming it is how a
 	// test has a /var/tmp that is a link without making one.
 	Found func(place string) string
+	// CheckIngress says whether the overlay ingress filter could be installed
+	// for the named interface — see ErrNoIngressFilter. Empty means asking
+	// the kernel, which is the only thing a real install ever wants, and
+	// which only root can do: anyone else's install is a test, and is told
+	// yes. Naming it is how a test stands in a system that has no filter.
+	CheckIngress func(tun string) error
+	// RequireIngressFilter installs a daemon that refuses to run in interface
+	// mode without the overlay ingress filter, in every case, and refuses
+	// the install itself where the filter could not be installed.
+	RequireIngressFilter bool
+	// AllowUnfilteredInterface installs a daemon that starts in interface
+	// mode without the filter where it cannot be installed, whatever is
+	// written down of how the node last ran. It does not install a node that
+	// has yet to join. With RequireIngressFilter the install is refused.
+	AllowUnfilteredInterface bool
 }
 
 // found is where the system finds a place: Options.Found, or asFound.
@@ -249,6 +265,15 @@ func (o Options) found(place string) string {
 	}
 	return asFound(place)
 }
+
+// ErrNoIngressFilter is an interface install on a Linux system where the
+// overlay ingress filter cannot be installed, for a daemon that has yet to
+// join. That daemon would be refused its first join (tsnode.ErrNoIngressFilter)
+// and exit for good, in a log, after this command had said it was supervised.
+// So the install asks first, and refuses with nothing written and the
+// enrollment unspent. A daemon that already has its identity is not refused
+// and neither is its install: both say the filter is missing.
+var ErrNoIngressFilter = errors.New("supervise: this system cannot keep overlay traffic to the overlay's own interface")
 
 // ErrPlaceBinaryPath is a --place-binary that is not an absolute, clean path.
 // The unit runs the path as written, so it must be the path whose directories
@@ -306,6 +331,14 @@ func (o Options) withDefaults() Options {
 	if o.Euid == nil {
 		o.Euid = os.Geteuid
 	}
+	if o.CheckIngress == nil {
+		o.CheckIngress = func(tun string) error {
+			if os.Geteuid() != 0 {
+				return nil
+			}
+			return overlayingress.Check(tun)
+		}
+	}
 	if o.GOOS == "" {
 		o.GOOS = runtime.GOOS
 	}
@@ -344,7 +377,9 @@ func (o Options) unit() (Unit, error) {
 		}
 	}
 
-	u := Unit{Product: o.Product, BinaryPath: binary, StateDir: o.StateDir, Label: o.Label, LogDir: o.LogDir, Interface: o.Interface}
+	u := Unit{Product: o.Product, BinaryPath: binary, StateDir: o.StateDir, Label: o.Label, LogDir: o.LogDir, Interface: o.Interface,
+		RequireIngressFilter:     o.Interface && o.RequireIngressFilter,
+		AllowUnfilteredInterface: o.Interface && o.AllowUnfilteredInterface}
 	if found := asFound(o.StateDir); found != o.StateDir {
 		u.StateDirFound = found
 	}
@@ -899,6 +934,57 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		}
 	}
 
+	// An interface daemon on Linux starts behind the overlay ingress filter.
+	// Where there cannot be one, it starts in one case only: it last ran in
+	// interface mode, and may be a machine reached only over the overlay.
+	// Its first join is refused, and so is a daemon that has its identity
+	// and has been running in userspace mode. Activation returns before the
+	// daemon gets that far, so it is asked here, while refusing still leaves
+	// everything as it was, and decided as the daemon decides it
+	// (tsnode.Options.RanOnInterface).
+	if opts.RequireIngressFilter && opts.AllowUnfilteredInterface {
+		return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
+			"%s and %s are both asked for: a daemon runs only behind the overlay ingress filter, or is allowed to run without it, and not both. Nothing was installed",
+			requireFilterFlag, allowUnfilteredFlag))
+	}
+	if opts.Interface && opts.GOOS == "linux" {
+		if err := opts.CheckIngress(opts.Product.TunName); err != nil {
+			name := opts.Product.Name
+			store := &state.Store{Dir: opts.StateDir}
+			_, identityErr := store.LoadNode()
+			ran, evidence := store.RanOnInterface()
+			because := fmt.Sprintf("last ran in interface mode (%s)", evidence)
+			switch {
+			case opts.RequireIngressFilter:
+				return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
+					"%w: %v, and this daemon is to run only behind it (%s). Nothing was installed",
+					ErrNoIngressFilter, err, requireFilterFlag))
+			case identityErr != nil || opts.ReplaceIdentity:
+				return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
+					"%w: %v. Nothing was installed and the enrollment is unspent. "+
+						"A node is not joined in interface mode while that check fails: mend what it names, "+
+						"or run the node in userspace mode, with `%s serve --userspace`, now and every time after",
+					ErrNoIngressFilter, err, name))
+			case !ran && !opts.AllowUnfilteredInterface:
+				return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
+					"%w: %v, and nothing says %s last ran in interface mode: %s. Nothing was installed. "+
+						"If it has run in userspace mode, run it that way, with `%s serve --userspace`. "+
+						"If it did run in interface mode, mend what the check names and install again. "+
+						"Failing both, `%s install %s` installs it to start in interface mode without the filter",
+					ErrNoIngressFilter, err, opts.Label, evidence, name, name, allowUnfilteredFlag))
+			case !ran:
+				because = fmt.Sprintf("is installed to start whatever is known of how it last ran (%s)", allowUnfilteredFlag)
+			}
+			// The check is stricter than the daemon: where the kernel has
+			// table owners the daemon is behind its second table for some of
+			// what the check refuses. So what is promised here is the worst
+			// of it, and where to read which it is.
+			fmt.Fprintf(opts.Out, "WARNING: %v: %v. %s %s and will start. Where it then has no table of the filter's at all, "+
+				"traffic for the overlay's addresses is accepted from every interface; `%s status` says which it is\n",
+				ErrNoIngressFilter, err, opts.Label, because, name)
+		}
+	}
+
 	// Read before anything is written, so that whether the unit changed is
 	// decided against what the supervisor was last given. No unit at all is a
 	// first install, which activation alone starts.
@@ -998,6 +1084,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 			fmt.Fprintf(opts.Out, "placed this binary at %s\n", unit.BinaryPath)
 		}
 		fmt.Fprintf(opts.Out, "wrote %s\n", p.unitPath)
+		sayFilterFlags(opts, unit, string(previous))
 		for _, line := range done.lines {
 			fmt.Fprintln(opts.Out, line)
 		}
@@ -1031,6 +1118,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		fmt.Fprintf(opts.Out, "placed this binary at %s\n", unit.BinaryPath)
 	}
 	fmt.Fprintf(opts.Out, "wrote %s\n", p.unitPath)
+	sayFilterFlags(opts, unit, string(previous))
 	fmt.Fprintf(opts.Out, "state %s, logs %s\n", opts.StateDir, opts.LogDir)
 	if opts.GOOS == "linux" && unit.stateInTmp() {
 		fmt.Fprintf(opts.Out, "the service runs without a private /tmp, because its state is kept there (%s)\n", opts.StateDir)
@@ -3288,4 +3376,42 @@ func activateUnit(ctx context.Context, runner Runner, p platform, label string, 
 	}
 
 	return activate, wedged, nil
+}
+
+// sayFilterFlags says how the unit just written starts the node where the
+// overlay ingress filter cannot be installed, and whether that is a change from
+// previous, the unit it replaces. A unit is written whole from the flags of the
+// install that writes it, so one installed again without a flag has lost it.
+func sayFilterFlags(opts Options, unit Unit, previous string) {
+	if !opts.Interface || opts.GOOS != "linux" {
+		return
+	}
+	switch {
+	case unit.RequireIngressFilter:
+		fmt.Fprintf(opts.Out, "the unit runs the node only behind the overlay ingress filter (%s)\n", requireFilterFlag)
+	case hasArgument(previous, requireFilterFlag):
+		fmt.Fprintf(opts.Out, "WARNING: the unit this replaces ran the node only behind the overlay ingress filter (%s), and this one does not: install with that flag to keep it\n", requireFilterFlag)
+	default:
+		fmt.Fprintf(opts.Out, "the unit does not require the overlay ingress filter (%s is off)\n", requireFilterFlag)
+	}
+	switch {
+	case unit.AllowUnfilteredInterface:
+		fmt.Fprintf(opts.Out, "WARNING: the unit starts the node in interface mode without the overlay ingress filter where it cannot be installed, whatever is known of how it last ran (%s)\n", allowUnfilteredFlag)
+	case hasArgument(previous, allowUnfilteredFlag):
+		fmt.Fprintf(opts.Out, "the unit this replaces had %s, and this one does not\n", allowUnfilteredFlag)
+	}
+}
+
+// hasArgument says whether a unit's text has flag among the daemon's
+// arguments: as systemd has them on one line, and as launchd has each in a
+// string of its own.
+func hasArgument(unit, flag string) bool {
+	for _, field := range strings.FieldsFunc(unit, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '<' || r == '>' || r == '"'
+	}) {
+		if field == flag {
+			return true
+		}
+	}
+	return false
 }

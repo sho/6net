@@ -81,6 +81,17 @@ type Env struct {
 	// for a node that reads its environment, and each library entry point
 	// has an option; `6net serve` has neither, and always closes them.
 	LeaveWithdrawnOpen bool
+	// RanOnInterface, LastMode, RequireIngressFilter and
+	// AllowUnfilteredInterface are tsnode.Options' of the same names: whether
+	// this node last came up in interface mode and what says so, which serve
+	// reads from what it wrote down (WithLastMode); whether a start without
+	// the overlay ingress filter is refused in every case; and whether a
+	// node that has joined is started without it whatever is known of how it
+	// last ran. No variable here sets any of them.
+	RanOnInterface           bool
+	LastMode                 string
+	RequireIngressFilter     bool
+	AllowUnfilteredInterface bool
 	// Via is how the claim this join makes is recorded (state.ViaLogin or
 	// state.ViaEnrollment). No variable sets it, and empty is an enrolment
 	// handed to the device: only `6net login` knows it is 6net's own accounts

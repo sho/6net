@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/advert"
+	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/terminal"
@@ -132,11 +133,18 @@ type Snapshot struct {
 	// cedar.morgan.northwind.6net.io.
 	Name string `json:"name,omitempty"`
 
-	Relayed         bool             `json:"relayed,omitempty"`
-	Endpoint        string           `json:"endpoint,omitempty"`
-	Interface       string           `json:"interface,omitempty"`
-	PeerPaths       []state.PeerPath `json:"peer_paths"`
-	PathsIncomplete bool             `json:"paths_incomplete,omitempty"`
+	Relayed   bool   `json:"relayed,omitempty"`
+	Endpoint  string `json:"endpoint,omitempty"`
+	Interface string `json:"interface,omitempty"`
+	// Ingress is the overlay ingress filter as the daemon last wrote it, and
+	// nil where there is none. See state.IngressStatus. It has a file of its
+	// own, so it is here in every state a daemon can be running in, not only
+	// once a config document has been applied. IngressStale says the daemon
+	// has not written it for StaleAfter.
+	Ingress         *state.IngressStatus `json:"ingress,omitempty"`
+	IngressStale    bool                 `json:"ingress_stale,omitempty"`
+	PeerPaths       []state.PeerPath     `json:"peer_paths"`
+	PathsIncomplete bool                 `json:"paths_incomplete,omitempty"`
 
 	Organizations []state.OrgStatus     `json:"organizations,omitempty"`
 	Services      []state.ServiceStatus `json:"services,omitempty"`
@@ -211,6 +219,20 @@ func (s *Snapshot) UnmarshalJSON(data []byte) error {
 // marked Partial and built from what it can read, because status.json is 0644
 // precisely so that a person can read the daemon's without sudo.
 func Load(store *state.Store, now time.Time) (Snapshot, error) {
+	snapshot, err := load(store, now)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	// Whatever else is or is not there yet. A file that cannot be read is no
+	// answer about the filter, and is not what status fails on.
+	if in, err := store.LoadIngress(); err == nil && snapshot.State != Revoked {
+		snapshot.Ingress = &in
+		snapshot.IngressStale = IngressStale(in, now)
+	}
+	return snapshot, nil
+}
+
+func load(store *state.Store, now time.Time) (Snapshot, error) {
 	snapshot := Snapshot{
 		State:      NotEnrolled,
 		Connector:  version.Connector,
@@ -377,6 +399,7 @@ join with the trusted control origin and a private file:
 			field(&b, "enrollment", snapshot.EnrollmentID)
 			field(&b, "head", snapshot.HeadURL)
 		}
+		ingress(&b, snapshot)
 		fmt.Fprintf(&b, `
 this machine is enrolled and has not joined the overlay yet.
 
@@ -389,6 +412,7 @@ spends the enrollment:
 	case Joined:
 		identity(&b, snapshot)
 		field(&b, "config", applied(snapshot))
+		ingress(&b, snapshot)
 		fmt.Fprintf(&b, `
 the daemon has not written a status yet. On a server, start it:
 
@@ -413,6 +437,7 @@ the daemon has not written a status yet. On a server, start it:
 		if snapshot.Interface != "" {
 			field(&b, "interface", snapshot.Interface)
 		}
+		ingress(&b, snapshot)
 		if len(snapshot.PeerPaths) > 0 {
 			rows := make([][]string, 0, len(snapshot.PeerPaths))
 			for _, peer := range snapshot.PeerPaths {
@@ -488,7 +513,16 @@ with a new enrollment:
 		if len(snapshot.SignInExpired) > 0 {
 			section(&b, "sign-in expired", signIns(snapshot), "")
 		}
-		if failed, _ := stopReason(snapshot); failed {
+		if failed, code := stopReason(snapshot); failed && code == exitcodes.Temporary {
+			// No command to start it by: one without the flags the daemon had
+			// would start it as something else.
+			b.WriteString(`
+the daemon is not running: it ended with an error that can pass, which its log
+gives. Nothing was removed from this device. If an installed service started
+it, the service starts it again by itself. If not, start it with the flags it
+had.
+`)
+		} else if failed {
 			fmt.Fprintf(&b, `
 the daemon is not running: it ended with an error, which its log gives.
 Nothing was removed from this device. On a server, start it:
@@ -702,12 +736,15 @@ func egress(snapshot Snapshot) [][]string {
 	return [][]string{row}
 }
 
-// fieldWidth is the label column of the header lines. It is one wider than the
-// longest label, so `enrollment` has a space after it like the rest.
+// fieldWidth is the label column of the header lines. It is one wider than
+// `enrollment`, the longest of the labels that are always there, so that one
+// has a space after it like the rest.
 const fieldWidth = 11
 
+// field writes one header line. A label as wide as the column or wider still
+// has a space after it: the value never runs on from the label.
 func field(b *strings.Builder, label, value string) {
-	fmt.Fprintf(b, "%-*s%s\n", fieldWidth, label, terminal.Text(value))
+	fmt.Fprintf(b, "%-*s %s\n", fieldWidth-1, label, terminal.Text(value))
 }
 
 // section writes one titled block, or the sentence that says it is empty. An
@@ -753,4 +790,79 @@ func align(rows [][]string) []string {
 		lines = append(lines, strings.TrimRight(line.String(), " "))
 	}
 	return lines
+}
+
+// ingress writes the filter's line where there is a filter to speak of.
+func ingress(b *strings.Builder, snapshot Snapshot) {
+	if snapshot.Ingress == nil {
+		return
+	}
+	field(b, "ingress filter", IngressLineAt(*snapshot.Ingress, snapshot.IngressStale))
+}
+
+// IngressStale says whether the filter's status, written at the instant it
+// names, is one the daemon is no longer refreshing: older than StaleAfter, or
+// carrying an instant that cannot be told from now's.
+func IngressStale(in state.IngressStatus, now time.Time) bool {
+	return in.WrittenAt.IsZero() || in.WrittenAt.After(now) || now.Sub(in.WrittenAt) >= StaleAfter
+}
+
+// IngressLineAt is IngressLine, and says so when the status is stale: what
+// the daemon wrote then is not known to be so now.
+func IngressLineAt(in state.IngressStatus, stale bool) string {
+	line := IngressLine(in)
+	if stale {
+		line += "; the daemon has not confirmed this lately"
+	}
+	return line
+}
+
+// ingressTables says which of its two tables an installed filter is in place
+// with, and why not the other. The names are overlayingress's.
+func ingressTables(in state.IngressStatus) string {
+	lacking := ""
+	if in.Lacking != "" {
+		lacking = " (" + in.Lacking + ")"
+	}
+	switch in.Tables {
+	case "both":
+		return "both tables"
+	case "owned":
+		// Nothing stays behind a daemon that is killed with this table
+		// alone, and nothing has to: the filter keeps the interface's file
+		// above the table's socket, so the interface is let go of first
+		// (overlayingress.Filter.Hold).
+		return "second table only, the first is not there" + lacking + "; a daemon that is killed loses its interface before this table"
+	case "first":
+		if in.Lacking != "" {
+			return "first table only, the second is not there" + lacking
+		}
+		return "first table only: this kernel has no table owners (before Linux 5.12)"
+	}
+	// A daemon that did not say.
+	return "tables not said"
+}
+
+// IngressLine is the overlay ingress filter in one line, for status and for
+// net check. A filter that is not installed is said in capitals: it is the
+// one line here a person must not read past, and it says why the filter is
+// not there and why the node was started without it. One that is says which
+// of its two tables it is in place with.
+func IngressLine(in state.IngressStatus) string {
+	if !in.Installed {
+		line := "NOT INSTALLED: traffic for the overlay's addresses is accepted from every interface, not only the overlay's"
+		if in.Reason != "" {
+			line += " (" + in.Reason + ")"
+		}
+		if in.StartedWithout != "" {
+			line += "; the node was started without it because " + in.StartedWithout
+		}
+		return line
+	}
+	line := fmt.Sprintf("installed, %s; dropped %d to the overlay, %d from it and %d ICMPv6 errors about it that arrived on another interface, and %d for it that were leaving by one",
+		ingressTables(in), in.DroppedToOverlay, in.DroppedFromOverlay, in.DroppedAboutOverlay, in.DroppedLeaving)
+	if in.Restored > 0 {
+		line += fmt.Sprintf("; put back %d time(s) after being removed or changed", in.Restored)
+	}
+	return line
 }

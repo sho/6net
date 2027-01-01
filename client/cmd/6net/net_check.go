@@ -71,6 +71,15 @@ func invalidCheckTime(observed, now time.Time) bool {
 }
 
 func renderNetCheck(out io.Writer, check networkCheck) {
+	if check.NoSnapshot {
+		// Only the filter is known yet, and it is not to be lost under what
+		// is not.
+		fmt.Fprintln(out, "Daemon observations: none yet. The daemon writes them once it has applied a config document.")
+		if check.Ingress != nil {
+			fmt.Fprintf(out, "Overlay ingress filter: %s\n", status.IngressLineAt(*check.Ingress, check.IngressStale))
+		}
+		return
+	}
 	fmt.Fprintf(out, "Daemon observations written: %s\n", checkTime(check.WrittenAt, check.ReadAt))
 	switch {
 	case check.Stopped:
@@ -105,6 +114,9 @@ func renderNetCheck(out io.Writer, check networkCheck) {
 		if p.GlobalV6 != "" {
 			fmt.Fprintf(out, "Probe-observed IPv6 endpoint: %s\n", p.GlobalV6)
 		}
+	}
+	if check.Ingress != nil {
+		fmt.Fprintf(out, "Overlay ingress filter: %s\n", status.IngressLineAt(*check.Ingress, check.IngressStale))
 	}
 	if check.Endpoints == nil {
 		switch {
