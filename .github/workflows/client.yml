@@ -50,6 +50,14 @@ jobs:
           for name in GivesTheStateDirectory GivesNothingOfAnotherPrograms GivesNothingThatTookTheDirectorysPlace GivesTheDirectoryAtAnInstall GivesTheRestAfterAnInstallThatWasKilled GivesTheRestAfterADiscardWithNothingStaged GivesTheLockFileBack GivesTheLockFileAfterTheDirectory RefusesTheOldDaemonADirectoryThatWasGiven MakesTheDirectoriesThatAreMissing RefusesAThirdAccountsStateFile RefusesALinkForTheEnginesDirectory; do
             grep -F -e "--- PASS: TestRoot$name " "$RUNNER_TEMP/directories.log"
           done
+      - name: Root's node with an interface starts only where the state is root's
+        run: |
+          set -o pipefail
+          go test -tags directories_root -exec sudo -count=1 -timeout 5m -v \
+            -run '^TestRootStarts' ./sixnet ./sixnet/join ./sixnet/egress | tee "$RUNNER_TEMP/starts.log"
+          for name in WithAnInterfaceOnlyWhereTheStateIsRoots JoinRunOnlyWhereTheStateIsRoots EgressOnlyWhereTheStateIsRoots; do
+            grep -F -e "--- PASS: TestRootStarts$name " "$RUNNER_TEMP/starts.log"
+          done
       - run: go build ./cmd/6net
       - run: go build ./cmd/6net-gateway
       - run: go test -tags "$TAGS" ./...

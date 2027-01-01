@@ -41,8 +41,16 @@ import (
 // DefaultWait is how long a running daemon is given to take an enrolment and
 // say what happened. The daemon looks once a second, and its attach is inside
 // thirty however many times a busy control plane makes it ask
-// (enroll.AttachTime), so this covers an attach that used all of its time.
+// (enroll.AttachTime), so this covers an attach that used all of its time. A
+// daemon whose node is still coming up begins later, and answerWait covers
+// that.
 const DefaultWait = 60 * time.Second
+
+// answerWait is how much longer a command waits for the answer where its wait
+// ended after a daemon had taken the enrolment: the whole of one attach, and a
+// moment to write down what came of it. A daemon whose node came up late in
+// the wait takes the enrolment late, and is still presenting it then.
+const answerWait = enroll.AttachTime + 5*time.Second
 
 // MaxWait is the longest a command waits for a daemon, whatever it was asked
 // for. A daemon holds a handoff to it: one that says its command waits longer
@@ -73,8 +81,9 @@ type Options struct {
 	// plane nothing and goes straight on: the caller already knows what it is
 	// adding the node to.
 	Confirm func(Description) error
-	// Wait bounds each wait for a running daemon. Zero is DefaultWait, and
-	// MaxWait is the most.
+	// Wait bounds each wait for a running daemon to take the enrolment. Zero
+	// is DefaultWait, and MaxWait is the most. One that was taken by then is
+	// waited for a little longer (answerWait).
 	Wait time.Duration
 	// Log is where the session narrates itself. Nil is silence.
 	Log func(format string, args ...any)
@@ -140,6 +149,9 @@ type Deps struct {
 	// daemon on it to say that it takes enrolments. Zero is
 	// DefaultWatcherWait.
 	WatcherWait time.Duration
+	// AnswerWait is how much longer the answer is waited for where a daemon
+	// has the enrolment and the command's wait is over. Zero is answerWait.
+	AnswerWait time.Duration
 }
 
 // join is enroll.Join, where a test can stand in for it.
@@ -550,6 +562,11 @@ func exchange(ctx context.Context, store *state.Store, opts Options, deps Deps, 
 	if poll <= 0 {
 		poll = 250 * time.Millisecond
 	}
+	answer := deps.AnswerWait
+	if answer <= 0 {
+		answer = answerWait
+	}
+	taken := false
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
 	tick := time.NewTicker(poll)
@@ -568,18 +585,26 @@ func exchange(ctx context.Context, store *state.Store, opts Options, deps Deps, 
 			return outcome, nil
 
 		case <-deadline.C:
-			return unanswered(store, id, kind, nil)
+			withdrawn, err := store.WithdrawAttach()
+			if err == nil && !withdrawn && !taken {
+				// A daemon has it, and is presenting it or has just answered.
+				taken = true
+				deadline.Reset(answer)
+				continue
+			}
+			return unanswered(store, id, kind, nil, withdrawn, err)
 
 		case <-ctx.Done():
-			return unanswered(store, id, kind, ctx.Err())
+			withdrawn, err := store.WithdrawAttach()
+			return unanswered(store, id, kind, ctx.Err(), withdrawn, err)
 		}
 	}
 }
 
 // unanswered ends a wait that got no answer. Taking the handoff back is what
-// tells the two cases apart: if it was still there, nothing acted on it.
-func unanswered(store *state.Store, id, kind string, cause error) (state.AttachOutcome, error) {
-	withdrawn, err := store.WithdrawAttach()
+// tells the two cases apart: withdrawn is that it was still there, so nothing
+// acted on it, and err is why it could not be taken back.
+func unanswered(store *state.Store, id, kind string, cause error, withdrawn bool, err error) (state.AttachOutcome, error) {
 	if err != nil {
 		return state.AttachOutcome{}, fmt.Errorf("%w (%v)", ErrUnsettled, err)
 	}

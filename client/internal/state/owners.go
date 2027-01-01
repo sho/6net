@@ -28,16 +28,27 @@ import (
 // the system's own word, which is the only one a real machine ever wants.
 func NotRoots(dir *os.File, owner func(path string, uid uint32) uint32) (at string, uid uint32, err error) {
 	if owner == nil {
-		owner = func(_ string, uid uint32) uint32 { return uid }
+		owner = whose
 	}
-	at, err = FirstOpened(dir, append(Names(), TSNetDir), func(path string, st *unix.Stat_t) (bool, error) {
-		uid = owner(path, st.Uid)
-		return uid != 0, nil
+	at, st, err := firstKept(dir, func(at string, st *unix.Stat_t) bool { return owner(at, st.Uid) != 0 })
+	if err != nil || at == "" {
+		return "", 0, err
+	}
+	return at, owner(at, st.Uid), nil
+}
+
+// firstKept is the first thing NotRoots asks about that is so, by its path, with
+// what the system says of it, and "" where none is.
+func firstKept(dir *os.File, is func(at string, st *unix.Stat_t) bool) (string, unix.Stat_t, error) {
+	var first unix.Stat_t
+	at, err := FirstOpened(dir, append(Names(), TSNetDir), func(at string, st *unix.Stat_t) (bool, error) {
+		if !is(at, st) {
+			return false, nil
+		}
+		first = *st
+		return true, nil
 	})
-	if at == "" {
-		uid = 0
-	}
-	return at, uid, err
+	return at, first, err
 }
 
 // FromADaemon is every name in the state directory that a daemon has to have

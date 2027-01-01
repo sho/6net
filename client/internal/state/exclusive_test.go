@@ -342,8 +342,9 @@ func TestAPathThatIsNotPlainIsNoStateDirectory(t *testing.T) {
 
 // As stands another account in for the one a process runs as, which is for a
 // test and nothing else: a command that called it would pass every owner
-// check there is. No file of the client that is not a test names it, nor
-// does the stack harness's probe.
+// check there is. AsRootOnLinux does that and says whose each file is. No file
+// of the client that is not a test names either, nor does the stack harness's
+// probe.
 func TestNothingButATestStandsInAnotherAccount(t *testing.T) {
 	const statePackage = "github.com/sho/6net/client/internal/state"
 	module, err := filepath.Abs(filepath.Join("..", ".."))
@@ -354,6 +355,7 @@ func TestNothingButATestStandsInAnotherAccount(t *testing.T) {
 	if probe := filepath.Join(module, "..", "stack", "probe"); isDir(probe) {
 		roots = append(roots, probe)
 	}
+	forTests := map[string]bool{"As": true, "AsRootOnLinux": true}
 	parsed := 0
 	for _, root := range roots {
 		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
@@ -391,20 +393,23 @@ func TestNothingButATestStandsInAnotherAccount(t *testing.T) {
 			if local == "" {
 				return nil
 			}
+			// A name of another package's (errors.As) is not this one's.
+			others := map[*ast.Ident]bool{}
 			ast.Inspect(file, func(node ast.Node) bool {
 				switch n := node.(type) {
 				case *ast.FuncDecl:
 					// Where it is declared.
-					if local == "." && n.Recv == nil && n.Name.Name == "As" {
+					if local == "." && n.Recv == nil && forTests[n.Name.Name] {
 						return false
 					}
 				case *ast.SelectorExpr:
-					if pkg, ok := n.X.(*ast.Ident); ok && pkg.Name == local && n.Sel.Name == "As" {
-						t.Errorf("%s names state.As, which is for a test", path)
+					if pkg, ok := n.X.(*ast.Ident); ok && pkg.Name == local && forTests[n.Sel.Name] {
+						t.Errorf("%s names state.%s, which is for a test", path, n.Sel.Name)
 					}
+					others[n.Sel] = true
 				case *ast.Ident:
-					if local == "." && n.Name == "As" {
-						t.Errorf("%s names As, which is for a test", path)
+					if local == "." && forTests[n.Name] && !others[n] {
+						t.Errorf("%s names %s, which is for a test", path, n.Name)
 					}
 				}
 				return true

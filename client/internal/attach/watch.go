@@ -25,7 +25,10 @@ import (
 // A command leaves a handoff only in a directory whose holder says it runs
 // one of these (state.Store.LockWatch), which is for whatever takes the
 // directory to say and not for the watcher: the daemon says it from the
-// moment it has the directory, before its node is up and this is started.
+// moment it has the directory, before its node is up and this is started. What
+// a command leaves from then on is this daemon's, and is presented once the
+// node is up. What was there before is not, and the daemon takes it away
+// before it says anything (DiscardWaiting).
 type Watcher struct {
 	Store *state.Store
 	// HTTP and BaseURL are the node's own hop to the gateway.
@@ -53,7 +56,9 @@ func (w Watcher) now() time.Time {
 	return time.Now()
 }
 
-// Run looks for a handoff until ctx ends.
+// Run looks for a handoff until ctx ends. One that is waiting when it begins
+// was left for this daemon while its node was coming up, and is taken at the
+// first look as any other is.
 func (w Watcher) Run(ctx context.Context) {
 	if w.Store == nil {
 		return
@@ -63,10 +68,6 @@ func (w Watcher) Run(ctx context.Context) {
 	if err := w.Store.DiscardStaleAttach(); err != nil {
 		w.logf("attach: %v", err)
 	}
-	// And what was waiting before this daemon was: it was left for another
-	// daemon, or by a command that has gone. It is taken, so that it is not
-	// there for anything else, and not presented.
-	w.discardWaiting()
 
 	ticks := w.Ticks
 	if ticks == nil {
@@ -132,9 +133,20 @@ func (w Watcher) RunWithNoPlace(ctx context.Context) {
 	}
 }
 
-// discardWaiting takes the handoff a starting daemon finds and presents
-// nothing. A command that is still waiting is told so.
-func (w Watcher) discardWaiting() { w.discard(reasonDaemonStarted) }
+// DiscardWaiting takes the handoff a starting daemon finds and presents
+// nothing: it was left for an earlier daemon, or by a command that has gone. A
+// command that is still waiting is told so.
+//
+// It is for a program that has the state directory and has not yet said that
+// it takes handoffs (state.Store.LockWatch), which is what tells the two
+// apart: a command leaves nothing for this daemon before that. HTTP and BaseURL
+// are not used.
+func (w Watcher) DiscardWaiting() {
+	if w.Store == nil {
+		return
+	}
+	w.discard(reasonDaemonStarted)
+}
 
 // discard takes the waiting handoff, if there is one, presents nothing, and
 // writes down why.
