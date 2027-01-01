@@ -176,7 +176,7 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 	// a second engine on one identity, and a command that changes the
 	// identity must find it in use (state.Occupy). One that is held ends
 	// this with state.ErrBusy and the exit code Temporary.
-	release, err := state.Occupy(env.StateDir)
+	release, err := enroll.Occupy(env)
 	if err != nil {
 		return err
 	}
@@ -393,7 +393,7 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 	// a second engine on one identity, and a command that changes the
 	// identity must find it in use (state.Occupy). One that is held ends
 	// this with state.ErrBusy and the exit code Temporary.
-	release, err := state.Occupy(env.StateDir)
+	release, err := enroll.Occupy(env)
 	if err != nil {
 		return err
 	}

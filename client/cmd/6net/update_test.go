@@ -66,6 +66,7 @@ func standIn(t *testing.T, self string) *updateHost {
 		trusted:   func(string) error { return nil },
 		installed: func(sixnet.ProductConfig) bool { return false },
 		runs:      func(sixnet.ProductConfig, string) error { return nil },
+		starts:    func(sixnet.ProductConfig) error { return nil },
 		service: func(sixnet.ProductConfig, io.Writer) selfupdate.Service {
 			t.Fatal("a service was asked for on a machine with none installed")
 			return nil

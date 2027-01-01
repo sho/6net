@@ -169,9 +169,9 @@ func openOwned(dir string) (*os.File, error) {
 		d.Close()
 		return nil, err
 	}
-	if int(stat.Uid) != euid() {
+	if uid := int(whose(dir, stat.Uid)); uid != euid() {
 		d.Close()
-		return nil, &OtherOwnerError{Dir: dir, UID: int(stat.Uid)}
+		return nil, &OtherOwnerError{Dir: dir, UID: uid}
 	}
 	return d, nil
 }
@@ -274,15 +274,24 @@ func Exclusive(dir string, fn func(*Store) error) error {
 // Whoever wants the directory after fn has returned and before that finds it
 // held, and in this same program is told so, as by Occupy.
 func ExclusiveUntil(dir string, fn func(*Store) (after func(letGo func()), err error)) error {
+	return exclusiveUntil(dir, OpenFit, fn)
+}
+
+// exclusiveUntil is ExclusiveUntil with the directory opened by open, which
+// says what is refused of it: OpenFit, or what asks for more.
+func exclusiveUntil(dir string, open func(string) (*os.File, error), fn func(*Store) (after func(letGo func()), err error)) error {
 	// Before anything is made: a path that is not plain may lead somewhere
 	// other than where the store's files would go.
 	if err := plain(dir); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(dir, dirPerm); err != nil {
+		if isLink(dir) {
+			return ErrLinkedDir
+		}
 		return err
 	}
-	d, err := OpenFit(dir)
+	d, err := open(dir)
 	if err != nil {
 		return err
 	}
@@ -360,7 +369,7 @@ func (s *Store) Held() error {
 // application that brings a node up again without having closed the one it
 // had would otherwise be told to stop a program, and it is that program.
 func Occupy(dir string) (release func(), err error) {
-	_, release, err = occupy(dir, 0)
+	_, release, err = occupy(dir, 0, nil)
 	return release, err
 }
 
@@ -374,15 +383,16 @@ func Occupy(dir string) (release func(), err error) {
 // ErrReplaced once the name leads anywhere else. It is of no use after the
 // release, which closes the directory.
 func OccupyNamed(dir string) (held *Store, release func(), err error) {
-	d, release, err := occupy(dir, unix.O_NOFOLLOW)
+	d, release, err := occupy(dir, unix.O_NOFOLLOW, nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	return Opened(d, dir), release, nil
 }
 
-// occupy is both. flags are O_NOFOLLOW, or none to follow a link.
-func occupy(dir string, flags int) (held *os.File, release func(), err error) {
+// occupy is both. flags are O_NOFOLLOW, or none to follow a link. fit, where
+// there is one, refuses the open directory before its lock is taken.
+func occupy(dir string, flags int, fit func(*os.File) error) (held *os.File, release func(), err error) {
 	if dir == "" {
 		return nil, nil, errors.New("no state directory was given")
 	}
@@ -398,6 +408,12 @@ func occupy(dir string, flags int) (held *os.File, release func(), err error) {
 			return nil, nil, ErrLinkedDir
 		}
 		return nil, nil, err
+	}
+	if fit != nil {
+		if err := fit(d); err != nil {
+			d.Close()
+			return nil, nil, err
+		}
 	}
 	which, err := occupantOf(d)
 	if err != nil {
