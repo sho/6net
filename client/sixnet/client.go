@@ -468,13 +468,25 @@ func (c Client) daemon(ctx context.Context, deps serve.Deps, said *bool) error {
 
 // hold takes the state directory for the daemon, until its engine is down. With
 // an interface on Linux it is one in which all that the client keeps is root's
-// (ErrStateNotRoots).
+// (ErrStateNotRoots). Where it is refused the directory for what that is itself,
+// the error has the code a supervisor does not start it again on
+// (state.ForSupervisor). What fn answers is as fn answers it.
 func (c Client) hold(fn func(*state.Store) (func(func()), error)) error {
-	dir := c.store().Dir
-	if c.Interface {
-		return state.ExclusiveForRoot(dir, supervise.InstallGivesRoot(c.Product, dir), fn)
+	dir, held := c.store().Dir, false
+	daemon := func(store *state.Store) (func(func()), error) {
+		held = true
+		return fn(store)
 	}
-	return state.ExclusiveUntil(dir, fn)
+	var err error
+	if c.Interface {
+		err = state.ExclusiveForRoot(dir, supervise.InstallGivesRoot(c.Product, dir), daemon)
+	} else {
+		err = state.ExclusiveUntil(dir, daemon)
+	}
+	if held {
+		return err
+	}
+	return state.ForSupervisor(err, c.Interface)
 }
 
 // held is the daemon from the moment it holds the state directory to the

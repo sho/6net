@@ -86,7 +86,7 @@ func TestRootStartsWithAnInterfaceOnlyWhereTheStateIsRoots(t *testing.T) {
 				t.Errorf("the start = %v, and CheckStart = %v", err, asked)
 			}
 			code, fatal := exitcodes.Of(err)
-			if other := new(state.OtherOwnerError); errors.As(err, &other) != (name == "") || fatal != (name != "") || fatal && code != exitcodes.Usage {
+			if other := new(state.OtherOwnerError); errors.As(err, &other) != (name == "") || !fatal || code != exitcodes.Usage {
 				t.Errorf("the start = %v, with the code %d, %t", err, code, fatal)
 			}
 			if _, now := os.Lstat(filepath.Join(dir, ".lock")); errors.Is(lock, os.ErrNotExist) != errors.Is(now, os.ErrNotExist) {
@@ -173,11 +173,28 @@ func TestRootStartsWithAnInterfaceOnlyWhereTheStateIsRoots(t *testing.T) {
 	if err := os.Chmod(dir, 0o771); err != nil {
 		t.Fatal(err)
 	}
-	if err := start(dir, true); !errors.Is(err, state.ErrOpenDir) {
-		t.Errorf("the start on a directory its group may write in = %v, want ErrOpenDir", err)
+	usage := func(err error) bool {
+		code, _ := exitcodes.Of(err)
+		return code == exitcodes.Usage
 	}
-	if err := supervise.CheckStart(supervise.Options{StateDir: dir, Interface: true}); !errors.Is(err, state.ErrOpenDir) {
-		t.Errorf("CheckStart of a directory its group may write in = %v, want ErrOpenDir", err)
+	for _, iface := range []bool{true, false} {
+		if err := start(dir, iface); !errors.Is(err, state.ErrOpenDir) || !usage(err) {
+			t.Errorf("the start on a directory its group may write in = %v, want ErrOpenDir, not to be started again", err)
+		}
+	}
+	if err := supervise.CheckStart(supervise.Options{StateDir: dir, Interface: true}); !errors.Is(err, state.ErrOpenDir) || !usage(err) {
+		t.Errorf("CheckStart of a directory its group may write in = %v, want ErrOpenDir, not to be started again", err)
+	}
+
+	// Another account's directory may be one that a volume is mounted on later:
+	// without an interface the daemon is started again.
+	dir = t.TempDir()
+	if err := os.Lchown(dir, user, user); err != nil {
+		t.Fatal(err)
+	}
+	err := start(dir, false)
+	if code, fatal := exitcodes.Of(err); !errors.As(err, new(*state.OtherOwnerError)) || fatal {
+		t.Errorf("the start without an interface on the user's directory = %v, with the code %d, %t", err, code, fatal)
 	}
 
 	// Without an interface whose a file is is not asked.

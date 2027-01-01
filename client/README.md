@@ -1765,11 +1765,11 @@ A start that is refused names the first thing that fails and what is wrong with
 it, and writes nothing in the directory: no lock file, and no last word for `6net
 status`. It says so before anything else the directory could be refused for, such
 as that another program holds it. It ends with exit code 2, which the unit does
-not start it again on, or with 1 where it is the directory itself that is another
-account's or that others may write in. Remove a link, a pipe or a device that it
-names, and for a file that others may write to take that away with `sudo chmod
-go-w`. Give what is another account's to root by installing again, with the
-`--state-dir` the service runs on where that is not the default:
+not start it again on, also where it is the directory itself that is another
+account's, that others may write in, or that is named by a link. Remove a link, a
+pipe or a device that it names, and for a file that others may write to take that
+away with `sudo chmod go-w`. Give what is another account's to root by installing
+again, with the `--state-dir` the service runs on where that is not the default:
 
 ```sh
 sudo 6net install
@@ -1777,6 +1777,18 @@ sudo 6net install
 
 A directory that others may write in is refused by the install too, as above:
 see what is in it first, and take that away with `sudo chmod go-w`.
+
+An install starts the service. After anything mended by hand, start it again:
+
+```sh
+sudo systemctl restart 6net-connector
+```
+
+A daemon in userspace mode ends with 2 as well, and is started again by hand, on
+a directory that others may write in or that is named by a link. On one that is
+another account's it ends with 1, and the unit starts it again until it finds the
+directory its own: a volume that is mounted after the service has started leaves
+root's empty directory in its place until then.
 
 `sudo 6net update` asks the same before it fetches anything. Where the daemon
 would not start again it replaces nothing, leaves the daemon that runs as it is,

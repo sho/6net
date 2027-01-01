@@ -569,3 +569,39 @@ func TestServeExitsThreeOnceRevokedAndStatusSaysSo(t *testing.T) {
 		}
 	}
 }
+
+// A daemon that is refused its state directory with the code a service is not
+// started again on says that it is to be started by hand, and what else a daemon
+// ends with is said as it is.
+func TestARefusedDaemonSaysToStartItAgain(t *testing.T) {
+	was := runClient
+	t.Cleanup(func() { runClient = was })
+	const says = ". Where a service runs this daemon, start it again once that is mended by hand\n"
+	usage := func(err error) error { return exitcodes.Wrap(exitcodes.Usage, err) }
+	for what, tc := range map[string]struct {
+		ended error
+		code  int
+		says  bool
+	}{
+		"a file that is not root's":       {usage(state.ErrStateNotRoots), exitcodes.Usage, true},
+		"a directory others may write in": {usage(state.ErrOpenDir), exitcodes.Usage, true},
+		"a link":                          {usage(state.ErrLinkedDir), exitcodes.Usage, true},
+		"another account's directory":     {usage(&state.OtherOwnerError{UID: 4242}), exitcodes.Usage, true},
+		"one that is started again":       {&state.OtherOwnerError{UID: 4242}, 1, false},
+		"another usage error":             {usage(state.ErrNotEnrolled), exitcodes.Usage, false},
+	} {
+		runClient = func(context.Context, sixnet.Client) error { return tc.ended }
+		var out, stderr bytes.Buffer
+		code := runWithDeps(t.Context(), []string{"serve", "--state-dir", filepath.Join(t.TempDir(), "state")}, nil, &out, &stderr,
+			func(sixnet.Service) error { return nil }, defaultAccountDeps(&stderr))
+		if code != tc.code || !strings.Contains(stderr.String(), tc.ended.Error()) || strings.HasSuffix(stderr.String(), says) != tc.says {
+			t.Errorf("%s: exit %d, want %d, and it says %q", what, code, tc.code, &stderr)
+		}
+	}
+	runClient = func(context.Context, sixnet.Client) error { return nil }
+	var output bytes.Buffer
+	if code := runWithDeps(t.Context(), []string{"serve", "--state-dir", filepath.Join(t.TempDir(), "state")}, nil, &output, &output,
+		func(sixnet.Service) error { return nil }, defaultAccountDeps(&output)); code != 0 {
+		t.Errorf("a daemon that was asked to stop ended with %d: %s", code, &output)
+	}
+}

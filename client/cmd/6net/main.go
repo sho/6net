@@ -450,7 +450,19 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	if c.Interface {
 		sixnet.UseSystemPath()
 	}
-	return runClient(ctx, c)
+	return toStartAgain(runClient(ctx, c))
+}
+
+// toStartAgain adds to a daemon's refusal of its state directory, where that has
+// the code a service is not started again on, that it is to be started by hand. An
+// install, which is the other way to mend one, starts the service itself.
+func toStartAgain(err error) error {
+	var other *state.OtherOwnerError
+	refused := errors.Is(err, state.ErrStateNotRoots) || errors.Is(err, state.ErrOpenDir) || errors.Is(err, state.ErrLinkedDir) || errors.As(err, &other)
+	if code, _ := exitcodes.Of(err); !refused || code != exitcodes.Usage {
+		return err
+	}
+	return fmt.Errorf("%w. Where a service runs this daemon, start it again once that is mended by hand", err)
 }
 
 // joinAttach is `6net join` on a device that has its identity already.
