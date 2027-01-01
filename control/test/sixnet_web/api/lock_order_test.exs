@@ -146,6 +146,30 @@ defmodule SixnetWeb.Api.LockOrderTest do
     end
   end
 
+  # As any other call that takes several takes them, whoever holds the nodes.
+  test "a removal locks its nodes in the order of their ids", ctx do
+    site = site_computer!(ctx.credential, ctx.network)
+    other = UUIDv7.generate()
+    made = %{kind: "machine", label: "guest", computer_id: site.computer}
+    call!(ctx.credential, :put, "#{ctx.base}/subjects/#{other}", 200, made)
+
+    # One machine has the first and the third, the other the second. So a machine
+    # at a time is not the order of the ids, whichever machine comes first.
+    [second, third] =
+      for machine <- [other, site.machine],
+          do: computer_node!(ctx.network, machine, site.computer).node.id
+
+    nodes = [site.node.id, second, third]
+    assert nodes == Enum.sort(nodes)
+
+    path = "#{ctx.base}/subjects/#{site.computer}"
+    {conn, transactions} = capture(fn -> call(ctx.credential, :delete, path) end)
+    assert conn.status == 200
+
+    locked = for "node_events:" <> id <- List.flatten(transactions), id in nodes, do: id
+    assert Enum.uniq(locked) == nodes
+  end
+
   defp runtime_with_nodes!(ctx) do
     id = UUIDv7.generate()
     call!(ctx.credential, :put, "#{ctx.base}/subjects/#{id}", 200, %{kind: "runtime", label: "r"})

@@ -23,6 +23,7 @@ defmodule SixnetWeb.Api.RemoveSubjectConcurrencyTest do
   alias Sixnet.Overlay.CAKey
   alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.EnrollmentFlow
+  alias Sixnet.Overlay.Enrollments
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Grants.Slot
   alias Sixnet.Overlay.Network
@@ -212,6 +213,90 @@ defmodule SixnetWeb.Api.RemoveSubjectConcurrencyTest do
     end
   end
 
+  for kind <- [:computer, :machine, :runtime] do
+    test "a #{kind} removed twice at once keeps its first removed_at", ctx do
+      made = unboxed(fn -> enrolled!(ctx, unquote(kind)) end)
+      remove = fn -> remove(ctx, made.id) end
+
+      assert {{:ok, %Subject{removed_at: %DateTime{} = first}},
+              {:ok, %Subject{removed_at: second}}} =
+               overlapped(remove, remove)
+
+      assert second == first
+      assert unboxed(fn -> Repo.get!(Subject, made.id).removed_at end) == first
+    end
+
+    test "an enrolment's lock that cannot be had is 503, and the #{kind} stays", ctx do
+      made = unboxed(fn -> enrolled!(ctx, unquote(kind)) end)
+      holder = held(fn -> lock("enrollment_events:#{made.enrollment}") end)
+
+      unboxed(fn ->
+        conn = impatiently(fn -> remove_by_api(ctx, made.id, "once") end)
+        assert json_response(conn, 503) == %{"error" => "unavailable"}
+        assert Repo.get!(Subject, made.id).removed_at == nil
+        assert Repo.get!(Enrollment, made.enrollment).state == :issued
+        refute Repo.exists?(Key)
+      end)
+
+      let_go(holder)
+
+      unboxed(fn ->
+        assert json_response(remove_by_api(ctx, made.id, "once"), 200)["removed_at"]
+      end)
+    end
+  end
+
+  test "a runtime's enrolment begun before it is removed is ended with it", ctx do
+    runtime = unboxed(fn -> subject!(ctx, %{kind: "runtime", label: "run"}) end)
+    begun = %{case_runtime_id: runtime, nonce_hash: "hash"}
+
+    assert {{:ok, %Enrollment{id: id, state: :minting}}, {:ok, %Subject{}}} =
+             overlapped(
+               fn -> Enrollments.mint(ctx.actor, begun) end,
+               fn -> remove(ctx, runtime) end
+             )
+
+    assert unboxed(fn -> Repo.get!(Enrollment, id).state end) == :expired
+  end
+
+  test "a node a computer's nodes cannot be rid of is 503, and not a list without it", ctx do
+    made = unboxed(fn -> site_computer!(ctx.owner, ctx.network, purpose: nil) end)
+    path = "/networks/#{ctx.network}/computers/#{made.computer}/nodes"
+    holder = held(fn -> lock("node_events:#{made.node.id}") end)
+
+    unboxed(fn ->
+      conn = impatiently(fn -> call(ctx.owner, :delete, path) end)
+      assert json_response(conn, 503) == %{"error" => "unavailable"}
+    end)
+
+    let_go(holder)
+    unboxed(fn -> assert call!(ctx.owner, :delete, path, 200)["revoked"] == [made.node.id] end)
+  end
+
+  # The two calls that end a computer's enrolments and are no removal.
+  test "a computer's enrolment or retirement is 503 too, where an enrolment's lock cannot be had",
+       ctx do
+    made = unboxed(fn -> computer!(ctx) end)
+    base = "/networks/#{ctx.network}/computers/#{made.computer}"
+    body = %{machine_id: made.machine}
+
+    %{"enrollment_id" => open} =
+      unboxed(fn -> call!(ctx.owner, :post, base <> "/enrollments", 201, body) end)
+
+    holder = held(fn -> lock("enrollment_events:#{open}") end)
+
+    unboxed(fn ->
+      for {verb, path} <- [post: "/enrollments", delete: "/nodes"] do
+        conn = impatiently(fn -> call(ctx.owner, verb, base <> path, body) end)
+        assert json_response(conn, 503) == %{"error" => "unavailable"}
+      end
+
+      assert [%Enrollment{state: :issued}] = Repo.all_by(Enrollment, machine_id: made.machine)
+    end)
+
+    let_go(holder)
+  end
+
   # An enrolment holds its subjects' rows, which the removal writes first.
   for what <- [:computer, :machine] do
     test "an enrolment begun before its #{what} is removed is ended with it", ctx do
@@ -333,9 +418,7 @@ defmodule SixnetWeb.Api.RemoveSubjectConcurrencyTest do
       holder = held(fn -> lock("node_events:#{last}") end)
 
       unboxed(fn ->
-        Repo.query!("SET lock_timeout = '200ms'")
-        conn = remove_by_api(ctx, computer, unquote(key))
-        Repo.query!("RESET lock_timeout")
+        conn = impatiently(fn -> remove_by_api(ctx, computer, unquote(key)) end)
         assert json_response(conn, 503) == %{"error" => "unavailable"}
         assert as_it_is.() == before
         refute Repo.exists?(Key)
@@ -348,6 +431,14 @@ defmodule SixnetWeb.Api.RemoveSubjectConcurrencyTest do
         assert {%DateTime{}, :expired, [:revoked, :revoked], _events} = as_it_is.()
       end)
     end
+  end
+
+  # Waits no longer than this for any lock.
+  defp impatiently(call) do
+    Repo.query!("SET lock_timeout = '200ms'")
+    conn = call.()
+    Repo.query!("RESET lock_timeout")
+    conn
   end
 
   defp lock(key) do

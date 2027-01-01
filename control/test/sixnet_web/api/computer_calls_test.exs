@@ -364,6 +364,27 @@ defmodule SixnetWeb.Api.ComputerCallsTest do
       end
     end
 
+    test "answers in the order the nodes were claimed, and by id those claimed at once", ctx do
+      %{network: network, computer: computer} = ctx
+      made = for _ <- 1..4, do: computer_node!(network, ctx.machine, computer).node.id
+      assert %{"revoked" => ^made} = call!(ctx.credential, :delete, nodes(ctx), 200)
+
+      # The ids are in the order they were made in, and now the claims are not.
+      # Letting a node go writes its claim anew, so this comes after.
+      [first, second, third, fourth] = made
+      at = ~U[2026-01-01 00:00:00.000000Z]
+
+      for {node, after_s} <- Enum.zip(made, [30, 20, 20, 10]) do
+        NodeClaim
+        |> Repo.get_by!(node_id: node)
+        |> Ecto.Changeset.change(claimed_at: DateTime.add(at, after_s))
+        |> Repo.update!()
+      end
+
+      assert %{"revoked" => [^fourth, ^second, ^third, ^first]} =
+               call!(ctx.credential, :delete, nodes(ctx), 200)
+    end
+
     test "answers no node of another computer, network or tenant", ctx do
       # A machine elsewhere may name this computer, and is not one of its.
       for credential <- [ctx.credential, credential!()] do

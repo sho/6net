@@ -30,11 +30,17 @@ defmodule Sixnet.Overlay.Roster do
   The subject's row comes before every other lock, as an enrolment for a
   computer takes it (`Sixnet.Overlay.enroll_computer/5`): an enrolment that is
   under way is waited for and then ended, and none begins after. The enrolments
-  are ended before the nodes are read, so a device that is registering is either
-  among them or refused.
+  and the nodes are read once the networks are locked, and a registration takes
+  its network's lock too, so a device that is registering is either among them or
+  refused.
 
-  A subject that is removed already is gone through again and keeps the time it
-  was removed, so what was left of it is let go.
+  A subject that is removed already is gone through again, and keeps the time it
+  was removed. Of two removals at once the second waits for the first, and keeps
+  the first's time.
+
+  A live claim of another tenant than the subject's is a row nothing writes. It
+  is logged and answered as a failure, `{:error, :claim_of_another_tenant}`, by
+  this and by `remove_machine/2`, and never as a subject that is not there.
 
   ## A membership
 
@@ -147,11 +153,13 @@ defmodule Sixnet.Overlay.Roster do
     reason = "#{kind} removed"
 
     transact(fn ->
-      with {:ok, removed} <- subject |> Repo.reload!() |> Subjects.remove(),
+      with {:ok, removed} <- subject |> held_row() |> Subjects.remove(),
            {owner, ids} = holders(removed),
            seeded = held_networks(removed, held_nodes(owner, ids)),
            :ok <- Overlay.lock_machine_organizations(seeded),
            :ok <- EnrollmentFlow.end_unused(actor, owner, ids, reason),
+           # Before or after the enrolments: no node is made meanwhile, since a
+           # registration waits for the network's lock, which is held by now.
            nodes = held_nodes(owner, ids),
            :ok <- each(nodes, &Ledger.lock_now(NodeEvent.ledger_spec(), &1.id, Repo)),
            :ok <- each(nodes, &release(actor, &1, removed, reason, MapSet.new(seeded))) do
@@ -161,6 +169,13 @@ defmodule Sixnet.Overlay.Roster do
   end
 
   def remove_subject(%Actor{}, %Subject{}), do: {:error, :tenant_mismatch}
+
+  # Read under its own lock, so a removal that waited for another of the same
+  # subject finds it removed, and keeps the first `removed_at`. It is the lock
+  # the update takes anyway, and waits for an enrolment that holds the row
+  # (`Sixnet.Subjects.hold_live/1`).
+  defp held_row(%Subject{id: id}),
+    do: Repo.one!(from(s in Subject, where: s.id == ^id, lock: "FOR NO KEY UPDATE"))
 
   # Whose claims a subject's nodes are held by.
   defp holders(%Subject{kind: "computer"} = computer),
@@ -185,6 +200,18 @@ defmodule Sixnet.Overlay.Roster do
     with {:ok, _released} <-
            Overlay.release_node_under_locks(actor, node, removed.tenant_id, reason, locked) do
       if placed, do: :ok, else: ResourceChanges.announce(home, "nodes", node.id)
+    else
+      # Found by its live claim, so this is no absence, and is not answered as one.
+      {:error, :node_not_claimed} ->
+        Logger.error(
+          "Removal refused: a live claim is not of its subject's tenant, and nothing writes " <>
+            "such a claim - node_id: #{node.id}, subject_id: #{removed.id}"
+        )
+
+        {:error, :claim_of_another_tenant}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 

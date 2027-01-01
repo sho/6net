@@ -10,6 +10,7 @@ defmodule SixnetWeb.Api.RemoveSubjectTest do
   use SixnetWeb.ConnCase, async: false
 
   import Ecto.Query
+  import ExUnit.CaptureLog
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Actor
@@ -17,7 +18,9 @@ defmodule SixnetWeb.Api.RemoveSubjectTest do
   alias Sixnet.Idempotency.Key
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Enrollment
+  alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Head.Client
+  alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaim
   alias Sixnet.Overlay.NodeEvent
@@ -229,6 +232,33 @@ defmodule SixnetWeb.Api.RemoveSubjectTest do
     assert told.(&remove(ctx, &1.machine)) == revoked
   end
 
+  for {kind, reason} <- [
+        machine: "machine removed",
+        computers_machine: "machine removed",
+        computer: "computer removed",
+        runtime: "runtime removed"
+      ] do
+    test "the node of a #{kind} ends with its reason", ctx do
+      %{id: id, node: node} = made!(ctx, unquote(kind))
+      assert remove(ctx, id).status == 200
+      revoked = Repo.one!(from(e in NodeEvent, where: e.node_id == ^node and e.kind == "revoked"))
+      assert revoked.payload["reason"] == unquote(reason)
+    end
+  end
+
+  for key <- [nil, "once"] do
+    keyed = if key, do: ", under a key", else: ""
+
+    test "a computer finishes a machine that was removed with its node left#{keyed}", ctx do
+      made = made!(ctx, :computer)
+      for id <- [made.machine, made.computer], do: mark_removed!(id, @long_ago)
+
+      assert remove(ctx, made.computer, unquote(key)).status == 200
+      assert_gone(made.node)
+      for id <- [made.machine, made.computer], do: assert(removed_at(id) == @long_ago)
+    end
+  end
+
   # What the tenant goes by to close what it has open to a node.
   describe "a tenant that reads its events" do
     for kind <- @kinds do
@@ -251,12 +281,33 @@ defmodule SixnetWeb.Api.RemoveSubjectTest do
       test "is told of a node of a removed #{kind} that had no address yet", ctx do
         %{id: id} = made = made!(ctx, unquote(kind))
         attrs = Map.merge(owner(unquote(kind), made), %{name: "new", head_node_id: "hn-new"})
-        actor = Sixnet.Actor.system(:test, network_id: ctx.network)
-        {:ok, %{id: node}} = Sixnet.Overlay.enroll_node(actor, attrs)
+        actor = Actor.system(:test, network_id: ctx.network)
+        {:ok, %{id: node}} = Overlay.enroll_node(actor, attrs)
         refute Repo.exists?(from(g in NodeGrant, where: g.node_id == ^node))
 
         assert node in told(ctx, fn -> assert remove(ctx, id).status == 200 end)
         assert %{"status" => "revoked"} = call!(ctx.owner, :get, "/nodes/#{node}", 200)
+      end
+
+      test "is told of a node of a removed #{kind} whose only address is elsewhere", ctx do
+        %{id: id} = made = made!(ctx, unquote(kind))
+        attrs = Map.merge(owner(unquote(kind), made), %{name: "new", head_node_id: "hn-new"})
+        actor = Actor.system(:test, network_id: ctx.network)
+        {:ok, node} = Overlay.enroll_node(actor, attrs)
+        other = Repo.get!(Network, network!(ctx.owner))
+        {:ok, _place} = Grants.ensure(actor, node, other)
+
+        %{"cursor" => cursor} = call!(ctx.owner, :get, "/events?limit=500", 200)
+        assert remove(ctx, id).status == 200
+        %{"events" => events} = call!(ctx.owner, :get, "/events?limit=500&after=#{cursor}", 200)
+
+        # Once at home, where it had none, and as any place that ends elsewhere.
+        told =
+          for %{"resource" => "nodes", "record_id" => record} = e <- events,
+              record == node.id,
+              do: e["network_id"]
+
+        assert Enum.frequencies(told) == %{ctx.network => 1, other.id => 2}
       end
 
       test "is told of a #{kind} that is removed once its network is closed", ctx do
@@ -271,6 +322,21 @@ defmodule SixnetWeb.Api.RemoveSubjectTest do
   defp owner(:runtime, %{id: id}), do: %{case_runtime_id: id}
   defp owner(:machine, %{id: id}), do: %{machine_id: id}
   defp owner(_a_computers, %{machine: machine}), do: %{machine_id: machine}
+
+  # Nothing writes such a claim. A 404 would say there is nothing to remove.
+  for kind <- @kinds do
+    test "a #{kind} whose node another tenant's claim holds is not answered as absent", ctx do
+      %{id: id, node: node} = made!(ctx, unquote(kind))
+      claim = Repo.get_by!(NodeClaim, node_id: node)
+      Repo.update!(Ecto.Changeset.change(claim, tenant_id: nil))
+
+      {conn, log} = with_log(fn -> remove(ctx, id) end)
+      assert json_response(conn, 503) == %{"error" => "unavailable"}
+      assert log =~ "[error]" and log =~ "node_id: #{node}"
+      assert status(node) == :active
+      assert removed_at(id) == nil
+    end
+  end
 
   # The nodes that `/events` names in the network for what `fun` does.
   defp told(ctx, fun) do

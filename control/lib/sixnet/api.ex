@@ -259,7 +259,7 @@ defmodule Sixnet.Api do
   @doc """
   Removes a machine, runtime or computer. Its nodes are revoked and its open
   enrolments ended, in one transaction with the removal: a computer's are those
-  of every machine made for it. Removing one again finishes what was left.
+  of every machine made for it. Removing one again answers the same.
   """
   @spec remove_subject(Tenant.t(), Actor.t(), term(), term()) :: {:ok, Subject.t()} | error()
   def remove_subject(%Tenant{} = tenant, %Actor{} = actor, network_id, id) do

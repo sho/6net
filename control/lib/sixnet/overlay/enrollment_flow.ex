@@ -748,6 +748,10 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
   def exchanged_key?(%Subject{kind: "machine"}, _node_id, _node_key), do: false
 
   # Answers the keys to withdraw once the transaction has committed.
+  #
+  # Every caller holds the network's enrolment lock, which whatever moves an
+  # enrolment takes first. So the enrolment's own lock and the second read find
+  # what the query found. They are as everywhere else an enrolment is moved.
   defp expire_unused(%Actor{} = actor, owner, ids, reason) do
     from(enrollment in Enrollment,
       where: field(enrollment, ^owner) in ^ids and enrollment.state in [:minting, :issued],
@@ -756,17 +760,15 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
     |> Repo.all()
     |> Enum.reduce_while({:ok, []}, fn %Enrollment{id: id, organization_id: org_id},
                                        {:ok, keys} ->
-      :ok = Ledger.lock_now(EnrollmentEvent.ledger_spec(), id, Repo, organization_id: org_id)
-
-      case Repo.get(Enrollment, id) do
-        %Enrollment{state: state} = live when state in [:minting, :issued] ->
-          case Enrollments.expire(actor, live, reason) do
-            {:ok, %Enrollment{preauth_key_id: key}} -> {:cont, {:ok, [key | keys]}}
-            {:error, reason} -> {:halt, {:error, reason}}
-          end
-
-        _gone_or_moved_on ->
-          {:cont, {:ok, keys}}
+      with :ok <-
+             Ledger.lock_now(EnrollmentEvent.ledger_spec(), id, Repo, organization_id: org_id),
+           %Enrollment{state: state} = live when state in [:minting, :issued] <-
+             Repo.get(Enrollment, id),
+           {:ok, %Enrollment{preauth_key_id: key}} <- Enrollments.expire(actor, live, reason) do
+        {:cont, {:ok, [key | keys]}}
+      else
+        {:error, reason} -> {:halt, {:error, reason}}
+        _gone_or_moved_on -> {:cont, {:ok, keys}}
       end
     end)
   end
