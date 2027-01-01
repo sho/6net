@@ -110,7 +110,9 @@ defmodule Sixnet.Overlay.NodeSubject do
 
   defp in_organization?(:case_runtime_id, run_id, org_id) do
     Repo.exists?(
-      from(run in Subject, where: run.id == ^run_id and run.organization_id == ^org_id)
+      from(run in Subject,
+        where: run.id == ^run_id and run.organization_id == ^org_id and is_nil(run.removed_at)
+      )
     )
   end
 end

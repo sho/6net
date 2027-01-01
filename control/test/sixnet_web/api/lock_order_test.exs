@@ -121,6 +121,41 @@ defmodule SixnetWeb.Api.LockOrderTest do
         do: assert(lock in taken)
   end
 
+  test "removing a computer, a machine of its and a runtime", ctx do
+    for kind <- [:computer, :machine, :runtime] do
+      site = site_computer!(ctx.credential, ctx.network)
+      # Two nodes and an unused enrolment each.
+      computer_node!(ctx.network, site.machine, site.computer)
+      path = "#{ctx.base}/computers/#{site.computer}/enrollments"
+      waiting = UUIDv7.generate()
+      made = %{kind: "machine", label: "guest", computer_id: site.computer}
+      call!(ctx.credential, :put, "#{ctx.base}/subjects/#{waiting}", 200, made)
+      call!(ctx.credential, :post, path, 201, %{machine_id: waiting})
+
+      id =
+        case kind do
+          :computer -> site.computer
+          :machine -> site.machine
+          :runtime -> runtime_with_nodes!(ctx)
+        end
+
+      taken = locks(ctx, :delete, "#{ctx.base}/subjects/#{id}", %{})
+
+      for lock <- ~w(enrollment_events node_grant_events:org: node_events: overlay:render),
+          do: assert(lock in taken)
+    end
+  end
+
+  defp runtime_with_nodes!(ctx) do
+    id = UUIDv7.generate()
+    call!(ctx.credential, :put, "#{ctx.base}/subjects/#{id}", 200, %{kind: "runtime", label: "r"})
+    for _ <- 1..2, do: node!(ctx.network, %{case_runtime_id: id})
+    actor = Sixnet.Actor.system(:test, network_id: ctx.network)
+    subject = Sixnet.Repo.get!(Sixnet.Subjects.Subject, id)
+    {:ok, _minted} = Sixnet.Overlay.create_enrollment_for_runtime(actor, subject)
+    id
+  end
+
   test "taking back an enrolment, open and used", ctx do
     actor = Sixnet.Actor.system(:test, network_id: ctx.network)
     person = member!(ctx.credential, ctx.network)
@@ -168,6 +203,11 @@ defmodule SixnetWeb.Api.LockOrderTest do
     for keys <- transactions do
       ranks = keys |> Enum.map(&rank/1) |> Enum.reject(&is_nil/1) |> Enum.uniq()
       assert ranks == Enum.sort(ranks), "#{verb} #{path} took #{inspect(keys, limit: :infinity)}"
+
+      # Nor is a node's taken for the first time once the installation's is held.
+      {before, later} = Enum.split_while(keys, &(&1 != "overlay:render"))
+      late = for "node_events:" <> _id = key <- later, key not in before, do: key
+      assert late == [], "#{verb} #{path} took #{inspect(late)} after the installation's"
     end
 
     taken = for key <- List.flatten(transactions), rank = rank(key), do: Enum.at(@order, rank)

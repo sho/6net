@@ -336,8 +336,8 @@ defmodule SixnetWeb.Api.ComputerCallsTest do
 
     test "works on a removed computer and in a closed network", ctx do
       node = ctx |> enrol(201) |> join!()
-      call!(ctx.credential, :delete, "#{ctx.base}/subjects/#{ctx.computer}", 200)
-      call!(ctx.credential, :delete, "#{ctx.base}/subjects/#{ctx.machine}", 200)
+      # Marked and no more: removing either lets its nodes go.
+      for id <- [ctx.computer, ctx.machine], do: mark_removed!(id)
       call!(ctx.credential, :put, "#{ctx.base}/closure", 200)
       assert status(node) == :active
 

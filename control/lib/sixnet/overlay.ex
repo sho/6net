@@ -477,6 +477,9 @@ defmodule Sixnet.Overlay do
   @doc "Removes a machine and everything it holds on the network: `Sixnet.Overlay.Roster.remove_machine/2`."
   defdelegate remove_machine(actor, machine), to: Sixnet.Overlay.Roster
 
+  @doc "Removes a computer, a computer's machine or a runtime and everything it holds on the network: `Sixnet.Overlay.Roster.remove_subject/2`."
+  defdelegate remove_subject(actor, subject), to: Sixnet.Overlay.Roster
+
   @doc "Adds a person to a network: `Sixnet.Overlay.Roster.add_membership/2`."
   defdelegate add_membership(user, network), to: Sixnet.Overlay.Roster
 

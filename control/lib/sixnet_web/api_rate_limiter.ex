@@ -1,8 +1,8 @@
 defmodule SixnetWeb.ApiRateLimiter do
   @moduledoc """
   The control API's bucket for refused calls, per address. A caller with a
-  valid credential never spends from it, so it bounds only what a stranger
-  can make the service look up.
+  valid credential never spends from it. It decides what a refused call is
+  answered, 401 or 429, and not whether its credential is looked up.
   """
 
   alias SixnetWeb.RateLimiter

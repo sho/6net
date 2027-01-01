@@ -15,8 +15,26 @@ defmodule Sixnet.Overlay.Roster do
   network after the locks were chosen, nothing is written and the answer is
   `{:error, :machine_access_changed}`; the caller tries again.
 
-  A machine made for a computer is `{:error, :computer_machine}`: the
-  computer is removed instead.
+  A machine made for a computer is `{:error, :computer_machine}`:
+  `remove_subject/2` removes it.
+
+  ## A computer, its machine, or a runtime
+
+  `remove_subject/2` marks the subject removed, ends the enrolments nobody has
+  used and lets go of the nodes, all in one transaction or not at all: a
+  computer's are those of every machine made for it, in its own network. A node
+  another tenant has too would stay that one's. The keys of the enrolments it
+  ended are withdrawn from the head once it has committed, and control refuses
+  them whether or not the head could be told.
+
+  The subject's row comes before every other lock, as an enrolment for a
+  computer takes it (`Sixnet.Overlay.enroll_computer/5`): an enrolment that is
+  under way is waited for and then ended, and none begins after. The enrolments
+  are ended before the nodes are read, so a device that is registering is either
+  among them or refused.
+
+  A subject that is removed already is gone through again and keeps the time it
+  was removed, so what was left of it is let go.
 
   ## A membership
 
@@ -73,6 +91,7 @@ defmodule Sixnet.Overlay.Roster do
   alias Sixnet.Ledger
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Enrollment
+  alias Sixnet.Overlay.EnrollmentFlow
   alias Sixnet.Overlay.GrantWorker
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.NodeClaims
@@ -114,6 +133,52 @@ defmodule Sixnet.Overlay.Roster do
   end
 
   def remove_machine(%Actor{}, %Subject{kind: "machine"}), do: {:error, :tenant_mismatch}
+
+  @doc "Removes a computer, a computer's machine or a runtime, with all it holds. See the moduledoc."
+  @spec remove_subject(Actor.t(), Subject.t()) ::
+          {:ok, Subject.t()} | {:error, :tenant_mismatch | :machine_access_changed | term()}
+  def remove_subject(
+        %Actor{network_id: network_id} = actor,
+        %Subject{kind: kind, organization_id: network_id} = subject
+      )
+      when kind in ["computer", "machine", "runtime"] do
+    reason = "#{kind} removed"
+
+    transact(fn ->
+      with {:ok, removed} <- subject |> Repo.reload!() |> Subjects.remove(),
+           {owner, ids} = holders(removed),
+           seeded = held_networks(removed, held_nodes(owner, ids)),
+           :ok <- Overlay.lock_machine_organizations(seeded),
+           :ok <- EnrollmentFlow.end_unused(actor, owner, ids, reason),
+           nodes = held_nodes(owner, ids),
+           :ok <- each(nodes, &Ledger.lock_now(NodeEvent.ledger_spec(), &1.id, Repo)),
+           :ok <- each(nodes, &release(actor, &1, removed, reason, MapSet.new(seeded))) do
+        {:ok, removed}
+      end
+    end)
+  end
+
+  def remove_subject(%Actor{}, %Subject{}), do: {:error, :tenant_mismatch}
+
+  # Whose claims a subject's nodes are held by.
+  defp holders(%Subject{kind: "computer"} = computer),
+    do: {:machine_id, Repo.all(from(m in Subjects.machines_of(computer), select: m.id))}
+
+  defp holders(%Subject{kind: "machine", id: id}), do: {:machine_id, [id]}
+  defp holders(%Subject{kind: "runtime", id: id}), do: {:case_runtime_id, [id]}
+
+  # In the order their locks are taken.
+  defp held_nodes(owner, ids),
+    do: ids |> Enum.flat_map(&NodeClaims.active_nodes(owner, &1)) |> Enum.sort_by(& &1.id)
+
+  defp held_networks(%Subject{organization_id: home}, nodes),
+    do: Enum.uniq([home | Enum.flat_map(nodes, &Overlay.node_revocation_org_ids(&1.id))])
+
+  defp release(actor, node, %Subject{tenant_id: tenant_id}, reason, locked) do
+    with {:ok, _released} <-
+           Overlay.release_node_under_locks(actor, node, tenant_id, reason, locked),
+         do: :ok
+  end
 
   @doc "Takes, now, the network locks `remove_machine/2` will take for `machine`."
   @spec lock_machine_removal(Subject.t()) :: :ok | {:error, term()}

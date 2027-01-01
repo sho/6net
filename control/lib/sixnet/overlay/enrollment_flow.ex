@@ -665,7 +665,7 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
     # enrollment's own: the supersede below takes enrollments' locks.
     with :ok <- NodeSubject.lock(actor, subject),
          :ok <- NodeSubject.in_organization(actor, subject),
-         {:ok, superseded} <- supersede_machine(actor, machine_id),
+         {:ok, superseded} <- expire_unused(actor, :machine_id, [machine_id], @superseded),
          {:ok, begun} <- begin(actor, Map.put(subject, :computer_id, computer_id)) do
       {:ok, Map.put(begun, :superseded, superseded)}
     end
@@ -697,12 +697,25 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
     subject = %{machine_id: machine_id}
 
     AfterCommit.transact(fn ->
-      with :ok <- NodeSubject.lock(actor, subject), do: supersede_machine(actor, machine_id)
+      with :ok <- NodeSubject.lock(actor, subject),
+           do: expire_unused(actor, :machine_id, [machine_id], @superseded)
     end)
     |> case do
       {:ok, keys} -> Enum.each(keys, &withdraw/1)
       {:error, reason} -> {:error, reason}
     end
+  end
+
+  @doc """
+  Every `minting` or `issued` enrollment of these machines or runtimes ended, in
+  the caller's transaction, and each key withdrawn after it commits. The caller
+  holds the network's enrollment lock (`NodeSubject.lock_machine_organizations/2`).
+  """
+  @spec end_unused(Actor.t(), :machine_id | :case_runtime_id, [Ecto.UUID.t()], String.t()) ::
+          :ok | {:error, term()}
+  def end_unused(%Actor{} = actor, owner, ids, reason) do
+    with {:ok, keys} <- expire_unused(actor, owner, ids, reason),
+         do: AfterCommit.run(fn -> Enum.each(keys, &withdraw/1) end)
   end
 
   @doc """
@@ -734,9 +747,10 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
 
   def exchanged_key?(%Subject{kind: "machine"}, _node_id, _node_key), do: false
 
-  defp supersede_machine(%Actor{} = actor, machine_id) do
+  # Answers the keys to withdraw once the transaction has committed.
+  defp expire_unused(%Actor{} = actor, owner, ids, reason) do
     from(enrollment in Enrollment,
-      where: enrollment.machine_id == ^machine_id and enrollment.state in [:minting, :issued],
+      where: field(enrollment, ^owner) in ^ids and enrollment.state in [:minting, :issued],
       order_by: [asc: enrollment.id]
     )
     |> Repo.all()
@@ -746,7 +760,7 @@ defmodule Sixnet.Overlay.EnrollmentFlow do
 
       case Repo.get(Enrollment, id) do
         %Enrollment{state: state} = live when state in [:minting, :issued] ->
-          case Enrollments.expire(actor, live, @superseded) do
+          case Enrollments.expire(actor, live, reason) do
             {:ok, %Enrollment{preauth_key_id: key}} -> {:cont, {:ok, [key | keys]}}
             {:error, reason} -> {:halt, {:error, reason}}
           end
