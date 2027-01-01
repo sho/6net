@@ -17,6 +17,9 @@ func TestACommandOutwaitsTheDaemonsWholeAttach(t *testing.T) {
 	if most := looks + enroll.AttachTime; DefaultWait < most+10*time.Second {
 		t.Fatalf("a command waits %s for a daemon that may take %s to answer", DefaultWait, most)
 	}
+	if answerWait <= enroll.AttachTime {
+		t.Fatalf("a command waits %s more for a daemon that has just taken its enrolment and may take %s to answer", answerWait, enroll.AttachTime)
+	}
 	if enroll.AttachTime != 30*time.Second || DefaultWait != time.Minute {
 		t.Errorf("an attach takes at most %s and a command waits %s; the README says 30 seconds and a minute", enroll.AttachTime, DefaultWait)
 	}

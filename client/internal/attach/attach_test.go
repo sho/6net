@@ -301,8 +301,7 @@ func daemon(t *testing.T, store *state.Store, c *control) (tick chan<- time.Time
 	done := make(chan struct{})
 	go func() { defer close(done); watcher.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
-	// It has started once it looks: what it does as it starts, to a handoff
-	// that was waiting, is over and written down by then.
+	// It has started once it looks.
 	select {
 	case ticks <- time.Now():
 	case <-time.After(10 * time.Second):
@@ -542,6 +541,14 @@ func TestDaemon_TheOutcomeNeverHoldsTheNonce(t *testing.T) {
 			},
 			result: state.AttachDiscarded, reason: reasonOtherIdentity,
 		},
+		"a question about an enrolment, for a node that is not the one agreed to": {
+			request: func() state.AttachRequest {
+				r := request()
+				r.Kind, r.NodeID = state.AttachKindDescribe, "00000000-0000-4000-8000-0000000000a0"
+				return r
+			},
+			result: state.AttachDiscarded, reason: reasonOtherIdentity,
+		},
 		"no node agreed to": {
 			request: func() state.AttachRequest { r := request(); r.NodeID = ""; return r },
 			result:  state.AttachDiscarded, reason: reasonInvalid,
@@ -681,13 +688,30 @@ func TestDaemon_TheHandoffHasADeadlineAndNoKey(t *testing.T) {
 	}
 }
 
+// left waits for a command to have left its handoff in dir.
+func left(t *testing.T, dir string) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(2 * time.Millisecond) {
+		if _, err := os.Lstat(filepath.Join(dir, "attach.json")); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the command left nothing for the daemon")
+		}
+	}
+}
+
 // A daemon that starts and finds a handoff waiting was not the one it was left
 // for. It takes it, presents nothing, and says so to a command that may still
 // be waiting.
-func TestDaemon_AStartingDaemonDiscardsAHandoffItFindsWaiting(t *testing.T) {
+func TestDaemon_AStartingDaemonDiscardsAHandoffLeftForAnEarlierOne(t *testing.T) {
 	c := newControl(t)
 	store := joined(t)
-	hold(t, store.Dir)
+	occupy(t, store.Dir)
+	stopped, err := store.LockWatch()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	done := make(chan error, 1)
 	go func() {
@@ -695,22 +719,21 @@ func TestDaemon_AStartingDaemonDiscardsAHandoffItFindsWaiting(t *testing.T) {
 			Deps{Poll: 5 * time.Millisecond})
 		done <- err
 	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := os.Lstat(filepath.Join(store.Dir, "attach.json")); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the command left nothing for the daemon")
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
+	left(t, store.Dir)
+	stopped()
 
-	// A daemon starts, and then looks as it always does.
-	ticks, logs := daemon(t, store, c)
+	// Another daemon starts, and then looks as it always does.
+	var started narration
+	Watcher{Store: store, Log: started.logf}.DiscardWaiting()
+	release, err := store.LockWatch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(release)
+	ticks, _ := daemon(t, store, c)
 	looking(t, ticks)
 
-	err := <-done
+	err = <-done
 	if code, _ := exitcodes.Of(err); err == nil || code != exitcodes.Temporary || !strings.Contains(err.Error(), "was starting") || !strings.Contains(err.Error(), "not spent") {
 		t.Fatalf("run = %v (exit %d), want it said that a starting daemon did not take it up", err, code)
 	}
@@ -720,10 +743,48 @@ func TestDaemon_AStartingDaemonDiscardsAHandoffItFindsWaiting(t *testing.T) {
 	if claims := mustClaims(t, store); len(claims) != 1 {
 		t.Fatalf("claims = %+v, want nothing recorded", claims)
 	}
-	if !strings.Contains(logs.String(), reasonDaemonStarted) || strings.Contains(logs.String(), nonce) {
-		t.Fatalf("the daemon logged %q", logs.String())
+	if !strings.Contains(started.String(), reasonDaemonStarted) || strings.Contains(started.String(), nonce) {
+		t.Fatalf("the daemon logged %q", started.String())
 	}
 	noSecretOnDisk(t, store.Dir)
+}
+
+// A handoff left once the daemon says it takes them, and before its node is
+// up, is that daemon's: it is there when the watcher starts, and is presented
+// once.
+func TestDaemon_AHandoffLeftWhileTheNodeComesUpIsPresentedOnce(t *testing.T) {
+	c := newControl(t)
+	store := joined(t)
+	hold(t, store.Dir)
+
+	type ended struct {
+		result Result
+		err    error
+	}
+	done := make(chan ended, 1)
+	go func() {
+		result, err := Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: 10 * time.Second},
+			Deps{Poll: 5 * time.Millisecond})
+		done <- ended{result, err}
+	}()
+	left(t, store.Dir)
+
+	// The node is up, and the watcher starts.
+	ticks, _ := daemon(t, store, c)
+	looking(t, ticks)
+
+	got := <-done
+	if got.err != nil || got.result.NetworkID != "00000000-0000-4000-8000-0000000000b2" {
+		t.Fatalf("run = %+v, %v; want the enrolment presented once the node was up", got.result, got.err)
+	}
+	// The daemon has looked again and again since.
+	for range 3 {
+		ticks <- time.Now()
+	}
+	if c.calls.Load() != 1 {
+		t.Fatalf("the enrolment was presented %d times, want once", c.calls.Load())
+	}
+	nothingLeft(t, store.Dir)
 }
 
 // A state directory that is another account's: the daemon's own, where it runs
@@ -940,7 +1001,7 @@ func TestDaemon_TakenAndUnanswered_TheCommandSaysItMayBeSpent(t *testing.T) {
 		}
 	}()
 
-	_, err := Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: 300 * time.Millisecond}, Deps{Poll: 10 * time.Millisecond})
+	_, err := Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: 300 * time.Millisecond}, Deps{Poll: 10 * time.Millisecond, AnswerWait: 100 * time.Millisecond})
 	<-taken
 	if !errors.Is(err, ErrUnsettled) {
 		t.Fatalf("run = %v, want %v", err, ErrUnsettled)
@@ -949,6 +1010,42 @@ func TestDaemon_TakenAndUnanswered_TheCommandSaysItMayBeSpent(t *testing.T) {
 		t.Fatalf("the timeout does not say the enrolment may be spent: %v", err)
 	}
 	noSecretOnDisk(t, store.Dir)
+}
+
+// A daemon whose node came up late in the command's wait is still presenting
+// the enrolment when that wait ends. The command waits for its answer, and
+// says what the control plane said: here that it was busy each time, which
+// spent nothing.
+func TestDaemon_TakenLateInTheWait_TheCommandIsToldTheAnswer(t *testing.T) {
+	c := newControl(t)
+	c.status, c.body = 503, `{"error":"retry"}`
+	store := joined(t)
+	hold(t, store.Dir)
+
+	const wait = time.Second
+	began := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, err := Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment, Wait: wait},
+			Deps{Poll: 5 * time.Millisecond, AnswerWait: 30 * time.Second})
+		done <- err
+	}()
+	left(t, store.Dir)
+	// The node is up, and the daemon takes it. The control plane is asked four
+	// times with a second between, which outlasts the wait.
+	Watcher{Store: store, HTTP: c.Client(), BaseURL: c.URL}.Once(t.Context())
+	if elapsed := time.Since(began); elapsed < wait {
+		t.Fatalf("the daemon had its answer after %s, inside the command's wait of %s", elapsed, wait)
+	}
+
+	err := <-done
+	var refused *enroll.AttachError
+	if errors.Is(err, ErrUnsettled) || !errors.As(err, &refused) || !refused.Busy() {
+		t.Fatalf("run = %v, want it said that 6net was busy and the enrolment was not used", err)
+	}
+	if code, _ := exitcodes.Of(err); code != exitcodes.Temporary {
+		t.Fatalf("exit = %d, want %d", code, exitcodes.Temporary)
+	}
 }
 
 func TestDaemon_TheCommandIsInterrupted_TheEnrolmentIsWithdrawn(t *testing.T) {

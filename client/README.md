@@ -1650,12 +1650,12 @@ what belongs to another account is not taken over. To put it right:
 
 ### The daemon's directories on Linux
 
-Root's install gives the state directory, with what is in it, to the account
-the daemon runs as: to root with an interface, which is how `6net install`
-installs it, and to the service user (`6net`) without one, as a program that
-embeds the client may install it. So it takes only a state directory that is
-that account's to have. It looks before it writes or stops anything, and again
-as it gives the directory.
+Root's install gives the state directory, and the client's own files in it, to
+the account the daemon runs as: to root with an interface, which is how
+`6net install` installs it, and to the service user (`6net`) without one, as a
+program that embeds the client may install it. So it takes only a state
+directory that is that account's to have. It looks before it writes or stops
+anything, and again as it gives the directory.
 
 - **A daemon that runs as root.** Every directory on the way, from `/` down,
   belongs to root and can be written by nobody else. The state directory is
@@ -1663,6 +1663,8 @@ as it gives the directory.
   nobody else. The same is asked of the files `6net` keeps its state in and of
   everything under `tailscale`. One that is a symbolic link has to belong to
   root, and may not be in a directory that belongs to the service user.
+  `tailscale` is the directory itself or is missing: a symbolic link by that
+  name is refused, whoever it belongs to.
 - **A daemon that runs as the service user.** The state directory is that
   account's already, wherever it is, or it is missing or root's, in directories
   that root alone can change. The files `6net` keeps its state in and everything
@@ -1673,24 +1675,31 @@ as it gives the directory.
 - A symbolic link on the way is followed when root owns it, and has to lead to a
   directory that is there. The state directory itself may not be a link.
 
-Anything else in the state directory is given with it where it belongs to root
-or to the service user. Links and devices are left, and so are a file with
-another name as well and what belongs to another account, a directory with
-everything in it. The install prints a line for each that is not the daemon's
-account's already: it names the first 20, and then says how many more there are.
+The client's own files are those `6net` keeps its state in, any it had not
+finished writing, and everything under `tailscale` and under `accounts`, which
+holds the login of `6net login`. Of these, links and devices are left, and so
+are a file with another name as well and what belongs to another account, a
+directory with everything in it. The install prints a line for each that is not
+the daemon's account's already: it names the first 20, and then says how many
+more there are.
+
+Another program's files in the same directory are left as they are. The install
+does not look at them or print anything of them, and they keep their owner,
+their mode and their contents.
 
 An install that gives root a directory that belongs to the service user, or in
-which one of those files does, stops the service first and takes the directory's
+which one of the files the daemon opens does (those with its state, and
+everything under `tailscale`), stops the service first and takes the directory's
 lock. Then root takes the directory, looks at it and at those files again, and
-takes what is in it. Only then is the unit written, and the service started. An
-install that is refused before root has the files leaves the directory and the
-unit as they were, and starts the service again if it stopped it. One that fails
-after that leaves the service stopped, and the same install run again goes on
-from there.
+takes the client's own. Only then is the unit written, and the service started.
+An install that is refused before root has the files leaves the directory and
+the unit as they were, and starts the service again if it stopped it. One that
+fails after that leaves the service stopped, and the same install run again goes
+on from there.
 
-What is another program's in the directory, and cannot be given to root (on a
-file system that is read-only, or marked so that nothing may change it), is left,
-with a line that says so.
+A state directory the install makes has mode 0711 whatever the umask. One that
+is there keeps its mode, except that an install that stages an enrollment in it
+sets it to 0711, as the client does whenever it writes there.
 
 The log directory is never refused, since the daemon's output goes to the
 journal. One that is there is left as it is. One the install makes belongs to
@@ -1723,13 +1732,13 @@ The refusal names the path and what is wrong with it. To put it right:
   The copies belong to root, whoever wrote what is in them. A directory another
   account can write may hold files and links that account put there, so look at
   what is in it first, and copy none that you would not have root use.
-- A symbolic link that you put in the state directory yourself. In the place of
-  one of the client's own files, or of `tailscale`, a daemon with an interface
-  takes none: with the service stopped, remove the link and put the file or the
-  directory itself there, as root's. Under `tailscale`, where the link or the
-  directory it is in belongs to the service user since the daemon ran as that
-  account: with the service stopped, see that the link leads where you had it
-  lead, and `sudo chown -h root:root` on the directory and then on the link.
+- A symbolic link by the name `tailscale`, or of one of the client's own files,
+  for a daemon that runs as root: with the service stopped, remove the link and
+  put the directory or the file itself there, as root's.
+- A symbolic link under `tailscale` that you put there yourself, where the link
+  or the directory it is in belongs to the service user since the daemon ran as
+  that account: with the service stopped, see that the link leads where you had
+  it lead, and `sudo chown -h root:root` on the directory and then on the link.
 - `attach.json` in the state directory, where it has another name as well: a
   command that was leaving an enrollment for the daemon was cut off. With no
   daemon running, remove `attach.json`, install, and run that command again.
@@ -1746,6 +1755,8 @@ which the files `6net` keeps its state in, and everything under `tailscale`, are
 root's and nobody else's to write. Each of those files is a plain file or is
 missing, and `tailscale` is a directory or is missing: a link in the place of one
 is refused, whoever owns it and wherever it leads, and so is a pipe or a device.
+The install refuses no link of root's by the name of a file, so see to one before
+you install.
 Under `tailscale` a link is its own owner's, whatever it leads to. Any other name
 in the directory may be anyone's. The look is of what is in the directory, and
 not of who may rename the directory itself: keep it where only root can.
@@ -2389,7 +2400,8 @@ The one given (https://control.example) is not used.`
   the same command again. It exits 75 (try again), and no claim is left on
   record. Where the daemon presents the enrollment, those 30 seconds and the
   second it takes to find the file are inside the minute the command waits
-  for it, so a control plane that was busy every time is reported as that,
+  for it, or inside what it waits beyond that for a daemon whose node came up
+  late, so a control plane that was busy every time is reported as that,
   and never as an enrollment that may have been spent. Only that status with
   that word is asked again: any other answer is the attach's, from the ask it
   came to. An ask the 30 seconds run out on was sent and not answered, and is
@@ -2404,8 +2416,13 @@ The one given (https://control.example) is not used.`
   key. It also says when the command stops waiting. The daemon reads the file
   once and deletes it before using it, and does nothing with one it reads
   after that time, or with one that claims a longer wait than any command has
-  (five minutes). A daemon that starts and finds one waiting discards it
-  unused, and a command still waiting is told to try again. A daemon that is
+  (five minutes). A daemon that starts discards, unused, one that was left
+  for an earlier daemon, and a command still waiting is told to try again.
+  One left from then on, while the daemon's node is still coming up, it
+  presents once the node is up. Where the node comes up late in the
+  command's wait, the daemon may still be presenting the enrollment when that
+  ends, and the command then waits for the answer up to 35 seconds more. A
+  daemon that is
   [waiting for a place](#when-a-device-has-no-place-in-any-organization)
   discards each one as it finds it, within a second: the device has no
   address on 6net to present an enrollment from. The command says that the
@@ -2417,9 +2434,13 @@ The one given (https://control.example) is not used.`
   daemon took it and has not answered, so it may be spent. One command at a
   time does this on a state directory, and a second is told to wait. A
   command that is interrupted takes its file back. One that is
-  killed outright cannot, and if the daemon has stopped too the file stays,
+  killed outright, or whose terminal is closed, cannot. A daemon that is
+  running, or whose node is still coming up, then still presents the
+  enrollment if it takes the file within the command's wait and five seconds
+  more, so the device may be added with nobody there to be told. If the
+  daemon has stopped too the file stays,
   private to the account that already holds the device's credential, until the
-  next command or the next daemon start removes it unused.
+  next command that finds a daemon or the next daemon start removes it unused.
 - **With the directory in use by something that takes no enrollments** the
   command leaves none. That is an application that runs the device itself,
   a relay or a proxy, another command part of the way through, or a daemon

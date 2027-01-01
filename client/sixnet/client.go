@@ -480,6 +480,11 @@ func (c Client) hold(fn func(*state.Store) (func(func()), error)) error {
 // held is the daemon from the moment it holds the state directory to the
 // moment it ends.
 func (c Client) held(ctx context.Context, store *state.Store, proxy socks.Spec, deps serve.Deps) error {
+	// An enrolment that is waiting already was left for an earlier daemon. It
+	// goes before this one says that it takes them, so that what a command
+	// leaves from then on, while the node is still coming up too, is there for
+	// the watcher to present.
+	attach.Watcher{Store: store, Log: c.Log}.DiscardWaiting()
 	// This is the program that takes an enrolment a command leaves in
 	// the directory (attach.Watcher, once the node is up), and it says
 	// so for as long as it holds the directory: a command leaves one

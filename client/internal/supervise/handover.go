@@ -12,7 +12,6 @@ import (
 	"os/user"
 	"path"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"syscall"
 
@@ -54,7 +53,7 @@ func PrepareDirectories(ctx context.Context, opts Options, runner Runner) error 
 }
 
 // change reports whether an install gives root a state directory that is the
-// service user's, or that has something of this program's in it that is
+// service user's, or that has something the daemon opens in it that is
 // (state.NotRoots): the daemon is to run as root, and did not. Such an install
 // stops the daemon first, and writes the unit after (installChanged,
 // installStaged).
@@ -100,7 +99,7 @@ func (o Options) makeDirectories(ctx context.Context, runner Runner, p platform,
 		}
 	}
 	if makeState {
-		if err := os.MkdirAll(o.StateDir, 0o711); err != nil {
+		if err := mkStateDir(o.StateDir); err != nil {
 			return fmt.Errorf("supervise: creating %s: %w", o.StateDir, err)
 		}
 	}
@@ -108,6 +107,31 @@ func (o Options) makeDirectories(ctx context.Context, runner Runner, p platform,
 		return err
 	}
 	return o.makeLogDir(ctx, p)
+}
+
+// mkStateDir makes the state directory where there is none, and the directories
+// above it that are missing. The one it makes has mode 0711 whatever the umask,
+// so that status.json in it can be opened by its name and nothing in it listed.
+// One that is there keeps the mode it has.
+func mkStateDir(dir string) error {
+	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+		return os.MkdirAll(dir, 0o711) // There, or why it cannot be.
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), 0o711); err != nil {
+		return err
+	}
+	switch err := os.Mkdir(dir, 0o711); {
+	case errors.Is(err, fs.ErrExist):
+		return os.MkdirAll(dir, 0o711) // Made by another since.
+	case err != nil:
+		return err
+	}
+	made, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer made.Close()
+	return made.Chmod(0o711)
 }
 
 // daemonsAccount is who the daemon on Linux runs as, and the service user's
@@ -210,14 +234,15 @@ func (e *untrustedState) Unwrap() error { return e.not }
 // that will run on it, and changes nothing. held is the directory where the
 // install has it open, and is nil where it does not.
 //
-// Root gives the directory to the daemon's account, with what is in it
-// (handOver), so it has to be one that is that account's to have:
+// Root gives the directory to the daemon's account, with what is this program's
+// in it (handOver), so it has to be one that is that account's to have:
 //
 //   - for a daemon that is root, every directory above it is root's and
 //     writable by nobody else, as on macOS, and the directory is missing, or
 //     is root's or the service user's and writable by nobody else. What the
 //     daemon opens in it is root's or the service user's too, and no link but
-//     root's in a directory that is not the service user's;
+//     root's in a directory that is not the service user's. The engine's
+//     directory is missing or is a directory, and no link at all;
 //   - for a daemon that is the service user, the directory is that account's
 //     already, wherever it is, or it passes as it does for root's daemon.
 //     What the daemon opens in it is root's or that account's.
@@ -373,8 +398,33 @@ func (l *rootsLook) daemonsNames(dir *os.File, d *daemonsAccount, taken bool) er
 	for _, name := range state.Names() {
 		all = append(all, l.daemonsOwn(dir, name, d, taken, false))
 	}
-	all = append(all, l.daemonsOwn(dir, state.TSNetDir, d, taken, true))
+	all = append(all, l.enginesDir(dir, d), l.daemonsOwn(dir, state.TSNetDir, d, taken, true))
 	return worst(all...)
+}
+
+// enginesDir looks at what is by the name of the engine's directory in the
+// state directory of a daemon that is root, which starts on that directory
+// itself and on no link to one, whoever owns it. Any other name of the daemon's
+// may be a link of root's (daemonsOwn).
+func (l *rootsLook) enginesDir(in *os.File, d *daemonsAccount) error {
+	if !d.root {
+		return nil
+	}
+	var st unix.Stat_t
+	switch err := lookAt(in, state.TSNetDir, &st); {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	}
+	at := path.Join(in.Name(), state.TSNetDir)
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFDIR:
+		return nil
+	case unix.S_IFLNK:
+		return &notRoots{at, "it is a symbolic link, where there has to be a directory or nothing. Put the directory itself there"}
+	}
+	return &notRoots{at, "it is not a directory, where there has to be one or nothing"}
 }
 
 // daemonsOwn looks at one thing the daemon opens, by name in the open
@@ -449,13 +499,16 @@ func namesInside(dir *os.File) ([]string, error) {
 	return names, err
 }
 
-// handOver gives the state directory, and what is in it, to the account the
-// daemon runs as: to root from the service user, or to the service user from
-// root. What is a third account's is left, and so are links, devices, and a
-// file with a second name. Each that is not the daemon's account's already is
-// said on Out (giving.left). It is held to the rule again as it goes
-// (stateDirectory), and everything is changed by way of what was opened, so a
-// name that has come to lead elsewhere changes nothing there.
+// handOver gives the state directory, and what is this program's in it
+// (giving.clients), to the account the daemon runs as: to root from the service
+// user, or to the service user from root. Any other name in the directory is
+// another program's: nothing by it is looked at, opened, changed or spoken of.
+//
+// Of what is given, what is a third account's is left, and so are links,
+// devices, and a file with a second name. Each that is not the daemon's
+// account's already is said on Out (giving.left). It is held to the rule again
+// as it goes (stateDirectory), and everything is changed by way of what was
+// opened, so a name that has come to lead elsewhere changes nothing there.
 //
 // An install does it before the daemon is stopped, where a machine that cannot
 // refuses with the daemon running, and again once it has staged an enrollment,
@@ -488,7 +541,7 @@ func (o Options) handOver(ctx context.Context, runner Runner, p platform, held *
 // where there is none.
 func (o Options) toGive(ctx context.Context, runner Runner, held *os.File) (giving, *os.File, error) {
 	l, d := o.looks(), o.daemonsAccount(ctx)
-	g := giving{l: l, d: d, to: d.name, out: o.Out, told: o.told, so: &soFar{}, top: o.StateDir}
+	g := giving{l: l, d: d, to: d.name, out: o.Out, told: o.told, so: &soFar{}}
 	if d.root {
 		g.to = "root"
 	}
@@ -510,6 +563,9 @@ func (o Options) toGive(ctx context.Context, runner Runner, held *os.File) (givi
 	dir, err := l.daemonsDir(o.StateDir, d, held)
 	if err != nil {
 		return g, nil, g.failed(d.sorted(err))
+	}
+	if dir != nil {
+		g.top = dir.Name()
 	}
 	if dir != nil && o.handing != nil {
 		if err := o.handing(ctx, runner, g.to, o.StateDir); err != nil {
@@ -610,15 +666,15 @@ func (e *notGivenBack) Error() string {
 
 func (e *notGivenBack) Unwrap() error { return e.err }
 
-// finish gives root what is in the directory. Where it cannot, the directory
-// goes back.
+// finish gives root what is this program's in the directory. Where it cannot,
+// the directory goes back.
 //
 // A directory in it that was the service user's is root's once it is given, so
 // the daemon's names are looked at after as well. And all of them are root's by
 // then, or it is an error: a file that had a second name as it was given was
 // left, and may have one name by the time it is looked at.
 func (t *taking) finish() error {
-	err := t.g.below(t.dir)
+	err := t.g.clients(t.dir)
 	if err == nil {
 		err = t.g.l.daemonsNames(t.dir, t.g.d, t.from)
 	}
@@ -682,37 +738,69 @@ func (d *daemonsAccount) sortedGiving(err error) error {
 
 // giving is one handing over.
 type giving struct {
-	l        *rootsLook
-	d        *daemonsAccount
+	l *rootsLook
+	d *daemonsAccount
+	// top is the state directory, by the name it was opened by.
+	top      string
 	to       string
 	uid, gid int
 	out      io.Writer
 	// told is every line said so far (left).
 	told map[string]bool
 	so   *soFar
-	// top is the state directory, and others says that what is given is by a
-	// name in it that is another program's. Where root cannot be given that, it
-	// is left and said, and the daemon is not kept down for it.
-	top    string
-	others bool
 }
 
 // soFar is what a giving has come to.
 type soFar struct {
 	// given says that something was given.
 	given bool
-	// more is how many things were left and not named on Out.
-	more int
+	// left is everything that was left, whether or not it was named on Out.
+	left []leftThere
 }
 
-// toTheUser gives the service user the state directory: what is in it first,
-// and the directory last, so that until then that account can put nothing else
-// in the place of what is looked at.
+// leftThere is one thing that was not given: where it is, by its path from the
+// state directory, and why.
+type leftThere struct {
+	path string
+	why  whyLeft
+	// uid is whose it is.
+	uid uint32
+	// dir says it is a directory. Nothing in it was given either.
+	dir bool
+}
+
+type whyLeft int
+
+const (
+	thirdAccounts whyLeft = iota
+	symbolicLink
+	device
+	otherName
+)
+
+func (l leftThere) says() string {
+	switch l.why {
+	case symbolicLink:
+		return "it is a symbolic link"
+	case device:
+		return "it is a device"
+	case otherName:
+		return "it has another name as well"
+	}
+	if l.dir {
+		return fmt.Sprintf("it is a directory owned by uid %d, and nothing in it was given either", l.uid)
+	}
+	return fmt.Sprintf("it is owned by uid %d", l.uid)
+}
+
+// toTheUser gives the service user the state directory: what is this program's
+// in it first, and the directory last, so that until then that account can put
+// nothing else in the place of what is looked at.
 func (g giving) toTheUser(dir *os.File) error {
 	if err := g.l.daemonsNames(dir, g.d, false); err != nil {
 		return err
 	}
-	if err := g.below(dir); err != nil {
+	if err := g.clients(dir); err != nil {
 		return g.partWay(err)
 	}
 	changes, err := g.changes(dir)
@@ -775,46 +863,79 @@ func (g giving) give(f *os.File) error {
 	return nil
 }
 
-// below gives everything in the open directory dir.
-func (g giving) below(dir *os.File) error {
-	names, err := namesInside(dir)
+// toBeGiven is one name in the state directory that is given. Where below says
+// so, everything under it is given with it.
+type toBeGiven struct {
+	name  string
+	below bool
+}
+
+// clients gives what is this program's in the state directory, which is open as
+// dir.
+func (g giving) clients(dir *os.File) error {
+	// The names alone: one that is not this program's is not looked at.
+	listed, err := namesInside(dir)
 	if err != nil {
 		return err
 	}
-	for _, name := range names {
-		g := g
-		if g.top == dir.Name() {
-			g.others = name != state.TSNetDir && !slices.Contains(state.Names(), name)
+	return g.these(dir, clientsOwn(listed))
+}
+
+// clientsOwn is what this program owns of a state directory: everything it ever
+// makes there, whichever part of it does. listed is what the directory holds.
+//
+// It is more than what the daemon opens there, which is the store's names and
+// the engine's directory, and is what is looked at (daemonsNames) and says
+// whose the directory is (state.NotRoots). The rest is the command's login, and
+// what was being written as a program stopped.
+func clientsOwn(listed []string) []toBeGiven {
+	own := []toBeGiven{{state.TSNetDir, true}, {state.LoginDir, true}}
+	for _, name := range state.Names() {
+		own = append(own, toBeGiven{name: name})
+	}
+	for _, name := range listed {
+		if state.Unfinished(name) {
+			own = append(own, toBeGiven{name: name})
 		}
-		err := g.entry(dir, name)
-		if g.others && g.d.root && cannotBeGiven(err) {
-			g.left(path.Join(dir.Name(), name), fmt.Sprintf("it, or something in it, cannot be given (%v)", err))
-			continue
-		}
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	}
+	return own
+}
+
+// these gives what is by these names in the open directory dir, and nothing
+// else in it. A name that is missing is skipped, and so is one that is gone by
+// the time it is opened: a daemon may be running.
+func (g giving) these(dir *os.File, names []toBeGiven) error {
+	for _, n := range names {
+		if err := g.entry(dir, n.name, n.below); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 	}
 	return nil
 }
 
-// cannotBeGiven reports whether err is the system letting nobody give a thing:
-// it is on a file system that is read-only or that has its own word on owners,
-// or is marked so that nothing may change it.
-func cannotBeGiven(err error) bool {
-	return errors.Is(err, unix.EROFS) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES)
+// below gives everything in the open directory dir.
+func (g giving) below(dir *os.File) error {
+	names, err := namesInside(dir)
+	if err != nil {
+		return err
+	}
+	all := make([]toBeGiven, len(names))
+	for i, name := range names {
+		all[i] = toBeGiven{name, true}
+	}
+	return g.these(dir, all)
 }
 
-// entry gives what is by name in the open directory in. A name that is gone by
-// the time it is opened is missing: a daemon may be running.
-func (g giving) entry(in *os.File, name string) error {
+// entry gives what is by name in the open directory in, and where below says
+// so, what is under it.
+func (g giving) entry(in *os.File, name string, below bool) error {
 	var st unix.Stat_t
 	if err := lookAt(in, name, &st); err != nil {
 		return err
 	}
 	at := path.Join(in.Name(), name)
 	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
-		return g.under(in, name)
+		return g.under(in, name, below)
 	}
 	if g.neverGiven(at, &st) {
 		return nil
@@ -830,7 +951,7 @@ func (g giving) entry(in *os.File, name string) error {
 		return err
 	}
 	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
-		return g.under(in, name)
+		return g.under(in, name, below)
 	}
 	if g.neverGiven(at, &st) {
 		return nil
@@ -841,20 +962,20 @@ func (g giving) entry(in *os.File, name string) error {
 	case err != nil:
 		return err
 	case !changes && uid != uint32(g.uid):
-		g.left(at, fmt.Sprintf("it is owned by uid %d", uid))
+		g.left(at, leftThere{why: thirdAccounts, uid: uid})
 		return nil
 	case !changes:
 		return nil
 	case st.Nlink > 1:
-		g.left(at, "it has another name as well")
+		g.left(at, leftThere{why: otherName, uid: uid})
 		return nil
 	}
 	return g.give(f)
 }
 
-// under gives the directory by name in the open directory in, with what is in
-// it. A third account's is left with what is in it.
-func (g giving) under(in *os.File, name string) error {
+// under gives the directory by name in the open directory in, and where below
+// says so, what is in it. A third account's is left with what is in it.
+func (g giving) under(in *os.File, name string, below bool) error {
 	dir, err := openToLook(in, name, unix.O_DIRECTORY)
 	if err != nil {
 		return err
@@ -870,7 +991,7 @@ func (g giving) under(in *os.File, name string) error {
 		return err
 	}
 	if !changes && uid != uint32(g.uid) {
-		g.left(dir.Name(), fmt.Sprintf("it is a directory owned by uid %d, and nothing in it was given either", uid))
+		g.left(dir.Name(), leftThere{why: thirdAccounts, uid: uid, dir: true})
 		return nil
 	}
 	if changes && g.d.root {
@@ -878,8 +999,10 @@ func (g giving) under(in *os.File, name string) error {
 			return err
 		}
 	}
-	if err := g.below(dir); err != nil {
-		return err
+	if below {
+		if err := g.below(dir); err != nil {
+			return err
+		}
 	}
 	if changes && !g.d.root {
 		return g.give(dir)
@@ -890,17 +1013,17 @@ func (g giving) under(in *os.File, name string) error {
 // neverGiven reports whether st is of a thing that is given to nobody, a link
 // or a device, and says that it is left where it is not the account's already.
 func (g giving) neverGiven(at string, st *unix.Stat_t) bool {
-	why := ""
+	var why whyLeft
 	switch st.Mode & unix.S_IFMT {
 	case unix.S_IFREG, unix.S_IFSOCK, unix.S_IFIFO:
 		return false
 	case unix.S_IFLNK:
-		why = "it is a symbolic link"
+		why = symbolicLink
 	default:
-		why = "it is a device"
+		why = device
 	}
-	if g.l.owner(at, st.Uid) != uint32(g.uid) {
-		g.left(at, why)
+	if uid := g.l.owner(at, st.Uid); uid != uint32(g.uid) {
+		g.left(at, leftThere{why: why, uid: uid})
 	}
 	return true
 }
@@ -909,24 +1032,33 @@ func (g giving) neverGiven(at string, st *unix.Stat_t) bool {
 // can put any number of them in its directory.
 const mostLeft = 20
 
-// left says that what is at a path was not given, once for an install however
-// often it gives the directory, and counts it where enough are named. Who named
-// it may be anybody, so the name is made fit to print.
-func (g giving) left(at, why string) {
-	line := fmt.Sprintf("left %s as it is, and did not give it to %s: %s\n", terminal.Text(at), g.to, why)
-	switch {
-	case g.told[line]:
-	case len(g.told) >= mostLeft:
-		g.so.more++
-	default:
+// left keeps that what is at a path was not given, and says so: once for an
+// install, however often it gives the directory, and up to as many as are named
+// (leftMore).
+func (g giving) left(at string, l leftThere) {
+	l.path, _ = filepath.Rel(g.top, at)
+	g.so.left = append(g.so.left, l)
+	if line := g.leftLine(l); !g.told[line] && len(g.told) < mostLeft {
 		g.say(line)
 	}
 }
 
+// leftLine is what is said of a thing that was left. Who named it may be
+// anybody, so the name is made fit to print.
+func (g giving) leftLine(l leftThere) string {
+	return fmt.Sprintf("left %s as it is, and did not give it to %s: %s\n", terminal.Text(path.Join(g.top, l.path)), g.to, l.says())
+}
+
 // leftMore says how many things were left and not named, where there are any.
 func (g giving) leftMore() {
-	line := fmt.Sprintf("left the same way, and not named here: %d more\n", g.so.more)
-	if g.so.more > 0 && !g.told[line] {
+	more := 0
+	for _, l := range g.so.left {
+		if !g.told[g.leftLine(l)] {
+			more++
+		}
+	}
+	line := fmt.Sprintf("left the same way, and not named here: %d more\n", more)
+	if more > 0 && !g.told[line] {
 		g.say(line)
 	}
 }

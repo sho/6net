@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/sho/6net/client/internal/origin"
+	"github.com/sho/6net/client/internal/state"
 	"golang.org/x/sys/unix"
 )
 
@@ -24,7 +25,7 @@ const (
 	// EnvOrigin overrides the accounts service origin.
 	EnvOrigin = "SIXNET_ACCOUNTS_ORIGIN"
 
-	accountsSubdir = "accounts"
+	accountsSubdir = state.LoginDir
 	authFileName   = "auth.json"
 
 	stateDirPerm    = 0o711

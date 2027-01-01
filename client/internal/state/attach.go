@@ -43,8 +43,9 @@ import (
 // left as it is, for these reasons: the file is 0600 in a directory only its
 // owner can list, and that owner already holds the node's credential, without
 // which the nonce adds no machine; the nonce stops being worth anything when
-// the enrolment expires or is used; and no daemon presents a handoff it finds
-// waiting when it starts, or one whose command has stopped waiting (NotAfter).
+// the enrolment expires or is used; and a daemon discards what is waiting when
+// it takes the directory, and presents none whose command has stopped waiting
+// (NotAfter).
 const (
 	attachFile        = "attach.json"
 	attachOfferPrefix = ".attach.offer."
@@ -53,9 +54,17 @@ const (
 	attachLockFile    = ".attach.lock"
 )
 
-// What an earlier version of this program could leave where a command stopped
-// between writing an offer and leaving it.
-var attachOfferLeftovers = []string{".attach.offer", "..attach.offer.*", attachOfferPrefix + "*"}
+// attachOfferOnce is the name an earlier version left every offer by.
+const attachOfferOnce = ".attach.offer"
+
+// offered reports whether name is one an offer has, or had in an earlier version
+// of this program, until it is left: what stays where a command stopped between
+// writing an offer and leaving it. Any other name is not this program's to
+// delete.
+func offered(name string) bool {
+	of, ok := numbered(name)
+	return name == attachOfferOnce || ok && (of+"." == attachOfferPrefix || of == "."+attachOfferOnce)
+}
 
 // ErrAttachPending reports that a handoff is already waiting to be taken.
 var ErrAttachPending = errors.New("an enrolment is already waiting for the daemon")
@@ -159,7 +168,8 @@ const watchLockFile = ".watch.lock"
 // handoffs, and is kept for as long as it does. The daemon takes it as soon
 // as it has the directory and keeps it until it lets the directory go
 // (sixnet.Client.Run), so that an enrolment left while its node is still
-// coming up is taken when it is up.
+// coming up is taken when it is up. One that was waiting before is not for it,
+// and it discards that first (attach.Watcher.DiscardWaiting).
 //
 // The directory's own lock says that something is running the device, and
 // not what. A command that finds the directory held leaves an enrolment for
@@ -404,13 +414,7 @@ func (s *Store) discardOffers(age time.Duration) error {
 		return fmt.Errorf("looking for stale enrolment files: %w", err)
 	}
 	for _, name := range names {
-		offer := false
-		for _, pattern := range attachOfferLeftovers {
-			if matched, _ := filepath.Match(pattern, name); matched {
-				offer = true
-			}
-		}
-		if !offer {
+		if !offered(name) {
 			continue
 		}
 		if age > 0 {

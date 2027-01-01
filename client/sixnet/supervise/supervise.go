@@ -46,7 +46,7 @@ var (
 	//     else can write, with one name, and no links.
 	//
 	// On Linux it is asked of the state directory, which Install gives to the
-	// account the daemon runs as, with what is in it:
+	// account the daemon runs as, with the client's own files in it:
 	//
 	//   - with Options.Interface the daemon runs as root. Only root can change
 	//     the directories on the way, and the state directory is missing, or is
@@ -54,7 +54,8 @@ var (
 	//     this library keeps its state by, and everything under `tailscale`, are
 	//     missing, or are files of root's or the service user's that nobody else
 	//     can write, or links that root owns, in directories that are not the
-	//     service user's;
+	//     service user's. `tailscale` itself is missing, or is a directory and
+	//     no link, whoever owns it;
 	//   - without it the daemon runs as the service user. The state directory is
 	//     that account's already, whatever is above it, or it is missing or
 	//     root's, where only root can change it. The same names are missing, or
@@ -68,13 +69,18 @@ var (
 	// daemon runs as that account.
 	//
 	// Any other name in a directory is not looked at, and is the caller's to
-	// answer for. On Linux it is given with the directory where it is root's or
-	// the service user's. A link, a device and what is a third account's are
-	// left, and so is a file with another name as well. Options.Out is told of
-	// each that is not the daemon's account's already.
+	// answer for. Install does not give it with the directory either: it keeps
+	// its owner, its mode and its contents, and nothing is said of it.
+	//
+	// What Install gives with the directory on Linux is the names this library
+	// keeps its state by, what it had not finished writing, and everything under
+	// `tailscale` and under `accounts`, the 6net command's login. Of those a
+	// link, a device and what is a third account's are left, and so is a file
+	// with another name as well. Options.Out is told of each that is not the
+	// daemon's account's already.
 	//
 	// With Options.Interface on Linux, Install gives root a directory that is
-	// the service user's, or has something of the client's in it that is, once
+	// the service user's, or has something the daemon opens in it that is, once
 	// the service is stopped and the directory's lock is taken, and writes the
 	// unit after that. Refused between the two, it leaves the directory and the
 	// unit as they were, and starts the service again if it stopped it.
@@ -295,23 +301,25 @@ func CheckStart(opts Options) error { return internal.CheckStart(opts) }
 // looked at first, and one that CheckDirectories would refuse is refused with
 // the same error, with no account and no directory made and nothing given. Then:
 //
-//   - the state directory is made where there is none (mode 0711), and on
-//     Linux is given to the daemon's account with what is in it, as
-//     ErrUntrustedDirectory says. A file the caller wrote there as root is the
-//     daemon's from then on. A mode is never changed. With Options.Interface
-//     on Linux, a directory that is the service user's, or has something of the
-//     client's in it that is, is left as it is: Install gives it to root, with
-//     the daemon stopped, and a line on Options.Out says so;
+//   - the state directory is made where there is none, with mode 0711
+//     whatever the umask, and on Linux is given to the daemon's account with the client's own files in it,
+//     as ErrUntrustedDirectory says. One of those that the caller wrote there
+//     as root, an enrollment for one, is the daemon's from then on. A file by
+//     another name is left as it is. A mode is never changed. With
+//     Options.Interface on Linux, a directory that is the service user's, or has
+//     something the daemon opens in it that is, is left as it is: Install gives
+//     it to root, with the daemon stopped, and a line on Options.Out says so;
 //   - the log directory is made where there is none (mode 0755). On Linux one
 //     it made is given to the service user where the daemon runs as that
 //     account, with that mode whatever the umask, and one that was there is
 //     left as it is.
 //
-// What was left as it was, and is not the daemon's account's already, is said
-// on Options.Out, a line each: what is a third account's (a directory once, and
-// not what is in it), a symbolic link, a device, a file with another name as
-// well, and a log directory that was there. In the state directory the first 20
-// are named, and one line after them says how many more there are.
+// What was left as it was of the client's own, and is not the daemon's account's
+// already, is said on Options.Out, a line each: what is a third account's (a
+// directory once, and not what is in it), a symbolic link, a device and a file
+// with another name as well. So is a log directory that was there. In the state
+// directory the first 20 are named, and one line after them says how many more
+// there are.
 //
 // What is right already is not touched, so it can be called again, beside a
 // daemon that runs: a file that is open or locked is given like any other, and

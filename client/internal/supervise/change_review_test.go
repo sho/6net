@@ -57,38 +57,36 @@ func TestAChangeDoesNotEndWithAFileOfTheServiceUsers(t *testing.T) {
 	}
 }
 
-// Another program's file that the system lets nobody give (on a file system
-// that is read-only, or marked so that nothing may change it) does not leave
-// the machine with no daemon.
-func TestAnotherProgramsFileThatCannotBeGivenDoesNotStopTheDevice(t *testing.T) {
-	for _, errno := range []unix.Errno{unix.EROFS, unix.EPERM} {
-		for _, name := range []string{"other", "jobs"} {
-			t.Run(errno.Error()+" "+name, func(t *testing.T) {
-				m := changes(t)
-				at := filepath.Join(m.opts.StateDir, name)
-				if name == "jobs" {
-					must(t, os.Mkdir(at, 0o700))
-				} else {
-					must(t, os.WriteFile(at, nil, 0o600))
+// Another program's file is not touched, so one that the system lets nobody give
+// (on a file system that is read-only, or marked so that nothing may change it)
+// does not leave the machine with no daemon.
+func TestAnotherProgramsFileThatCannotBeGivenIsNotTouched(t *testing.T) {
+	for _, name := range []string{"other", "jobs"} {
+		t.Run(name, func(t *testing.T) {
+			m := changes(t)
+			at := filepath.Join(m.opts.StateDir, name)
+			if name == "jobs" {
+				must(t, os.Mkdir(at, 0o700))
+			} else {
+				must(t, os.WriteFile(at, nil, 0o600))
+			}
+			belongs(serviceUID, at)
+			give := m.opts.look.give
+			m.opts.look.give = func(f *os.File, uid, gid int) error {
+				if f.Name() == at {
+					t.Errorf("%s was to be given", at)
+					return &os.PathError{Op: "chown", Path: at, Err: unix.EROFS}
 				}
-				belongs(serviceUID, at)
-				give := m.opts.look.give
-				m.opts.look.give = func(f *os.File, uid, gid int) error {
-					if f.Name() == at {
-						return &os.PathError{Op: "chown", Path: at, Err: errno}
-					}
-					return give(f, uid, gid)
-				}
-				err := Install(t.Context(), m.opts, m.runner)
-				if err != nil {
-					t.Fatalf("Install: %v", err)
-				}
-				m.finished(t)
-				if !strings.Contains(m.said.String(), "left "+at+" as it is") {
-					t.Errorf("nothing says it was left:\n%s", m.said)
-				}
-			})
-		}
+				return give(f, uid, gid)
+			}
+			if err := Install(t.Context(), m.opts, m.runner); err != nil {
+				t.Fatalf("Install: %v", err)
+			}
+			m.finished(t)
+			if strings.Contains(m.said.String(), at) {
+				t.Errorf("it spoke of it:\n%s", m.said)
+			}
+		})
 	}
 }
 

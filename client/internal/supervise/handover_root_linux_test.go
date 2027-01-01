@@ -38,22 +38,22 @@ func reallyOnLinux(t *testing.T, iface bool) (opts Options, top string) {
 	opts.handing = nil
 	mixed(t, opts, top)
 	in := func(name string) string { return filepath.Join(opts.StateDir, name) }
-	must(t, unix.Mkfifo(in("pipe"), 0o600))
-	socket, err := net.Listen("unix", in("socket"))
+	must(t, unix.Mkfifo(in("accounts/pipe"), 0o600))
+	socket, err := net.Listen("unix", in("accounts/socket"))
 	must(t, err)
 	t.Cleanup(func() { socket.Close() })
-	must(t, unix.Mknod(in("device"), unix.S_IFCHR|0o600, int(unix.Mkdev(1, 3))))
-	// Another program's, which nobody but its owner can look into.
-	must(t, os.MkdirAll(in("jobs/42"), 0o700))
-	must(t, os.Chmod(in("jobs"), 0o700))
-	must(t, os.WriteFile(in("jobs/42/spec.json"), nil, 0o600))
+	must(t, unix.Mknod(in("accounts/device"), unix.S_IFCHR|0o600, int(unix.Mkdev(1, 3))))
+	// Nobody but its owner can look into these.
+	must(t, os.MkdirAll(in("accounts/42"), 0o700))
+	must(t, os.Chmod(in("accounts"), 0o700))
+	must(t, os.WriteFile(in("accounts/42/spec.json"), nil, 0o600))
 	if iface {
 		for _, path := range append(strings.Split(everything(t, opts.StateDir), "\n"), opts.StateDir) {
 			must(t, os.Lchown(path, serviceUID, serviceGID))
 		}
 	}
-	must(t, os.Lchown(in("jobs/person"), person, person))
-	must(t, os.Lchown(in("theirs"), person, person))
+	must(t, os.Lchown(in("accounts/person"), person, person))
+	must(t, os.Lchown(in("accounts/theirs"), person, person))
 	return opts, top
 }
 
@@ -76,7 +76,7 @@ func TestRootGivesTheStateDirectory(t *testing.T) {
 				from, to = to, from
 			}
 			// One that a daemon has open, under a lock it does not let go.
-			held, err := os.OpenFile(in("held.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+			held, err := os.OpenFile(in("accounts/held.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 			must(t, err)
 			defer held.Close()
 			must(t, held.Chown(int(from[0]), int(from[1])))
@@ -89,21 +89,21 @@ func TestRootGivesTheStateDirectory(t *testing.T) {
 				t.Fatalf("handsOver = %v", err)
 			}
 			for name, want := range map[string][2]uint32{
-				".": to, "status.json": to, "tailscale": to, "tailscale/profile-data/1/some": to, "jobs": to, "jobs/deep/file": to,
-				"jobs/42": to, "jobs/42/spec.json": to, "device": from,
-				"pipe": to, "socket": to, "held.lock": to,
-				"jobs/person": {person, person}, "theirs": {person, person}, "theirs/deep/file": from, "jobs/link": from, "second": from,
+				".": to, "status.json": to, "tailscale": to, "tailscale/profile-data/1/some": to, "accounts": to, "accounts/deep/file": to,
+				"accounts/42": to, "accounts/42/spec.json": to, "accounts/device": from, ".status.json.77": to,
+				"accounts/pipe": to, "accounts/socket": to, "accounts/held.lock": to, "accounts/person": {person, person},
+				"accounts/theirs": {person, person}, "accounts/theirs/deep/file": from, "accounts/link": from, unfinished: from,
 			} {
 				if got := owner(t, in(name)); got != want {
 					t.Errorf("%s is %v's, want %v", name, got, want)
 				}
 			}
 			said := leftLines(opts, map[bool]string{true: "root", false: "6net"}[iface], map[string]string{
-				"second":      "it has another name as well",
-				"jobs/person": "it is owned by uid 65534",
-				"theirs":      "it is a directory owned by uid 65534, and nothing in it was given either",
-				"jobs/link":   "it is a symbolic link",
-				"device":      "it is a device",
+				unfinished:        "it has another name as well",
+				"accounts/person": "it is owned by uid 65534",
+				"accounts/theirs": "it is a directory owned by uid 65534, and nothing in it was given either",
+				"accounts/link":   "it is a symbolic link",
+				"accounts/device": "it is a device",
 			})
 			if got := sortedLines(out.String()); !slices.Equal(got, said) {
 				t.Errorf("it said:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(said, "\n"))
@@ -111,7 +111,7 @@ func TestRootGivesTheStateDirectory(t *testing.T) {
 			if got := owner(t, top); got != outside {
 				t.Errorf("where a link leads is %v's, and was %v's", got, outside)
 			}
-			again, err := os.Open(in("held.lock"))
+			again, err := os.Open(in("accounts/held.lock"))
 			must(t, err)
 			defer again.Close()
 			if err := unix.Flock(int(again.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
@@ -121,6 +121,52 @@ func TestRootGivesTheStateDirectory(t *testing.T) {
 				t.Errorf("the state directory: %v, %v, want its mode left", info, err)
 			}
 		})
+	}
+}
+
+// Another program's names are left in fact as they are, whoever's they are, a
+// socket and a device too, and one nobody can look into.
+func TestRootGivesNothingOfAnotherPrograms(t *testing.T) {
+	for _, iface := range []bool{true, false} {
+		for whom, uid := range map[string]int{"root's": 0, "the service user's": serviceUID, "a third account's": person} {
+			t.Run(fmt.Sprintf("interface %t, %s", iface, whom), func(t *testing.T) {
+				opts, _ := reallyOnLinux(t, iface)
+				in := func(name string) string { return filepath.Join(opts.StateDir, name) }
+				ours := strings.Split(everything(t, opts.StateDir), "\n")
+				others(t, opts, uint32(uid))
+				socket, err := net.Listen("unix", in("their-socket"))
+				must(t, err)
+				defer socket.Close()
+				must(t, unix.Mknod(in("their-device"), unix.S_IFCHR|0o600, int(unix.Mkdev(1, 3))))
+				was := map[string]string{}
+				look := func(path string) string {
+					var st unix.Stat_t
+					must(t, unix.Lstat(path, &st))
+					return fmt.Sprintf("%d:%d, mode %o, written %v, changed %v, inode %d", st.Uid, st.Gid, st.Mode, st.Mtim, st.Ctim, st.Ino)
+				}
+				for _, path := range strings.Split(everything(t, opts.StateDir), "\n") {
+					if slices.Contains(ours, path) {
+						continue
+					}
+					must(t, os.Lchown(path, uid, uid))
+					was[path] = look(path)
+				}
+				if len(was) != 17 {
+					t.Fatalf("%d names of another program's: the test set up something else", len(was))
+				}
+				out := &strings.Builder{}
+				opts.Out = out
+				must(t, handsOver(t.Context(), opts, &fakeRunner{}))
+				for path, was := range was {
+					if got := look(path); got != was {
+						t.Errorf("%s is %s\nand was %s", path, got, was)
+					}
+					if strings.Contains(out.String(), path) {
+						t.Errorf("it spoke of %s:\n%s", path, out)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -191,6 +237,38 @@ func TestRootRefusesAThirdAccountsStateFile(t *testing.T) {
 		}
 		if got := owner(t, opts.StateDir); got != was {
 			t.Errorf("interface %t: the state directory is %v's, and was %v's", iface, got, was)
+		}
+	}
+}
+
+// A link for the engine's directory is refused in fact for root's daemon, and
+// nothing is given. The service user's daemon may have one.
+func TestRootRefusesALinkForTheEnginesDirectory(t *testing.T) {
+	for _, iface := range []bool{true, false} {
+		for _, uid := range []int{0, serviceUID} {
+			opts, top := reallyOnLinux(t, iface)
+			must(t, os.Lchown(opts.StateDir, 0, 0))
+			engine := filepath.Join(opts.StateDir, state.TSNetDir)
+			must(t, os.Rename(engine, filepath.Join(top, "engine")))
+			must(t, os.Symlink(filepath.Join(top, "engine"), engine))
+			must(t, os.Lchown(engine, uid, uid))
+			status := filepath.Join(opts.StateDir, "status.json")
+			was := owner(t, status)
+			err := handsOver(t.Context(), opts, &fakeRunner{})
+			if !iface {
+				if err != nil {
+					t.Errorf("uid %d's link, for the service user: %v", uid, err)
+				}
+				continue
+			}
+			if !errors.Is(err, ErrUntrustedDirectory) {
+				t.Errorf("uid %d's link: %v, want ErrUntrustedDirectory", uid, err)
+			} else {
+				says(t, err, engine+": it is a symbolic link", "Put the directory itself there")
+			}
+			if got := owner(t, status); got != was {
+				t.Errorf("uid %d's link: a state file is %v's, and was %v's", uid, got, was)
+			}
 		}
 	}
 }
