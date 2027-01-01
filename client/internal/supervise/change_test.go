@@ -732,6 +732,46 @@ func TestPrepareDirectoriesGivesTheServiceUserWhatNoDaemonRanOn(t *testing.T) {
 	}
 }
 
+// What root wrote beside the state of the service user's own daemon is given to
+// that account: no daemon of root's has run there.
+func TestPrepareDirectoriesGivesAnEnrollmentBesideTheAccountsOwnState(t *testing.T) {
+	opts, _ := onLinux(t, false)
+	must(t, os.RemoveAll(opts.StateDir))
+	must(t, os.Mkdir(opts.StateDir, 0o711))
+	in := func(name string) string { return filepath.Join(opts.StateDir, name) }
+	for _, name := range []string{"node.json", "enrollment.json"} {
+		must(t, os.WriteFile(in(name), []byte("{}"), 0o600))
+	}
+	belongs(serviceUID, opts.StateDir, in("node.json"))
+	gives(t, &opts)
+	out := &strings.Builder{}
+	opts.Out = out
+	must(t, PrepareDirectories(t.Context(), opts, &fakeRunner{}))
+	if got := whose(t, opts, in("enrollment.json")); got != serviceUID || strings.Contains(out.String(), "to the install") {
+		t.Errorf("the enrollment is uid %d's, want %d; it said %q", got, serviceUID, out)
+	}
+}
+
+// A directory of root's is held while it is given, so that root's daemon does
+// not start on it in between, and is let go after.
+func TestPrepareDirectoriesHoldsTheDirectoryItGives(t *testing.T) {
+	opts, _ := onLinux(t, false)
+	must(t, os.RemoveAll(opts.StateDir))
+	must(t, os.Mkdir(opts.StateDir, 0o711))
+	gives(t, &opts)
+	asked := 0
+	opts.handing = func(context.Context, Runner, string, string) error {
+		if asked++; free(t, opts.StateDir) {
+			t.Error("the directory is not held as it is given")
+		}
+		return nil
+	}
+	must(t, PrepareDirectories(t.Context(), opts, &fakeRunner{}))
+	if asked != 1 || !free(t, opts.StateDir) {
+		t.Errorf("it was given %d times, or is held still", asked)
+	}
+}
+
 // Once the identity is being discarded, nothing starts the daemon that had it:
 // not where the discard stops part of the way, and not where the enrollment that
 // was to take its place cannot be staged.

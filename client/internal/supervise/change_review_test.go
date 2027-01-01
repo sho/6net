@@ -108,14 +108,16 @@ func TestAFileOfThisProgramsThatCannotBeGivenIsAnError(t *testing.T) {
 // A drop-in that systemd does not enable the unit with is refused before the
 // service is stopped for the change, with an enrollment or without.
 func TestAChangeIsRefusedForADropInSystemdDoesNotEnableTheUnitWith(t *testing.T) {
-	m := changes(t)
-	must(t, os.MkdirAll(m.unit+".d", 0o755))
-	must(t, os.Symlink(filepath.Join(t.TempDir(), "gone"), filepath.Join(m.unit+".d", "10-gone.conf")))
-	err := Install(t.Context(), m.opts, m.runner)
-	if !errors.Is(err, ErrUnitDropIn) || len(m.runner.calls) != 0 {
-		t.Errorf("Install = %v, and ran %q, want ErrUnitDropIn and nothing", err, m.runner.argv())
-	}
-	m.asItWas(t)
+	bothWays(t, "a link to nothing", func(t *testing.T, changes func(*testing.T) *changing) {
+		m := changes(t)
+		must(t, os.MkdirAll(m.unit+".d", 0o755))
+		must(t, os.Symlink(filepath.Join(t.TempDir(), "gone"), filepath.Join(m.unit+".d", "10-gone.conf")))
+		err := Install(t.Context(), m.opts, m.runner)
+		if !errors.Is(err, ErrUnitDropIn) || len(m.runner.calls) != 0 {
+			t.Errorf("Install = %v, and ran %q, want ErrUnitDropIn and nothing", err, m.runner.argv())
+		}
+		m.asItWas(t)
+	})
 }
 
 // A unit that could not be written is the one that was there.

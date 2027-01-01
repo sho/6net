@@ -69,6 +69,20 @@ func TestAStateDirectoryPrepareDirectoriesMakesIs0711(t *testing.T) {
 	}
 }
 
+// So have the directories above it that are made with it: the daemon's account
+// gets to its state directory through them.
+func TestTheDirectoriesMadeAboveAStateDirectoryAre0711(t *testing.T) {
+	underUmasks(t, "two", func(t *testing.T) {
+		top := t.TempDir()
+		opts := Options{StateDir: filepath.Join(top, "a", "b", "state")}
+		must(t, mkStateDir(opts.StateDir))
+		for opts.StateDir != top {
+			hasMode(t, opts, 0o711)
+			opts.StateDir = filepath.Dir(opts.StateDir)
+		}
+	})
+}
+
 // It keeps that mode where it is given to the other account with what is in it.
 func TestAStateDirectoryIs0711AfterAChange(t *testing.T) {
 	for name, stages := range map[string]bool{"nothing staged": false, "an enrollment staged": true} {

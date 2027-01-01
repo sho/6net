@@ -3,6 +3,7 @@ package supervise
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -391,6 +392,32 @@ func TestAStepThatFailsInAnInstallThatStopsNothingLeavesTheService(t *testing.T)
 			if strings.HasPrefix(line, "systemctl") || strings.HasPrefix(line, "launchctl boot") || strings.HasPrefix(line, "launchctl kick") {
 				t.Errorf("%s: ran %q", goos, line)
 			}
+		}
+	}
+}
+
+// Such an install holds no directory, so the one by its name is looked at once
+// more before the step is given it: not one a link leads to, and not one that is
+// not the daemon's account's to have.
+func TestTheStepIsGivenNoOtherDirectoryWhereNothingIsStopped(t *testing.T) {
+	for name, link := range map[string]bool{"a link": true, "a third account's": false} {
+		for _, iface := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, interface %t", name, iface), func(t *testing.T) {
+				s := again(t, "linux", iface, false)
+				e, had := elsewhere(t, s.opts.StateDir, link), read(t, s.unit)
+				s.opts.handing = func(context.Context, Runner, string, string) error {
+					e.swap(t)
+					belongs(person, e.now())
+					return nil
+				}
+				err := Install(t.Context(), s.opts, s.runner)
+				if err == nil || !link && !errors.Is(err, ErrUntrustedDirectory) {
+					t.Errorf("Install = %v, want it refused", err)
+				}
+				if len(s.calls) != 0 || read(t, s.unit) != had {
+					t.Errorf("the step was told %+v, or the unit was written", s.calls)
+				}
+			})
 		}
 	}
 }

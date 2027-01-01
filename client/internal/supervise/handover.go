@@ -46,10 +46,11 @@ func PrepareDirectories(ctx context.Context, opts Options, runner Runner) error 
 	if err != nil {
 		return err
 	}
-	line, err := opts.leftToTheInstall(ctx, c)
+	line, letGo, err := opts.leftToTheInstall(c)
 	if err != nil {
 		return err
 	}
+	defer letGo()
 	if line != "" {
 		io.WriteString(opts.Out, line)
 		return opts.makeLogDir(ctx, p)
@@ -63,30 +64,34 @@ func PrepareDirectories(ctx context.Context, opts Options, runner Runner) error 
 // It leaves one that root is to have, and for the service user one that root's
 // daemon has run on, or runs on now: a daemon that has only just started holds
 // the directory and has written nothing in it. A directory that root made for
-// the service user, with an enrollment in it or nothing, it gives.
-func (o Options) leftToTheInstall(ctx context.Context, c change) (string, error) {
+// the service user, with an enrollment in it or nothing, it gives, and so it
+// does what root wrote beside the state of that account's own daemon.
+//
+// A directory of root's that it gives is held until letGo, so that root's daemon
+// does not start on it in between.
+func (o Options) leftToTheInstall(c change) (line string, letGo func(), err error) {
+	letGo = func() {}
 	if !c.gives {
-		return "", nil
+		return "", letGo, nil
 	}
 	info, err := os.Lstat(o.StateDir)
 	if err != nil {
-		return "", fmt.Errorf("supervise: reading %s: %w", o.StateDir, err)
+		return "", letGo, fmt.Errorf("supervise: reading %s: %w", o.StateDir, err)
 	}
 	top := true
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		top = (o.looks().owner(o.StateDir, st.Uid) == 0) != o.Interface
 	}
 	held := ""
-	if !o.Interface && c.from == "" {
+	if !o.Interface && c.from != rootsName {
 		if !top {
-			return "", nil
+			return "", letGo, nil
 		}
-		free, err := state.Unoccupied(o.StateDir)
-		if err != nil {
-			return "", fmt.Errorf("supervise: asking whether the state directory is free: %w", err)
-		}
-		if free {
-			return "", nil
+		switch _, free, err := state.OccupyNamed(o.StateDir); {
+		case err == nil:
+			return "", free, nil
+		case !errors.Is(err, state.ErrBusy):
+			return "", letGo, fmt.Errorf("supervise: taking the state directory before it is given: %w", err)
 		}
 		held = ", a program is running on it"
 	}
@@ -95,10 +100,10 @@ func (o Options) leftToTheInstall(ctx context.Context, c change) (string, error)
 		whose = "it is"
 	}
 	if o.Interface {
-		from = o.daemonsAccount(ctx).name
+		from = o.Product.Resolve().ServiceUser
 	}
 	return fmt.Sprintf("left %s to the install: %s %s's%s, and is given to %s with the daemon stopped\n",
-		terminal.Text(o.StateDir), whose, accountNamed(from), held, c.account()), nil
+		terminal.Text(o.StateDir), whose, accountNamed(from), held, c.account()), letGo, nil
 }
 
 // makeDirectories makes the directories that are missing, the state directory
@@ -132,14 +137,15 @@ func (o Options) makeStateDir(ctx context.Context, runner Runner, p platform, ma
 }
 
 // mkStateDir makes the state directory where there is none, and the directories
-// above it that are missing. The one it makes has mode 0711 whatever the umask,
-// so that status.json in it can be opened by its name and nothing in it listed.
-// One that is there keeps the mode it has.
+// above it that are missing. Each that it makes has mode 0711 whatever the umask,
+// so that the daemon's account gets to the state directory, and status.json in it
+// can be opened by its name and nothing in it listed. One that is there keeps the
+// mode it has.
 func mkStateDir(dir string) error {
 	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
 		return os.MkdirAll(dir, 0o711) // There, or why it cannot be.
 	}
-	if err := os.MkdirAll(filepath.Dir(dir), 0o711); err != nil {
+	if err := mkStateDir(filepath.Dir(dir)); err != nil {
 		return err
 	}
 	switch err := os.Mkdir(dir, 0o711); {

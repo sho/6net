@@ -227,11 +227,14 @@ type (
 	// reaches the program's files through it (openat, fchownat and the like),
 	// and not by a path: what the path leads to can change under it.
 	//
-	// Going to root, the function looks for links and for files with another
-	// name before it gives root anything: the service user could make them until
-	// now. Going to the service user, that account can rename and replace what is
-	// in the directory by then: the function changes what it has opened, and
-	// follows no link.
+	// A process of the service user's that is not the service's may be running all
+	// the while, and what the program keeps in the directory is that account's to
+	// change until the function has given it. Going to root, the function gives a
+	// directory of its own first, and then looks in it for links and for files with
+	// another name, which are not given. Going to the service user, that account can
+	// rename and replace what is in the state directory by then. Either way the
+	// function changes what it has opened, follows no link, and gives no file that
+	// has another name.
 	//
 	// Where Stopped is true the function has two minutes, on a context that does
 	// not end with the caller's. Otherwise the context is the caller's. An error
