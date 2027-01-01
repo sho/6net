@@ -36,7 +36,8 @@ config :logger, :default_formatter,
 config :phoenix, :json_library, Jason
 
 # Never written to a log: a node's credential, which a tenant sends to be
-# checked (`POST /api/v1/nodes/:node_id/verify-credential`).
+# checked (`POST /api/v1/nodes/:node_id/verify-credential` and
+# `verify-released`).
 config :phoenix, :filter_parameters, ["password", "credential"]
 
 # Background jobs. Every network job runs on `overlay`; `maintenance` takes

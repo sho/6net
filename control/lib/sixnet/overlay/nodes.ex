@@ -15,6 +15,23 @@ defmodule Sixnet.Overlay.Nodes do
   and only when no other tenant has it does it become `revoke/3`, which ends
   the node itself.
 
+  ## What outlives a node
+
+  A node's row, its `node_credential_hash` and every claim there has been on it
+  stay for good once the node has ended, and so do its events, which the three
+  are rebuilt from. `Sixnet.Api.Nodes.verify_released/3` is answered from them,
+  and nobody but this service has a hash to compare a credential with. **Anything
+  that removes old rows has to keep all of them**: without any one, a tenant's
+  node can never again be told that the tenant has it no more.
+
+  One thing in the code does not: `Sixnet.Release.rollback/2` past the migration
+  that made `node_claims` drops every claim and deletes the events that tell of
+  them. A foreign key would remove them too, with another row: deleting a
+  subject deletes the nodes it enrolled, each with every tenant's claim on it,
+  and its own claims on others, and deleting a network deletes its subjects.
+  Neither is ever deleted. A subject is marked removed
+  (`Sixnet.Subjects.remove/2`) and a network closed.
+
   ## A rebuild that cannot be written refuses, loudly
 
   `project/2` re-derives all three tables from the stream, and the stream can

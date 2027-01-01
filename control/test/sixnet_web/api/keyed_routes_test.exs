@@ -21,7 +21,11 @@ defmodule SixnetWeb.Api.KeyedRoutesTest do
 
   # Checking a credential or dry-run validating a policy changes nothing and
   # takes no key.
-  @unkeyed ["/nodes/:node_id/verify-credential", "/networks/:network_id/policy/validate"]
+  @unkeyed [
+    "/nodes/:node_id/verify-credential",
+    "/nodes/:node_id/verify-released",
+    "/networks/:network_id/policy/validate"
+  ]
 
   @routes for %{path: "/api/v1" <> path, verb: verb} <- SixnetWeb.Router.__routes__(),
               verb != :get and path not in @unkeyed,

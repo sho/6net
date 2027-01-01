@@ -1924,7 +1924,8 @@ such header included, is 422 `invalid_actor_role`, whatever the call.
 For an actor that reads:
 
 - Every call that changes something is 403 `read_only`. That is every `PUT`,
-  `POST` and `DELETE` but two, `POST /nodes/:node_id/verify-credential` and
+  `POST` and `DELETE` but three, `POST /nodes/:node_id/verify-credential`,
+  `POST /nodes/:node_id/verify-released` and
   `POST /networks/:id/policy/validate`, which change nothing. The call is
   refused before what it names is looked up, nothing is written, and an
   `Idempotency-Key` is neither used nor answered from.
@@ -1967,6 +1968,7 @@ node: its networks, its owner, its name for it.
 | `DELETE /api/v1/nodes/:node_id` | Takes it out of every network of the tenant's, with an optional `reason`. Safe to send again |
 | `PUT /api/v1/nodes/:node_id/claim-expiry` | Sets when the tenant's claim on a person's device lapses, or renews one that has: see [a claim that lapses](#a-claim-that-lapses) |
 | `POST /api/v1/nodes/:node_id/verify-credential` | Whether `credential`, in the body, is the node's: 200 `{"ok": true, "node_id", "name", "network_ids", "owner", "control_closed", "claim_expires_at", "claim_lapsed"}`, or 401 `invalid_credential` if it is wrong or missing or the node is revoked. It is not logged or stored, so an `Idempotency-Key` is ignored |
+| `POST /api/v1/nodes/:node_id/verify-released` | Whether `credential`, in the body, is the node's and the tenant has the node no more: 200 `{"node_id", "released": true}` once the tenant has let it go or it is revoked. That is about the calling tenant alone, and says nothing of any other. 401 `invalid_credential` if the credential is wrong or missing or the tenant still has the node, its claim lapsed or not, and 404 `not_found` for a node it never had. It admits nothing and changes nothing. It is not logged or stored, so an `Idempotency-Key` is ignored |
 | `GET /api/v1/resolve?address=` | Which node has an overlay address: `node_id`, `network_id`, `grant_id` and `status`. 422 `invalid` if it is not an IPv6 address, 404 if no node of the tenant's has it now |
 | `GET /api/v1/enrollments/:enrollment_id` | How far an enrolment got: `status`, `network_id`, the `node_id` that joined, and the `machine_id` or `person_id` it was for. Never the join material |
 | `DELETE /api/v1/enrollments/:enrollment_id` | Takes an enrolment back, whether or not a device has used it yet, with an optional `reason`: see [taking back an enrolment](#taking-back-an-enrolment) |
@@ -1976,6 +1978,11 @@ be served from: for a machine's node the machine's network, and for any other
 every network it has a place of its own in. A network it is in by a
 [link](../docs/policy.md#links-between-organisations) is not one of them. Its credential is still good, and whether to serve it is the
 client's decision.
+
+`verify-released` is answered from a node's row, the hash of its credential and
+the tenant's ended claim on it. All three are kept for good, and anything that
+ever removes old rows has to keep them. The one exception is rolling the schema
+back past the `node_claims` migration, which drops the claims.
 
 `presence` is `last_seen_at`, `local_addresses`, `relayed`, `home_derp`, `capver`
 and `connector_version`, as the node last reported them. Each is null, or an

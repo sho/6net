@@ -270,6 +270,9 @@ defmodule Sixnet.Api.Nodes do
 
   A node whose own networks are all closed is still who it says. `control_closed`
   is for the client to act on.
+
+  It is never a 2xx for a claim that is over. That a claim is over is
+  `verify_released/3`'s to say, and the two stay two calls.
   """
   @spec verify_credential(Tenant.t(), term(), term()) :: {:ok, map()} | error()
   def verify_credential(%Tenant{} = tenant, id, credential) do
@@ -289,6 +292,31 @@ defmodule Sixnet.Api.Nodes do
     do: Overlay.admit_node_credential(node, credential)
 
   defp admitted(_node, _missing), do: {:error, :bad_credential}
+
+  @doc """
+  Whether `credential` is the one the node holds and the tenant has the node no
+  more: its claim on it is over, because it let the node go or the node is
+  revoked. For a client that a node asks whether it is done with it.
+
+  A claim that has lapsed is not over, and nor is one made after an older one
+  ended. Anything but a yes is refused as `verify_credential/3` refuses it, and
+  so is the right credential of a node the tenant has: for a node's own
+  credential and a tenant that has or had the node, one of the two says yes and
+  the other does not.
+
+  It answers of the calling tenant's claim alone, admits nothing and changes
+  nothing. What it reads is to be kept for good (`Sixnet.Overlay.Nodes`, "What
+  outlives a node", which names the one exception).
+  """
+  @spec verify_released(Tenant.t(), term(), term()) :: {:ok, map()} | error()
+  def verify_released(%Tenant{} = tenant, id, credential) do
+    with {:ok, node} <- Lookup.past_node(tenant, id) do
+      # The credential first, so that a refusal costs the same whichever it is.
+      if Overlay.confirms_node_credential?(node, credential) and node.status == :revoked,
+        do: {:ok, %{node_id: node.id, released: true}},
+        else: {:error, :invalid_credential}
+    end
+  end
 
   @doc """
   The node an overlay address is, in which of the tenant's networks. Only an

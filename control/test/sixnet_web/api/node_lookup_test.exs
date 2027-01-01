@@ -10,11 +10,16 @@ defmodule SixnetWeb.Api.NodeLookupTest do
   import Sixnet.OverlayFixtures
   import SixnetWeb.ApiHelpers
 
+  alias Sixnet.Events.Event
   alias Sixnet.Idempotency.Key
+  alias Sixnet.Overlay.Credentials
   alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Repo
+  alias Sixnet.TracedCalls
 
   @report %{
     version: "0.4.1",
@@ -225,6 +230,14 @@ defmodule SixnetWeb.Api.NodeLookupTest do
       assert call!(ctx.owner, :post, ctx.path, 401, %{credential: ctx.secret}) == refused
     end
 
+    test "takes a body that is not JSON for one with no credential", ctx do
+      body = %{credential: ctx.secret}
+      plain = %{"content-type" => "text/plain"}
+      answer = call!(ctx.owner, :post, ctx.path, 401, body, plain)
+      assert answer == %{"error" => "invalid_credential"}
+      assert %{"ok" => true} = call!(ctx.owner, :post, ctx.path, 200, body)
+    end
+
     test "is not found for a node the tenant never had, whatever it holds", ctx do
       body = %{credential: ctx.secret}
       call!(ctx.stranger, :post, ctx.path, 404, body)
@@ -256,6 +269,306 @@ defmodule SixnetWeb.Api.NodeLookupTest do
       # Nor where some other line logs the parameters it was sent in.
       assert %{"credential" => "[FILTERED]"} =
                Phoenix.Logger.filter_values(%{"credential" => ctx.secret})
+    end
+  end
+
+  describe "POST /nodes/:node_id/verify-released" do
+    @refused {401, %{"error" => "invalid_credential"}}
+    @missing {404, %{"error" => "not_found"}}
+
+    setup ctx do
+      person = member!(ctx.owner, ctx.network)
+      laptop = node!(ctx.network, %{user_id: person})
+
+      %{
+        path: "/nodes/#{ctx.node}/verify-released",
+        secret: node_credential!(ctx.node),
+        person: person,
+        laptop: laptop,
+        laptop_secret: node_credential!(laptop)
+      }
+    end
+
+    defp ask(credential, route, node, body, query \\ "") do
+      conn = call(credential, :post, "/nodes/#{node}/#{route}#{query}", body)
+      {conn.status, Jason.decode!(conn.resp_body)}
+    end
+
+    defp released(node), do: {200, %{"node_id" => node, "released" => true}}
+
+    # What `verify-credential` and then `verify-released` answer a node's own
+    # credential. The first is never a 2xx for a claim that is over, so the
+    # second is a route of its own, and is not to be folded into the first.
+    @held {200, 401}
+    @over {401, 200}
+
+    defp statuses(ctx, node, secret) do
+      [credential, released] =
+        for route <- ["verify-credential", "verify-released"],
+            do: elem(ask(ctx.owner, route, node, %{credential: secret}), 0)
+
+      {credential, released}
+    end
+
+    defp expire!(ctx, at) do
+      body = %{expires_at: at, shorten: true}
+      call!(ctx.owner, :put, "/nodes/#{ctx.laptop}/claim-expiry", 200, body)
+    end
+
+    defp withdraw!(node, secret) do
+      assert %{"status" => "revoked"} =
+               build_conn()
+               |> put_req_header("content-type", "application/json")
+               |> post(
+                 "/overlay/self/revoke",
+                 Jason.encode!(%{node_id: node, credential: secret})
+               )
+               |> json_response(200)
+    end
+
+    # The statements `fun` sends, as their text.
+    defp statements(fun) do
+      test = self()
+      handler = {__MODULE__, make_ref()}
+
+      :telemetry.attach(
+        handler,
+        [:sixnet, :repo, :query],
+        fn _event, _measured, %{query: query}, _config ->
+          if self() == test, do: send(test, {handler, query})
+        end,
+        nil
+      )
+
+      result = fun.()
+      :telemetry.detach(handler)
+      {result, sent(handler, [])}
+    end
+
+    defp sent(handler, queries) do
+      receive do
+        {^handler, query} -> sent(handler, [query | queries])
+      after
+        0 -> Enum.reverse(queries)
+      end
+    end
+
+    test "says a node the tenant let go is released, for its own credential", ctx do
+      body = %{credential: ctx.secret}
+      assert ask(ctx.owner, "verify-released", ctx.node, body) == @refused
+      call!(ctx.owner, :delete, "/nodes/#{ctx.node}", 200)
+
+      for _twice <- 1..2,
+          do: assert(ask(ctx.owner, "verify-released", ctx.node, body) == released(ctx.node))
+    end
+
+    test "says so to a leave asked again after its answer was lost, which ends as it did", ctx do
+      body = %{credential: ctx.secret}
+      path = "/nodes/#{ctx.node}"
+      answer = call!(ctx.owner, :delete, path, 200)
+      assert answer["status"] == "revoked"
+
+      assert ask(ctx.owner, "verify-credential", ctx.node, body) == @refused
+      assert ask(ctx.owner, "verify-released", ctx.node, body) == released(ctx.node)
+      assert call!(ctx.owner, :delete, path, 200) == answer
+      assert ask(ctx.owner, "verify-released", ctx.node, body) == released(ctx.node)
+    end
+
+    # What a yes is read from: `Sixnet.Overlay.Nodes`, "What outlives a node".
+    for how <- [:let_go, :out_of_network, :withdrew, :machine_removed, :member_left, :person_gone] do
+      test "says so however it ended, and its row, hash and ended claim are kept: #{how}", ctx do
+        {node, secret} =
+          case unquote(how) do
+            how when how in [:member_left, :person_gone] -> {ctx.laptop, ctx.laptop_secret}
+            _a_machines -> {ctx.node, ctx.secret}
+          end
+
+        base = "/networks/#{ctx.network}"
+
+        case unquote(how) do
+          :let_go -> call!(ctx.owner, :delete, "/nodes/#{node}", 200)
+          :out_of_network -> call!(ctx.owner, :delete, "#{base}/nodes/#{node}", 200)
+          :withdrew -> withdraw!(node, secret)
+          :machine_removed -> call!(ctx.owner, :delete, "#{base}/subjects/#{ctx.machine}", 200)
+          :member_left -> call!(ctx.owner, :delete, "#{base}/members/#{ctx.person}", 200)
+          :person_gone -> call!(ctx.owner, :delete, "/people/#{ctx.person}", 200)
+        end
+
+        # The call that ended it has ended the claim: no job is waited for.
+        assert ask(ctx.owner, "verify-released", node, %{credential: secret}) == released(node)
+        Oban.drain_queue(queue: :overlay, with_recursion: true, with_safety: false)
+
+        assert ask(ctx.owner, "verify-released", node, %{credential: secret}) == released(node)
+        assert statuses(ctx, node, secret) == @over
+        assert %Node{status: :revoked, node_credential_hash: hash} = Repo.get!(Node, node)
+        assert hash == Credentials.hash(secret)
+        assert [%NodeClaim{ended_at: %DateTime{}}] = Repo.all_by(NodeClaim, node_id: node)
+      end
+    end
+
+    test "one of the two says yes to a node's own credential, and never both", ctx do
+      statuses = fn -> statuses(ctx, ctx.laptop, ctx.laptop_secret) end
+      assert statuses.() == @held
+
+      # Lapsed and not renewed, it is the tenant's still.
+      past = DateTime.utc_now() |> DateTime.add(-60) |> DateTime.to_iso8601()
+      assert %{"claim_lapsed" => true} = expire!(ctx, past)
+      body = %{credential: ctx.laptop_secret}
+
+      assert {200, %{"ok" => true, "claim_lapsed" => true}} =
+               ask(ctx.owner, "verify-credential", ctx.laptop, body)
+
+      assert ask(ctx.owner, "verify-released", ctx.laptop, body) == @refused
+
+      assert %{"claim_lapsed" => false} = expire!(ctx, in_an_hour())
+      assert statuses.() == @held
+
+      close!(ctx, ctx.network)
+      assert statuses.() == @held
+
+      expire!(ctx, past)
+      call!(ctx.owner, :delete, "/nodes/#{ctx.laptop}", 200)
+      assert statuses.() == @over
+
+      assert statuses(ctx, ctx.node, ctx.secret) == @held
+      withdraw!(ctx.node, ctx.secret)
+      assert statuses(ctx, ctx.node, ctx.secret) == @over
+    end
+
+    test "refuses what verify-credential refuses, in the same words", ctx do
+      bare = machine_node!(ctx.owner, ctx.network)
+      gone = machine_node!(ctx.owner, ctx.network)
+      gone_secret = node_credential!(gone)
+      gone_bare = machine_node!(ctx.owner, ctx.network)
+      for id <- [gone, gone_bare], do: call!(ctx.owner, :delete, "/nodes/#{id}", 200)
+
+      both = fn credential, node, body, query ->
+        for route <- ["verify-credential", "verify-released"],
+            do: ask(credential, route, node, body, query)
+      end
+
+      for {node, secret} <- [{ctx.node, ctx.secret}, {gone, gone_secret}, {bare, ""}] do
+        for body <- [
+              %{credential: ctx.laptop_secret},
+              %{credential: secret <> "x"},
+              %{credential: String.duplicate("a", 513)},
+              %{credential: ""},
+              %{credential: nil},
+              %{credential: [secret]},
+              %{credential: %{value: secret}},
+              %{}
+            ],
+            do: assert({body, both.(ctx.owner, node, body, "")} == {body, [@refused, @refused]})
+
+        query = "?" <> URI.encode_query(credential: secret)
+        assert both.(ctx.owner, node, %{}, query) == [@refused, @refused]
+      end
+
+      # Nothing matches a node never issued one, before or after it is let go.
+      for node <- [bare, gone_bare] do
+        body = %{credential: ctx.secret}
+        assert both.(ctx.owner, node, body, "") == [@refused, @refused]
+      end
+
+      # Nodes the tenant never had, whatever they hold and whoever let them go.
+      for {credential, node, secret} <- [
+            {ctx.stranger, ctx.node, ctx.secret},
+            {ctx.stranger, gone, gone_secret},
+            {ctx.owner, ctx.gateway, ctx.secret},
+            {ctx.owner, UUIDv7.generate(), ctx.secret},
+            {ctx.owner, "x", ctx.secret}
+          ],
+          do: assert(both.(credential, node, %{credential: secret}, "") == [@missing, @missing])
+    end
+
+    test "compares the credential once, whether the tenant has the node or not", ctx do
+      gone = machine_node!(ctx.owner, ctx.network)
+      gone_secret = node_credential!(gone)
+      call!(ctx.owner, :delete, "/nodes/#{gone}", 200)
+
+      for {node, secret, status} <- [
+            {ctx.node, ctx.secret, 401},
+            {ctx.node, "wrong", 401},
+            {gone, "wrong", 401},
+            {gone, gone_secret, 200}
+          ] do
+        compared =
+          TracedCalls.during([{Credentials, :confirms?, 2}], fn ->
+            assert {^status, _answer} =
+                     ask(ctx.owner, "verify-released", node, %{credential: secret})
+          end)
+
+        assert length(compared) == 1
+      end
+    end
+
+    test "takes a body that is not JSON for one with no credential", ctx do
+      call!(ctx.owner, :delete, "/nodes/#{ctx.node}", 200)
+      body = %{credential: ctx.secret}
+      plain = %{"content-type" => "text/plain"}
+      answer = call!(ctx.owner, :post, ctx.path, 401, body, plain)
+      assert {401, answer} == @refused
+      assert ask(ctx.owner, "verify-released", ctx.node, body) == released(ctx.node)
+    end
+
+    test "looks a node it does not find up as verify-credential does, and no further", ctx do
+      asked = fn credential, route, node ->
+        {answer, statements} =
+          statements(fn -> ask(credential, route, node, %{credential: ctx.secret}) end)
+
+        assert answer == @missing
+        statements
+      end
+
+      unknown = asked.(ctx.owner, "verify-credential", UUIDv7.generate())
+      assert unknown != []
+
+      for {credential, node} <- [
+            {ctx.owner, UUIDv7.generate()},
+            {ctx.owner, ctx.gateway},
+            {ctx.stranger, ctx.node}
+          ],
+          do: assert(asked.(credential, "verify-released", node) == unknown)
+
+      assert asked.(ctx.owner, "verify-released", "x") ==
+               asked.(ctx.owner, "verify-credential", "x")
+    end
+
+    test "changes nothing, and leaves no trace of the credential", ctx do
+      level = Logger.level()
+      on_exit(fn -> Logger.configure(level: level) end)
+      call!(ctx.owner, :delete, "/nodes/#{ctx.node}", 200)
+      rows = fn -> for table <- [Event, NodeEvent, Node, NodeClaim], do: Repo.all(table) end
+      before = rows.()
+      Logger.configure(level: :debug)
+
+      {log, statements} =
+        statements(fn ->
+          capture_log(fn ->
+            for {secret, status} <- [{ctx.secret, 200}, {"wrong-" <> ctx.secret, 401}],
+                headers <- [%{}, %{"idempotency-key" => "one"}] do
+              conn = call(ctx.owner, :post, ctx.path, %{credential: secret}, headers)
+              assert conn.status == status
+              refute conn.resp_body =~ ctx.secret
+              assert get_resp_header(conn, "idempotency-replayed") == []
+              assert get_resp_header(conn, "cache-control") == ["no-store"]
+            end
+          end)
+        end)
+
+      Logger.configure(level: level)
+      assert log =~ "verify-released"
+      refute log =~ ctx.secret
+      refute log =~ "Parameters:"
+      assert statements != []
+
+      for statement <- statements do
+        assert statement =~ ~r/\ASELECT /
+        refute statement =~ ~r/advisory|FOR (NO KEY )?(UPDATE|SHARE)/i
+      end
+
+      assert rows.() == before
+      assert Repo.aggregate(Key, :count) == 0
     end
   end
 

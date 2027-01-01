@@ -27,6 +27,7 @@ defmodule SixnetWeb.Api.ActorRoleTest do
   # What changes nothing though it is not a `GET`.
   @readings [
     {:post, "/nodes/:node_id/verify-credential"},
+    {:post, "/nodes/:node_id/verify-released"},
     {:post, "/networks/:network_id/policy/validate"}
   ]
 
@@ -201,6 +202,12 @@ defmodule SixnetWeb.Api.ActorRoleTest do
       body = %{credential: node_credential!(node)}
       path = "/nodes/#{node}/verify-credential"
       assert %{"ok" => true} = call!(ctx.credential, :post, path, 200, body, as(ctx, @reads))
+
+      call!(ctx.credential, :delete, "/nodes/#{node}", 200)
+      path = "/nodes/#{node}/verify-released"
+
+      assert %{"released" => true} =
+               call!(ctx.credential, :post, path, 200, body, as(ctx, @reads))
     end
 
     test "is refused by the role and not by who it is", ctx do
