@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -308,6 +309,12 @@ func up(ctx context.Context, opts Options) (*Node, error) {
 	ctx, stop := untilClosed(ctx, revoked.ch)
 	cancel := func() { stop(nil) }
 	defer cancel()
+	// The watcher below is a request the node makes of itself, and a close waits
+	// for those: it is ended first.
+	giveUp := func() {
+		cancel()
+		closeServer(srv)
+	}
 
 	// Armed on a REJOIN only. On a first join the backend passes through
 	// NeedsLogin briefly while the auth key is presented (tsnet says so itself
@@ -318,7 +325,7 @@ func up(ctx context.Context, opts Options) (*Node, error) {
 	if opts.AuthKey == "" {
 		watched, err := watchForLogin(ctx, srv, cancel)
 		if err != nil {
-			closeServer(srv)
+			giveUp()
 			return nil, fmt.Errorf("tsnode: joining %s: %w", opts.ControlURL, err)
 		}
 		refused = watched
@@ -337,7 +344,7 @@ func up(ctx context.Context, opts Options) (*Node, error) {
 		_, err = srv.Up(ctx)
 	}
 	if err != nil {
-		closeServer(srv)
+		giveUp()
 
 		// The channel is closed before the context is cancelled, so an Up that
 		// ended because of the watcher always finds it closed here.
@@ -370,7 +377,7 @@ func up(ctx context.Context, opts Options) (*Node, error) {
 
 	node, err := New(srv)
 	if err != nil {
-		closeServer(srv)
+		giveUp()
 		return nil, err
 	}
 	node.close = func() { closeServer(srv) }
@@ -381,11 +388,16 @@ func up(ctx context.Context, opts Options) (*Node, error) {
 }
 
 // startOwn starts srv, and has the client that everything here asks the node
-// with (WhoIs, its status, its notifications) send no credentials.
+// with (WhoIs, its status, its notifications) send no credentials and keep no
+// connection.
 //
 // That client reaches the node inside this process, where nobody asks for any.
 // On macOS it would look for those of the Tailscale app before every request:
 // it runs lsof for them, one request at a time.
+//
+// Each request has a connection of its own, which ends with it. The server's close
+// waits for a connection that has not been used yet, and a client that keeps
+// connections can have one of those at any time.
 //
 // It is one client for the whole server, so this comes before its first request.
 func startOwn(srv *tsnet.Server) error {
@@ -394,6 +406,7 @@ func startOwn(srv *tsnet.Server) error {
 		return fmt.Errorf("starting the node: %w", err)
 	}
 	client.OmitAuth = true
+	client.Transport = &http.Transport{DialContext: client.Dial, DisableKeepAlives: true}
 	return nil
 }
 
