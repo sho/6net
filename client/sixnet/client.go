@@ -275,7 +275,9 @@ func (c Client) Stage(e Enrollment) error {
 
 // sameEnrollment says whether two enrollments are one, however each is written: an
 // install to root writes what it keeps in its own form (enroll.KeptEnrollment), the
-// control server's address among it.
+// control server's address among it. That form has no origin, and the daemon acts on
+// it, so it is compared as it is: one that is kept without its origin is not the one
+// that is offered with it.
 func sameEnrollment(a, b Enrollment) bool {
 	if a == b {
 		return true

@@ -152,7 +152,7 @@ func plain(s string, max int) bool {
 }
 
 // keptHead is head written the one way there is for the control server it names
-// (sameHead). The engine takes a scheme in lower case only.
+// (sameHead). The engine takes http in lower case only.
 func keptHead(head string) (string, error) {
 	head = canonical(head)
 	at, err := url.Parse(head)
