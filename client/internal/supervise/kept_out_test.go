@@ -209,6 +209,41 @@ func TestAnInstallWhoseDaemonIsKeptOutNamesTheCopyThatIsLeftToo(t *testing.T) {
 	says(t, err, "process 20, of uid 998, holds the lock", "clearing the enrollment from "+opts.SourceStateDir, "is a second copy")
 }
 
+// An install that is refused before it writes anything, for a directory that is held
+// with no process of the service, says who has it where the table names anyone.
+func TestTheRefusalOfAHeldDirectoryNamesWhoHasIt(t *testing.T) {
+	const before, after = "It is not the installed service, which has no process running. ", "Nothing of the installation was written, and nothing was stopped"
+	for name, c := range map[string]struct {
+		unit bool
+		pids []int
+		want string
+	}{
+		"nobody, and no unit": {want: before + after},
+		"one, and no unit":    {pids: []int{4321}, want: before + "The system's lock table names process 4321 as what took its lock. " + after},
+		"one, and a unit":     {unit: true, pids: []int{4321}, want: before + "The system's lock table names process 4321 as what took its lock. " + after},
+		"two, and a unit":     {unit: true, pids: []int{4321, 7}, want: before + "The system's lock table names process 4321 and process 7 as what took its lock. " + after},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts := options(t, "linux")
+			if c.unit {
+				writeUnit(t, opts, unitOf(opts))
+			}
+			asked := 0
+			opts.Show = saysRunning("inactive", "0", &asked)
+			opts.Holders = func(string) []int { return c.pids }
+			seedEnrollment(t, opts.SourceStateDir)
+			release, err := state.Occupy(opts.StateDir)
+			must(t, err)
+			defer release()
+			err = Install(t.Context(), opts, &stepped{fakeRunner: &fakeRunner{}})
+			if !errors.Is(err, state.ErrBusy) {
+				t.Errorf("Install = %v", err)
+			}
+			says(t, err, c.want)
+		})
+	}
+}
+
 // What it says of each.
 func TestWhatAnInstallWhoseDaemonIsKeptOutSays(t *testing.T) {
 	one := KeptOutHolder{PID: 4321, UID: 998, Command: "na\x1bme"}

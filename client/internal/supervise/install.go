@@ -2143,10 +2143,19 @@ func (o Options) heldAndUnasked(err error) error {
 }
 
 // heldByAnother is the refusal for a directory that is held while the
-// installed service has no process.
+// installed service has no process. It names who the lock table says took the
+// lock, where it names anyone.
 func (o Options) heldByAnother() error {
-	return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. It is not the installed service, which has no process running. %s. Run install again once the directory is free",
-		o.StateDir, state.ErrBusy, nothingInstalled))
+	var who []string
+	for _, h := range o.holders(o.StateDir) {
+		who = append(who, holderNamed(h).String())
+	}
+	took := ""
+	if len(who) > 0 {
+		took = "The system's lock table names " + strings.Join(who, " and ") + " as what took its lock. "
+	}
+	return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. It is not the installed service, which has no process running. %s%s. Run install again once the directory is free",
+		o.StateDir, state.ErrBusy, took, nothingInstalled))
 }
 
 // asksForDaemon says whether systemd can be asked for the process of the

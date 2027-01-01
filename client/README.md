@@ -2011,7 +2011,9 @@ has no such table, and an install there does not look.
 
 A program that embeds the client gets a `supervise.KeptOutError` from
 `supervise.Install` (`errors.As`), with the processes in `Holders`. It is not
-`state.ErrBusy`, which is an install that changed nothing.
+`state.ErrBusy`, which is an install that changed nothing. An install that is
+refused as busy because something else has the directory, while the service has no
+process, names the process too, where the table does.
 
 `logout` takes the lock before it asks the account, so one that ends busy
 has asked the account nothing and removed nothing, here or there: run it

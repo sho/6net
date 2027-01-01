@@ -2,6 +2,7 @@ package supervise
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"strconv"
@@ -53,6 +54,21 @@ func TestNoDaemonIsBusyForTheCheck(t *testing.T) {
 	if n := <-came; n < 10 || looks < 10 {
 		t.Errorf("%d came, beside %d looks", n, looks)
 	}
+}
+
+// The refusal before anything is written names the process, as the system knows it.
+func TestTheRefusalOfAHeldDirectoryIsReadFromTheLockTable(t *testing.T) {
+	opts := options(t, "linux")
+	asked := 0
+	opts.Show = saysRunning("inactive", "0", &asked)
+	seedEnrollment(t, opts.SourceStateDir)
+	release, err := state.Occupy(opts.StateDir)
+	must(t, err)
+	defer release()
+	name, err := os.ReadFile("/proc/self/comm")
+	must(t, err)
+	err = Install(t.Context(), opts, &stepped{fakeRunner: &fakeRunner{}})
+	says(t, err, fmt.Sprintf("names process %d (%s), of uid %d, as what took its lock. ", os.Getpid(), strings.TrimSpace(string(name)), os.Getuid()))
 }
 
 // restarts is how often systemd has started the service again.
