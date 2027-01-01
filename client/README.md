@@ -1673,6 +1673,10 @@ unit as they were, and starts the service again if it stopped it. One that fails
 after that leaves the service stopped, and the same install run again goes on
 from there.
 
+What is another program's in the directory, and cannot be given to root (on a
+file system that is read-only, or marked so that nothing may change it), is left,
+with a line that says so.
+
 The log directory is never refused, since the daemon's output goes to the
 journal. One that is there is left as it is. One the install makes belongs to
 the account the daemon runs as, and one made for the service user has mode 0755

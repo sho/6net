@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/signal"
+	"syscall"
 
 	"github.com/sho/6net/client/internal/terminal"
 	"github.com/sho/6net/client/sixnet"
@@ -12,7 +14,13 @@ import (
 
 // installService installs the machine's service. A test stands in one that
 // answers as the library does.
+//
+// Stopping the daemon can end the session this command was typed in, when that
+// session arrives over the overlay, and the install has the service to start
+// after it. So neither a hangup nor a closed pipe ends it, as with an uninstall
+// (uninstallService).
 var installService = func(ctx context.Context, svc sixnet.Service, placeBinary string) error {
+	signal.Ignore(syscall.SIGHUP, syscall.SIGPIPE)
 	return svc.Install(ctx, placeBinary)
 }
 

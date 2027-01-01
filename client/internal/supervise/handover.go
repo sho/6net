@@ -12,6 +12,7 @@ import (
 	"os/user"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"syscall"
 
@@ -487,7 +488,7 @@ func (o Options) handOver(ctx context.Context, runner Runner, p platform, held *
 // where there is none.
 func (o Options) toGive(ctx context.Context, runner Runner, held *os.File) (giving, *os.File, error) {
 	l, d := o.looks(), o.daemonsAccount(ctx)
-	g := giving{l: l, d: d, to: d.name, out: o.Out, told: o.told, so: &soFar{}}
+	g := giving{l: l, d: d, to: d.name, out: o.Out, told: o.told, so: &soFar{}, top: o.StateDir}
 	if d.root {
 		g.to = "root"
 	}
@@ -538,11 +539,19 @@ type taking struct {
 	dir *os.File
 	// from says the directory was the service user's until it was taken.
 	from bool
+	// lock is the directory's lock file, open, where that was the service user's
+	// too and was taken with it.
+	lock *os.File
 }
 
 // take has root take the state directory and nothing in it, and looks at it
 // again. From there on the service user can put nothing else in the place of
 // what is looked at. Nil is a directory that is not there.
+//
+// The lock file goes first. In root's directory one that is the service user's
+// is refused (state.LockFileError), and an install that is run again asks for
+// the lock before anything: stopped between the two, this one would leave a
+// directory that no install takes.
 //
 // An error leaves the directory whose it was, or says that it does not
 // (notGivenBack).
@@ -553,7 +562,10 @@ func (o Options) take(ctx context.Context, runner Runner, held *os.File) (*takin
 	}
 	t := &taking{g: g, dir: dir}
 	if t.from, err = g.changes(dir); err == nil && t.from {
-		if err = g.give(dir); err != nil {
+		if t.lock, err = g.lockFile(dir); err == nil {
+			err = g.give(dir)
+		}
+		if err != nil {
 			t.from = false // It is the service user's still.
 		}
 	}
@@ -574,13 +586,17 @@ func (o Options) take(ctx context.Context, runner Runner, held *os.File) (*takin
 // account's, so that the next look is told whose it was and asks the same of
 // what is in it.
 func (t *taking) back() error {
-	if !t.from {
-		return nil
-	}
 	back := t.g
 	back.uid, back.gid = t.g.d.uid, t.g.d.gid
-	if err := back.give(t.dir); err != nil {
-		return &notGivenBack{err}
+	if t.from {
+		if err := back.give(t.dir); err != nil {
+			return &notGivenBack{err}
+		}
+	}
+	if t.lock != nil {
+		if err := back.give(t.lock); err != nil {
+			return &notGivenBack{err}
+		}
 	}
 	return nil
 }
@@ -598,11 +614,20 @@ func (e *notGivenBack) Unwrap() error { return e.err }
 // goes back.
 //
 // A directory in it that was the service user's is root's once it is given, so
-// the daemon's names are looked at after as well.
+// the daemon's names are looked at after as well. And all of them are root's by
+// then, or it is an error: a file that had a second name as it was given was
+// left, and may have one name by the time it is looked at.
 func (t *taking) finish() error {
 	err := t.g.below(t.dir)
 	if err == nil {
 		err = t.g.l.daemonsNames(t.dir, t.g.d, t.from)
+	}
+	if err == nil {
+		var at string
+		var uid uint32
+		if at, uid, err = state.NotRoots(t.dir, t.g.l.owner); err == nil && at != "" {
+			err = &notRoots{at, fmt.Sprintf("it is owned by uid %d still, and not by root", uid)}
+		}
 	}
 	t.g.leftMore()
 	if err == nil {
@@ -614,7 +639,36 @@ func (t *taking) finish() error {
 	return t.g.failed(t.g.partWay(err))
 }
 
-func (t *taking) close() { t.dir.Close() }
+func (t *taking) close() {
+	t.dir.Close()
+	if t.lock != nil {
+		t.lock.Close()
+	}
+}
+
+// lockFile gives the lock file in the open state directory dir, where it is the
+// service user's, and answers it, open. Anything else by that name is for the
+// look that comes after.
+func (g giving) lockFile(dir *os.File) (*os.File, error) {
+	f, err := openToGive(dir, state.LockFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err = fstat(f, &st); err == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && st.Nlink == 1 {
+		var changes bool
+		if changes, err = g.given(g.l.owner(f.Name(), st.Uid)); err == nil && changes {
+			if err = g.give(f); err == nil {
+				return f, nil
+			}
+		}
+	}
+	f.Close()
+	return nil, err
+}
 
 // sortedGiving is sorted for what came up while the directory was given: a
 // path that is refused is said as the look says it, and anything else is the
@@ -636,6 +690,11 @@ type giving struct {
 	// told is every line said so far (left).
 	told map[string]bool
 	so   *soFar
+	// top is the state directory, and others says that what is given is by a
+	// name in it that is another program's. Where root cannot be given that, it
+	// is left and said, and the daemon is not kept down for it.
+	top    string
+	others bool
 }
 
 // soFar is what a giving has come to.
@@ -723,11 +782,27 @@ func (g giving) below(dir *os.File) error {
 		return err
 	}
 	for _, name := range names {
-		if err := g.entry(dir, name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		g := g
+		if g.top == dir.Name() {
+			g.others = name != state.TSNetDir && !slices.Contains(state.Names(), name)
+		}
+		err := g.entry(dir, name)
+		if g.others && g.d.root && cannotBeGiven(err) {
+			g.left(path.Join(dir.Name(), name), fmt.Sprintf("it, or something in it, cannot be given (%v)", err))
+			continue
+		}
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 	}
 	return nil
+}
+
+// cannotBeGiven reports whether err is the system letting nobody give a thing:
+// it is on a file system that is read-only or that has its own word on owners,
+// or is marked so that nothing may change it.
+func cannotBeGiven(err error) bool {
+	return errors.Is(err, unix.EROFS) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES)
 }
 
 // entry gives what is by name in the open directory in. A name that is gone by

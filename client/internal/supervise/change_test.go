@@ -467,8 +467,8 @@ func TestAChangeThatFailsPartWayIsFinishedByTheNextInstall(t *testing.T) {
 			if os.Geteuid() == 0 {
 				t.Skip("root writes wherever it likes")
 			}
-			must(t, os.Chmod(m.unit, 0o400))
-			return func() { must(t, os.Chmod(m.unit, 0o644)) }
+			must(t, os.Chmod(filepath.Dir(m.unit), 0o500))
+			return func() { must(t, os.Chmod(filepath.Dir(m.unit), 0o755)) }
 		},
 		"systemd does not read it": fails("systemctl daemon-reload"),
 		"the start fails":          fails("systemctl enable --now 6net-connector"),
@@ -558,6 +558,44 @@ func TestPrepareDirectoriesLeavesAChangeToTheInstall(t *testing.T) {
 			}
 			if info, err := os.Stat(m.opts.LogDir); err != nil || !info.IsDir() {
 				t.Errorf("the log directory: %v, %v", info, err)
+			}
+		})
+	}
+}
+
+// Once the identity is being discarded, nothing starts the daemon that had it:
+// not where the discard stops part of the way, and not where the enrollment that
+// was to take its place cannot be staged.
+func TestAChangeStartsNothingOnceTheIdentityIsBeingDiscarded(t *testing.T) {
+	for name, how := range map[string]func(t *testing.T, m *changing){
+		"part of it cannot be discarded": func(t *testing.T, m *changing) {
+			// The engine's directory goes before it.
+			beforeDiscard = func() {
+				must(t, os.MkdirAll(filepath.Join(m.opts.StateDir, "claims.json", "in the way"), 0o700))
+			}
+			t.Cleanup(func() { beforeDiscard = nil })
+		},
+		"the enrollment cannot be staged": func(t *testing.T, m *changing) {
+			beforeStaging = func() {
+				must(t, os.MkdirAll(filepath.Join(m.opts.StateDir, "enrollment.json", "in the way"), 0o700))
+			}
+			t.Cleanup(func() { beforeStaging = nil })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := changes(t)
+			m.stages(t)
+			how(t, m)
+			err := Install(t.Context(), m.opts, m.runner)
+			if err == nil {
+				t.Fatal("Install passed: the test set up something else")
+			}
+			says(t, err, "io.6net.connector is left stopped")
+			if got := m.runner.argv(); wasRun(m.runner, m.c.resume) || wasRun(m.runner, m.c.start) {
+				t.Errorf("the service was started: %q", got)
+			}
+			if got := read(t, m.unit); got != m.had {
+				t.Errorf("the unit was written:\n%s", got)
 			}
 		})
 	}

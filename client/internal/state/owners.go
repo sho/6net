@@ -19,8 +19,10 @@ import (
 // own owner's. What is missing is nobody's. Any other name in the directory is
 // not this program's, and is not asked about.
 //
-// It is the one word on whether root's daemon may have the directory as it
-// stands. An install that runs the daemon as root gives root what is not.
+// Whose they are is all it answers. It says nothing of who may write to them, of
+// a file's other names, of where a link of root's leads, or of whether a thing is
+// the file or the directory the daemon wants there. An install asks those of its
+// own before it lets root's daemon have the directory.
 //
 // owner says whose the thing at a path is, from what the system says. Nil is
 // the system's own word, which is the only one a real machine ever wants.
