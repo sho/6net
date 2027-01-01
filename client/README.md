@@ -1728,7 +1728,9 @@ A program that embeds the client has the same by `CheckDirectories`, which only
 looks, and `PrepareDirectories`, which makes the two directories and gives them
 to the daemon's account without installing anything. It stops no daemon, so for a
 daemon that runs as root it leaves a directory that an install would stop the
-service for, and prints a line that says so.
+service for, and prints a line that says so. `GiveNames` gives the daemon's
+account files of the program's own in the state directory, which the other two
+and the install leave as they are: it is called after them, with the names.
 
 ### One program on a state directory
 
@@ -3553,7 +3555,7 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   only; consuming applications keep their own login/OAuth auth store separately.
 - `sixnet/supervise` — launchd/systemd installer (`Install`, `Uninstall`,
   `UnitInstalled`, `UnitIsInterface`, `CheckPlacement`, `CheckDirectories`,
-  `PrepareDirectories`) plus companion unit activation (`Activation`,
+  `PrepareDirectories`, `GiveNames`) plus companion unit activation (`Activation`,
   `Activate`). An `Install` by root whose daemon will run as root takes only a
   binary that root owns and nobody else can write, in directories of which the
   same is true all the way up, and is refused with `ErrUntrustedBinary`
@@ -3570,7 +3572,9 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   beforehand. `PrepareDirectories` makes the two directories and gives them to
   the daemon's account, as `Install` does, for a program that writes in them
   before it can install, and leaves to `Install` what root is given with the
-  daemon stopped. On macOS, what `Options.PlaceBinary` places, and what
+  daemon stopped. `GiveNames` gives that account, once the directory is its own,
+  what the program keeps there by names of its own, and answers what it left. On
+  macOS, what `Options.PlaceBinary` places, and what
   an uninstall of a `sixnet.Service` starts to clean up, is held to the running
   program's code signature, which works for a program built for one architecture
   that is not the main executable of an app bundle. A program of another kind is

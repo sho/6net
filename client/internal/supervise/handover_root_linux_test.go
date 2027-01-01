@@ -170,6 +170,52 @@ func TestRootGivesNothingOfAnotherPrograms(t *testing.T) {
 	}
 }
 
+// A caller's names are given in fact, and nothing else of its is.
+func TestRootGivesTheNamesOfACaller(t *testing.T) {
+	for _, iface := range []bool{true, false} {
+		t.Run(fmt.Sprintf("interface %t", iface), func(t *testing.T) {
+			opts, top := onLinux(t, iface)
+			opts.look = &rootsLook{top: opts.look.top, owner: func(_ string, uid uint32) uint32 { return uid }}
+			opts.handing = nil
+			names := append(aCallers(t, opts, top), OwnName{Name: "device"})
+			in := func(name string) string { return filepath.Join(opts.StateDir, name) }
+			must(t, unix.Mknod(in("device"), unix.S_IFCHR|0o600, int(unix.Mkdev(1, 3))))
+			from, to := [2]uint32{serviceUID, serviceGID}, [2]uint32{0, 0}
+			if !iface {
+				from, to = to, from
+			}
+			for _, path := range strings.Split(everything(t, opts.StateDir), "\n") {
+				must(t, os.Lchown(path, int(from[0]), int(from[1])))
+			}
+			must(t, os.Lchown(opts.StateDir, int(to[0]), int(to[1])))
+			must(t, os.Lchown(in("jobs/person"), person, person))
+			must(t, os.Lchown(in("jobs/theirs"), person, person))
+			outside := owner(t, top)
+
+			left, err := GiveNames(t.Context(), opts, names)
+			must(t, err)
+			slices.SortFunc(left, byPath)
+			want := append([]Left{{Path: "device", Why: LeftDevice, UID: from[0]}}, callersLeft(from[0])...)
+			if !slices.Equal(left, want) {
+				t.Errorf("left %+v\nwant %+v", left, want)
+			}
+			for _, name := range append(callersGiven, ".") {
+				if got := owner(t, in(name)); got != to {
+					t.Errorf("%s is %v's, want %v", name, got, to)
+				}
+			}
+			for _, name := range []string{"closed/inside", "unlisted", "unlisted/file", "jobs/theirs/file", "jobs/link", "jobs/second", "runner.json", "device", "status.json", "tailscale"} {
+				if got := owner(t, in(name)); got != from {
+					t.Errorf("%s is %v's, want it left %v's", name, got, from)
+				}
+			}
+			if got := owner(t, top); got != outside {
+				t.Errorf("where a link leads is %v's, and was %v's", got, outside)
+			}
+		})
+	}
+}
+
 // What is given is what was opened. With another directory put in the place of
 // the one that was looked at, by whoever can, the other one is not given.
 func TestRootGivesNothingThatTookTheDirectorysPlace(t *testing.T) {

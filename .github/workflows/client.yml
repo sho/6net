@@ -47,7 +47,7 @@ jobs:
           set -o pipefail
           go test -tags directories_root -exec sudo -count=1 -timeout 5m -v \
             -run '^TestRoot(Gives|Makes|Refuses)' ./internal/supervise | tee "$RUNNER_TEMP/directories.log"
-          for name in GivesTheStateDirectory GivesNothingOfAnotherPrograms GivesNothingThatTookTheDirectorysPlace GivesItselfTheServiceUsersDirectoryAtAnInstall MakesTheDirectoriesThatAreMissing RefusesAThirdAccountsStateFile RefusesALinkForTheEnginesDirectory; do
+          for name in GivesTheStateDirectory GivesNothingOfAnotherPrograms GivesTheNamesOfACaller GivesNothingThatTookTheDirectorysPlace GivesItselfTheServiceUsersDirectoryAtAnInstall MakesTheDirectoriesThatAreMissing RefusesAThirdAccountsStateFile RefusesALinkForTheEnginesDirectory; do
             grep -F -e "--- PASS: TestRoot$name " "$RUNNER_TEMP/directories.log"
           done
       - run: go build ./cmd/6net
