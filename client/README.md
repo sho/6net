@@ -2348,7 +2348,8 @@ The one given (https://control.example) is not used.`
   the same command again. It exits 75 (try again), and no claim is left on
   record. Where the daemon presents the enrollment, those 30 seconds and the
   second it takes to find the file are inside the minute the command waits
-  for it, so a control plane that was busy every time is reported as that,
+  for it, or inside what it waits beyond that for a daemon whose node came up
+  late, so a control plane that was busy every time is reported as that,
   and never as an enrollment that may have been spent. Only that status with
   that word is asked again: any other answer is the attach's, from the ask it
   came to. An ask the 30 seconds run out on was sent and not answered, and is
@@ -2363,8 +2364,13 @@ The one given (https://control.example) is not used.`
   key. It also says when the command stops waiting. The daemon reads the file
   once and deletes it before using it, and does nothing with one it reads
   after that time, or with one that claims a longer wait than any command has
-  (five minutes). A daemon that starts and finds one waiting discards it
-  unused, and a command still waiting is told to try again. A daemon that is
+  (five minutes). A daemon that starts discards, unused, one that was left
+  for an earlier daemon, and a command still waiting is told to try again.
+  One left from then on, while the daemon's node is still coming up, it
+  presents once the node is up. Where the node comes up late in the
+  command's wait, the daemon may still be presenting the enrollment when that
+  ends, and the command then waits for the answer up to 35 seconds more. A
+  daemon that is
   [waiting for a place](#when-a-device-has-no-place-in-any-organization)
   discards each one as it finds it, within a second: the device has no
   address on 6net to present an enrollment from. The command says that the
@@ -2376,9 +2382,13 @@ The one given (https://control.example) is not used.`
   daemon took it and has not answered, so it may be spent. One command at a
   time does this on a state directory, and a second is told to wait. A
   command that is interrupted takes its file back. One that is
-  killed outright cannot, and if the daemon has stopped too the file stays,
+  killed outright, or whose terminal is closed, cannot. A daemon that is
+  running, or whose node is still coming up, then still presents the
+  enrollment if it takes the file within the command's wait and five seconds
+  more, so the device may be added with nobody there to be told. If the
+  daemon has stopped too the file stays,
   private to the account that already holds the device's credential, until the
-  next command or the next daemon start removes it unused.
+  next command that finds a daemon or the next daemon start removes it unused.
 - **With the directory in use by something that takes no enrollments** the
   command leaves none. That is an application that runs the device itself,
   a relay or a proxy, another command part of the way through, or a daemon

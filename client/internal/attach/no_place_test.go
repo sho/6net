@@ -13,7 +13,7 @@ import (
 )
 
 // A daemon that begins to wait for a place finds a handoff that was left
-// before it did, for the daemon that ran before it. It answers that one as it
+// before it did, while its node was coming up. It answers that one as it
 // answers any other while it waits, at once and before its first look: the
 // device has no place, and running the command again would not help until it
 // has one. "The daemon was starting" would send the person round again.
