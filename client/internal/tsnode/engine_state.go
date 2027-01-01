@@ -74,9 +74,10 @@ func readyEngineState(opts Options) error {
 // identity has to be there: the node has no key to join with.
 //
 // The state file is written only where something in it has to go, or is not as
-// prefs has it. Every step is taken inside dir and follows no symbolic link in
-// it, and dir is itself a directory and not a link: only the engine's own is
-// emptied.
+// prefs has it, and a start whose file cannot be written then fails. That is not
+// ErrEngineState: nothing is wrong with the identity. Every step is taken inside
+// dir and follows no symbolic link in it, and dir is itself a directory and not a
+// link: only the engine's own is emptied.
 func identityOnly(dir string, rejoin bool, prefs *ipn.Prefs, warnf func(string, ...any)) error {
 	root, err := openEngineDir(dir)
 	if err != nil {
@@ -282,8 +283,8 @@ func identityIn(held map[ipn.StateKey][]byte, rejoin bool, want *ipn.Prefs) (map
 		return nil, notAnIdentity{errors.New("it holds a node's profile and no machine's key")}
 	}
 
-	// The key block is kept as it is written. That the engine can read it, and
-	// that it holds a node's key, is all that is asked of it here.
+	// The key block is kept with all that is in it. That the engine can read it,
+	// and that it holds a node's key, is all that is asked of it here.
 	var stored struct{ Config json.RawMessage }
 	var keys keyBlock
 	if err := json.Unmarshal(held[ipn.StateKey(current)], &stored); err != nil {
@@ -321,7 +322,9 @@ func identityIn(held map[ipn.StateKey][]byte, rejoin bool, want *ipn.Prefs) (map
 const keysIn = "Config"
 
 // profileOf is a profile as the engine reads one: prefs, and beside them the key
-// block keys as it is written. prefs has no key block of its own.
+// block keys with every field and value it has, whether this program knows it or
+// not. Its bytes may differ: they are set out as encoding/json does it. prefs has
+// no key block of its own.
 func profileOf(prefs *ipn.Prefs, keys json.RawMessage) ([]byte, error) {
 	raw, err := json.Marshal(prefs)
 	if err != nil {
