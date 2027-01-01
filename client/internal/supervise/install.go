@@ -161,12 +161,20 @@ type Options struct {
 	ReplaceIdentity bool
 	// Interface installs the daemon to run with a real network interface —
 	// `--interface`, for a person's machine. The daemon then runs as root on
-	// both platforms, so on Linux there is no service user to make.
+	// both platforms, so on Linux there is no service user to make. Without
+	// it the daemon runs as the service user on Linux, and as root on macOS,
+	// where launchd runs every system daemon as root.
 	Interface bool
 	// PlaceBinary copies this binary to the path it names, under Root, and
 	// runs the daemon from there — `--place-binary`. Desk installs from inside
 	// its own bundle, which the person owns; a root daemon run from there is
 	// one that person can rewrite, so the daemon runs a copy root owns.
+	//
+	// Without it, root's install of a daemon that will run as root is refused
+	// with ErrUntrustedBinary unless the binary is a regular file that root
+	// owns and nobody else can write, in directories of which the same is
+	// true all the way up. That is every install on macOS, with Interface or
+	// without, and an install with Interface on Linux.
 	//
 	// What is placed is the build that is running, or nothing: an install
 	// whose copy is not confirmed as that build is refused with
@@ -301,11 +309,12 @@ var ErrPlaceBinaryPath = errors.New("supervise: --place-binary must be an absolu
 // would be guessing which the operator meant.
 var ErrBinaryAndPlaceBinary = errors.New("supervise: --binary and --place-binary name two different binaries; pass one")
 
-// ErrUntrustedBinary is root's interface install asked to run a binary from a
-// path another account could change. The daemon runs as root, so whoever can
+// ErrUntrustedBinary is root's install asked to have a daemon that runs as
+// root run a binary from a path another account could change. Whoever can
 // replace that file, or rename it out of one of its directories, chooses what
-// root runs next.
-var ErrUntrustedBinary = errors.New("supervise: an interface daemon runs as root, and refuses a binary another account could replace")
+// root runs next. Every daemon an install makes on macOS runs as root, and on
+// Linux the interface daemon does.
+var ErrUntrustedBinary = errors.New("supervise: the daemon this installs runs as root, and may not run a binary another account could replace")
 
 // joinAgain is what earns fresh material, for a person's machine and for a
 // server, as every refusal over missing or dead material says it.
@@ -662,10 +671,12 @@ func ownedByRoot(p product.ProductConfig, binary string) error {
 	return nil
 }
 
-// untrusted is ownedByRoot's refusal, with the two ways round it.
+// untrusted is ownedByRoot's refusal, with the way round it that every program
+// with this install has: Options.PlaceBinary, by the name of its flag. A
+// program with another way says so itself (`6net install` does).
 func untrusted(p product.ProductConfig, err error) error {
 	name := p.Resolve().Name
-	return fmt.Errorf("%w: %w — use `%s join` instead, or pass --place-binary /usr/local/bin/%s", ErrUntrustedBinary, err, name, name)
+	return fmt.Errorf("%w: %w — pass --place-binary /usr/local/bin/%s to have it run a copy root owns", ErrUntrustedBinary, err, name)
 }
 
 // hashOf is the SHA-256 of the file at path.
@@ -769,6 +780,13 @@ type platform struct {
 	// needsServiceUser is Linux's: the systemd unit names User=6net, so
 	// the install owes that user's existence. launchd daemons run as root.
 	needsServiceUser bool
+}
+
+// daemonIsRoot reports whether the daemon an install leaves here runs as root:
+// one with an interface does everywhere, and one without does wherever there
+// is no service user for it to run as.
+func (p platform) daemonIsRoot(iface bool) bool {
+	return iface || !p.needsServiceUser
 }
 
 func platformFor(o Options) (platform, error) {
@@ -982,11 +1000,11 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 			return err
 		}
 	}
-	// An interface daemon is root's, so root's install will not run it from
+	// Where the daemon will run as root, root's install will not run it from
 	// where it stands unless root alone could have put it there. --place-binary
-	// answers that by running a copy root owns instead; a server's daemon runs
-	// as the service user and is not asked.
-	if opts.Interface && opts.PlaceBinary == "" && opts.Euid() == 0 {
+	// answers that by running a copy root owns instead. A server's daemon on
+	// Linux runs as the service user, and its binary is not asked about.
+	if p.daemonIsRoot(opts.Interface) && opts.PlaceBinary == "" && opts.Euid() == 0 {
 		if err := ownedByRoot(opts.Product, unit.BinaryPath); err != nil {
 			return err
 		}

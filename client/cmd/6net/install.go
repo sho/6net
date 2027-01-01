@@ -39,6 +39,10 @@ var installService = func(ctx context.Context, svc sixnet.Service, placeBinary s
 // identity came to be held names the enrollment. There is nothing to wait
 // for then, and the copy is deleted.
 //
+// A third it adds to: a binary another account could replace
+// (supervise.ErrUntrustedBinary). The library names the way round it that
+// every program has, a copy root owns, and this command has `6net join` too.
+//
 // Each refusal it words is made by reading, before anything is written or
 // stopped, so "nothing was changed" is true of the unit and the directory
 // both. Every other error is returned as it is, the library's refusals after
@@ -58,6 +62,9 @@ func installSays(err error) error {
 				"To make this machine a new device, run `sudo 6net leave` first (or `6net logout`, for a device `6net login` added), "+
 				"then enroll it again and run `sudo 6net install`.",
 			used.StateDir, terminal.Text(used.NodeID), beside, terminal.Text(used.EnrollmentID), used.Copy)}
+	}
+	if errors.Is(err, supervise.ErrUntrustedBinary) {
+		return &installRefused{cause: err, said: err.Error() + ", or use `6net join` instead"}
 	}
 	var would *supervise.WouldReplaceError
 	if !errors.As(err, &would) || would.Late {

@@ -2026,6 +2026,17 @@ func personsBinary(t *testing.T) string {
 	return path
 }
 
+// rootsBinary is a binary only root can change.
+func rootsBinary(t *testing.T) string {
+	t.Helper()
+	// Ubuntu may link env to a shared coreutils executable.
+	path, err := filepath.EvalSymlinks("/usr/bin/env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 // A refusal for a directory says what the directory is as `ls -l` shows it:
 // /tmp with its kind and its sticky bit, and not as a file everybody may
 // write.
@@ -2053,34 +2064,53 @@ func TestARefusedDirectoryIsShownAsItIsListed(t *testing.T) {
 	}
 }
 
-// An interface daemon runs as root. Run from a path the person can rewrite, it
-// is root running whatever that person puts there next, so root's install
-// refuses before it writes anything and names the two ways round it.
-func TestInstallAsRootRefusesAnInterfaceDaemonOnABinaryRootDoesNotOwn(t *testing.T) {
-	opts := options(t, "linux")
-	opts.Interface = true
-	opts.BinaryPath = personsBinary(t)
-	opts.Euid = func() int { return 0 }
-	seedEnrollment(t, opts.SourceStateDir)
-	runner := &fakeRunner{}
+// asRoots are the installs whose daemon runs as root: every one on macOS, where
+// launchd runs a system daemon as root, and one with an interface on Linux.
+var asRoots = []struct {
+	name, goos string
+	iface      bool
+}{
+	{"an interface daemon on Linux", "linux", true},
+	{"an interface daemon on macOS", "darwin", true},
+	{"a server's daemon on macOS", "darwin", false},
+}
 
-	err := Install(context.Background(), opts, runner)
-	if !errors.Is(err, ErrUntrustedBinary) {
-		t.Fatalf("Install error = %v, want ErrUntrustedBinary", err)
-	}
-	for _, want := range []string{opts.BinaryPath, "use `6net join` instead", "--place-binary /usr/local/bin/6net"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("Install error = %v, want it to mention %q", err, want)
-		}
-	}
-	if len(runner.calls) != 0 {
-		t.Fatalf("a refused install ran commands: %v", runner.argv())
-	}
-	if _, err := os.Stat(opts.Root); !os.IsNotExist(err) {
-		t.Fatalf("a refused install wrote under %s: %v", opts.Root, err)
-	}
-	if _, err := (&state.Store{Dir: opts.StateDir}).LoadEnrollment(); !state.IsNoEnrollment(err) {
-		t.Fatalf("a refused install staged material: err = %v", err)
+// Run from a path the person can rewrite, a daemon that runs as root is root
+// running whatever that person puts there next, so root's install refuses
+// before it writes anything and names the way round it that every program has:
+// a copy root owns. Not every program has a join, so none is named.
+func TestInstallAsRootRefusesARootDaemonOnABinaryRootDoesNotOwn(t *testing.T) {
+	for _, tc := range asRoots {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := options(t, tc.goos)
+			opts.Interface = tc.iface
+			opts.BinaryPath = personsBinary(t)
+			opts.Euid = func() int { return 0 }
+			seedEnrollment(t, opts.SourceStateDir)
+			runner := &fakeRunner{}
+
+			err := Install(context.Background(), opts, runner)
+			if !errors.Is(err, ErrUntrustedBinary) {
+				t.Fatalf("Install error = %v, want ErrUntrustedBinary", err)
+			}
+			for _, want := range []string{opts.BinaryPath, "the daemon this installs runs as root", "pass --place-binary /usr/local/bin/6net to have it run a copy root owns"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("Install error = %v, want it to mention %q", err, want)
+				}
+			}
+			if strings.Contains(err.Error(), "join") {
+				t.Fatalf("Install error = %v, want no command that a program may not have", err)
+			}
+			if len(runner.calls) != 0 {
+				t.Fatalf("a refused install ran commands: %v", runner.argv())
+			}
+			if _, err := os.Stat(opts.Root); !os.IsNotExist(err) {
+				t.Fatalf("a refused install wrote under %s: %v", opts.Root, err)
+			}
+			if _, err := (&state.Store{Dir: opts.StateDir}).LoadEnrollment(); !state.IsNoEnrollment(err) {
+				t.Fatalf("a refused install staged material: err = %v", err)
+			}
+		})
 	}
 }
 
@@ -2102,7 +2132,7 @@ func TestInstallAsRootRefusesAnInterfaceDaemonOnASymlinkedBinary(t *testing.T) {
 	if !errors.Is(err, ErrUntrustedBinary) {
 		t.Fatalf("Install error = %v, want ErrUntrustedBinary", err)
 	}
-	for _, want := range []string{opts.BinaryPath, "symlink", "pass the path it resolves to", "use `6net join` instead", "--place-binary /usr/local/bin/6net"} {
+	for _, want := range []string{opts.BinaryPath, "symlink", "pass the path it resolves to", "--place-binary /usr/local/bin/6net"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("Install error = %v, want it to mention %q", err, want)
 		}
@@ -2135,26 +2165,24 @@ func TestInstallAsRootReportsAMissingBinaryAsMissing(t *testing.T) {
 }
 
 // The same binary run as itself is fine wherever root's install would not
-// question it: a root-owned binary on a root-owned path, a placed copy, a
-// server's daemon (which runs as the service user, not root), and an install
-// that is not root's (a test's).
+// question it: a root-owned binary on a root-owned path, a server's daemon on
+// Linux (which runs as the service user, not root), and an install that is not
+// root's (a test's).
 func TestInstallRunsTheBinaryWhereItIsWhenRootHasNothingToFear(t *testing.T) {
-	// Ubuntu may link env to a shared coreutils executable.
-	binary, err := filepath.EvalSymlinks("/usr/bin/env")
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	binary := rootsBinary(t)
 	for _, tc := range []struct {
-		name   string
-		adjust func(*Options)
+		name, goos string
+		adjust     func(*Options)
 	}{
-		{"a binary root owns", func(o *Options) { o.BinaryPath = binary }},
-		{"a server's daemon", func(o *Options) { o.Interface = false }},
-		{"an install that is not root's", func(o *Options) { o.Euid = func() int { return 1000 } }},
+		{"a binary root owns", "linux", func(o *Options) { o.BinaryPath = binary }},
+		{"a binary root owns, on macOS", "darwin", func(o *Options) { o.BinaryPath = binary }},
+		{"a binary root owns, for a server's daemon on macOS", "darwin", func(o *Options) { o.Interface, o.BinaryPath = false, binary }},
+		{"a server's daemon", "linux", func(o *Options) { o.Interface = false }},
+		{"an install that is not root's", "linux", func(o *Options) { o.Euid = func() int { return 1000 } }},
+		{"an install that is not root's, of a server's daemon on macOS", "darwin", func(o *Options) { o.Interface, o.Euid = false, func() int { return 1000 } }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opts := options(t, "linux")
+			opts := options(t, tc.goos)
 			opts.Interface = true
 			opts.BinaryPath = personsBinary(t)
 			opts.Euid = func() int { return 0 }
@@ -2173,17 +2201,21 @@ func TestInstallRunsTheBinaryWhereItIsWhenRootHasNothingToFear(t *testing.T) {
 // still asks the placed path's own directories, which under a test's root are
 // the test's, and that is the only refusal left.
 func TestInstallAsRootWithPlaceBinaryDoesNotAskAfterTheSourceBinary(t *testing.T) {
-	opts := placing(t, options(t, "linux"), "connector v1")
-	opts.Interface = true
-	opts.Euid = func() int { return 0 }
-	seedEnrollment(t, opts.SourceStateDir)
+	for _, tc := range asRoots {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := placing(t, options(t, tc.goos), "connector v1")
+			opts.Interface = tc.iface
+			opts.Euid = func() int { return 0 }
+			seedEnrollment(t, opts.SourceStateDir)
 
-	err := Install(context.Background(), opts, &fakeRunner{})
-	if errors.Is(err, ErrUntrustedBinary) {
-		t.Fatalf("Install error = %v, want no question about the binary being placed", err)
-	}
-	if err == nil || !strings.Contains(err.Error(), "refusing to place the binary under") {
-		t.Fatalf("Install error = %v, want only the placed path's own refusal", err)
+			err := Install(context.Background(), opts, &fakeRunner{})
+			if errors.Is(err, ErrUntrustedBinary) {
+				t.Fatalf("Install error = %v, want no question about the binary being placed", err)
+			}
+			if err == nil || !strings.Contains(err.Error(), "refusing to place the binary under") {
+				t.Fatalf("Install error = %v, want only the placed path's own refusal", err)
+			}
+		})
 	}
 }
 
