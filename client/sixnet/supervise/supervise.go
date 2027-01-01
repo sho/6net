@@ -90,12 +90,13 @@ var (
 	// who the device was given to, the keys it joined with, that it was changed
 	// from userspace mode, and where a release is told of. The daemon is sent its
 	// configuration again, and takes from it the origin, where a device that leaves
-	// says so. What the identity or the enrollment had for one is not kept, so the
-	// origin of the first configuration is adopted unchecked: there is nothing to
-	// compare it with, and a configuration that names another is refused only from
-	// then on. Until the first the device cannot leave. Everything else of the
-	// client's there is removed: a login too, which is the service user's and not root's to act as, and
-	// Options.Out says so, and names what was dropped. ErrUnfitIdentity is an
+	// says so. What the identity, or an enrollment of the service user's, had for
+	// one is not kept, so the origin of the first configuration is adopted
+	// unchecked: there is nothing to compare it with, and a configuration that
+	// names another is refused only from then on. Until the first the device cannot
+	// leave. Everything else of the client's there is removed: a login too, which is
+	// the service user's and not root's to act as, and Options.Out says so, and
+	// names what was dropped. ErrUnfitIdentity is an
 	// Install refused for what it was to keep, and UnconfirmedHeadError one that
 	// was not told which control server to expect.
 	//
@@ -235,7 +236,10 @@ type (
 	// stopped, or, where that account changed the address while the install ran,
 	// with the daemon stopped (Late): the service is then started again.
 	//
-	// HeadURL and NodeID are what the service user's files name. Each was
+	// HeadURL and NodeID are what the service user's files name, and HeadURL is
+	// written the one way there is for that control server, which is how the install
+	// keeps it: the scheme and the host in lower case, and nothing of what makes no
+	// difference. Each was
 	// checked first and is printable ASCII with no space, so it may be printed as it
 	// is; a file with anything else in them is ErrUnfitIdentity, which does not
 	// repeat the value. That says nothing of whose address it is: have the person

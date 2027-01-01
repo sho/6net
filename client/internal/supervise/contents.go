@@ -110,7 +110,7 @@ type UnconfirmedHeadError struct {
 	StateDir string
 	// NodeID is the node the identity is of, and "" for an enrollment.
 	NodeID string
-	// HeadURL is the control server that is named.
+	// HeadURL is the control server that is named, as the install keeps it.
 	HeadURL string
 	// Expected is the one the install was told to expect, and "" for none.
 	Expected string

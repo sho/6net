@@ -284,7 +284,7 @@ func TestAnAddressThatReadsAsAnotherIsNotKept(t *testing.T) {
 	}
 	for head, want := range map[string]string{"https://HEAD.example:443/": "https://head.example", "http://10.0.0.1:8080/": "http://10.0.0.1:8080",
 		"https://head.example/net": "https://head.example/net", "http://[fd00::1]:8080": "http://[fd00::1]:8080",
-		// The engine registers outside its encrypted channel with an "HTTP:".
+		// There is one way to write each, with the scheme in lower case.
 		"HTTP://10.0.0.1": "http://10.0.0.1", "HTTPS://HEAD.example:443/Net/": "https://head.example/Net",
 		"http://10.0.0.1:80": "http://10.0.0.1", "http://10.0.0.1:": "http://10.0.0.1"} {
 		if kept, err := keptHead(head); err != nil || kept != want {

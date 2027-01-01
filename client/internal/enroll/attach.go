@@ -188,7 +188,8 @@ var ErrClaimNotRecorded = errors.New("enroll: could not write down the claim bef
 var ErrAttachExpired = errors.New("this enrolment has expired")
 
 // SameInstallation checks that an enrolment is for the 6net this node is on:
-// the same head, and gateway certificates this node holds. Both must name the
+// the same head, however each writes it (SameHead), and gateway certificates this
+// node holds. Both must name the
 // gateway's certificates and a port. An enrolment that leaves them out is not
 // taken to match.
 //
@@ -207,7 +208,7 @@ var ErrAttachExpired = errors.New("this enrolment has expired")
 // with its own. Adding a node that has its identity stores no origin and
 // sends nothing to one: the node keeps the one it has.
 func SameInstallation(node state.Node, e state.Enrollment) error {
-	if canonical(node.HeadURL) == "" || canonical(node.HeadURL) != canonical(e.HeadURL) {
+	if !SameHead(node.HeadURL, e.HeadURL) {
 		return ErrOtherInstallation
 	}
 	ours, theirs := certificates(node.CAPEM), certificates(e.GatewayCA)

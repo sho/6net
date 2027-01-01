@@ -24,7 +24,7 @@ func EngineState(t *testing.T) []byte {
 	prefs := ipn.NewPrefs()
 	prefs.ControlURL, prefs.Hostname = "https://elsewhere.example", "another"
 	prefs.Persist = &persist.Persist{PrivateNodeKey: key.NewNode(), NodeID: "n1", UserProfile: tailcfg.UserProfile{LoginName: "node@example"}}
-	profiles, err := json.Marshal(map[string]ipn.LoginProfile{"ab12": {ID: "ab12", Key: profile, Name: "node@example", NodeID: "n1"}})
+	profiles, err := json.Marshal(map[string]ipn.LoginProfile{"ab12": {ID: "ab12", Key: profile, Name: "node@example", NodeID: "n1", ControlURL: prefs.ControlURL, UserProfile: prefs.Persist.UserProfile}})
 	if err != nil {
 		t.Fatal(err)
 	}

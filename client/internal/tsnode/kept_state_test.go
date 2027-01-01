@@ -113,30 +113,30 @@ func TestNoOtherFieldOfTheEnginesStateIsKept(t *testing.T) {
 			s[name] = asJSON(t, value)
 		}
 		for where, put := range map[string]func(engineKeys){
-			"the key block": func(s engineKeys) { inBlock(t, s, "Planted", `"planted"`) },
-			"the settings":  func(s engineKeys) { in(s, "profile-0a9f", func(v map[string]any) { v["Planted"] = "planted" }) },
+			"the key block": func(s engineKeys) { inBlock(t, s, "Another", `"another"`) },
+			"the settings":  func(s engineKeys) { in(s, "profile-0a9f", func(v map[string]any) { v["Another"] = "another" }) },
 			"the list": func(s engineKeys) {
-				in(s, ipn.KnownProfilesStateKey, func(v map[string]any) { v["0a9f"].(map[string]any)["Planted"] = "planted" })
+				in(s, ipn.KnownProfilesStateKey, func(v map[string]any) { v["0a9f"].(map[string]any)["Another"] = "another" })
 			},
 			"the name in the list": func(s engineKeys) {
-				in(s, ipn.KnownProfilesStateKey, func(v map[string]any) { v["0a9f"].(map[string]any)["Name"] = "planted" })
+				in(s, ipn.KnownProfilesStateKey, func(v map[string]any) { v["0a9f"].(map[string]any)["Name"] = "another" })
 			},
 			"the machine's key in capitals": func(s engineKeys) {
 				s[ipn.MachineKeyStateKey] = []byte("privkey:" + strings.ToUpper(strings.TrimPrefix(string(s[ipn.MachineKeyStateKey]), "privkey:")))
 			},
-			"another name":    func(s engineKeys) { s["_planted"] = []byte("planted") },
-			"another profile": func(s engineKeys) { s["profile-ffff"] = []byte(`{"Planted": 1}`) },
+			"another name":    func(s engineKeys) { s["_another"] = []byte("another") },
+			"another profile": func(s engineKeys) { s["profile-ffff"] = []byte(`{"Another": 1}`) },
 			// Each of these is well formed, and the engine's.
 			"OldPrivateNodeKey":     func(s engineKeys) { inBlock(t, s, "OldPrivateNodeKey", string(asJSON(t, key.NewNode()))) },
 			"NetworkLockKey":        func(s engineKeys) { inBlock(t, s, "NetworkLockKey", string(asJSON(t, key.NewNLPrivate()))) },
-			"UserProfile":           func(s engineKeys) { inBlock(t, s, "UserProfile", `{"ID": 7, "LoginName": "planted"}`) },
-			"NodeID":                func(s engineKeys) { inBlock(t, s, "NodeID", `"planted"`) },
+			"UserProfile":           func(s engineKeys) { inBlock(t, s, "UserProfile", `{"ID": 7, "LoginName": "another"}`) },
+			"NodeID":                func(s engineKeys) { inBlock(t, s, "NodeID", `"another"`) },
 			"DisallowedTKAStateIDs": func(s engineKeys) { inBlock(t, s, "DisallowedTKAStateIDs", `["1:2"]`) },
-			"AttestationKey":        func(s engineKeys) { inBlock(t, s, "AttestationKey", `{"planted": 1}`) },
+			"AttestationKey":        func(s engineKeys) { inBlock(t, s, "AttestationKey", `{"another": 1}`) },
 		} {
-			planted := maps.Clone(was)
-			put(planted)
-			if got := keptOf(t, planted, opts); !maps.EqualFunc(got, want, bytes.Equal) {
+			more := maps.Clone(was)
+			put(more)
+			if got := keptOf(t, more, opts); !maps.EqualFunc(got, want, bytes.Equal) {
 				t.Errorf("%s, %s: kept\n%s\nwant\n%s", file, where, asJSON(t, got), asJSON(t, want))
 			}
 		}
