@@ -177,8 +177,8 @@ type Options struct {
 	// left where it is, with the bytes, the name and the mode it has, and a line on
 	// Out says that it was not used. One in the state directory goes to the daemon's
 	// account with the directory. Another that is on offer, or is staged, is used as
-	// if the first were not there. Any other is staged as in any install. An identity that cannot be read is refused with
-	// the option as without it.
+	// if the first were not there. Any other is staged as in any install. An
+	// identity that cannot be read is refused with the option as without it.
 	//
 	// Install knows nothing of a credential that the program puts in the
 	// directory itself. Where it put a new one in, and BeforeStart was told that
