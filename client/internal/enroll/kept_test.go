@@ -1,17 +1,11 @@
 package enroll
 
 import (
-	"bytes"
-	"encoding/json"
 	"strings"
 	"testing"
 
-	"tailscale.com/ipn"
-	"tailscale.com/tailcfg"
-	"tailscale.com/types/key"
-	"tailscale.com/types/persist"
-
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 )
 
 func keptNode() state.Node {
@@ -43,6 +37,25 @@ func TestWhatIsKeptOfAnIdentity(t *testing.T) {
 	bare.Origin, bare.GatewayAddr, bare.GatewayPort, bare.CAPEM = "", "", 0, ""
 	if _, err := KeptNode(bare); err != nil {
 		t.Errorf("one with no gateway: %v", err)
+	}
+}
+
+// A certificate by another type, or with headers, is none to the daemon and is not
+// kept, and an origin is kept in its one form.
+func TestWhatTheDaemonPassesOverIsNotKept(t *testing.T) {
+	node := keptNode()
+	headed := strings.Replace(testCA(2), "-----\n", "-----\nName: value\n\n", 1)
+	node.CAPEM = strings.ReplaceAll(testCA(2), "CERTIFICATE", "TRUSTED CERTIFICATE") + headed + testCA(1)
+	node.Origin = "https://CONTROL.example:443/"
+	got, err := KeptNode(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CAPEM != testCA(1) {
+		t.Errorf("kept the certificates\n%swant\n%s", got.CAPEM, testCA(1))
+	}
+	if got.Origin != "https://control.example" {
+		t.Errorf("kept the origin %s", got.Origin)
 	}
 }
 
@@ -131,6 +144,12 @@ func TestAnAddressAFirstJoinTakesIsKept(t *testing.T) {
 		{"https://head.example", "https://head.example/", true},
 		{"HTTPS://HEAD.example:443", "https://head.example", true},
 		{" https://head.example ", "https://head.example", true},
+		{"http://10.0.0.1", "http://10.0.0.1:80/", true},
+		{"HTTP://Head.example:8080", "http://head.example:8080", true},
+		{"https://HEAD.example:443/Path", "https://head.example/Path/", true},
+		{"https://head.example/Path", "https://head.example/path", false},
+		{"https://head.example@other.example", "https://head.example", false},
+		{"http://10.0.0.1:443", "http://10.0.0.1", false},
 		{"https://head.example", "https://head.example.other", false},
 		{"https://head.example", "http://head.example", false},
 		{"https://head.example", "https://head.example:8443", false},
@@ -147,23 +166,8 @@ func TestAnAddressAFirstJoinTakesIsKept(t *testing.T) {
 // The engine's state is kept with the control server and the name of the identity
 // that is kept, and not with those that were in it.
 func TestTheEnginesStateIsKeptForTheIdentity(t *testing.T) {
-	machine, err := key.NewMachine().MarshalText()
-	if err != nil {
-		t.Fatal(err)
-	}
-	prefs := ipn.NewPrefs()
-	prefs.ControlURL, prefs.Hostname = "https://another.example", "another"
-	prefs.Persist = &persist.Persist{PrivateNodeKey: key.NewNode(), NodeID: "n1", UserProfile: tailcfg.UserProfile{LoginName: "node@example"}}
-	profiles, err := json.Marshal(map[string]ipn.LoginProfile{"ab12": {ID: "ab12", Key: "profile-ab12", Name: "node@example", NodeID: "n1"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	was := map[ipn.StateKey][]byte{ipn.MachineKeyStateKey: machine, ipn.CurrentProfileStateKey: []byte("profile-ab12"),
-		ipn.KnownProfilesStateKey: profiles, "profile-ab12": prefs.ToBytes()}
-	raw, err := json.Marshal(was)
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := tsnodetest.EngineState(t)
+	was := tsnodetest.ReadEngineState(t, raw)
 	node, err := KeptNode(keptNode())
 	if err != nil {
 		t.Fatal(err)
@@ -172,16 +176,9 @@ func TestTheEnginesStateIsKeptForTheIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var now map[ipn.StateKey][]byte
-	if err := json.Unmarshal(kept, &now); err != nil {
-		t.Fatal(err)
-	}
-	got := ipn.NewPrefs()
-	if err := ipn.PrefsFromBytes(now["profile-ab12"], got); err != nil {
-		t.Fatal(err)
-	}
-	if got.ControlURL != node.HeadURL || got.Hostname != node.Hostname || !got.WantRunning || !bytes.Equal(now[ipn.MachineKeyStateKey], machine) {
-		t.Errorf("kept with %s and %s, running %t", got.ControlURL, got.Hostname, got.WantRunning)
+	want := tsnodetest.EngineStart{MachineKey: was.MachineKey, NodeKey: was.NodeKey, ControlURL: node.HeadURL, Hostname: node.Hostname, Running: true}
+	if got := tsnodetest.ReadEngineState(t, kept); got != want {
+		t.Errorf("kept with %s and %s, running %t, and the same keys %t", got.ControlURL, got.Hostname, got.Running, got.MachineKey == was.MachineKey && got.NodeKey == was.NodeKey)
 	}
 	// With an enrollment there may be none yet.
 	waiting := state.Enrollment{EnrollmentID: "enr_01", PreauthKey: "tskey-auth", Nonce: "nonce", HeadURL: "https://head.example"}

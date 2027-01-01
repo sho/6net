@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -23,6 +24,14 @@ func (e *notRegularError) Error() string { return e.path + " is " + e.kind }
 
 // errTooLarge is a file with more in it than its reader was told to take.
 var errTooLarge = errors.New("the file is larger than it can be")
+
+// leasePatience is how long a file that is leased is waited for by an install that
+// writes it anew, and leaseAsked how often it is asked for. Linux takes a lease back
+// after 45 seconds (/proc/sys/fs/lease-break-time).
+var (
+	leasePatience = 50 * time.Second
+	leaseAsked    = 50 * time.Millisecond
+)
 
 // readRegular reads name as a regular file in the store's directory itself,
 // for a reader that is not the account the directory belongs to: an install,
@@ -42,12 +51,22 @@ func (s *Store) readRegular(name string, max int) ([]byte, error) {
 	var fd int
 	var err error
 	dir, held := s.at()
-	if held {
-		fd, err = openat(dir, name, flags)
-	} else {
-		fd, err = openat(unix.AT_FDCWD, path, flags)
+	open := func() {
+		if held {
+			fd, err = openat(dir, name, flags)
+		} else {
+			fd, err = openat(unix.AT_FDCWD, path, flags)
+		}
+	}
+	open()
+	// Who has a lease on the file (fcntl(2), F_SETLEASE) is told of the first open
+	// and has to let go of it. The system takes it after its lease-break-time.
+	for until := time.Now().Add(leasePatience); err == unix.EAGAIN && s.rewrites && time.Now().Before(until); open() {
+		time.Sleep(leaseAsked)
 	}
 	switch {
+	case err == unix.EAGAIN:
+		return nil, fmt.Errorf("%s is leased by a program that has it open, and was not let go: %w", path, err)
 	case err == unix.ELOOP || err == unix.EMLINK:
 		// What an open that follows no link answers for a link, and what any
 		// open answers for a directory whose own path is a loop of links.

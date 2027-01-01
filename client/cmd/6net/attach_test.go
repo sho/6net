@@ -1067,6 +1067,27 @@ func TestLeaveConfirmation(t *testing.T) {
 		})
 	}
 
+	t.Run("an install to root dropped what the daemon said", func(t *testing.T) {
+		store := &state.Store{Dir: t.TempDir()}
+		mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred"}))
+		dir, err := os.Open(store.Dir)
+		mustDo(t, err)
+		defer dir.Close()
+		kept := state.Opened(dir, store.Dir)
+		mustDo(t, kept.UpdateAnew(state.UpdateStatus{ManifestURL: "https://releases.example/manifest.json"}))
+		mustDo(t, kept.ModeAnew(state.Mode{NodeID: joinedNode, At: time.Now(), Changed: time.Now()}))
+		var prompt bytes.Buffer
+		if err := confirmLeave(store, false, nil, &prompt, accountDeps{}); err == nil || !strings.Contains(err.Error(), "has not said since which organizations this machine is in, and nothing here records who it was added to.") {
+			t.Fatalf("a script: %v", err)
+		}
+		// Once the daemon has come up and written, one organization is as before.
+		mustDo(t, store.SaveMode(state.Mode{Interface: "6net0", NodeID: joinedNode, At: time.Now()}))
+		mustDo(t, store.SaveStatus(state.Status{WrittenAt: time.Now(), Organizations: []state.OrgStatus{{Org: "a"}}}))
+		if err := confirmLeave(store, false, nil, &prompt, accountDeps{}); err != nil {
+			t.Fatalf("once it has: %v", err)
+		}
+	})
+
 	t.Run("an unconfirmed claim is said to be one", func(t *testing.T) {
 		store := &state.Store{Dir: t.TempDir()}
 		mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred"}))

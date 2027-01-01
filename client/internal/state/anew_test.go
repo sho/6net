@@ -88,6 +88,25 @@ func TestWhatIsWrittenAnewIsANewFile(t *testing.T) {
 	}
 }
 
+// A file that cannot have its name leaves nothing behind: what it holds is a secret.
+func TestWhatCannotBeWrittenAnewLeavesNothing(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root removes what is in any directory")
+	}
+	s, dir := opened(t)
+	full := filepath.Join(dir.Name(), nodeFile)
+	if err := errors.Join(os.Mkdir(full, 0o700), os.WriteFile(filepath.Join(full, "file"), nil, 0o600), os.Chmod(full, 0o500)); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(full, 0o700)
+	if err := s.NodeAnew(Node{NodeID: "node_01", NodeCredential: "credential"}); err == nil {
+		t.Fatal("a directory that cannot be emptied was replaced: the test set up something else")
+	}
+	if names, err := os.ReadDir(dir.Name()); err != nil || len(names) != 1 {
+		t.Errorf("the directory has %v, %v, want what was there", names, err)
+	}
+}
+
 // Nothing but a plain file is read, and nothing is waited on.
 func TestOnlyAPlainFileIsReadToBeWrittenAnew(t *testing.T) {
 	for name, put := range inTheWay {

@@ -668,7 +668,11 @@ func confirmLeave(store *state.Store, yes bool, in io.Reader, stderr io.Writer, 
 		// An identity from before the record existed. The last config document
 		// is all there is to go on, and one organization in it is a device
 		// that joined once.
-		if organizations <= 1 {
+		if mode, modeErr := store.LoadMode(); organizations == 0 && modeErr == nil && mode.NodeID == node.NodeID && !mode.Changed.IsZero() {
+			// An install that gave root the directory dropped that document, and
+			// no daemon has written one since.
+			among = "The system service was changed to run as root and has not said since which organizations this machine is in"
+		} else if organizations <= 1 {
 			return nil
 		}
 	case err == nil:

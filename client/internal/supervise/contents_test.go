@@ -3,7 +3,6 @@ package supervise
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -14,34 +13,16 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
-	"tailscale.com/ipn"
-	"tailscale.com/tailcfg"
-	"tailscale.com/types/key"
-	"tailscale.com/types/persist"
 
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 )
 
 // engineState is the engine's state file for a node that has joined in userspace
-// mode: the machine's key, and a profile with the node's.
+// mode.
 func engineState(t *testing.T) []byte {
 	t.Helper()
-	machine, err := key.NewMachine().MarshalText()
-	must(t, err)
-	prefs := ipn.NewPrefs()
-	prefs.ControlURL = "https://elsewhere.example"
-	prefs.Persist = &persist.Persist{PrivateNodeKey: key.NewNode(), NodeID: "n1", UserProfile: tailcfg.UserProfile{LoginName: "node@example"}}
-	profiles, err := json.Marshal(map[string]ipn.LoginProfile{"ab12": {ID: "ab12", Key: "profile-ab12", Name: "node@example", NodeID: "n1"}})
-	must(t, err)
-	raw, err := json.Marshal(map[ipn.StateKey][]byte{
-		ipn.MachineKeyStateKey:     machine,
-		ipn.CurrentProfileStateKey: []byte("profile-ab12"),
-		ipn.KnownProfilesStateKey:  profiles,
-		"profile-ab12":             prefs.ToBytes(),
-		"_serve/old":               []byte("{}"),
-	})
-	must(t, err)
-	return raw
+	return tsnodetest.EngineState(t)
 }
 
 // Every name the client has in the state directory has one treatment, and nothing
@@ -722,5 +703,48 @@ func TestWhatOthersMayWriteIsNotRead(t *testing.T) {
 		}
 		says(t, err, at+": it is -rw-rw-rw-, writable by accounts other than root")
 		m.asItWas(t)
+	}
+}
+
+// How the node ran is root's to say where root's daemon wrote it, in a directory of
+// root's: one file there that is the service user's does not make it a node that has
+// run in userspace mode, which would not start again without the overlay's filter.
+func TestHowRootsDaemonRanIsKept(t *testing.T) {
+	for name, c := range map[string]struct {
+		theirs []string // besides the one file
+		ran    bool
+	}{
+		"root's record in root's directory":     {nil, true},
+		"the service user's record":             {[]string{"mode.json"}, false},
+		"root's record in the user's directory": {[]string{"."}, false},
+	} {
+		for _, filter := range []bool{true, false} {
+			m := changes(t)
+			s := &state.Store{Dir: m.opts.StateDir}
+			must(t, s.SaveMode(state.Mode{Interface: "6net0", NodeID: m.node.NodeID, At: now}))
+			belongs(0, append(strings.Split(everything(t, m.opts.StateDir), "\n"), m.opts.StateDir)...)
+			m.rootsUnit(t)
+			must(t, os.WriteFile(filepath.Join(m.opts.StateDir, "net-check.json"), []byte("{}"), 0o600))
+			for _, theirs := range append(c.theirs, "net-check.json") {
+				belongs(serviceUID, filepath.Join(m.opts.StateDir, theirs))
+			}
+			if !filter {
+				m.opts.CheckIngress = func(string) error { return errors.New("operation not permitted") }
+			}
+			err := Install(t.Context(), m.opts, m.runner)
+			if !filter && !c.ran {
+				if !errors.Is(err, ErrNoIngressFilter) {
+					t.Errorf("%s: with no filter Install = %v, want ErrNoIngressFilter", name, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Errorf("%s, a filter %t: Install = %v", name, filter, err)
+				continue
+			}
+			if ran, evidence := s.RanOnInterface(); ran != c.ran || ran && evidence != "it last came up on 6net0, on 2026-09-06T11:00:00Z" {
+				t.Errorf("%s, a filter %t: RanOnInterface = %t, %s", name, filter, ran, evidence)
+			}
+		}
 	}
 }

@@ -1115,10 +1115,12 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		if err := opts.CheckIngress(opts.Product.TunName); err != nil {
 			name := opts.Product.Name
 			store := opts.daemons()
-			_, identityErr := store.LoadNodeInPlace()
+			identity, identityErr := store.LoadNodeInPlace()
 			// What the service user wrote says nothing to root of how it ran.
-			ran, evidence := false, fmt.Sprintf("its state directory is %s's, as a node in userspace mode has it", accountNamed(opts.daemonsAccount(ctx).name))
-			if !opts.rewrites {
+			ran, evidence := false, ""
+			if opts.rewrites {
+				ran, evidence = opts.ranAsRoots(ctx, identity.NodeID)
+			} else {
 				ran, evidence = store.RanOnInterface()
 			}
 			because := fmt.Sprintf("last ran in interface mode (%s)", evidence)

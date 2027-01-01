@@ -85,6 +85,9 @@ func (e *unfitError) remedy() string {
 	if errors.Is(e.why, state.ErrClaimsNotRead) {
 		return "Put the record's own file there in its place. Without one this device is taken for one that other people may have been given too: if that will do, remove it. Then run the install again"
 	}
+	if errno := unix.Errno(0); errors.As(e.why, &errno) {
+		return "That is the system's own error, and says nothing of what is kept there. Run the install again once the file can be read"
+	}
 	return "Enroll this machine again"
 }
 
@@ -144,6 +147,8 @@ type whatIsKept struct {
 	claims     []state.Claim
 	claimed    bool
 	update     *state.UpdateStatus
+	// mode is how root's own daemon last ran (rootsMode), and nil for none.
+	mode *state.Mode
 	// engine is the engine's state file, and nil for none.
 	engine []byte
 	// head is the control server that has to be confirmed, and nil for none.
@@ -233,6 +238,9 @@ func (o Options) readKept(d *daemonsAccount, dir *os.File, staged *staging, user
 			if c.engine, err = o.engine(dir, &node, nil); err != nil {
 				return nil, unfit("the identity", err)
 			}
+			if !users {
+				c.mode = o.rootsMode(dir, node.NodeID)
+			}
 			break
 		}
 		if !waits || !unexpired(waiting, o.Now()) {
@@ -263,6 +271,43 @@ func (o Options) readKept(d *daemonsAccount, dir *os.File, staged *staging, user
 		return nil, c.head
 	}
 	return c, nil
+}
+
+// rootsMode is the record of how node last came up, in the open state directory
+// dir, which is not the service user's: where the record is root's own file it is
+// the word of a daemon of root's, and is believed although something else there is
+// the service user's. Nil is any other.
+func (o Options) rootsMode(dir *os.File, node string) *state.Mode {
+	var st unix.Stat_t
+	if err := lookAt(dir, "mode.json", &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 ||
+		o.looks().owner(path.Join(dir.Name(), "mode.json"), st.Uid) != 0 {
+		return nil
+	}
+	mode, err := state.Opened(dir, o.StateDir).ToRewrite().LoadMode()
+	if err != nil || mode.NodeID != node {
+		return nil
+	}
+	return &mode
+}
+
+// ranAsRoots says whether the node last came up on a kernel interface by such a
+// record, and what says so, for an install that gives root what is in the directory.
+func (o Options) ranAsRoots(ctx context.Context, node string) (ran bool, evidence string) {
+	d := o.daemonsAccount(ctx)
+	evidence = fmt.Sprintf("its state directory is %s's, as a node in userspace mode has it", accountNamed(d.name))
+	dir, err := os.OpenFile(o.StateDir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return false, evidence
+	}
+	defer dir.Close()
+	var st unix.Stat_t
+	if fstat(dir, &st) != nil || o.looks().owner(dir.Name(), st.Uid) != 0 {
+		return false, evidence
+	}
+	if o.rootsMode(dir, node) == nil {
+		return false, fmt.Sprintf("something in its state directory is %s's, and there is no record of root's of how it ran", accountNamed(d.name))
+	}
+	return state.Opened(dir, o.StateDir).ToRewrite().RanOnInterface()
 }
 
 // trust sets what has to be confirmed of an enrollment that is on offer. One out
@@ -356,6 +401,9 @@ func (t *taking) anew() error {
 		return err
 	}
 	if err := write("mode.json", c.node != nil, func() error {
+		if c.mode != nil {
+			return own.ModeAnew(*c.mode)
+		}
 		return own.ModeAnew(state.Mode{NodeID: c.node.NodeID, At: now, Changed: now})
 	}); err != nil {
 		return err

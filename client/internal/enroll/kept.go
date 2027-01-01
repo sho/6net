@@ -102,7 +102,22 @@ func KeptEnrollment(e state.Enrollment) (state.Enrollment, error) {
 
 // SameHead says whether two addresses are of one control server, however each is
 // written. An empty one is nobody's.
-func SameHead(a, b string) bool { return canonical(a) != "" && canonical(a) == canonical(b) }
+func SameHead(a, b string) bool { return sameHead(a) != "" && sameHead(a) == sameHead(b) }
+
+// sameHead is canonical also for an address that is no origin: one of http, which
+// a network of one's own may have, or one with a path.
+func sameHead(head string) string {
+	head = canonical(head)
+	u, err := url.Parse(head)
+	if err != nil || u.User != nil || u.Hostname() == "" || u.Scheme != "http" && u.Scheme != "https" {
+		return head
+	}
+	u.Host = strings.ToLower(u.Host)
+	if port := u.Port(); u.Scheme == "http" && port == "80" || u.Scheme == "https" && port == "443" {
+		u.Host = strings.TrimSuffix(u.Host, ":"+port)
+	}
+	return u.String()
+}
 
 // opaque says whether s is 1 to max printable ASCII characters with no space.
 func opaque(s string, max int) bool {
