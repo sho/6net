@@ -73,6 +73,12 @@ var (
 	// left, and so is a file with another name as well. Options.Out is told of
 	// each that is not the daemon's account's already.
 	//
+	// With Options.Interface on Linux, Install gives root a directory that is
+	// the service user's, or has something of the client's in it that is, once
+	// the service is stopped and the directory's lock is taken, and writes the
+	// unit after that. Refused between the two, it leaves the directory and the
+	// unit as they were, and starts the service again if it stopped it.
+	//
 	// Nothing is mended: a directory that is a third account's is refused and
 	// not taken over. No option turns it off. CheckDirectories asks the same
 	// beforehand.
@@ -170,6 +176,12 @@ type (
 // A state directory that is itself a symbolic link is refused before anything
 // is written or stopped, as the daemon refuses one. The directory is looked at
 // again once it is locked, and before the service is started.
+//
+// An install that stages an enrollment, or that gives root a directory of the
+// service user's (ErrUntrustedDirectory), stops the service and has it to start
+// again. The session the program runs in may arrive by way of that service, and
+// end with it, so a program that calls this from a terminal ignores a hangup and
+// a closed pipe first (SIGHUP and SIGPIPE), as `6net install` does.
 func Install(ctx context.Context, opts Options, runner Runner) error {
 	return internal.Install(ctx, opts, runner)
 }
@@ -254,7 +266,10 @@ func CheckDirectories(opts Options) error { return internal.CheckDirectories(opt
 //   - the state directory is made where there is none (mode 0711), and on
 //     Linux is given to the daemon's account with what is in it, as
 //     ErrUntrustedDirectory says. A file the caller wrote there as root is the
-//     daemon's from then on. A mode is never changed;
+//     daemon's from then on. A mode is never changed. With Options.Interface
+//     on Linux, a directory that is the service user's, or has something of the
+//     client's in it that is, is left as it is: Install gives it to root, with
+//     the daemon stopped, and a line on Options.Out says so;
 //   - the log directory is made where there is none (mode 0755). On Linux one
 //     it made is given to the service user where the daemon runs as that
 //     account, with that mode whatever the umask, and one that was there is

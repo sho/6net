@@ -1664,6 +1664,19 @@ another name as well and what belongs to another account, a directory with
 everything in it. The install prints a line for each that is not the daemon's
 account's already: it names the first 20, and then says how many more there are.
 
+An install that gives root a directory that belongs to the service user, or in
+which one of those files does, stops the service first and takes the directory's
+lock. Then root takes the directory, looks at it and at those files again, and
+takes what is in it. Only then is the unit written, and the service started. An
+install that is refused before root has the files leaves the directory and the
+unit as they were, and starts the service again if it stopped it. One that fails
+after that leaves the service stopped, and the same install run again goes on
+from there.
+
+What is another program's in the directory, and cannot be given to root (on a
+file system that is read-only, or marked so that nothing may change it), is left,
+with a line that says so.
+
 The log directory is never refused, since the daemon's output goes to the
 journal. One that is there is left as it is. One the install makes belongs to
 the account the daemon runs as, and one made for the service user has mode 0755
@@ -1706,7 +1719,9 @@ The refusal names the path and what is wrong with it. To put it right:
 
 A program that embeds the client has the same by `CheckDirectories`, which only
 looks, and `PrepareDirectories`, which makes the two directories and gives them
-to the daemon's account without installing anything.
+to the daemon's account without installing anything. It stops no daemon, so for a
+daemon that runs as root it leaves a directory that an install would stop the
+service for, and prints a line that says so.
 
 ### One program on a state directory
 
@@ -3556,7 +3571,8 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   Linux](#the-daemons-directories-on-linux)). `CheckDirectories` asks the same
   beforehand. `PrepareDirectories` makes the two directories and gives them to
   the daemon's account, as `Install` does, for a program that writes in them
-  before it can install. On macOS, what `Options.PlaceBinary` places, and what
+  before it can install, and leaves to `Install` what root is given with the
+  daemon stopped. On macOS, what `Options.PlaceBinary` places, and what
   an uninstall of a `sixnet.Service` starts to clean up, is held to the running
   program's code signature, which works for a program built for one architecture
   that is not the main executable of an app bundle. A program of another kind is
@@ -3606,7 +3622,11 @@ directory held:
    takes no locks, and a state directory that something other than the
    service's own process holds. Nothing is written, and nothing is stopped.
 2. It places the binary, makes the directories and gives them to the account
-   the daemon runs as, writes the unit, and has systemd read it.
+   the daemon runs as, writes the unit, and has systemd read it. Where it gives
+   root a directory that was the service user's, it only places the binary here:
+   the directory is given after step 5, before anything in it is changed, and the
+   unit is written once the directory is root's ([the daemon's directories on
+   Linux](#the-daemons-directories-on-linux)).
 3. It stops the service, when the service has a daemon or is between two
    starts.
 4. It takes the state directory's lock. A stop that returned says less: the
@@ -3639,8 +3659,9 @@ link, so no install puts a service on one, whatever is in the directory and
 whether or not there is anything to stage. Name the directory the link leads
 to. A link earlier in the path is followed. It is asked at step 1, before
 anything is written, and again once the directory is locked and before the
-service is started. An install with nothing to stage takes no lock, and asks
-again before it starts the service.
+service is started. An install with nothing to stage asks again before it
+starts the service, and takes the lock only where it gives root a directory that
+was the service user's.
 
 A state directory whose path goes through a link in `/proc` that leads each
 process to something of its own is refused on Linux at step 1, by every

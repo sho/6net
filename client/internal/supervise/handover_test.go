@@ -26,6 +26,20 @@ func onLinux(t *testing.T, iface bool) (opts Options, top string) {
 	return opts, top
 }
 
+// handsOver looks at the directories and gives them as an install does, to
+// whichever account: PrepareDirectories but for what it leaves to an install.
+func handsOver(ctx context.Context, opts Options, runner Runner) error {
+	opts = opts.withDefaults()
+	p, err := platformFor(opts)
+	if err != nil {
+		return err
+	}
+	if err := opts.directories(ctx, p, nil); err != nil {
+		return err
+	}
+	return opts.makeDirectories(ctx, runner, p, true)
+}
+
 // belongs makes paths an account's.
 func belongs(uid uint32, paths ...string) {
 	for _, path := range paths {
@@ -357,8 +371,8 @@ func TestTheStateDirectoryIsGivenWithWhatIsInIt(t *testing.T) {
 			out := &strings.Builder{}
 			opts.Out = out
 
-			if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); err != nil {
-				t.Fatalf("PrepareDirectories = %v", err)
+			if err := handsOver(t.Context(), opts, &fakeRunner{}); err != nil {
+				t.Fatalf("handsOver = %v", err)
 			}
 			order := *names
 			want := []string{".", "jobs", "jobs/deep", "jobs/deep/file", "status.json", "tailscale", "tailscale/profile-data",
@@ -390,8 +404,8 @@ func TestTheStateDirectoryIsGivenWithWhatIsInIt(t *testing.T) {
 
 			// What is right already is not touched.
 			*names = nil
-			if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); err != nil || len(*names) != 0 {
-				t.Errorf("PrepareDirectories again = %v, and gave %q", err, *names)
+			if err := handsOver(t.Context(), opts, &fakeRunner{}); err != nil || len(*names) != 0 {
+				t.Errorf("handsOver again = %v, and gave %q", err, *names)
 			}
 		})
 	}
@@ -539,8 +553,8 @@ func TestADirectoryOfAnotherProgramsIsGivenWithEverythingInIt(t *testing.T) {
 		}
 		out := &strings.Builder{}
 		opts.Out = out
-		if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); err != nil {
-			t.Fatalf("interface %t: PrepareDirectories = %v", iface, err)
+		if err := handsOver(t.Context(), opts, &fakeRunner{}); err != nil {
+			t.Fatalf("interface %t: handsOver = %v", iface, err)
 		}
 		for _, name := range theirs {
 			info, err := os.Lstat(in(name))
@@ -600,7 +614,7 @@ func TestANameThatIsGoneIsSkipped(t *testing.T) {
 							}
 							return was(at, uid)
 						}
-						call := func() error { return PrepareDirectories(t.Context(), opts, &fakeRunner{}) }
+						call := func() error { return handsOver(t.Context(), opts, &fakeRunner{}) }
 						if phase == "look" {
 							call = func() error { return CheckDirectories(opts) }
 						}
@@ -671,9 +685,9 @@ func TestTheStateDirectoryIsLookedAtAgainAsItIsGiven(t *testing.T) {
 		status := filepath.Join(opts.StateDir, "status.json")
 		opts.handing = func(context.Context, Runner, string, string) error { belongs(person, status); return nil }
 		names := gives(t, &opts)
-		err := PrepareDirectories(t.Context(), opts, &fakeRunner{})
+		err := handsOver(t.Context(), opts, &fakeRunner{})
 		if !errors.Is(err, ErrUntrustedDirectory) {
-			t.Fatalf("interface %t: PrepareDirectories = %v, want ErrUntrustedDirectory", iface, err)
+			t.Fatalf("interface %t: handsOver = %v, want ErrUntrustedDirectory", iface, err)
 		}
 		says(t, err, status+": it is owned by uid 65534, which is neither root nor 6net")
 		// Root has taken the directory by then. It takes nothing in it, and gives
@@ -756,9 +770,9 @@ func TestWhatTheServiceUserPutThereLastIsFound(t *testing.T) {
 	}
 	// And the next time too: the directory is the service user's again.
 	for range 2 {
-		err := PrepareDirectories(t.Context(), opts, &fakeRunner{})
+		err := handsOver(t.Context(), opts, &fakeRunner{})
 		if !errors.Is(err, ErrUntrustedDirectory) {
-			t.Fatalf("PrepareDirectories = %v, want ErrUntrustedDirectory", err)
+			t.Fatalf("handsOver = %v, want ErrUntrustedDirectory", err)
 		}
 		says(t, err, late+": the file has another name as well, in a place that is not known")
 		if got := whose(t, opts, opts.StateDir); got != serviceUID {
@@ -846,9 +860,9 @@ func TestWhatTheServiceUserDidLastIsRefusedEveryTime(t *testing.T) {
 			opts.handing = func(context.Context, Runner, string, string) error { c.last(t, opts, top); return nil }
 			names := gives(t, &opts)
 			for range 2 {
-				err := PrepareDirectories(t.Context(), opts, &fakeRunner{})
+				err := handsOver(t.Context(), opts, &fakeRunner{})
 				if !errors.Is(err, ErrUntrustedDirectory) {
-					t.Fatalf("PrepareDirectories = %v, want ErrUntrustedDirectory", err)
+					t.Fatalf("handsOver = %v, want ErrUntrustedDirectory", err)
 				}
 				says(t, err, c.why)
 				if got := whose(t, opts, opts.StateDir); got != serviceUID || strings.Join(*names, " ") != ". back" {
@@ -985,8 +999,8 @@ func TestAFileThatIsOpenAndLockedIsGiven(t *testing.T) {
 			want = 0
 			belongs(serviceUID, opts.StateDir, held)
 		}
-		if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); err != nil {
-			t.Fatalf("interface %t: PrepareDirectories = %v", iface, err)
+		if err := handsOver(t.Context(), opts, &fakeRunner{}); err != nil {
+			t.Fatalf("interface %t: handsOver = %v", iface, err)
 		}
 		if got := whose(t, opts, held); got != want {
 			t.Errorf("interface %t: the file is uid %d's, want %d", iface, got, want)
@@ -1062,8 +1076,8 @@ func TestWhatCouldNotBeGivenIsAnError(t *testing.T) {
 		names := gives(t, &opts)
 		ended, cancel := context.WithCancel(t.Context())
 		cancel()
-		if err := PrepareDirectories(ended, opts, &fakeRunner{}); !errors.Is(err, context.Canceled) || len(*names) != 0 {
-			t.Errorf("interface %t: PrepareDirectories with no time = %v, and gave %q", iface, err, *names)
+		if err := handsOver(ended, opts, &fakeRunner{}); !errors.Is(err, context.Canceled) || len(*names) != 0 {
+			t.Errorf("interface %t: handsOver with no time = %v, and gave %q", iface, err, *names)
 		}
 		give := opts.look.give
 		opts.look.give = func(f *os.File, uid, gid int) error {
@@ -1072,8 +1086,8 @@ func TestWhatCouldNotBeGivenIsAnError(t *testing.T) {
 			}
 			return give(f, uid, gid)
 		}
-		if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); !errors.Is(err, unix.EPERM) || errors.Is(err, ErrUntrustedDirectory) {
-			t.Errorf("interface %t: PrepareDirectories = %v, want EPERM", iface, err)
+		if err := handsOver(t.Context(), opts, &fakeRunner{}); !errors.Is(err, unix.EPERM) || errors.Is(err, ErrUntrustedDirectory) {
+			t.Errorf("interface %t: handsOver = %v, want EPERM", iface, err)
 		}
 		// It goes on from there, and to the service user the directory went last.
 		want := uint32(0)
@@ -1084,7 +1098,7 @@ func TestWhatCouldNotBeGivenIsAnError(t *testing.T) {
 			t.Errorf("interface %t: the state directory is uid %d's, want %d", iface, got, want)
 		}
 		opts.look.give = give
-		must(t, PrepareDirectories(t.Context(), opts, &fakeRunner{}))
+		must(t, handsOver(t.Context(), opts, &fakeRunner{}))
 	}
 }
 
@@ -1143,15 +1157,15 @@ func TestAGivingThatFailsPartWaySaysSo(t *testing.T) {
 				}
 			}
 			c.how(t, &opts)
-			err := PrepareDirectories(t.Context(), opts, &fakeRunner{})
+			err := handsOver(t.Context(), opts, &fakeRunner{})
 			if err == nil {
-				t.Fatal("PrepareDirectories passed")
+				t.Fatal("handsOver passed")
 			}
 			if got := errors.Is(err, ErrUntrustedDirectory); got != c.refused {
-				t.Errorf("PrepareDirectories = %v; that it is ErrUntrustedDirectory: %t, want %t", err, got, c.refused)
+				t.Errorf("handsOver = %v; that it is ErrUntrustedDirectory: %t, want %t", err, got, c.refused)
 			}
 			if got := strings.Count(err.Error(), partWay) == 1; got != c.want {
-				t.Errorf("PrepareDirectories = %v; that it may be given in part: %t, want %t", err, got, c.want)
+				t.Errorf("handsOver = %v; that it may be given in part: %t, want %t", err, got, c.want)
 			}
 		})
 	}

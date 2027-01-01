@@ -85,8 +85,8 @@ func TestRootGivesTheStateDirectory(t *testing.T) {
 			out := &strings.Builder{}
 			opts.Out = out
 
-			if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); err != nil {
-				t.Fatalf("PrepareDirectories = %v", err)
+			if err := handsOver(t.Context(), opts, &fakeRunner{}); err != nil {
+				t.Fatalf("handsOver = %v", err)
 			}
 			for name, want := range map[string][2]uint32{
 				".": to, "status.json": to, "tailscale": to, "tailscale/profile-data/1/some": to, "jobs": to, "jobs/deep/file": to,
@@ -137,8 +137,8 @@ func TestRootGivesNothingThatTookTheDirectorysPlace(t *testing.T) {
 			must(t, os.Rename(other, opts.StateDir))
 			return nil
 		}
-		if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); err != nil {
-			t.Fatalf("PrepareDirectories = %v", err)
+		if err := handsOver(t.Context(), opts, &fakeRunner{}); err != nil {
+			t.Fatalf("handsOver = %v", err)
 		}
 		for _, name := range []string{".", "deep", "deep/file"} {
 			if got := owner(t, filepath.Join(opts.StateDir, name)); got != [2]uint32{0, 0} {
@@ -192,5 +192,49 @@ func TestRootRefusesAThirdAccountsStateFile(t *testing.T) {
 		if got := owner(t, opts.StateDir); got != was {
 			t.Errorf("interface %t: the state directory is %v's, and was %v's", iface, got, was)
 		}
+	}
+}
+
+// Root's install takes the service user's directory in fact, and gives it back
+// in fact where it is refused, with the lock file it made.
+func TestRootGivesItselfTheServiceUsersDirectoryAtAnInstall(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refused %t", refused), func(t *testing.T) {
+			if os.Geteuid() != 0 {
+				t.Fatal("this test takes root")
+			}
+			m := changes(t)
+			m.opts.look = &rootsLook{top: m.opts.look.top, owner: func(_ string, uid uint32) uint32 { return uid }}
+			inside := strings.Split(everything(t, m.opts.StateDir), "\n")
+			for _, path := range append(inside, m.opts.StateDir) {
+				must(t, os.Lchown(path, serviceUID, serviceGID))
+			}
+			if refused {
+				m.opts.handing = func(context.Context, Runner, string, string) error {
+					return os.Link(filepath.Join(m.opts.StateDir, "node.json"), filepath.Join(filepath.Dir(m.opts.StateDir), "second"))
+				}
+			}
+			want := [2]uint32{0, 0}
+			err := Install(t.Context(), m.opts, m.runner)
+			if refused {
+				want = [2]uint32{serviceUID, serviceGID}
+				if !errors.Is(err, ErrUntrustedDirectory) {
+					t.Fatalf("Install = %v, want ErrUntrustedDirectory", err)
+				}
+				m.asItWas(t)
+			} else if err != nil {
+				t.Fatalf("Install: %v", err)
+			} else {
+				m.finished(t)
+			}
+			for _, path := range append(inside, m.opts.StateDir, filepath.Join(m.opts.StateDir, lockFile)) {
+				if got := owner(t, path); got != want {
+					t.Errorf("%s is %v's, want %v", path, got, want)
+				}
+			}
+			if last := map[bool]string{true: m.c.resume, false: m.c.start}[refused]; ranLast(m.runner) != last {
+				t.Errorf("the last command was %q, want %q", ranLast(m.runner), last)
+			}
+		})
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"os/user"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"syscall"
 
@@ -39,7 +40,53 @@ func PrepareDirectories(ctx context.Context, opts Options, runner Runner) error 
 	if err := opts.directories(ctx, p, nil); err != nil {
 		return err
 	}
+	// Root takes the directory with the daemon stopped, which is an install's
+	// to do.
+	change, err := opts.change(ctx, p)
+	if err != nil {
+		return err
+	}
+	if change {
+		io.WriteString(opts.Out, opts.leftToTheInstall(ctx))
+		return opts.makeLogDir(ctx, p)
+	}
 	return opts.makeDirectories(ctx, runner, p, true)
+}
+
+// change reports whether an install gives root a state directory that is the
+// service user's, or that has something of this program's in it that is
+// (state.NotRoots): the daemon is to run as root, and did not. Such an install
+// stops the daemon first, and writes the unit after (installChanged,
+// installStaged).
+func (o Options) change(ctx context.Context, p platform) (bool, error) {
+	if !p.needsServiceUser || !o.Interface {
+		return false, nil
+	}
+	dir, err := os.OpenFile(o.StateDir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err == nil {
+		defer dir.Close()
+		var at string
+		if at, _, err = state.NotRoots(dir, o.looks().owner); err == nil {
+			return at != "", nil
+		}
+	}
+	return false, o.daemonsAccount(ctx).sorted(err)
+}
+
+// leftToTheInstall is what PrepareDirectories says of a directory that is a
+// change.
+func (o Options) leftToTheInstall(ctx context.Context) string {
+	whose := "what is in it is in part"
+	if info, err := os.Lstat(o.StateDir); err == nil {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && o.looks().owner(o.StateDir, st.Uid) != 0 {
+			whose = "it is"
+		}
+	}
+	return fmt.Sprintf("left %s to the install: %s the %s account's, and is given to root with the daemon stopped\n",
+		terminal.Text(o.StateDir), whose, o.daemonsAccount(ctx).name)
 }
 
 // makeDirectories makes the directories that are missing, the state directory
@@ -412,55 +459,215 @@ func namesInside(dir *os.File) ([]string, error) {
 //
 // An install does it before the daemon is stopped, where a machine that cannot
 // refuses with the daemon running, and again once it has staged an enrollment,
-// in the directory that is held. On macOS there is nobody to give it to: the
-// daemon is root, and the directories were held to being root's.
+// in the directory that is held. One that changes the daemon's account to root
+// does it once, with the daemon stopped (take). On macOS there is nobody to
+// give it to: the daemon is root, and the directories were held to being root's.
 func (o Options) handOver(ctx context.Context, runner Runner, p platform, held *os.File) error {
 	if !p.needsServiceUser {
 		return nil
 	}
-	l, d := o.looks(), o.daemonsAccount(ctx)
-	g := giving{l: l, d: d, to: d.name, out: o.Out, told: o.told, so: &soFar{}}
-	giving := fmt.Sprintf("giving %s its directories", d.name)
-	if d.root {
-		g.to, giving = "root", "giving root the interface daemon's directories"
+	if o.Interface {
+		t, err := o.take(ctx, runner, held)
+		if err != nil || t == nil {
+			return err
+		}
+		defer t.close()
+		return t.finish()
 	}
-	failed := func(err error) error { return fmt.Errorf("supervise: %s: %w", giving, err) }
+	g, dir, err := o.toGive(ctx, runner, held)
+	if err != nil || dir == nil {
+		return err
+	}
+	defer dir.Close()
+	err = g.toTheUser(dir)
+	g.leftMore()
+	return g.failed(err)
+}
+
+// toGive opens the state directory to give it, and answers a nil directory
+// where there is none.
+func (o Options) toGive(ctx context.Context, runner Runner, held *os.File) (giving, *os.File, error) {
+	l, d := o.looks(), o.daemonsAccount(ctx)
+	g := giving{l: l, d: d, to: d.name, out: o.Out, told: o.told, so: &soFar{}, top: o.StateDir}
+	if d.root {
+		g.to = "root"
+	}
 	if err := ctx.Err(); err != nil {
-		return failed(err)
+		return g, nil, g.failed(err)
 	}
 	if !d.root {
 		var err error
 		if g.uid, g.gid, err = d.ids(); err != nil {
-			return failed(fmt.Errorf("looking up the %s service user: %w", d.name, err))
+			return g, nil, g.failed(fmt.Errorf("looking up the %s service user: %w", d.name, err))
 		}
 	}
 	// By its name it may have become a link since it was looked at, which the
 	// daemon would not start on. One that is held is given whatever its name
 	// leads to, and the name is looked at after.
-	if held == nil {
-		if isLink(o.StateDir) {
-			return failed(fmt.Errorf("%s: %w", o.StateDir, state.ErrLinkedDir))
-		}
+	if held == nil && isLink(o.StateDir) {
+		return g, nil, g.failed(fmt.Errorf("%s: %w", o.StateDir, state.ErrLinkedDir))
 	}
 	dir, err := l.daemonsDir(o.StateDir, d, held)
 	if err != nil {
-		return failed(d.sorted(err))
+		return g, nil, g.failed(d.sorted(err))
 	}
-	if dir == nil {
-		return nil
-	}
-	defer dir.Close()
-	if o.handing != nil {
+	if dir != nil && o.handing != nil {
 		if err := o.handing(ctx, runner, g.to, o.StateDir); err != nil {
-			return failed(err)
+			dir.Close()
+			return g, nil, g.failed(err)
 		}
 	}
-	err = g.directory(dir)
-	g.leftMore()
+	return g, dir, nil
+}
+
+// failed says of an error what was being done, and nil of none.
+func (g giving) failed(err error) error {
+	if err == nil {
+		return nil
+	}
+	giving := fmt.Sprintf("giving %s its directories", g.d.name)
+	if g.d.root {
+		giving = "giving root the interface daemon's directories"
+	}
+	return fmt.Errorf("supervise: %s: %w", giving, g.d.sortedGiving(err))
+}
+
+// taking is a state directory that is root's by now, with what is in it still
+// to be given.
+type taking struct {
+	g   giving
+	dir *os.File
+	// from says the directory was the service user's until it was taken.
+	from bool
+	// lock is the directory's lock file, open, where that was the service user's
+	// too and was taken with it.
+	lock *os.File
+}
+
+// take has root take the state directory and nothing in it, and looks at it
+// again. From there on the service user can put nothing else in the place of
+// what is looked at. Nil is a directory that is not there.
+//
+// The lock file goes first. In root's directory one that is the service user's
+// is refused (state.LockFileError), and an install that is run again asks for
+// the lock before anything: stopped between the two, this one would leave a
+// directory that no install takes.
+//
+// An error leaves the directory whose it was, or says that it does not
+// (notGivenBack).
+func (o Options) take(ctx context.Context, runner Runner, held *os.File) (*taking, error) {
+	g, dir, err := o.toGive(ctx, runner, held)
+	if err != nil || dir == nil {
+		return nil, err
+	}
+	t := &taking{g: g, dir: dir}
+	if t.from, err = g.changes(dir); err == nil && t.from {
+		if t.lock, err = g.lockFile(dir); err == nil {
+			err = g.give(dir)
+		}
+		if err != nil {
+			t.from = false // It is the service user's still.
+		}
+	}
+	if err == nil {
+		err = g.looksAgain(dir, t.from)
+	}
 	if err != nil {
-		return failed(d.sortedGiving(err))
+		if undone := t.back(); undone != nil {
+			err = fmt.Errorf("%w. %w", g.d.sortedGiving(err), undone)
+		}
+		t.close()
+		return nil, g.failed(err)
+	}
+	return t, nil
+}
+
+// back gives the directory back to the service user where it was that
+// account's, so that the next look is told whose it was and asks the same of
+// what is in it.
+func (t *taking) back() error {
+	back := t.g
+	back.uid, back.gid = t.g.d.uid, t.g.d.gid
+	if t.from {
+		if err := back.give(t.dir); err != nil {
+			return &notGivenBack{err}
+		}
+	}
+	if t.lock != nil {
+		if err := back.give(t.lock); err != nil {
+			return &notGivenBack{err}
+		}
 	}
 	return nil
+}
+
+// notGivenBack is a directory that stays root's.
+type notGivenBack struct{ err error }
+
+func (e *notGivenBack) Error() string {
+	return fmt.Sprintf("The directory is root's by now, and could not be given back: %v", e.err)
+}
+
+func (e *notGivenBack) Unwrap() error { return e.err }
+
+// finish gives root what is in the directory. Where it cannot, the directory
+// goes back.
+//
+// A directory in it that was the service user's is root's once it is given, so
+// the daemon's names are looked at after as well. And all of them are root's by
+// then, or it is an error: a file that had a second name as it was given was
+// left, and may have one name by the time it is looked at.
+func (t *taking) finish() error {
+	err := t.g.below(t.dir)
+	if err == nil {
+		err = t.g.l.daemonsNames(t.dir, t.g.d, t.from)
+	}
+	if err == nil {
+		var at string
+		var uid uint32
+		if at, uid, err = state.NotRoots(t.dir, t.g.l.owner); err == nil && at != "" {
+			err = &notRoots{at, fmt.Sprintf("it is owned by uid %d still, and not by root", uid)}
+		}
+	}
+	t.g.leftMore()
+	if err == nil {
+		return nil
+	}
+	if undone := t.back(); undone != nil {
+		return t.g.failed(fmt.Errorf("%w. %w", t.g.d.sortedGiving(err), undone))
+	}
+	return t.g.failed(t.g.partWay(err))
+}
+
+func (t *taking) close() {
+	t.dir.Close()
+	if t.lock != nil {
+		t.lock.Close()
+	}
+}
+
+// lockFile gives the lock file in the open state directory dir, where it is the
+// service user's, and answers it, open. Anything else by that name is for the
+// look that comes after.
+func (g giving) lockFile(dir *os.File) (*os.File, error) {
+	f, err := openToGive(dir, state.LockFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err = fstat(f, &st); err == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && st.Nlink == 1 {
+		var changes bool
+		if changes, err = g.given(g.l.owner(f.Name(), st.Uid)); err == nil && changes {
+			if err = g.give(f); err == nil {
+				return f, nil
+			}
+		}
+	}
+	f.Close()
+	return nil, err
 }
 
 // sortedGiving is sorted for what came up while the directory was given: a
@@ -483,6 +690,11 @@ type giving struct {
 	// told is every line said so far (left).
 	told map[string]bool
 	so   *soFar
+	// top is the state directory, and others says that what is given is by a
+	// name in it that is another program's. Where root cannot be given that, it
+	// is left and said, and the daemon is not kept down for it.
+	top    string
+	others bool
 }
 
 // soFar is what a giving has come to.
@@ -493,35 +705,10 @@ type soFar struct {
 	more int
 }
 
-// directory gives the state directory.
-//
-// Root takes the directory first and then what is in it, so that from there on
-// the service user can put nothing else in the place of what is looked at. To
-// the service user it goes last, for the same reason.
-func (g giving) directory(dir *os.File) error {
-	if g.d.root {
-		taken, err := g.changes(dir)
-		if err != nil {
-			return err
-		}
-		if !taken {
-			return g.partWay(g.take(dir, false))
-		}
-		if err := g.give(dir); err != nil {
-			return err
-		}
-		if err := g.take(dir, true); err != nil {
-			// The directory goes back, so that the next look is told whose it
-			// was and asks the same of what is in it.
-			back := g
-			back.uid, back.gid = g.d.uid, g.d.gid
-			if undone := back.give(dir); undone != nil {
-				return fmt.Errorf("%w. The directory is root's by now, and could not be given back: %w", g.d.sortedGiving(err), undone)
-			}
-			return g.partWay(err)
-		}
-		return nil
-	}
+// toTheUser gives the service user the state directory: what is in it first,
+// and the directory last, so that until then that account can put nothing else
+// in the place of what is looked at.
+func (g giving) toTheUser(dir *os.File) error {
 	if err := g.l.daemonsNames(dir, g.d, false); err != nil {
 		return err
 	}
@@ -545,25 +732,15 @@ func (g giving) partWay(err error) error {
 	return fmt.Errorf("%w. Part of the directory may have been given by then: run install again", err)
 }
 
-// take gives root what is in the state directory, which is root's by now. taken
-// says it was the service user's until then.
-//
-// Nobody else changes what is found in it any more, or its mode, which was the
-// service user's to change. In a directory below it that was the service
-// user's, it is so once that one is root's too, so the daemon's are looked at
-// after as well.
-func (g giving) take(dir *os.File, taken bool) error {
+// looksAgain holds the directory, which is root's by now, to what it was held
+// to before. taken says it was the service user's until then, and its mode was
+// that account's to change.
+func (g giving) looksAgain(dir *os.File, taken bool) error {
 	var st unix.Stat_t
 	if err := fstat(dir, &st); err != nil {
 		return err
 	}
-	if err := worst(writableByOthers(dir.Name(), &st), g.l.access(dir, dir.Name()), g.l.daemonsNames(dir, g.d, taken)); err != nil {
-		return err
-	}
-	if err := g.below(dir); err != nil {
-		return err
-	}
-	return g.l.daemonsNames(dir, g.d, taken)
+	return worst(writableByOthers(dir.Name(), &st), g.l.access(dir, dir.Name()), g.l.daemonsNames(dir, g.d, taken))
 }
 
 // changes reports whether what is open as f is given: it is root's or the
@@ -605,11 +782,27 @@ func (g giving) below(dir *os.File) error {
 		return err
 	}
 	for _, name := range names {
-		if err := g.entry(dir, name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		g := g
+		if g.top == dir.Name() {
+			g.others = name != state.TSNetDir && !slices.Contains(state.Names(), name)
+		}
+		err := g.entry(dir, name)
+		if g.others && g.d.root && cannotBeGiven(err) {
+			g.left(path.Join(dir.Name(), name), fmt.Sprintf("it, or something in it, cannot be given (%v)", err))
+			continue
+		}
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 	}
 	return nil
+}
+
+// cannotBeGiven reports whether err is the system letting nobody give a thing:
+// it is on a file system that is read-only or that has its own word on owners,
+// or is marked so that nothing may change it.
+func cannotBeGiven(err error) bool {
+	return errors.Is(err, unix.EROFS) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES)
 }
 
 // entry gives what is by name in the open directory in. A name that is gone by
