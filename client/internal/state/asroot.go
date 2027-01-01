@@ -79,11 +79,16 @@ func (e *NotRootsError) Error() string {
 	case FaultWritable:
 		return fmt.Sprintf("%s may be written by more than root (mode %04o), and %v. Take that away with `chmod go-w`. Nothing in the directory was changed", at, e.Mode.Perm(), ErrStateNotRoots)
 	case FaultKind:
-		made := "a plain file"
+		made := "plain file"
 		if filepath.Base(e.Path) == TSNetDir {
-			made = "a directory"
+			made = "directory"
 		}
-		return fmt.Sprintf("%s is %s, and a node with an interface starts only where that is %s, which the client makes itself, or is missing. Remove it. Nothing in the directory was changed", at, kindOf(e.Mode), made)
+		todo := "Remove it"
+		if e.Mode&os.ModeSymlink != 0 {
+			// It may lead to the device's identity, which is then the thing to keep.
+			todo = "Put the " + made + " itself there, or remove the link"
+		}
+		return fmt.Sprintf("%s is %s, and a node with an interface starts only where that is a %s, which the client makes itself, or is missing. %s. Nothing in the directory was changed", at, kindOf(e.Mode), made, todo)
 	}
 	return fmt.Sprintf("%s belongs to uid %d, and %v. %s. Nothing in the directory was changed", at, e.UID, ErrStateNotRoots, e.remedy)
 }
@@ -97,7 +102,9 @@ func (e *NotRootsError) Unwrap() error {
 	return e.other
 }
 
-// modeOf is the mode st has, as the os package writes one.
+// modeOf is what a refusal says of st: who may read, write and run it, and
+// which kind of thing it is, in the os package's bits. A device of either sort is
+// os.ModeDevice alone, and the setuid, setgid and sticky bits are left out.
 func modeOf(st *unix.Stat_t) os.FileMode {
 	mode := os.FileMode(st.Mode & 0o777)
 	switch st.Mode & unix.S_IFMT {
