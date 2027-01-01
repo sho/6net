@@ -661,8 +661,9 @@ sudo ./6net join --origin https://control.example -
 ```
 
 Join runs in the foreground and sets up the system interface. Stop with
-Ctrl-C. Resume with `sudo ./6net serve` using the saved key. Keep the source
-file private and remove it after exchange. The client clears its own staged
+Ctrl-C. Closing the terminal stops it in the same way, and not one that was
+started to ignore that, as under `nohup`. Resume with `sudo ./6net serve` using
+the saved key. Keep the source file private and remove it after exchange. The client clears its own staged
 copy. For unprivileged userspace operation, set `SIXNET_STATE_DIR` to an
 absolute, dedicated directory and pass `--userspace` to join and serve.
 This mode does not configure routes for other applications; see
@@ -1378,6 +1379,16 @@ are in a session of their own, where a Ctrl-C in the terminal does not reach
 them. Nor does a terminal that closes end the removal, or a program its output
 was piped to that is gone, as with `6net update`: `leave` and `logout` then go
 on to do the rest as well.
+
+Every command and daemon is otherwise called off by its terminal closing (a
+SIGHUP) as by Ctrl-C, unless it was started to ignore that, as under `nohup`.
+`install` and `uninstall` ignore it from their start, `update` once it has
+checked this machine, and `leave` and `logout` once they come to the service. A
+question that is open when the terminal closes, or when the command is called
+off, was not agreed to, and what was typed by then of a token, an enrollment or
+a policy is not used. `kill -HUP` sent by hand to the service's daemon stops it
+as a SIGTERM does: it ends with status 0, and systemd and launchd leave it
+stopped.
 
 A unit of the service's name anywhere but `/etc/systemd/system`, in `/run`
 or `/usr/lib` or written by a generator, is not one `6net install` wrote. It
@@ -2489,8 +2500,8 @@ The one given (https://control.example) is not used.`
   two things happened: nothing took the enrollment, so it is unspent, or the
   daemon took it and has not answered, so it may be spent. One command at a
   time does this on a state directory, and a second is told to wait. A
-  command that is interrupted takes its file back. One that is
-  killed outright, or whose terminal is closed, cannot. A daemon that is
+  command that is interrupted, or whose terminal closes, takes its file back.
+  One that is killed outright cannot. A daemon that is
   running, or whose node is still coming up, then still presents the
   enrollment if it takes the file within the command's wait and five seconds
   more, so the device may be added with nobody there to be told. If the
@@ -2636,9 +2647,10 @@ directory is add its last word to `status.json`:
 
 - `at` is when it stopped.
 - `"reason": "asked"` is a daemon that was told to stop: `systemctl stop`, a
-  SIGTERM, an interrupt. `exit_code` is 0. It is the same wherever the stop
-  found the daemon: serving, waiting for a place, or still joining. (Before
-  this, a daemon stopped while it was still joining ended with exit code 1.)
+  SIGTERM, an interrupt, its terminal closing. `exit_code` is 0. It is the
+  same wherever the stop found the daemon: serving, waiting for a place, or
+  still joining. (Before this, a daemon stopped while it was still joining
+  ended with exit code 1.)
 - `"reason": "failed"` is a daemon that ended with an error, and `exit_code`
   is the code its process ended with: 2 for a setting that will be as wrong
   on the next start, 75 for what a restart may mend, 1 for anything else. The

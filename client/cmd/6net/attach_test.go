@@ -451,25 +451,28 @@ func TestLoginThatCouldNotAttachBindsNothing(t *testing.T) {
 	untouched(t, store, was)
 }
 
+// enrollmentFile is another organization's enrolment, in a private file.
+func enrollmentFile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "enrollment.json")
+	raw, err := json.Marshal(map[string]any{"enrollment": map[string]any{
+		"enrollment_id": "0190d3c8-0000-7000-8000-000000000300", "preauth_key": "preauth_unused", "nonce": attachNonce,
+		"head_url": "https://head.example", "expires_at": time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339),
+		"gateway_addr": "fd06:6e7:0:2::1", "gateway_port": 443, "gateway_ca": testCA(t),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 // 6net's accounts first, then tenant one: `6net join` with another
 // organization's enrolment adds a joined device to it and joins nothing.
 func TestJoinOnAJoinedDeviceAttachesAndOnlyWithAgreement(t *testing.T) {
-	enrollmentFile := func(t *testing.T) string {
-		t.Helper()
-		path := filepath.Join(t.TempDir(), "enrollment.json")
-		raw, err := json.Marshal(map[string]any{"enrollment": map[string]any{
-			"enrollment_id": "enr-300", "preauth_key": "preauth_unused", "nonce": attachNonce,
-			"head_url": "https://head.example", "expires_at": time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339),
-			"gateway_addr": "fd06:6e7:0:2::1", "gateway_port": 443, "gateway_ca": testCA(t),
-		}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, raw, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return path
-	}
+
 	deps := func(t *testing.T, spy *attachSpy, terminal bool) accountDeps {
 		return accountDeps{
 			IsTerminal: func(io.Reader) bool { return terminal },
@@ -533,7 +536,7 @@ func TestJoinOnAJoinedDeviceAttachesAndOnlyWithAgreement(t *testing.T) {
 			t.Fatalf("attached %d time(s)", spy.count())
 		}
 		opts := spy.calls[0]
-		if opts.Via != state.ViaEnrollment || opts.NodeID != joinedNode || opts.Enrollment.EnrollmentID != "enr-300" || opts.Enrollment.Origin != "" {
+		if opts.Via != state.ViaEnrollment || opts.NodeID != joinedNode || opts.Enrollment.EnrollmentID != "0190d3c8-0000-7000-8000-000000000300" || opts.Enrollment.Origin != "" {
 			t.Fatalf("attach was asked for the wrong thing: via %q node %q enrolment %s", opts.Via, opts.NodeID, opts.Enrollment)
 		}
 		untouched(t, store, was)
@@ -1051,7 +1054,7 @@ func TestLeaveConfirmation(t *testing.T) {
 			}
 
 			var prompt bytes.Buffer
-			err := confirmLeave(store, tc.yes, strings.NewReader(tc.typed), &prompt, accountDeps{IsTerminal: func(io.Reader) bool { return tc.terminal }})
+			err := confirmLeave(t.Context(), store, tc.yes, strings.NewReader(tc.typed), &prompt, accountDeps{IsTerminal: func(io.Reader) bool { return tc.terminal }})
 			if (err == nil) != tc.proceeds {
 				t.Fatalf("confirmLeave = %v, want proceeds %t", err, tc.proceeds)
 			}
@@ -1072,7 +1075,7 @@ func TestLeaveConfirmation(t *testing.T) {
 		mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred"}))
 		unconfirmed(t, store)
 		var prompt bytes.Buffer
-		_ = confirmLeave(store, false, strings.NewReader("n\n"), &prompt, accountDeps{IsTerminal: func(io.Reader) bool { return true }})
+		_ = confirmLeave(t.Context(), store, false, strings.NewReader("n\n"), &prompt, accountDeps{IsTerminal: func(io.Reader) bool { return true }})
 		if !strings.Contains(prompt.String(), "never confirmed") {
 			t.Fatalf("the question: %s", prompt.String())
 		}
@@ -1081,7 +1084,7 @@ func TestLeaveConfirmation(t *testing.T) {
 	t.Run("a machine with no identity has nothing to ask about", func(t *testing.T) {
 		var prompt bytes.Buffer
 		store := &state.Store{Dir: t.TempDir()}
-		if err := confirmLeave(store, false, strings.NewReader(""), &prompt, accountDeps{IsTerminal: func(io.Reader) bool { return true }}); err != nil || prompt.Len() != 0 {
+		if err := confirmLeave(t.Context(), store, false, strings.NewReader(""), &prompt, accountDeps{IsTerminal: func(io.Reader) bool { return true }}); err != nil || prompt.Len() != 0 {
 			t.Fatalf("confirmLeave = %v, %s", err, prompt.String())
 		}
 	})
@@ -1090,11 +1093,11 @@ func TestLeaveConfirmation(t *testing.T) {
 		store := &state.Store{Dir: t.TempDir()}
 		mustDo(t, store.SaveNode(state.Node{NodeID: joinedNode, NodeCredential: "cred"}))
 		var prompt bytes.Buffer
-		if err := confirmLeave(store, false, nil, &prompt, accountDeps{}); err != nil {
+		if err := confirmLeave(t.Context(), store, false, nil, &prompt, accountDeps{}); err != nil {
 			t.Fatalf("a machine that joined once, from a script: %v", err)
 		}
 		two(t, store)
-		if err := confirmLeave(store, false, nil, &prompt, accountDeps{}); err == nil {
+		if err := confirmLeave(t.Context(), store, false, nil, &prompt, accountDeps{}); err == nil {
 			t.Fatal("a shared machine was removed everywhere from a script that did not say so")
 		}
 	})

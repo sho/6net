@@ -77,6 +77,50 @@ func (d accountDeps) attach(ctx context.Context, opts attach.Options) (attach.Re
 	return attach.Run(ctx, opts, attach.Default(opts.Log))
 }
 
+// until reads r for as long as ctx lasts. A read of a terminal or a pipe ends when
+// something arrives on it and not when the command is called off, so the command
+// waits here for whichever comes first. What it leaves behind is a read with
+// nobody waiting for it, in a program that is about to end.
+//
+// A terminal that is gone reads as one where the person ended what they typed.
+// What was typed by then is not all of it, so that is an error here.
+func until(ctx context.Context, r io.Reader) io.Reader {
+	return untilReader{ctx: ctx, r: r, terminal: isTerminalReader(r)}
+}
+
+type untilReader struct {
+	ctx      context.Context
+	r        io.Reader
+	terminal bool
+}
+
+func (u untilReader) Read(p []byte) (int, error) {
+	type read struct {
+		b   []byte
+		err error
+	}
+	done := make(chan read, 1)
+	// Into memory of its own: p is the caller's again as soon as this returns.
+	b := make([]byte, len(p))
+	go func() {
+		n, err := u.r.Read(b)
+		done <- read{b[:n], err}
+	}()
+	select {
+	case <-u.ctx.Done():
+		return 0, u.ctx.Err()
+	case got := <-done:
+		// Both may have come: a terminal that closes ends the read as well.
+		if err := u.ctx.Err(); err != nil {
+			return 0, err
+		}
+		if got.err == io.EOF && u.terminal && hungUp(u.r) {
+			return 0, errors.New("the terminal is gone")
+		}
+		return copy(p, got.b), got.err
+	}
+}
+
 // errDeclined is a person saying no to a question this program asked.
 var errDeclined = errors.New("declined")
 
@@ -86,8 +130,9 @@ var errDeclined = errors.New("declined")
 // yes is `--yes`, the agreement of whoever wrote the command line. Without it
 // the question is asked on a terminal and nowhere else: input that is not a
 // person cannot agree to anything, so off a terminal the answer is a refusal
-// that names the flag.
-func (d accountDeps) consent(in io.Reader, prompt io.Writer, yes bool, question string) error {
+// that names the flag. A command that is called off while it asks has no answer,
+// and that is not agreement.
+func (d accountDeps) consent(ctx context.Context, in io.Reader, prompt io.Writer, yes bool, question string) error {
 	if yes {
 		return nil
 	}
@@ -95,7 +140,7 @@ func (d accountDeps) consent(in io.Reader, prompt io.Writer, yes bool, question 
 		return exitcodes.Wrap(exitcodes.Usage, errors.New("this needs agreement and there is no terminal to ask on; pass --yes to agree"))
 	}
 	fmt.Fprintf(prompt, "%s [y/N] ", question)
-	line, err := bufio.NewReader(io.LimitReader(in, 4096)).ReadString('\n')
+	line, err := bufio.NewReader(io.LimitReader(until(ctx, in), 4096)).ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
 		return errDeclined
 	}
@@ -531,12 +576,16 @@ func loginAttach(
 	if yes {
 		fmt.Fprintln(stderr, what)
 	}
-	if err := deps.consent(in, stderr, yes, what+"\nAdd this machine to that account?"); err != nil {
+	if err := deps.consent(ctx, in, stderr, yes, what+"\nAdd this machine to that account?"); err != nil {
 		// Nothing was agreed to, so the new login is ended: left behind it
 		// would be a token nobody is using. It was never written here, so the
 		// login this machine had before, if it had one, is untouched.
+		// That is asked of the account also when this command was called off
+		// at the question, and not for long then.
+		ending, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
 		undone := "the new login was ended"
-		if endErr := client.EndToken(ctx); endErr != nil {
+		if endErr := client.EndToken(ending); endErr != nil {
 			// The only copy of the token is this one. Where this machine had no
 			// login it is written down, so that `6net logout` can end it. Where
 			// it had one, that one is not replaced by a login nobody agreed to.
@@ -716,7 +765,7 @@ func cmdAccept(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 			"Paste invite link or token: ")
 	}
 
-	reader := bufio.NewReader(io.LimitReader(in, 4096))
+	reader := bufio.NewReader(io.LimitReader(until(ctx, in), 4096))
 	line, readErr := reader.ReadString('\n')
 	if readErr != nil && !errors.Is(readErr, io.EOF) {
 		return errors.New("failed to read invite link or token")
@@ -1019,7 +1068,7 @@ func cmdPolicy(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		if len(positional) != 2 {
 			return exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net policy validate --org <slug> <file|->"))
 		}
-		raw, err := readPolicySource(positional[1], in)
+		raw, err := readPolicySource(ctx, positional[1], in)
 		if err != nil {
 			return err
 		}
@@ -1040,7 +1089,7 @@ func cmdPolicy(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		if len(positional) != 2 {
 			return exitcodes.Wrap(exitcodes.Usage, errors.New("usage: 6net policy set --org <slug> [--if-match ETAG] <file|->"))
 		}
-		raw, err := readPolicySource(positional[1], in)
+		raw, err := readPolicySource(ctx, positional[1], in)
 		if err != nil {
 			return err
 		}
@@ -1256,7 +1305,7 @@ func cmdLink(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag str
 		if deps.IsTerminal != nil && deps.IsTerminal(in) {
 			fmt.Fprint(stderr, "Paste link token: ")
 		}
-		reader := bufio.NewReader(io.LimitReader(in, 4096))
+		reader := bufio.NewReader(io.LimitReader(until(ctx, in), 4096))
 		line, readErr := reader.ReadString('\n')
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			return errors.New("failed to read link token")
@@ -1313,10 +1362,10 @@ func cmdLink(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag str
 	}
 }
 
-func readPolicySource(path string, in io.Reader) (string, error) {
+func readPolicySource(ctx context.Context, path string, in io.Reader) (string, error) {
 	var r io.Reader
 	if path == "-" {
-		r = in
+		r = until(ctx, in)
 	} else {
 		f, err := os.Open(path)
 		if err != nil {
@@ -1714,6 +1763,19 @@ func isTerminalReader(r io.Reader) bool {
 	}
 	_, err := unix.IoctlGetTermios(int(f.Fd()), ioctlGetTermios)
 	return err == nil
+}
+
+// hungUp reports whether the terminal r is has gone: its window closed, or the
+// connection it came over was lost.
+func hungUp(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	// macOS says so only to a question about input.
+	fds := []unix.PollFd{{Fd: int32(f.Fd()), Events: unix.POLLIN}}
+	n, err := unix.Poll(fds, 0)
+	return err == nil && n == 1 && fds[0].Revents&unix.POLLHUP != 0
 }
 
 func defaultOpenBrowser(targetURL string) error {

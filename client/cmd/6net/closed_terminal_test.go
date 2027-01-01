@@ -1,0 +1,384 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/sho/6net/client/internal/accountscli"
+	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/sixnet"
+)
+
+// mute is a terminal, or a pipe, that nothing arrives on.
+type mute struct {
+	asked chan struct{}
+	once  *sync.Once
+	over  <-chan struct{}
+}
+
+func (s mute) Read([]byte) (int, error) {
+	s.once.Do(func() { close(s.asked) })
+	<-s.over
+	return 0, io.EOF
+}
+func (mute) Write(p []byte) (int, error) { return len(p), nil }
+func (mute) Close() error                { return nil }
+
+// A command that waits for an answer, or for a token or an enrolment on its
+// standard input, ends when it is called off, with nothing agreed to.
+func TestNothingACommandReadsOutlivesIt(t *testing.T) {
+	enrolment := func(t *testing.T) string { return enrollmentFile(t) }
+	for name, tc := range map[string]struct {
+		args func(t *testing.T, origin string) []string
+		// stdin is what is on standard input, where that is not what is waited on.
+		stdin func(t *testing.T) string
+		says  string
+		// asked is what the accounts service was asked for.
+		asked string
+	}{
+		"leave": {says: "nothing was removed",
+			args: func(*testing.T, string) []string { return []string{"leave"} }},
+		"a join, asked on standard input": {says: "was not added",
+			args: func(t *testing.T, _ string) []string {
+				return []string{"join", "--origin", "https://control.example", enrolment(t)}
+			}},
+		"a join, asked on the terminal it was typed at": {says: "was not added",
+			stdin: func(t *testing.T) string {
+				raw, err := os.ReadFile(enrolment(t))
+				mustDo(t, err)
+				return string(raw)
+			},
+			args: func(*testing.T, string) []string {
+				return []string{"join", "--origin", "https://control.example", "-"}
+			}},
+		"the enrolment of a join": {says: "cannot read enrollment",
+			args: func(*testing.T, string) []string {
+				return []string{"join", "--yes", "--origin", "https://control.example", "-"}
+			}},
+		"accept": {says: "failed to read invite link or token",
+			args: func(_ *testing.T, origin string) []string { return []string{"accept", "--accounts-origin", origin} }},
+		"link accept": {says: "failed to read link token",
+			args: func(_ *testing.T, origin string) []string {
+				return []string{"link", "accept", "--org", "acme", "--accounts-origin", origin}
+			}},
+		"policy set": {says: "context canceled",
+			args: func(_ *testing.T, origin string) []string {
+				return []string{"policy", "set", "--org", "acme", "--accounts-origin", origin, "-"}
+			}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			seen := &events{}
+			server := (&account{seen: seen, removes: joinedNode}).server(t)
+			dir, store, was := onSixnet(t)
+			addClaim(t, store, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-2"})
+			mustDo(t, (&accountscli.AuthStore{Dir: dir}).Save(accountscli.Credentials{Origin: server.URL, Token: "6nc_token", NodeID: joinedNode}))
+
+			spy := &attachSpy{}
+			code, says := calledOffWhileItReads(t, tc.stdin, loginDeps(t, spy, false), withStateDir(tc.args(t, server.URL), dir))
+			if code == 0 || !strings.Contains(says, tc.says) {
+				t.Errorf("exit %d, want a failure that says %q: %s", code, tc.says, says)
+			}
+			if spy.count() != 0 || seen.all() != "" {
+				t.Errorf("%d attach(es), and the account was asked %q", spy.count(), seen.all())
+			}
+			untouched(t, store, was)
+		})
+	}
+
+	t.Run("the enrolment of a first join", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "6net")
+		code, says := calledOffWhileItReads(t, nil, accountDeps{},
+			[]string{"join", "--userspace", "--origin", "https://control.example", "--state-dir", dir, "-"})
+		if _, err := os.Lstat(dir); code == 0 || !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("exit %d, and the state directory: %v: %s", code, err, says)
+		}
+	})
+
+	// The new login is nobody's then, and is ended although the command has been
+	// called off.
+	t.Run("login", func(t *testing.T) {
+		a := newAccounts(t)
+		dir, store, was := onSixnet(t)
+		spy := &attachSpy{}
+		code, says := calledOffWhileItReads(t, nil, loginDeps(t, spy, true),
+			[]string{"login", "--no-browser", "--state-dir", dir, "--accounts-origin", a.URL})
+		if code == 0 || !strings.Contains(says, "was not added to") || !strings.Contains(says, "the new login was ended") {
+			t.Errorf("exit %d: %s", code, says)
+		}
+		if !a.called("DELETE /cli/v1/token") || spy.asked() != 0 {
+			t.Errorf("the account was asked %v, and there were %d attach(es)", a.calls, spy.asked())
+		}
+		untouched(t, store, was)
+	})
+}
+
+// withStateDir gives a command its state directory, before what it reads.
+func withStateDir(args []string, dir string) []string {
+	last := len(args) - 1
+	if last == 0 || args[last-1] == "--accounts-origin" {
+		return append(args, "--state-dir", dir)
+	}
+	return append(append(append([]string{}, args[:last]...), "--state-dir", dir), args[last])
+}
+
+// What was typed on a terminal before it was gone is not taken for all that was
+// to be typed. Ctrl-D on one that is there is.
+func TestWhatWasTypedOnATerminalThatIsGoneIsNotAnAnswer(t *testing.T) {
+	for name, gone := range map[string]bool{"gone": true, "there": false} {
+		t.Run(name, func(t *testing.T) {
+			window, program := openTerminal(t)
+			defer program.Close()
+			_, err := window.WriteString("half of it\n")
+			mustDo(t, err)
+			in := until(t.Context(), program)
+			line := make([]byte, 64)
+			if n, err := in.Read(line); err != nil || string(line[:n]) != "half of it\n" {
+				t.Fatalf("read %q, %v", line[:n], err)
+			}
+			if gone {
+				mustDo(t, window.Close())
+			} else {
+				_, err := window.WriteString("\x04")
+				mustDo(t, err)
+			}
+			if _, err := in.Read(line); err == nil || (err == io.EOF) == gone {
+				t.Errorf("the read after it: %v", err)
+			}
+		})
+	}
+}
+
+// justCalledOff is a command called off at the moment a read of its ends, which
+// saw the read first.
+type justCalledOff struct{ context.Context }
+
+func (justCalledOff) Err() error { return context.Canceled }
+
+// It does not go on with what was read then: Ctrl-C ends the program that was
+// writing to it as well, wherever that had got to.
+func TestWhatIsReadAsACommandIsCalledOffIsNotUsed(t *testing.T) {
+	n, err := until(justCalledOff{t.Context()}, strings.NewReader("half")).Read(make([]byte, 8))
+	if n != 0 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("read %d, %v", n, err)
+	}
+}
+
+// calledOffWhileItReads runs a command and calls it off once it reads what
+// nothing arrives on: its standard input, or the terminal where stdin says what
+// is on that.
+func calledOffWhileItReads(t *testing.T, stdin func(*testing.T) string, deps accountDeps, args []string) (code int, says string) {
+	t.Helper()
+	over := make(chan struct{})
+	t.Cleanup(func() { close(over) })
+	waits := mute{asked: make(chan struct{}), once: new(sync.Once), over: over}
+	deps.IsTerminal = func(r io.Reader) bool { return r == io.Reader(waits) }
+	deps.OpenTTY = func() (io.ReadWriteCloser, error) { return nil, errors.New("no terminal") }
+	in := io.Reader(waits)
+	if stdin != nil {
+		in = strings.NewReader(stdin(t))
+		deps.OpenTTY = func() (io.ReadWriteCloser, error) { return waits, nil }
+	}
+
+	ctx, callOff := context.WithCancel(t.Context())
+	defer callOff()
+	var out bytes.Buffer
+	ended := make(chan int, 1)
+	go func() {
+		ended <- runWithDeps(ctx, args, in, &out, &out, func(sixnet.Service) error { return nil }, deps)
+	}()
+	select {
+	case <-waits.asked:
+	case code := <-ended:
+		t.Fatalf("ended with %d before it read anything: %s", code, &out)
+	case <-time.After(20 * time.Second):
+		t.Fatal("read nothing in 20 seconds")
+	}
+	callOff()
+	select {
+	case code := <-ended:
+		return code, out.String()
+	case <-time.After(20 * time.Second):
+		t.Fatal("still reading 20 seconds after it was called off")
+		return 0, ""
+	}
+}
+
+// program is this test's own program as the command a person runs: main, with
+// its signals, on a machine that has no service.
+type program struct {
+	*exec.Cmd
+	says  *said
+	ended chan struct{}
+}
+
+// said is what a program has printed so far.
+type said struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *said) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(); return s.b.Write(p) }
+func (s *said) String() string              { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+
+const (
+	programArgs = "SIXNET_TEST_PROGRAM_ARGS"
+	// daemonEnds is where a daemon says that it runs, and that it came to its
+	// end: two files with this name and ".runs" or ".closed" after it.
+	daemonEnds = "SIXNET_TEST_DAEMON_ENDS"
+)
+
+// TestTheProgramItself is main, for startProgram. By itself it is nothing.
+func TestTheProgramItself(t *testing.T) {
+	args := os.Getenv(programArgs)
+	if args == "" {
+		t.Skip("run by the tests that need the program in a process of its own")
+	}
+	runClient = func(ctx context.Context, _ sixnet.Client) error {
+		mark := os.Getenv(daemonEnds)
+		if err := os.WriteFile(mark+".runs", nil, 0o600); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return os.WriteFile(mark+".closed", nil, 0o600)
+	}
+	os.Args = append([]string{"6net"}, strings.Split(args, "\n")...)
+	main()
+}
+
+func startProgram(t *testing.T, under []string, set func(*exec.Cmd), args ...string) *program {
+	t.Helper()
+	command := append(append([]string{}, under...), os.Args[0], "-test.run=^TestTheProgramItself$", "-test.timeout=60s")
+	p := &program{Cmd: exec.Command(command[0], command[1:]...), says: &said{}, ended: make(chan struct{})}
+	p.Env = append(os.Environ(), programArgs+"="+strings.Join(args, "\n"))
+	p.Stdout, p.Stderr = p.says, p.says
+	if set != nil {
+		set(p.Cmd)
+	}
+	// A program ignores what the one that starts it ignores, and this one may:
+	// a removal ignores a hangup from there on, and other tests here run one. A
+	// signal that is waited for is not ignored.
+	hangups := make(chan os.Signal, 1)
+	signal.Notify(hangups, syscall.SIGHUP)
+	err := p.Start()
+	signal.Reset(syscall.SIGHUP)
+	mustDo(t, err)
+	go func() { _ = p.Wait(); close(p.ended) }()
+	t.Cleanup(func() { _ = p.Process.Kill(); <-p.ended })
+	return p
+}
+
+func (p *program) within(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); !done(); time.Sleep(10 * time.Millisecond) {
+		select {
+		case <-p.ended:
+			t.Fatalf("%s: it ended first: %s", what, p.says)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: not in 20 seconds: %s", what, p.says)
+		}
+	}
+}
+
+func (p *program) ends(t *testing.T) int {
+	t.Helper()
+	select {
+	case <-p.ended:
+		return p.ProcessState.ExitCode()
+	case <-time.After(20 * time.Second):
+		t.Fatalf("still running 20 seconds on: %s", p.says)
+		return 0
+	}
+}
+
+func there(path string) bool { _, err := os.Lstat(path); return err == nil }
+
+// A hangup calls a command off as Ctrl-C does, and it takes back the enrolment
+// it left for the daemon.
+func TestAHangupTakesTheEnrolmentBack(t *testing.T) {
+	dir, _, _ := onSixnet(t)
+	mustDo(t, state.Exclusive(dir, func(held *state.Store) error {
+		release, err := held.LockWatch()
+		if err != nil {
+			return err
+		}
+		defer release()
+		left := filepath.Join(dir, "attach.json")
+		p := startProgram(t, nil, nil, "join", "--yes", "--origin", "https://control.example", "--state-dir", dir, enrollmentFile(t))
+		p.within(t, "the enrolment left for the daemon", func() bool { return there(left) })
+		mustDo(t, p.Process.Signal(syscall.SIGHUP))
+		if code := p.ends(t); code != 1 || !strings.Contains(p.says.String(), "it was not spent") {
+			t.Errorf("exit %d: %s", code, p.says)
+		}
+		if there(left) {
+			t.Error("the enrolment is still there for a daemon to take")
+		}
+		return nil
+	}))
+}
+
+// A hangup closes a daemon as a SIGTERM does, and not one that was started to
+// outlast its terminal.
+func TestAHangupClosesADaemonThatNohupDidNotStart(t *testing.T) {
+	for name, under := range map[string][]string{"in a terminal": nil, "under nohup": {"nohup"}} {
+		t.Run(name, func(t *testing.T) {
+			mark := filepath.Join(t.TempDir(), "daemon")
+			p := startProgram(t, under, func(c *exec.Cmd) { c.Env = append(c.Env, daemonEnds+"="+mark) },
+				"serve", "--userspace", "--state-dir", filepath.Join(t.TempDir(), "state"))
+			p.within(t, "the daemon", func() bool { return there(mark + ".runs") })
+			mustDo(t, p.Process.Signal(syscall.SIGHUP))
+			if under != nil {
+				select {
+				case <-p.ended:
+					t.Fatalf("a hangup ended it: %v: %s", p.ProcessState, p.says)
+				case <-time.After(500 * time.Millisecond):
+				}
+				if there(mark + ".closed") {
+					t.Fatal("a hangup closed it")
+				}
+				mustDo(t, p.Process.Signal(syscall.SIGTERM))
+			}
+			if code := p.ends(t); code != 0 || !there(mark+".closed") {
+				t.Errorf("exit %d, and it came to its end: %v: %s", code, there(mark+".closed"), p.says)
+			}
+		})
+	}
+}
+
+// A question ends when the terminal it was asked on is gone, whether or not the
+// command is told of that by a hangup, and that is no agreement.
+func TestAQuestionEndsWithItsTerminal(t *testing.T) {
+	for name, under := range map[string][]string{"told": nil, "not told": {"sh", "-c", `trap "" HUP; exec "$@"`, "sh"}} {
+		t.Run(name, func(t *testing.T) {
+			dir, store, was := onSixnet(t)
+			addClaim(t, store, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-2"})
+			ours, theirs := openTerminal(t)
+			p := startProgram(t, under, func(c *exec.Cmd) {
+				c.Stdin = theirs
+				c.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+			}, "leave", "--state-dir", dir)
+			mustDo(t, theirs.Close())
+			p.within(t, "the question", func() bool { return strings.Contains(p.says.String(), "[y/N]") })
+			// Typed and not entered: it is not an answer.
+			_, err := ours.WriteString("y")
+			mustDo(t, err)
+			mustDo(t, ours.Close())
+			if code := p.ends(t); code != 1 || !strings.Contains(p.says.String(), "nothing was removed") {
+				t.Errorf("exit %d: %s", code, p.says)
+			}
+			untouched(t, store, was)
+		})
+	}
+}
