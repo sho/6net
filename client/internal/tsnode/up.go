@@ -401,7 +401,8 @@ func startOwn(srv *tsnet.Server) error {
 var closeServer = closeOwn
 
 // closeOwn closes srv, which a node was brought up on or was to be. The engine
-// leaves its head first, and takes on nothing the head said from then on.
+// leaves its head first, and begins on nothing more that the head said. A netmap
+// it is part-way through is not waited for.
 //
 // The library's close does not wait for a netmap that came as it began. That one
 // would be taken on by an engine that is closed already, and written to a state
@@ -423,8 +424,8 @@ func closeOwn(srv *tsnet.Server) {
 }
 
 // leaveLimit is how long closeOwn waits for an engine to have left its head. The
-// engine takes nothing more from its head as soon as it begins to leave: what may
-// take longer is the end of what it was asking the head.
+// engine begins on nothing more from its head as soon as it begins to leave: what
+// may take longer is the end of what it was asking the head.
 const leaveLimit = time.Second
 
 // shutDown is closeOwn for the engine of interface mode, which has no server

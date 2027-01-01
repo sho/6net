@@ -35,8 +35,8 @@ func unexported[T any](t *testing.T, of any, name string) *T {
 	return (*T)(unsafe.Pointer(field.UnsafeAddr()))
 }
 
-// A node that is closed takes on nothing that its head says from then on, so its
-// state directory is as the close left it. That goes for one that was up, for one
+// A node that is closed begins on nothing more that its head says, so its state
+// directory is as the close left it. That goes for one that was up, for one
 // that was given up on before it was, and for the engine of interface mode.
 func TestAClosedNodeTakesOnNothingMoreFromItsHead(t *testing.T) {
 	for name, c := range map[string]struct {
@@ -125,7 +125,7 @@ func (s slowToLeave) Shutdown() {
 }
 
 // A node that is given up on is closed whether or not its engine has left its
-// head, and well before the time that a close may take is over.
+// head, and before half the time that a close may take is over.
 func TestANodeSlowToLeaveItsHeadIsClosedAllTheSame(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
@@ -155,8 +155,8 @@ func TestANodeSlowToLeaveItsHeadIsClosedAllTheSame(t *testing.T) {
 	}
 	select {
 	case waited := <-took:
-		if waited >= tsnode.CloseLimit {
-			t.Errorf("the server was closed %s after its engine began to leave, want less than %s", waited, tsnode.CloseLimit)
+		if limit := tsnode.CloseLimit / 2; waited >= limit {
+			t.Errorf("the server was closed %s after its engine began to leave, want less than %s", waited, limit)
 		}
 	default:
 		t.Error("the engine was closed and had not been told to leave its head")
