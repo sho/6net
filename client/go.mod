@@ -4,6 +4,12 @@ go 1.26.4
 
 require (
 	github.com/coder/websocket v1.8.12 // indirect
+	// internal/overlayingress keeps a table of its own with nftables, and gives
+	// each of its sockets a deadline, which v0.3.0 is the first to allow. The
+	// engine uses the same module and builds with this version.
+	github.com/google/nftables v0.3.0
+	// The socket nftables hands to that deadline is this module's.
+	github.com/mdlayher/netlink v1.7.3-0.20250113171957-fbb4dce95f42
 	// netipx is a direct require because internal/tsnode gives the engine's
 	// filter the set of addresses it takes: the version is whichever the
 	// engine uses, and moves with the tailscale pin.
@@ -45,12 +51,10 @@ require (
 	github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 // indirect
 	github.com/google/btree v1.1.3 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
-	github.com/google/nftables v0.2.1-0.20240414091927-5e242ec57806 // indirect
 	github.com/hdevalence/ed25519consensus v0.2.0 // indirect
 	github.com/huin/goupnp v1.3.0 // indirect
 	github.com/jsimonetti/rtnetlink v1.4.0 // indirect
 	github.com/klauspost/compress v1.18.5 // indirect
-	github.com/mdlayher/netlink v1.7.3-0.20250113171957-fbb4dce95f42 // indirect
 	github.com/mdlayher/socket v0.5.1 // indirect
 	github.com/mitchellh/go-ps v1.0.0 // indirect
 	github.com/pires/go-proxyproto v0.8.1 // indirect

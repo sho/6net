@@ -35,12 +35,12 @@ const usage = `6net login [--label NAME] [--accounts-origin URL] [--no-browser] 
 6net tag set|clear --org SLUG NODE_ID [TAG...]
 6net link list|offer|accept|revoke --org SLUG [TARGET]
 6net logout
-6net join --origin https://control.example [--stage] [--yes] [--file] PATH|-
-6net serve [--userspace [--socks5 ADDR [--socks5-password-file PATH]] [--forward-shares | --forward KIND[@ORG]=SOCKET]]
+6net join --origin https://control.example [--stage] [--userspace] [--yes] [--require-ingress-filter] [--file] PATH|-
+6net serve [--userspace [--socks5 ADDR [--socks5-password-file PATH]] [--forward-shares | --forward KIND[@ORG]=SOCKET]] [--require-ingress-filter | --allow-unfiltered-interface]
 6net status [--json]
 6net update [--check] [--pre]
 6net net check [--json] [--endpoints]
-6net install [--place-binary /usr/local/bin/6net]
+6net install [--place-binary /usr/local/bin/6net] [--require-ingress-filter | --allow-unfiltered-interface]
 6net uninstall
 6net leave [--yes]
 6net version
@@ -72,6 +72,15 @@ device and a person approves, to a Unix socket: only its organization's
 gateway is let in. It is the home organization's service unless
 KIND@ORG=/absolute/socket names another, by id or slug: a name of the form of
 an id is read as an id and never as a slug.
+
+On Linux a node in interface mode runs behind the overlay ingress filter.
+--require-ingress-filter (SIXNET_REQUIRE_INGRESS_FILTER) stops it wherever
+the filter is not in place. --allow-unfiltered-interface
+(SIXNET_ALLOW_UNFILTERED_INTERFACE) starts a joined node without the filter
+where it cannot be installed, whatever is known of how it last ran: until the
+filter is in, the overlay's addresses answer on every interface. The two
+together are refused. Either variable takes 1, true, yes or on, and 0, false,
+no or off; anything else is refused.
 State defaults to /var/lib/6net. Override with SIXNET_STATE_DIR.
 Accounts origin defaults to https://login.6net.io. Override with SIXNET_ACCOUNTS_ORIGIN.
 `
@@ -81,6 +90,35 @@ func main() {
 	code := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
+}
+
+// What a join asks of the machine before it writes anything, held in
+// variables so a test can answer for a machine it is not on.
+var (
+	euid         = os.Geteuid
+	checkIngress = sixnet.CheckIngress
+	// runClient is the daemon itself, from here on.
+	runClient = func(ctx context.Context, c sixnet.Client) error { return c.Run(ctx) }
+)
+
+// envSwitch reads a variable that turns a switch on or off. Unset or empty is
+// off. Anything that is neither a yes nor a no is a usage error.
+func envSwitch(name string) (bool, error) {
+	if name == "" {
+		return false, nil
+	}
+	value := os.Getenv(name)
+	if value == "" {
+		return false, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "1", "true", "yes", "on":
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
+	}
+	return false, exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
+		"%s=%q is neither a yes (1, true, yes, on) nor a no (0, false, no, off)", name, value))
 }
 
 func stateDir(explicit string) string {
@@ -134,7 +172,9 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	f := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	f.SetOutput(io.Discard)
 	var path, origin, dir, place, proxy, proxyPassword, carries string
-	var stage, userspace, iface, asJSON, yes, check, pre, shares, forwards bool
+	var stage, userspace, iface, asJSON, yes, check, pre, shares, forwards, requireFilter, allowUnfiltered bool
+	const requireFilterUse = "in interface mode, refuse to run without the overlay ingress filter, in every case"
+	const allowUnfilteredUse = "in interface mode, start a joined node without the overlay ingress filter where it cannot be installed, whatever is known of how it last ran"
 	bad := exitcodes.Wrap(exitcodes.Usage, errors.New("invalid command or arguments, see 6net --help"))
 	switch cmd {
 	case "join":
@@ -143,6 +183,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		f.BoolVar(&stage, "stage", false, "save enrollment for serve or install")
 		f.BoolVar(&userspace, "userspace", false, "run without a system interface")
 		f.BoolVar(&yes, "yes", false, "agree to add a device that is on 6net already to the enrollment's organization")
+		f.BoolVar(&requireFilter, "require-ingress-filter", false, requireFilterUse)
 	case "cleanup":
 		f.BoolVar(&iface, "interface", false, "restore system resolver after a daemon exit")
 	case "serve", "daemon":
@@ -161,6 +202,8 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 			carries, forwards = value, true
 			return nil
 		})
+		f.BoolVar(&requireFilter, "require-ingress-filter", false, requireFilterUse)
+		f.BoolVar(&allowUnfiltered, "allow-unfiltered-interface", false, allowUnfilteredUse)
 	case "status":
 		f.BoolVar(&asJSON, "json", false, "emit JSON")
 	case "update":
@@ -168,6 +211,8 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		f.BoolVar(&pre, "pre", false, "install a pre-release too")
 	case "install":
 		f.StringVar(&place, "place-binary", "", "install a root-owned copy at this absolute path")
+		f.BoolVar(&requireFilter, "require-ingress-filter", false, requireFilterUse)
+		f.BoolVar(&allowUnfiltered, "allow-unfiltered-interface", false, allowUnfilteredUse)
 	case "leave":
 		f.BoolVar(&yes, "yes", false, "remove a device that belongs to more than one organization without asking")
 	case "uninstall", "version":
@@ -201,8 +246,46 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 	// that is locked, the one the files are in and the one the service is
 	// asked about (state.ErrUncleanDir).
 	p.StateDir = filepath.Clean(p.StateDir)
-	svc := sixnet.Service{Product: p, Output: stderr}
-	c := sixnet.Client{Product: p, Interface: !userspace, Socks5: proxy, Socks5PasswordFile: proxyPassword, ForwardShares: shares}
+	// A staged join runs no node, so the flag would be taken and do nothing:
+	// it belongs to the command that finishes the join.
+	if cmd == "join" && stage && requireFilter {
+		return exitcodes.Wrap(exitcodes.Usage, errors.New(
+			"--require-ingress-filter does nothing with --stage, which runs no node: give it to `6net install` or `6net serve`, whichever finishes the join"))
+	}
+	// Nor has a node in userspace mode the filter.
+	if (cmd == "join" || cmd == "serve" || cmd == "daemon") && userspace && requireFilter {
+		return exitcodes.Wrap(exitcodes.Usage, errors.New(
+			"--require-ingress-filter does nothing with --userspace: a node in that mode has no overlay interface, and no filter"))
+	}
+	// The two switches for a node whose overlay ingress filter is missing,
+	// each a flag or a variable, read only by the commands that have the
+	// flag: one makes that fatal in every case, the other starts a joined
+	// node regardless. A variable that says neither yes nor no is refused,
+	// since a switch somebody meant to set and did not is worse than a
+	// command that will not run.
+	switch cmd {
+	case "serve", "daemon", "install":
+		on, err := envSwitch(p.AllowUnfilteredEnv)
+		if err != nil {
+			return err
+		}
+		allowUnfiltered = allowUnfiltered || on
+		fallthrough
+	case "join":
+		on, err := envSwitch(p.RequireFilterEnv)
+		if err != nil {
+			return err
+		}
+		requireFilter = requireFilter || on
+	}
+	if requireFilter && allowUnfiltered {
+		return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
+			"--require-ingress-filter (%s) and --allow-unfiltered-interface (%s) are both set: a node runs only behind the overlay ingress filter, or is allowed to run without it, and not both",
+			p.RequireFilterEnv, p.AllowUnfilteredEnv))
+	}
+	svc := sixnet.Service{Product: p, Output: stderr, RequireIngressFilter: requireFilter, AllowUnfilteredInterface: allowUnfiltered}
+	c := sixnet.Client{Product: p, Interface: !userspace, Socks5: proxy, Socks5PasswordFile: proxyPassword, ForwardShares: shares,
+		RequireIngressFilter: requireFilter, AllowUnfilteredInterface: allowUnfiltered}
 	if forwards {
 		// Read before anything is done, so that a mistyped value, or an empty
 		// one, starts nothing.
@@ -330,8 +413,20 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		if err != nil {
 			return err
 		}
-		if !stage && !userspace && os.Geteuid() != 0 {
+		if !stage && !userspace && euid() != 0 {
 			return errors.New("system interface requires root, or use --userspace")
+		}
+		// A first join in interface mode is refused where the overlay ingress
+		// filter cannot be installed. Asked here, before the enrollment is
+		// written: a join refused after that would leave it in the state
+		// directory, staged for a daemon that would be refused again.
+		if !stage && !userspace {
+			if err := checkIngress(p); err != nil {
+				return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
+					"interface mode is refused: %v. Nothing was written and the enrollment is unspent. "+
+						"A node is not joined in interface mode while that check fails: mend what it names and join again, "+
+						"or join with --userspace, and start it with `6net serve --userspace` every time after", err))
+			}
 		}
 		if err := c.Stage(e); err != nil {
 			return err
@@ -351,7 +446,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 			logger.Printf(format, args...)
 		}
 	}
-	return c.Run(ctx)
+	return runClient(ctx, c)
 }
 
 // joinAttach is `6net join` on a device that has its identity already.

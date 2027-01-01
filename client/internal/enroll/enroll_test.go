@@ -1035,3 +1035,33 @@ func TestEnvStateDirIsAPlainPath(t *testing.T) {
 		}
 	}
 }
+
+// A first join in interface mode where the overlay ingress filter cannot be
+// installed is the mode's fault on this machine, so it is Usage too.
+func TestInterfaceModeWithoutTheIngressFilterIsUsage(t *testing.T) {
+	refused := upRefusal(fmt.Errorf("tsnode: %w: no nf_tables; join in userspace mode instead (--userspace)", tsnode.ErrNoIngressFilter))
+
+	if code, fatal := exitcodes.Of(refused); !fatal || code != exitcodes.Usage {
+		t.Fatalf("interface mode without the filter exits (%d, %v), want (%d, true)", code, fatal, exitcodes.Usage)
+	}
+}
+
+// A node that has joined and is set to run only behind the filter is to be
+// started again where the filter cannot be installed: the exit is one that a
+// supervisor starts a node again after.
+func TestAJoinedNodeThatAwaitsItsFilterIsTemporary(t *testing.T) {
+	refused := upRefusal(fmt.Errorf("tsnode: %w: no nf_tables: %w", tsnode.ErrNoIngressFilter, tsnode.ErrIngressFilterAwaited))
+
+	if code, _ := exitcodes.Of(refused); code != exitcodes.Temporary || !errors.Is(refused, tsnode.ErrNoIngressFilter) {
+		t.Fatalf("a joined node without its required filter: %v, exit %d, want ErrNoIngressFilter and %d", refused, code, exitcodes.Temporary)
+	}
+}
+
+// A required filter that is lost names no exit code, so the daemon ends with 1,
+// and no unit keeps a supervisor from starting it again after that.
+func TestARequiredFilterThatIsLostIsStartedAgainAfter(t *testing.T) {
+	lost := IngressLost(true, tsnode.Ingress{Applies: true, Lost: true, Reason: "its table is gone"})
+	if code, fatal := exitcodes.Of(lost); fatal || !errors.Is(lost, ErrIngressFilterLost) {
+		t.Fatalf("a lost filter: %v, exit (%d, %v), want ErrIngressFilterLost and no code of its own", lost, code, fatal)
+	}
+}

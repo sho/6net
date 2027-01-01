@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -52,12 +53,20 @@ func TestTheResolverCleanupFindsNothingThroughTheCallersPath(t *testing.T) {
 		environment = os.Environ()
 	}
 	t.Cleanup(func() { dnsCleanUp = previous })
+	// The filter's removal is restore's too, and is not to reach this machine.
+	var removed []string
+	previousRemove := removeIngress
+	removeIngress = func(tun string) error { removed = append(removed, tun); return nil }
+	t.Cleanup(func() { removeIngress = previousRemove })
 
 	if err := restore(t.Logf, product.Default()); err != nil {
 		t.Fatal(err)
 	}
 	if environment == nil {
 		t.Fatal("the resolver cleanup was not run")
+	}
+	if want := []string{tunName(runtime.GOOS, product.Default())}; !slices.Equal(removed, want) {
+		t.Errorf("the overlay ingress filter was removed for %q, want %q", removed, want)
 	}
 	if foundErr == nil && filepath.Dir(found) == planted {
 		t.Errorf("resolvconf was found in the caller's PATH, at %s", found)

@@ -49,6 +49,40 @@ jobs:
         run: release/without-web-page.sh 6net-gateway
       - run: GOOS=linux GOARCH=amd64 go build -tags "$TAGS" -o /dev/null ./cmd/6net-gateway
 
+  # The overlay ingress filter against a real kernel, as root: the rules packet
+  # by packet, then around a node joined in interface mode to a local head.
+  # Both tests build network namespaces of their own; the container keeps the
+  # second one's DNS configuration off the runner.
+  overlay-ingress:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client
+    env:
+      CGO_ENABLED: '0'
+      TAGS: ts_omit_peerapiserver,ts_omit_advertiseexitnode,ts_omit_taildrop,ts_omit_webclient
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: client/go.mod
+          cache-dependency-path: client/go.sum
+      - run: go vet -tags interface_root ./internal/overlayingress ./internal/tsnode
+      - run: mkdir -p "$RUNNER_TEMP/root"
+      - run: go test -c -tags interface_root -o "$RUNNER_TEMP/root/ingress.test" ./internal/overlayingress
+      # The node's test is built as a release is, so that the listeners it
+      # finds on the overlay address are the ones an installed binary has.
+      - run: go test -c -tags "interface_root,$TAGS" -o "$RUNNER_TEMP/root/tsnode.test" ./internal/tsnode
+      - run: |
+          docker run --rm --privileged -e OVERLAY_INGRESS_JOIN=1 \
+            -v "$RUNNER_TEMP/root:/t:ro" docker.io/library/alpine:3.22 sh -ec '
+              apk add -q iproute2 iputils
+              /t/ingress.test -test.v -test.count=1
+              # Again as a kernel before 5.12 has it: one table, with no owner.
+              OVERLAY_INGRESS_PLAIN=1 /t/ingress.test -test.count=1
+              /t/tsnode.test -test.v -test.count=1 -test.timeout=5m -test.run "Joined|AFailedStart|Listener"
+            '
+
   # The platform gateway's image, built without publishing it.
   gateway-image:
     runs-on: ubuntu-latest

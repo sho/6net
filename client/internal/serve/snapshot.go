@@ -185,6 +185,24 @@ func record(
 	return errors.Join(publicErr, privateErr)
 }
 
+// recordIngress writes the overlay ingress filter's status down, or removes
+// what an earlier run wrote where this node has no filter. It is not part of
+// record: the filter is in place, or missing, from the moment the node is up,
+// and record waits for the first config document.
+func recordIngress(store *state.Store, in tsnode.Ingress, now time.Time) error {
+	if !in.Applies {
+		return store.ClearIngress()
+	}
+	return store.SaveIngress(state.IngressStatus{
+		WrittenAt: now,
+		Installed: in.Installed, Reason: in.Reason, StartedWithout: in.StartedWithout,
+		Tables: in.Tables, Lacking: in.Lacking,
+		DroppedToOverlay: in.DroppedToOverlay, DroppedFromOverlay: in.DroppedFromOverlay,
+		DroppedAboutOverlay: in.DroppedAboutOverlay, DroppedLeaving: in.DroppedLeaving,
+		Restored: in.Restored,
+	})
+}
+
 // namedOrganizations gives each organization this node's name in it,
 // <label>.<org>.<base>, which is what Desk shows per organization.
 //
@@ -253,5 +271,8 @@ func note(
 	}
 	if err := record(a.Store, documents.get(), seen, advertised.offered(), time.Now()); err != nil {
 		logf("could not write the status snapshot: %v", err)
+	}
+	if err := recordIngress(a.Store, seen.Ingress, time.Now()); err != nil {
+		logf("could not write the overlay ingress filter's status: %v", err)
 	}
 }

@@ -12,7 +12,7 @@ organizations
 sign-in expired
   northwind  since 2026-09-01 08:15 UTC
 
-the daemon is not running: it ended with an error, which its log gives.
-Nothing was removed from this device. On a server, start it:
-
-  6net serve
+the daemon is not running: it ended with an error that can pass, which its log
+gives. Nothing was removed from this device. If an installed service started
+it, the service starts it again by itself. If not, start it with the flags it
+had.

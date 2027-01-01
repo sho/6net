@@ -64,6 +64,22 @@ var (
 	ErrCrossOrgPeer = tsnode.ErrCrossOrgPeer
 	// ErrNeedsRoot reports that interface mode requires root privileges.
 	ErrNeedsRoot = tsnode.ErrNeedsRoot
+	// ErrNoIngressFilter reports a start in interface mode refused on a Linux
+	// system where the overlay ingress filter cannot be installed: a first
+	// join, a node that did not last run in interface mode, and any node that
+	// is set to run only behind the filter. Userspace mode has no such filter
+	// and is never refused for it; that is every node of sixnet/embedded,
+	// which has no interface mode. A program that joins in interface mode
+	// through sixnet/join hears what the filter has to say on its Log, and on
+	// the standard logger if it gave none.
+	ErrNoIngressFilter = tsnode.ErrNoIngressFilter
+	// ErrIngressFilterLost reports a node stopped because its overlay
+	// ingress filter was lost while it ran, where it is set to run only
+	// behind the filter (Client.RequireIngressFilter, or the same in the
+	// environment of sixnet/join and sixnet/egress): no table of the filter
+	// in force and none put back, or the kernel not saying what is there
+	// for three checks running.
+	ErrIngressFilterLost = enroll.ErrIngressFilterLost
 )
 
 // NormalizeOrigin validates and canonicalizes a control origin without echoing

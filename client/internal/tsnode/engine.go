@@ -74,7 +74,6 @@ import (
 
 	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/sysenv"
-	"github.com/sho/6net/client/internal/undelivered"
 
 	"tailscale.com/client/local"
 	"tailscale.com/client/tailscale/apitype"
@@ -112,12 +111,13 @@ import (
 var ErrNeedsRoot = errors.New("interface mode needs root")
 
 // CleanUp restores what an interface-mode daemon that stopped without closing
-// may have left behind, exactly as the engine's own start does: the system
-// resolver configuration, and no firewall or policy routing (see the file
-// comment). It is what `cleanup --interface` runs after the daemon stops,
-// from systemd's ExecStopPost, by hand, and from uninstall, leave and
-// logout, which run that command. It needs root, as the configuration it
-// restores is root's.
+// may have left behind: the system resolver configuration, as the engine's
+// own start does, and the overlay ingress filter (ingress.go), unless a node
+// is running and keeping it, or the table of its name is somebody else's. No
+// firewall of the engine's and no policy routing (see the file comment). It
+// is what `cleanup --interface` runs after the daemon stops, from systemd's
+// ExecStopPost, by hand, and from uninstall, leave and logout, which run
+// that command. It needs root, as the configuration it restores is root's.
 //
 // It makes this process's environment the program's own and leaves it so
 // (sysenv.Fix): it is the whole of a command, and is not for a program that
@@ -155,7 +155,7 @@ func restore(logf logger.Logf, p product.ProductConfig) error {
 	}
 	defer netMon.Close()
 	cleanUp(logf, netMon, bus, sys.HealthTracker.Get(), p)
-	return nil
+	return removeLeftoverIngress(logf, tunName(runtime.GOOS, p))
 }
 
 // cleanUp is upstream's resolver cleanup for this mode's interface name,
@@ -218,6 +218,18 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	if err := checkJoin(opts); err != nil {
 		return nil, err
 	}
+	// Not tailscaled's: overlay traffic is accepted only from the overlay
+	// interface (ingress.go). First, so that a join it refuses has made
+	// nothing, and so that it is in place before the interface exists.
+	ingress, err := guardIngress(opts, tunName(runtime.GOOS, p))
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if reterr != nil {
+			ingress.close()
+		}
+	}()
 	// tsnet makes its Dir 0700 before anything else (Server.start); so do we,
 	// so the state file lands where it would have.
 	if err := os.MkdirAll(opts.Dir, 0o700); err != nil {
@@ -278,17 +290,27 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 		return nil, fmt.Errorf("tsnode: creating the TUN: %w", err)
 	}
 	undo = append(undo, func() { dev.Close() })
+	// Not tailscaled's: in a process that is killed the interface goes
+	// before the filter's own table (ingress.go). Before the interface has
+	// an address.
+	if err := ingress.hold(dev.File()); err != nil {
+		return nil, fmt.Errorf("tsnode: keeping the overlay interface for the ingress filter: %w", err)
+	}
 
 	rtr, err := router.New(logf, dev, netMon, sys.HealthTracker.Get(), bus)
 	if err != nil {
 		return nil, fmt.Errorf("tsnode: the OS router: %w", err)
 	}
+	// Not tailscaled's: only the overlay's own addresses, routes and resolver
+	// reach the machine, whatever the head names (overlayonly.go).
+	rtr = overlayRouter{rtr}
 	undo = append(undo, func() { rtr.Close() })
 
 	osDNS, err := dns.NewOSConfigurator(logf, sys.HealthTracker.Get(), bus, sys.PolicyClientOrDefault(), sys.ControlKnobs(), devName)
 	if err != nil {
 		return nil, fmt.Errorf("tsnode: the OS DNS configurator: %w", err)
 	}
+	osDNS = overlayDNS{osDNS}
 	undo = append(undo, func() { osDNS.Close() })
 
 	sys.HealthTracker.Get().SetMetricsRegistry(sys.UserMetricsRegistry())
@@ -315,6 +337,10 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 		return nil, fmt.Errorf("tsnode: the engine: %w", err)
 	}
 	sys.Set(engine)
+	// Not tailscaled's: nothing but the overlay crosses the interface, in
+	// either direction (overlayonly.go). Before the backend starts, so before
+	// the interface has an address or the engine a peer.
+	overlayOnly(sys.Tun.Get())
 	// The kernel routes; the netstack below routes nothing.
 	sys.NetstackRouter.Set(false)
 	// The engine owns the TUN, the router and the DNS configurator now, and
@@ -408,6 +434,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 		}, closeLimit, node.tell)
 	})
 	node.revoked = revoked.ch
+	node.ingress = ingress
 	return node, nil
 }
 
@@ -487,15 +514,21 @@ func runningVerdict(n ipn.Notify, rejoin bool) (done bool, err error) {
 // The kernel sockets are sound because the router has put the overlay
 // addresses on iface before the backend reports Running: the backend
 // reconfigures the engine, router included, on entering Starting, and only
-// leaves Starting for Running.
+// leaves Starting for Running. A listener is bound to iface as well as to its
+// address where the platform has that (overlayListen).
 func interfaceNode(lb *ipnlocal.LocalBackend, iface string, closeEngine func()) *Node {
 	return &Node{
-		listen: undelivered.Listen,
+		listen: overlayListen(iface),
 		dial:   kernelDial,
 		whois: func(_ context.Context, remoteAddr string) (*apitype.WhoIsResponse, error) {
 			remote, err := netip.ParseAddrPort(remoteAddr)
 			if err != nil {
 				return nil, err
+			}
+			if !inOverlay(netip.PrefixFrom(remote.Addr(), remote.Addr().BitLen())) {
+				// Nothing from outside the overlay's range crosses the
+				// interface (overlayonly.go), so this is no peer.
+				return nil, local.ErrPeerNotFound
 			}
 			return backendWhoIs(lb.WhoIs("tcp", remote))
 		},

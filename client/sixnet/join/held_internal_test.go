@@ -23,7 +23,7 @@ func reaching(t *testing.T) (reached error, calls *int, held *error) {
 	join := joinOverlay
 	t.Cleanup(func() { joinOverlay = join })
 	reached, calls, held = errors.New("reached the overlay"), new(int), new(error)
-	joinOverlay = func(_ context.Context, env enroll.Env, _ func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+	joinOverlay = func(_ context.Context, env enroll.Env, _ func(string, ...any), _ func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
 		*calls++
 		dir, err := filepath.Abs(env.StateDir)
 		if err != nil {
@@ -155,7 +155,7 @@ func TestRunHoldsItsStateDirectoryUntilItsEngineIsDown(t *testing.T) {
 	t.Cleanup(func() { joinOverlay, reach = join, toControl })
 	tsnodetest.HeldWhileClosing(t, dir, func(node *tsnode.Node) {
 		unreached := errors.New("6net was not reached")
-		joinOverlay = func(context.Context, enroll.Env, func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+		joinOverlay = func(context.Context, enroll.Env, func(string, ...any), func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
 			return node, nil, nil
 		}
 		reach = func(context.Context, enroll.Env, *internal.Store, *tsnode.Node, []netip.Addr) (internal.Node, string, *enroll.Hop, error) {

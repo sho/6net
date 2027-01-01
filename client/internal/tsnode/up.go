@@ -95,6 +95,39 @@ type Options struct {
 	// Logf is where tsnet's own chatter goes. Nil is silence, which is what a
 	// connector wants unless someone asked for the noise.
 	Logf func(format string, args ...any)
+
+	// Warnf is where the node says what an operator has to read, and what
+	// must not be dropped with the chatter: today, the overlay ingress
+	// filter missing, found changed, or put back (ingress.go). Nil is the
+	// process's standard logger, not silence.
+	Warnf func(format string, args ...any)
+
+	// RanOnInterface says this node last came up in interface mode, so it
+	// may be a machine that is reached only over the overlay. It is the one
+	// case in which a node starts where the overlay ingress filter cannot be
+	// installed (ingress.go). The caller knows it from what the daemon wrote
+	// down (state.Store.RanOnInterface); one that does not know says false,
+	// and such a start is then refused.
+	RanOnInterface bool
+
+	// LastMode is what RanOnInterface was decided on, in words: what was
+	// looked for and what was found. A refusal for want of that evidence
+	// repeats it.
+	LastMode string
+
+	// RequireIngressFilter refuses every start in interface mode where the
+	// overlay ingress filter cannot be installed, RanOnInterface or not. For
+	// a node that has joined the refusal is ErrIngressFilterAwaited too: it
+	// is to be started again.
+	RequireIngressFilter bool
+
+	// AllowUnfilteredInterface starts a node that has joined in interface
+	// mode where the overlay ingress filter cannot be installed, whatever
+	// is known of how it last ran, with the warning RanOnInterface gets. It
+	// is for an operator whose node did run in interface mode and left no
+	// record of it. Nothing sets it but a person; with RequireIngressFilter
+	// it is refused.
+	AllowUnfilteredInterface bool
 }
 
 // stateFile is what tsnet writes the node key into, under Options.Dir.
@@ -526,6 +559,8 @@ type Report struct {
 	// Interface is the kernel device the overlay is on, or "" in userspace
 	// mode. See Node.Interface.
 	Interface string
+	// Ingress is the overlay ingress filter's state. See Node.Ingress.
+	Ingress Ingress
 }
 
 // Status reports what this node currently knows about its own connectivity.
@@ -542,6 +577,7 @@ func (n *Node) Status(ctx context.Context) (Report, error) {
 	locals, err := localAddresses(n.iface)
 	r.LocalAddresses, r.ObservationsErr = locals, errors.Join(r.ObservationsErr, err)
 	r.Interface = n.iface
+	r.Ingress = n.Ingress()
 	return r, nil
 }
 

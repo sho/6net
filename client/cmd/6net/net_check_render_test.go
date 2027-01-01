@@ -5,6 +5,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -62,5 +63,52 @@ func TestNetCheckRenderFixtures(t *testing.T) {
 				t.Fatalf("render changed:\n%s\nwant:\n%s", &out, want)
 			}
 		})
+	}
+}
+
+// net check repeats status's line for the overlay ingress filter, and says
+// nothing of it where there is none.
+func TestNetCheckSaysWhetherTheIngressFilterIsInstalled(t *testing.T) {
+	now := time.Date(2026, 11, 14, 9, 0, 0, 0, time.UTC)
+	check := networkCheck{ReadAt: now, WrittenAt: now.Add(-5 * time.Second)}
+
+	var out bytes.Buffer
+	renderNetCheck(&out, check)
+	if strings.Contains(out.String(), "ingress filter") {
+		t.Fatalf("a check with no filter rendered a line for one:\n%s", out.String())
+	}
+
+	check.Ingress = &state.IngressStatus{Installed: true, Tables: "both", DroppedToOverlay: 2}
+	out.Reset()
+	renderNetCheck(&out, check)
+	if want := "Overlay ingress filter: installed, both tables; dropped 2 to the overlay, 0 from it and 0 ICMPv6 errors about it that arrived on another interface, and 0 for it that were leaving by one\n"; !strings.Contains(out.String(), want) {
+		t.Fatalf("net check does not say %q:\n%s", want, out.String())
+	}
+
+	// The filter's status has its own age: the rest being fresh does not
+	// make it so.
+	check.IngressStale = true
+	out.Reset()
+	renderNetCheck(&out, check)
+	if want := "leaving by one; the daemon has not confirmed this lately\n"; !strings.Contains(out.String(), want) {
+		t.Fatalf("net check does not say %q:\n%s", want, out.String())
+	}
+	check.IngressStale = false
+
+	// Before the daemon has written anything else, the filter is what there
+	// is to say, and it is said.
+	out.Reset()
+	renderNetCheck(&out, networkCheck{ReadAt: now, Stale: true, NoSnapshot: true, Ingress: &state.IngressStatus{Reason: "no nf_tables"}})
+	for _, want := range []string{"Daemon observations: none yet", "Overlay ingress filter: NOT INSTALLED", "(no nf_tables)"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("net check before the first snapshot does not say %q:\n%s", want, out.String())
+		}
+	}
+
+	check.Ingress = &state.IngressStatus{Reason: "operation not permitted"}
+	out.Reset()
+	renderNetCheck(&out, check)
+	if want := "Overlay ingress filter: NOT INSTALLED"; !strings.Contains(out.String(), want) {
+		t.Fatalf("net check does not say %q:\n%s", want, out.String())
 	}
 }

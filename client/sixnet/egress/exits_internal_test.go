@@ -126,7 +126,7 @@ func relaying(t *testing.T, rig *egresstest.Rig) *session {
 
 	join, way, exits := joinOverlay, reach, exitsOn
 	t.Cleanup(func() { joinOverlay, reach, exitsOn = join, way, exits })
-	joinOverlay = func(context.Context, enroll.Env, func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+	joinOverlay = func(context.Context, enroll.Env, func(string, ...any), func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
 		return node, []netip.Addr{netip.MustParseAddr(egresstest.InAcme)}, nil
 	}
 	reach = func(_ context.Context, _ enroll.Env, store *state.Store, _ *tsnode.Node, _ []netip.Addr) (state.Node, string, *enroll.Hop, error) {

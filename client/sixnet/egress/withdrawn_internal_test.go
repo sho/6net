@@ -20,7 +20,7 @@ func started(t *testing.T, run func(log func(string, ...any)) error) (before, sa
 	join := joinOverlay
 	t.Cleanup(func() { joinOverlay = join })
 	reached := errors.New("reached the overlay")
-	joinOverlay = func(_ context.Context, env enroll.Env, _ func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+	joinOverlay = func(_ context.Context, env enroll.Env, _ func(string, ...any), _ func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
 		before = append([]string(nil), said...)
 		left = env.LeaveWithdrawnOpen
 		return nil, nil, reached

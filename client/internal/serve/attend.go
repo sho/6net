@@ -33,7 +33,9 @@ func Default(log func(format string, args ...any)) Deps {
 
 	return Deps{
 		Join: func(ctx context.Context, env enroll.Env, noAddress func(context.Context) bool) (Session, error) {
-			node, addresses, err := enroll.JoinOrWait(ctx, env, overlay(logf), noAddress)
+			// log and not logf: where nothing narrates, what the node has
+			// to say still goes to the standard logger.
+			node, addresses, err := enroll.JoinWith(ctx, env, overlay(logf), log, noAddress)
 			if err != nil {
 				return Session{}, err
 			}
@@ -440,6 +442,9 @@ func status(
 
 		if err := record(a.Store, documents.get(), seen, offered, time.Now()); err != nil {
 			logf("could not write the status snapshot: %v", err)
+		}
+		if err := recordIngress(a.Store, seen.Ingress, time.Now()); err != nil {
+			logf("could not write the overlay ingress filter's status: %v", err)
 		}
 
 		addresses := make([]string, 0, len(seen.Addresses))
