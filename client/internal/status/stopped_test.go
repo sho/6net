@@ -281,8 +281,8 @@ func TestRenderDoesNotPrintAReasonItDoesNotKnow(t *testing.T) {
 }
 
 // Status says that the daemon takes no enrollments while a daemon runs, and not
-// of one that stopped or was revoked. Where the daemon wrote nothing of them there
-// is no such key.
+// of one that stopped, was revoked or was killed. Where the daemon wrote nothing of
+// them there is no such key.
 func TestEnrollmentsAreSaidOfARunningDaemonAlone(t *testing.T) {
 	none := &state.EnrollmentsStatus{Reason: state.EnrollmentsNotAnnounced}
 	for name, tc := range map[string]struct {
@@ -302,6 +302,12 @@ func TestEnrollmentsAreSaidOfARunningDaemonAlone(t *testing.T) {
 			return errors.Join(s.SaveStatus(state.Status{WrittenAt: now(), Revision: 7, Enrollments: none}),
 				s.MarkStopped("0.1.0", state.Stopped{At: now(), Reason: state.StoppedAsked}))
 		}, Stopped, false},
+		"killed": {func(s *state.Store) error {
+			return s.SaveStatus(state.Status{WrittenAt: now().Add(-StaleAfter), Revision: 7, Enrollments: none})
+		}, Live, false},
+		"killed, with no place": {func(s *state.Store) error {
+			return s.MarkWaiting(now().Add(-StaleAfter), "0.1.0", none)
+		}, NoPlace, false},
 		"revoked": {func(s *state.Store) error {
 			return errors.Join(s.SaveStatus(state.Status{WrittenAt: now(), Revision: 7, Enrollments: none}), s.MarkRevoked(now(), "0.1.0"))
 		}, Revoked, false},
@@ -317,6 +323,9 @@ func TestEnrollmentsAreSaidOfARunningDaemonAlone(t *testing.T) {
 			got, err := Load(store, now())
 			if err != nil || got.State != tc.state {
 				t.Fatalf("Load = %+v, %v", got, err)
+			}
+			if last, err := store.LoadStatus(); err != nil || (got.State == Stopped || got.State == Revoked) && last.Enrollments != nil {
+				t.Errorf("status.json says %+v of enrollments, %v", last.Enrollments, err)
 			}
 			wire, err := json.Marshal(got)
 			if err != nil {

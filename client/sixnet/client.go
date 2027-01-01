@@ -528,6 +528,13 @@ func (c Client) held(ctx context.Context, store *state.Store, proxy socks.Spec, 
 	} else if enrollments = (&state.EnrollmentsStatus{Reason: state.EnrollmentsNotAnnounced}); c.Log != nil {
 		c.Log("this daemon cannot say that it takes enrolments, so a command that adds this device to an organisation will leave it none while it runs: %v", err)
 	}
+	if enrollments != nil {
+		// No watcher runs to delete what a daemon that was killed had taken,
+		// and it holds a nonce.
+		if err := store.DiscardStaleAttach(); err != nil && c.Log != nil {
+			c.Log("attach: %v", err)
+		}
+	}
 	if _, err := store.LoadNode(); state.IsNotEnrolled(err) {
 		if e, err := store.LoadEnrollment(); err == nil {
 			// Unattended supervise.Install stages OVERLAY_* enrollments with an

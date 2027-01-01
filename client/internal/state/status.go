@@ -132,8 +132,7 @@ type Status struct {
 	UnheardSince time.Time `json:"unheard_since,omitzero"`
 
 	// Enrollments is there while the daemon takes no enrollments, and nil
-	// otherwise (EnrollmentsStatus). Under a last word (Stopped) it is of the
-	// daemon that ended.
+	// otherwise (EnrollmentsStatus), under a last word (Stopped) too.
 	Enrollments *EnrollmentsStatus `json:"enrollments,omitempty"`
 
 	// Connector is the version of the connector that wrote this, so a reader
@@ -422,6 +421,8 @@ func (s *Store) MarkWaiting(now time.Time, connector string, enrollments *Enroll
 // holds the directory calls it (Exclusive): the file is then nobody else's to
 // be writing.
 //
+// Enrollments alone goes: it is said of a daemon that runs.
+//
 // A device that was revoked keeps the word it has: that says more, and the
 // daemon that wrote it has ended too. Without an identity it writes nothing,
 // as MarkRevoked does not.
@@ -436,7 +437,7 @@ func (s *Store) MarkStopped(connector string, word Stopped) error {
 		}
 		marked = last
 	}
-	marked.Stopped = &word
+	marked.Stopped, marked.Enrollments = &word, nil
 	return s.SaveStatus(marked)
 }
 

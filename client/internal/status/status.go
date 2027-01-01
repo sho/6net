@@ -130,9 +130,9 @@ type Snapshot struct {
 	Unheard time.Duration `json:"-"`
 
 	// Enrollments is there while the daemon takes no enrollments that a command
-	// here leaves for it, and only the states Live and NoPlace have it. That it
-	// is absent does not say that the daemon takes them, and it is not about
-	// EnrollmentID (state.EnrollmentsStatus).
+	// here leaves for it, and only the states Live and NoPlace have it, where they
+	// are not Stale. That it is absent does not say that the daemon takes them, and
+	// it is not about EnrollmentID (state.EnrollmentsStatus).
 	Enrollments *state.EnrollmentsStatus `json:"enrollments,omitempty"`
 
 	// Name is this machine's 6net name, as the daemon last wrote it:
@@ -306,7 +306,10 @@ func load(store *state.Store, now time.Time) (Snapshot, error) {
 		return snapshot, nil
 	}
 	snapshot.Stale = snapshot.Age >= StaleAfter
-	snapshot.Enrollments = last.Enrollments
+	if !snapshot.Stale {
+		// It is of a daemon that runs, and one that was killed leaves it there.
+		snapshot.Enrollments = last.Enrollments
+	}
 	if last.State == state.StateNoPlace {
 		snapshot.State = NoPlace
 		snapshot.Name = last.Name

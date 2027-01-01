@@ -106,6 +106,12 @@ func TestTheStatusOfADaemonThatTakesNoEnrolments(t *testing.T) {
 				offer()
 			}
 			mend := prepare(t, c)
+			if reason == EnrollmentsNotAnnounced {
+				// What a daemon that was killed had taken.
+				if err := os.WriteFile(filepath.Join(c.Dir, ".attach.taken"), []byte(e.Nonce), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			// It is put right as soon as the daemon has said it, and a daemon that
 			// looked would find an enrolment that it can take.
 			c.Log = func(format string, _ ...any) {
@@ -121,6 +127,9 @@ func TestTheStatusOfADaemonThatTakesNoEnrolments(t *testing.T) {
 			time.Sleep(50 * time.Millisecond) // It would have looked at once.
 			if !handoffWaits(c) {
 				t.Error("the daemon took an enrolment")
+			}
+			if _, err := os.Lstat(filepath.Join(c.Dir, ".attach.taken")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("what an earlier daemon had taken is still there: %v", err)
 			}
 			got, err := c.Status()
 			if want := (&EnrollmentsStatus{Reason: reason}); err != nil || !reflect.DeepEqual(got.Enrollments, want) {

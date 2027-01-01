@@ -1550,3 +1550,21 @@ func TestDaemon_WhatItCannotTakeIsSaidOnce(t *testing.T) {
 		t.Fatalf("it came back and was said %d times in all: %s", said(), logs)
 	}
 }
+
+// A daemon that cannot tell whether a handoff waits does not say that none does.
+func TestDaemon_WhatItCannotLookForIsNotGone(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads through a directory's mode")
+	}
+	store := joined(t)
+	if !(Watcher{Store: store}).DiscardWaiting() {
+		t.Fatal("something waits where nothing was left")
+	}
+	if err := os.Chmod(store.Dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(store.Dir, 0o700) })
+	if (Watcher{Store: store}).DiscardWaiting() {
+		t.Error("a directory that cannot be listed was taken for one in which nothing waits")
+	}
+}
