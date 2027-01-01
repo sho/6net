@@ -2,14 +2,17 @@ package socks
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -209,31 +212,48 @@ func (c resets) Reset() error {
 	return c.TCPConn.Close()
 }
 
-// When it is closed the peers are told sixteen at a time, with a pause after
-// each sixteen and after the last, so that what they are told can leave. A
-// client that has no peer is not kept for that.
+// When it is closed the peers are told sixteen at a time, with a pause once each
+// sixteen have been told and after the last, so that what they are told can leave.
+// A client that has no peer is not kept for that.
 func TestClosingItTellsThePeersAFewAtATime(t *testing.T) {
-	const pause = 45 * time.Millisecond
+	for name, late := range map[string]int32{
+		"each is told at once": 0,
+		"the first of a batch is told later than a pause lasts": 1,
+		"the last of a batch is told later than a pause lasts":  batch,
+	} {
+		t.Run(name, func(t *testing.T) { tellsAFewAtATime(t, late) })
+	}
+}
+
+// tellsAFewAtATime has the peer that was connected to as number late, where there
+// is one, told only after three pauses.
+func tellsAFewAtATime(t *testing.T, late int32) {
 	node := newPeers(t)
 	var mu sync.Mutex
 	var told []time.Time
-	var given time.Time
+	var dialled atomic.Int32
+	var dialLife atomic.Pointer[context.Context]
 	dialling := make(chan struct{})
 	const never = "[fd06:6e7:0:a::9]:9999"
 	proxy, err := Start(Spec{Network: "tcp", Address: "127.0.0.1:0"}, func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
 		if dst.String() == never {
+			dialLife.Store(&ctx)
 			close(dialling)
 			<-ctx.Done()
-			mu.Lock()
-			defer mu.Unlock()
-			given = time.Now()
 			return nil, ctx.Err()
 		}
 		conn, err := node.dial(ctx, dst)
 		if err != nil {
 			return nil, err
 		}
+		slow := dialled.Add(1) == late
 		return resets{conn.(*net.TCPConn), func() {
+			if life := dialLife.Load(); life == nil || (*life).Err() == nil {
+				t.Error("a peer was told before the dial that was under way was given up")
+			}
+			if slow {
+				time.Sleep(3 * pause)
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			told = append(told, time.Now())
@@ -268,18 +288,82 @@ func TestClosingItTellsThePeersAFewAtATime(t *testing.T) {
 	slices.SortFunc(told, time.Time.Compare)
 	for _, next := range []int{16, 32} {
 		if apart := told[next].Sub(told[next-1]); apart < pause {
-			t.Errorf("peer %d was told %s after peer %d, want 50ms", next+1, apart, next)
+			t.Errorf("peer %d was told %s after peer %d, want %s", next+1, apart, next, pause)
 		}
 	}
 	if after := closed.Sub(told[39]); after < pause {
-		t.Errorf("it was closed %s after the last peer was told, want 50ms", after)
-	}
-	if before := told[32].Sub(given); before < pause/2 {
-		t.Errorf("a dial that was under way, the last there was, ended %s before peer 33 was told, want it before all of them", before)
+		t.Errorf("it was closed %s after the last peer was told, want %s", after, pause)
 	}
 	if took := closed.Sub(began); took > 3*time.Second {
 		t.Errorf("it took %s to close", took)
 	}
+}
+
+// A client is told that it is connected once the proxy has it down as one with a
+// peer, so Close ends it in a batch and pauses after it, however soon Close comes.
+func TestAClientIsDownAsConnectedBeforeItIsTold(t *testing.T) {
+	node := newPeers(t)
+	proxy, err := Start(Spec{Network: "tcp", Address: "127.0.0.1:0"}, node.dial, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(proxy.Close)
+	client := silent(t, fmt.Sprintf("127.0.0.1:%d", proxy.Port()))
+	if err := greet(client, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Nothing can be put down while the proxy's list is held here.
+	proxy.mu.Lock()
+	held := sync.OnceFunc(proxy.mu.Unlock)
+	defer held()
+	request, _ := asking(peer)
+	tell(t, client, string(request))
+	<-node.far
+	_ = client.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if n, err := client.Read(make([]byte, 1)); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("a client that is not down as connected was told %d bytes, %v, want nothing yet", n, err)
+	}
+	held()
+	_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, err := io.ReadFull(client, make([]byte, 10)); err != nil {
+		t.Fatalf("a client that is down as connected: %v, want it told", err)
+	}
+}
+
+// Peers that cannot be told take one bound together from the client's stop, and
+// the others are told all the same.
+func TestPeersThatCannotBeToldHoldAStopUpOnce(t *testing.T) {
+	node, let := newPeers(t), make(chan struct{})
+	var dialled, told atomic.Int32
+	proxy, err := Start(Spec{Network: "tcp", Address: "127.0.0.1:0"}, func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+		conn, err := node.dial(ctx, dst)
+		if err != nil {
+			return nil, err
+		}
+		stuck := dialled.Add(1)%batch == 1 // one of each batch
+		return resets{conn.(*net.TCPConn), func() {
+			if stuck {
+				<-let
+			}
+			told.Add(1)
+		}}, nil
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { close(let); proxy.each.Wait() })
+	for range 3 * batch {
+		if _, err := through(t, "tcp", fmt.Sprintf("127.0.0.1:%d", proxy.Port()), "", peer); err != nil {
+			t.Fatal(err)
+		}
+		<-node.far
+	}
+	began := time.Now()
+	proxy.Close()
+	if took := time.Since(began); took < closing || took >= 2*closing {
+		t.Errorf("it took %s to close, want %s and three pauses", took, closing)
+	}
+	soon(t, "the peers that can be told", func() bool { return told.Load() == 3*(batch-1) })
 }
 
 // Whatever does not end when it is told to does not hold up the client's stop.

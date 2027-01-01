@@ -52,7 +52,6 @@ func newExit(t *testing.T, most, each int, also ...func(*Relay)) *exit {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { host.Close() })
 
 	relay, _, ln := newTestRelay(t, "")
 	e := &exit{Relay: relay, t: t, ln: ln, peers: &portPeers{}, hosts: make(chan *net.TCPConn, 1024)}
@@ -78,17 +77,29 @@ func newExit(t *testing.T, most, each int, also ...func(*Relay)) *exit {
 		set(relay)
 	}
 
+	var accepted []net.Conn
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		arrivals := listening.Loop{Listener: host}
 		for {
 			conn, err := arrivals.Accept()
 			if err != nil {
 				return
 			}
-			t.Cleanup(func() { conn.Close() })
+			accepted = append(accepted, conn)
 			e.hosts <- conn.(*net.TCPConn)
 		}
 	}()
+	// Every host there was is closed, also one that the test did not wait for: a
+	// tunnel to one that stays would outlive the test.
+	t.Cleanup(func() {
+		host.Close()
+		<-done
+		for _, conn := range accepted {
+			conn.Close()
+		}
+	})
 	go relay.Serve(ln)
 	return e
 }
