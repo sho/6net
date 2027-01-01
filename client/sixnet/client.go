@@ -173,8 +173,11 @@ func validateEnrollment(e Enrollment, requireOrigin bool) error {
 type Client struct {
 	Product       ProductConfig
 	Dir, Hostname string
-	Interface     bool
-	Lifecycle     Lifecycle
+	// Interface puts the node on a network interface of the machine's. It runs
+	// the system's commands as root, by the process's PATH: a program that sets
+	// it calls UseSystemPath first.
+	Interface bool
+	Lifecycle Lifecycle
 	// LeaveWithdrawnOpen leaves a connection that is open when access to it
 	// is withdrawn as it is, which is what the client did before it closed
 	// them. False, the default, closes it within a few seconds of the node

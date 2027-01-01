@@ -323,7 +323,15 @@ func TestAConnectionToAnOverlayAddressLeavesThroughTheNode(t *testing.T) {
 
 func TestADestinationOutsideTheRangeIsRefusedBeforeTheNodeIsAsked(t *testing.T) {
 	address, node, log := loopback(t, "")
-	for _, target := range []string{
+	said := func(line, missing string) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); !strings.Contains(log.all(), line); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s:\n%s", missing, log.all())
+			}
+		}
+	}
+	for i, target := range []string{
 		"93.184.216.34:443",            // the internet
 		"127.0.0.1:22",                 // this machine
 		"[::1]:22",                     //
@@ -339,21 +347,17 @@ func TestADestinationOutsideTheRangeIsRefusedBeforeTheNodeIsAsked(t *testing.T) 
 		if _, err := through(t, "tcp", address, "", target); !errors.Is(err, errRefused) {
 			t.Errorf("a connection to %s: %v, want a refusal", target, err)
 		}
+		// A refusal is written down after the client has its answer, so the
+		// first is waited for: the ones after it are not to be written first.
+		if i == 0 {
+			said("refused 93.184.216.34:443: outside fd06:6e7::/48", "the first refusal was not said")
+		}
 	}
 	if got := node.dials(); len(got) != 0 {
 		t.Fatalf("the node was asked for %v", got)
 	}
 	// Said, but not once a connection: a client decides how many there are.
-	deadline := time.Now().Add(5 * time.Second)
-	for !strings.Contains(log.all(), "[RATELIMIT]") {
-		if time.Now().After(deadline) {
-			t.Fatalf("eleven refusals were all written down:\n%s", log.all())
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if said := log.all(); !strings.Contains(said, "refused 93.184.216.34:443: outside fd06:6e7::/48") {
-		t.Fatalf("the first refusal was not said:\n%s", said)
-	}
+	said("[RATELIMIT]", "eleven refusals were all written down")
 }
 
 func TestARefusalSaysWhy(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/origin"
 	"github.com/sho/6net/client/internal/overlayhttp"
+	"github.com/sho/6net/client/internal/sysenv"
 	"github.com/sho/6net/client/internal/terminal"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/version"
@@ -87,6 +88,22 @@ var (
 	// for three checks running.
 	ErrIngressFilterLost = enroll.ErrIngressFilterLost
 )
+
+// UseSystemPath makes the process's PATH the system's own directories: /usr/bin,
+// /bin, /usr/sbin, /sbin, and /run/current-system/sw/bin, which is where NixOS
+// has its commands. On Linux only root can put a program in any of them, and on
+// macOS in any of the first four, which is where the system's own are there.
+//
+// In interface mode the node runs the system's commands as root, and finds them
+// through the process's PATH. So a program whose Client has Interface set, or
+// that gives sixnet/join or sixnet/egress an Env with it, calls this once as it
+// starts, before it runs either. `6net` does so itself. The library does not:
+// the PATH is the whole process's, and every command the program runs by name
+// from then on is found there too. Nothing puts it back. It reads nothing, and
+// may be the first thing a program does. A node that comes up in interface mode
+// with another directory in the PATH says so where it says what an operator has
+// to read.
+func UseSystemPath() { sysenv.FixPath() }
 
 // NormalizeOrigin validates and canonicalizes a control origin without echoing
 // untrusted input in errors. Only HTTPS origins (or HTTP on loopback) are allowed.

@@ -124,6 +124,9 @@ type Options struct {
 // whether the head or the config channel said so, and status.json says it too.
 // The identity is kept.
 //
+// With Env.Interface the node runs the system's commands as root, by the
+// process's PATH: a program calls sixnet.UseSystemPath before it calls Run.
+//
 // With Env.Interface, an engine's state that holds no identity to start on ends
 // it with sixnet.ErrEngineState, also as exitcodes.EnrollRefused.
 func Run(ctx context.Context, opts Options) error {

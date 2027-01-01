@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sho/6net/client/internal/sysenv"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 	"tailscale.com/ipn"
@@ -51,6 +52,10 @@ func TestAJoinedNodeStartsInInterfaceModeOnItsIdentityAlone(t *testing.T) {
 		state["_serve/"+strings.TrimPrefix(profile, "profile-")] = fmt.Appendf(nil, `{"TCP":{"%d":{"TCPForward":%q}}}`, served, local.Addr())
 	}
 	changeState(t, dir, serve)
+
+	// As the daemon has it, so that the start says nothing of it.
+	t.Setenv("PATH", os.Getenv("PATH"))
+	sysenv.FixPath()
 
 	var said []string
 	opts := tsnode.Options{ControlURL: head.URL, Hostname: "device", Dir: dir, Interface: true,
