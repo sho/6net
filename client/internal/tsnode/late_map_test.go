@@ -17,6 +17,7 @@ import (
 	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 	"tailscale.com/control/controlclient"
 	"tailscale.com/ipn/ipnlocal"
+	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 	"tailscale.com/types/netmap"
@@ -24,14 +25,14 @@ import (
 
 // unexported is the field of that name that the library keeps to itself in what
 // of points to. A library that has no such field fails the test.
-func unexported[T any](t *testing.T, of any, name string) T {
+func unexported[T any](t *testing.T, of any, name string) *T {
 	t.Helper()
 	in := reflect.ValueOf(of).Elem()
 	field := in.FieldByName(name)
 	if !field.IsValid() || field.Type() != reflect.TypeFor[T]() {
 		t.Fatalf("%s has no field %s of type %s", in.Type(), name, reflect.TypeFor[T]())
 	}
-	return *(*T)(unsafe.Pointer(field.UnsafeAddr()))
+	return (*T)(unsafe.Pointer(field.UnsafeAddr()))
 }
 
 // A node that is closed takes on nothing that its head says from then on, so its
@@ -58,8 +59,8 @@ func TestAClosedNodeTakesOnNothingMoreFromItsHead(t *testing.T) {
 			restore := tsnode.WatchClosing(func(srv *tsnet.Server, closes func()) {
 				looked.Do(func() {
 					defer close(closed)
-					lb := unexported[*ipnlocal.LocalBackend](t, srv, "lb")
-					said := unexported[controlclient.Client](t, lb, "cc")
+					lb := *unexported[*ipnlocal.LocalBackend](t, srv, "lb")
+					said := *unexported[controlclient.Client](t, lb, "cc")
 					c.closes(srv, lb, closes)
 
 					// What the head said as the close began.
@@ -102,6 +103,63 @@ func TestAClosedNodeTakesOnNothingMoreFromItsHead(t *testing.T) {
 				t.Fatal("the node's engine was not closed")
 			}
 		})
+	}
+}
+
+// slowToLeave is a head's client that an engine is done with only once the server
+// around the engine is being closed.
+type slowToLeave struct {
+	controlclient.Client
+	closing <-chan struct{}
+	took    chan time.Duration
+}
+
+func (s slowToLeave) Shutdown() {
+	began := time.Now()
+	select {
+	case <-s.closing:
+	case <-time.After(20 * time.Second):
+	}
+	s.took <- time.Since(began)
+	s.Client.Shutdown()
+}
+
+// A node that is given up on is closed whether or not its engine has left its
+// head, and well before the time that a close may take is over.
+func TestANodeSlowToLeaveItsHeadIsClosedAllTheSame(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	head := tsnodetest.NewHead(t)
+	dir := t.TempDir()
+	head.Enroll(t, ctx, dir)
+
+	took := make(chan time.Duration, 1)
+	restore := tsnode.WatchClosing(func(srv *tsnet.Server, closes func()) {
+		lb := *unexported[*ipnlocal.LocalBackend](t, srv, "lb")
+		mu := unexported[syncs.Mutex](t, lb, "mu")
+		cc := unexported[controlclient.Client](t, lb, "cc")
+		mu.Lock()
+		*cc = slowToLeave{*cc, (*unexported[context.Context](t, srv, "shutdownCtx")).Done(), took}
+		mu.Unlock()
+		closes()
+	})
+	defer restore()
+
+	head.NoAddress()
+	_, err := tsnode.Up(ctx, tsnode.Options{
+		ControlURL: head.URL, Hostname: "device", Dir: dir,
+		NoAddress: func(context.Context) bool { return false },
+	})
+	if !errors.Is(err, tsnode.ErrNoAddress) {
+		t.Fatalf("Up = %v, want ErrNoAddress", err)
+	}
+	select {
+	case waited := <-took:
+		if waited >= tsnode.CloseLimit {
+			t.Errorf("the server was closed %s after its engine began to leave, want less than %s", waited, tsnode.CloseLimit)
+		}
+	default:
+		t.Error("the engine was closed and had not been told to leave its head")
 	}
 }
 

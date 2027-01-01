@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/sho/6net/client/internal/product"
 
@@ -407,16 +408,24 @@ var closeServer = closeOwn
 // directory that may be another node's by then: this same program can start one
 // there as soon as this has returned (AfterClose).
 //
+// Leaving the head is waited for no longer than leaveLimit, and then the server is
+// closed all the same.
+//
 // An ephemeral node is the exception. It tells its head that it goes as it is
 // closed, for which it needs the head, and nobody comes back on its directory.
 func closeOwn(srv *tsnet.Server) {
 	if client, err := srv.LocalClient(); err == nil && !srv.Ephemeral {
-		ctx, cancel := context.WithTimeout(context.Background(), closeLimit)
-		defer cancel()
+		ctx, cancel := context.WithTimeout(context.Background(), leaveLimit)
 		_ = client.DisconnectControl(ctx)
+		cancel()
 	}
 	srv.Close()
 }
+
+// leaveLimit is how long closeOwn waits for an engine to have left its head. The
+// engine takes nothing more from its head as soon as it begins to leave: what may
+// take longer is the end of what it was asking the head.
+const leaveLimit = time.Second
 
 // shutDown is closeOwn for the engine of interface mode, which has no server
 // around it.

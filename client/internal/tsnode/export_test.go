@@ -19,6 +19,9 @@ func (n *Node) HoldsToRules() bool { return n.standing != nil }
 // as it takes.
 func (n *Node) CloseWithin() time.Duration { return n.closeWithin }
 
+// CloseLimit is how long the close of a node in userspace mode is waited for.
+const CloseLimit = closeLimit
+
 // Says is whether the node has somewhere to say that it did not wait for a close.
 func (n *Node) Says() bool { return n.say != nil }
 
