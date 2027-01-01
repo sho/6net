@@ -181,6 +181,31 @@ func TestAnotherProgramsFilesAreNoReasonToStopTheDaemon(t *testing.T) {
 	m.finished(t)
 }
 
+// Nor is what this program owns in it and the daemon does not open: the
+// command's login, and a file that was not finished. Root is given them by the
+// install all the same.
+func TestALoginIsNoReasonToStopTheDaemon(t *testing.T) {
+	m := changes(t)
+	belongs(0, append(strings.Split(everything(t, m.opts.StateDir), "\n"), m.opts.StateDir)...)
+	login := filepath.Join(m.opts.StateDir, state.LoginDir)
+	must(t, os.Mkdir(login, 0o700))
+	theirs := []string{login, filepath.Join(login, "auth.json"), filepath.Join(m.opts.StateDir, unfinished)}
+	for _, name := range theirs[1:] {
+		must(t, os.WriteFile(name, nil, 0o600))
+	}
+	belongs(serviceUID, theirs...)
+	must(t, Install(t.Context(), m.opts, m.runner))
+	if wasRun(m.runner, m.c.stop) {
+		t.Errorf("the service was stopped: %q", m.runner.argv())
+	}
+	m.finished(t)
+	for _, name := range theirs {
+		if got := whose(t, m.opts, name); got != 0 {
+			t.Errorf("%s is uid %d's, want root's", name, got)
+		}
+	}
+}
+
 // Whether an install changes the daemon's account goes by whose the files are,
 // and not by what is recorded of how the daemon ran (mode.json), or by whether
 // there is a unit.
@@ -251,13 +276,12 @@ func TestAnotherProgramsNamesAreNoReasonToRefuseAChange(t *testing.T) {
 					t.Errorf("%s holds %q", name, got)
 				}
 			}
-			want := uint32(0)
-			if uid == person {
-				want = person
-			}
-			for _, name := range []string{"machine.json", "jobs", "jobs/42/spec.json", "serve.lock"} {
-				if got := whose(t, m.opts, in(name)); got != want {
-					t.Errorf("%s is uid %d's, want %d", name, got, want)
+			for _, name := range append(files, "jobs", "jobs/42", "sessions", "sessions/link") {
+				if got := whose(t, m.opts, in(name)); got != uid {
+					t.Errorf("%s is uid %d's, want it left uid %d's", name, got, uid)
+				}
+				if strings.Contains(m.said.String(), in(name)) {
+					t.Errorf("it spoke of %s:\n%s", name, m.said)
 				}
 			}
 		})
@@ -451,12 +475,12 @@ func TestAChangeThatFailsPartWayIsFinishedByTheNextInstall(t *testing.T) {
 	}
 	for name, how := range map[string]func(*testing.T, *changing) (mend func()){
 		"something in it cannot be given": func(t *testing.T, m *changing) func() {
-			other := filepath.Join(m.opts.StateDir, "other")
-			must(t, os.WriteFile(other, nil, 0o600))
-			belongs(serviceUID, other)
+			login := filepath.Join(m.opts.StateDir, state.LoginDir)
+			must(t, os.Mkdir(login, 0o700))
+			belongs(serviceUID, login)
 			give := m.opts.look.give
 			m.opts.look.give = func(f *os.File, uid, gid int) error {
-				if filepath.Base(f.Name()) == "other" {
+				if f.Name() == login {
 					return broken
 				}
 				return give(f, uid, gid)

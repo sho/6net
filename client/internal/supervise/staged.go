@@ -231,7 +231,7 @@ type stagedRun struct {
 	stopped    bool
 	stopFailed bool
 	// took is the state directory once root has taken it from the service
-	// user, with what is in it still to be given (Options.take).
+	// user, with what is this program's in it still to be given (Options.take).
 	took *taking
 	// free lets the state directory go (occupy).
 	free func()
@@ -517,7 +517,7 @@ func installStaged(ctx context.Context, opts Options, runner Runner, p platform,
 //     at again;
 //  3. root takes the directory, and looks at it and the daemon's names in it
 //     once nobody else can change them (Options.take);
-//  4. root is given what is in it, and the name is looked at once more;
+//  4. root is given what is this program's in it, and the name is looked at once more;
 //  5. the unit is written, and the supervisor reads it;
 //  6. the lock is let go and the service is started.
 //
@@ -959,7 +959,9 @@ func (r *stagedRun) unchanged(cause error, advice string) error {
 	return fmt.Errorf("%w. %s %s, which this install had stopped, was started again %s.%s%s", cause, kept, r.opts.Label, on, r.w.stays(startedAgain), advice)
 }
 
-// holds is every name under a store's directory, as one string. It is taken
+// holds is every name the daemon's state has under a store's directory, as one
+// string (state.Under). Another program's names are not among them: it may be at
+// work there, and its directories are not opened. It is taken
 // before a discard and after one that failed, to tell a discard that was
 // refused at the first thing it would have removed from one that stopped
 // part of the way.

@@ -9,7 +9,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// NotRoots answers the first thing of this program's in the open state
+// NotRoots answers the first thing the daemon opens in the open state
 // directory dir that is not root's, by its path, and whose it is, and "" where
 // everything is root's.
 //
@@ -17,7 +17,7 @@ import (
 // (Names), and of the engine's directory (TSNetDir) with everything under it.
 // Each is asked about as it is and not as what it leads to, so a link is its
 // own owner's. What is missing is nobody's. Any other name in the directory is
-// not this program's, and is not asked about.
+// one the daemon does not open, and is not asked about.
 //
 // Whose they are is all it answers. It says nothing of who may write to them, of
 // a file's other names, of where a link of root's leads, or of whether a thing is

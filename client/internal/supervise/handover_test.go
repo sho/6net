@@ -65,6 +65,7 @@ func TestTheStateDirectoryOnLinuxIsOneTheDaemonsAccountMayHave(t *testing.T) {
 		above   = "it is owned by uid 65534, not root, so that account could change it"
 		theirs  = "it is owned by uid 4242, not root, so that account could change it"
 		written = "writable by accounts other than root"
+		linked  = "it is a symbolic link, where there has to be a directory or nothing. Put the directory itself there"
 		second  = "the file has another name as well, in a place that is not known"
 	)
 	// refused is what the refusal says for a daemon that is root, and for one
@@ -162,6 +163,34 @@ func TestTheStateDirectoryOnLinuxIsOneTheDaemonsAccountMayHave(t *testing.T) {
 			replace(t, status(o), filepath.Join(top, "anything"))
 			belongs(serviceUID, o.StateDir)
 			return status(o)
+		}},
+		"with a link of root's for the engine's directory": {refused{root: linked}, func(t *testing.T, o *Options, top string) string {
+			must(t, os.Rename(engine(o), filepath.Join(top, "engine")))
+			must(t, os.Symlink(filepath.Join(top, "engine"), engine(o)))
+			return engine(o)
+		}},
+		"with a link of the service user's for the engine's directory": {refused{root: linked}, func(t *testing.T, o *Options, top string) string {
+			must(t, os.Rename(engine(o), filepath.Join(top, "engine")))
+			must(t, os.Symlink(filepath.Join(top, "engine"), engine(o)))
+			belongs(serviceUID, engine(o))
+			return engine(o)
+		}},
+		"with a link of root's for the engine's directory, to nothing": {refused{root: linked}, func(t *testing.T, o *Options, top string) string {
+			replace(t, engine(o), filepath.Join(top, "nothing"))
+			return engine(o)
+		}},
+		"with a file for the engine's directory": {refused{root: "it is not a directory, where there has to be one or nothing"}, func(t *testing.T, o *Options, top string) string {
+			must(t, os.RemoveAll(engine(o)))
+			must(t, os.WriteFile(engine(o), nil, 0o600))
+			return engine(o)
+		}},
+		"with no engine's directory": {arrange: func(t *testing.T, o *Options, top string) string {
+			must(t, os.RemoveAll(engine(o)))
+			return ""
+		}},
+		"with a link of root's in the engine's directory": {arrange: func(t *testing.T, o *Options, top string) string {
+			must(t, os.Symlink(top, filepath.Join(engine(o), "link")))
+			return ""
 		}},
 		"with an engine's directory of the service user's, and a link of root's in it": {refused{root: "it is a symbolic link in a directory that is 6net's, and that account may have put it there"}, func(t *testing.T, o *Options, top string) string {
 			at := filepath.Join(engine(o), "link")
@@ -337,21 +366,24 @@ func gives(t *testing.T, opts *Options) *[]string {
 	return &names
 }
 
-// mixed puts names of other programs in the state directory.
+// mixed puts more of this program's in the state directory: a login with things
+// beside it, and a file it had not finished, which has a second name.
 func mixed(t *testing.T, opts Options, top string) {
 	t.Helper()
 	in := func(name string) string { return filepath.Join(opts.StateDir, name) }
-	must(t, os.MkdirAll(in("jobs/deep"), 0o755))
-	must(t, os.MkdirAll(in("theirs/deep"), 0o755))
-	for _, name := range []string{"jobs/deep/file", "jobs/person", "theirs/deep/file", "second"} {
+	must(t, os.MkdirAll(in("accounts/deep"), 0o755))
+	must(t, os.MkdirAll(in("accounts/theirs/deep"), 0o755))
+	for _, name := range []string{"accounts/auth.json", "accounts/deep/file", "accounts/person", "accounts/theirs/deep/file", ".status.json.77", unfinished} {
 		must(t, os.WriteFile(in(name), nil, 0o644))
 	}
-	must(t, os.Link(in("second"), filepath.Join(top, "second")))
-	must(t, os.Symlink(top, in("jobs/link")))
+	must(t, os.Link(in(unfinished), filepath.Join(top, "second")))
+	must(t, os.Symlink(top, in("accounts/link")))
 }
 
-// What is given is everything that is root's or the service user's, however
-// deep. Links, a third account's things with what is in them, and a file with
+const unfinished = ".node.json.4021"
+
+// What is given is everything of this program's that is root's or the service
+// user's, however deep. Links, a third account's things with what is in them, and a file with
 // a second name are left, and a line says so of each. To root the directory goes
 // first, and to the service user it goes last: while anything in it is looked
 // at and changed, it is root's.
@@ -366,7 +398,7 @@ func TestTheStateDirectoryIsGivenWithWhatIsInIt(t *testing.T) {
 				belongs(serviceUID, append(strings.Split(everything(t, opts.StateDir), "\n"), opts.StateDir)...)
 			}
 			in := func(name string) string { return filepath.Join(opts.StateDir, name) }
-			belongs(person, in("jobs/person"), in("theirs"))
+			belongs(person, in("accounts/person"), in("accounts/theirs"))
 			names := gives(t, &opts)
 			out := &strings.Builder{}
 			opts.Out = out
@@ -375,7 +407,7 @@ func TestTheStateDirectoryIsGivenWithWhatIsInIt(t *testing.T) {
 				t.Fatalf("handsOver = %v", err)
 			}
 			order := *names
-			want := []string{".", "jobs", "jobs/deep", "jobs/deep/file", "status.json", "tailscale", "tailscale/profile-data",
+			want := []string{".", ".status.json.77", "accounts", "accounts/auth.json", "accounts/deep", "accounts/deep/file", "status.json", "tailscale", "tailscale/profile-data",
 				"tailscale/profile-data/1", "tailscale/profile-data/1/some", "tailscale/tailscaled.state"}
 			got := slices.Sorted(slices.Values(order))
 			if !slices.Equal(got, want) {
@@ -387,16 +419,16 @@ func TestTheStateDirectoryIsGivenWithWhatIsInIt(t *testing.T) {
 					t.Errorf("%s was given at %d and the directory it is in at %d, to %s", name, child, parent, map[bool]string{true: "root", false: "the service user"}[iface])
 				}
 			}
-			for path, uid := range map[string]uint32{"jobs/person": person, "theirs": person, "theirs/deep/file": from, "second": from, "jobs/link": from, "jobs/deep/file": to} {
+			for path, uid := range map[string]uint32{"accounts/person": person, "accounts/theirs": person, "accounts/theirs/deep/file": from, unfinished: from, "accounts/link": from, "accounts/deep/file": to} {
 				if got := whose(t, opts, in(path)); got != uid {
 					t.Errorf("%s is uid %d's, want %d", path, got, uid)
 				}
 			}
 			said := leftLines(opts, name, map[string]string{
-				"second":      "it has another name as well",
-				"jobs/person": "it is owned by uid 65534",
-				"theirs":      "it is a directory owned by uid 65534, and nothing in it was given either",
-				"jobs/link":   "it is a symbolic link",
+				unfinished:        "it has another name as well",
+				"accounts/person": "it is owned by uid 65534",
+				"accounts/theirs": "it is a directory owned by uid 65534, and nothing in it was given either",
+				"accounts/link":   "it is a symbolic link",
 			})
 			if got := sortedLines(out.String()); !slices.Equal(got, said) {
 				t.Errorf("it said:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(said, "\n"))
@@ -437,7 +469,8 @@ func sortedLines(said string) (lines []string) {
 // name somebody chose is fit to print.
 func TestWhatIsLeftIsSaidOnce(t *testing.T) {
 	opts, runner, _ := replacing(t, "linux")
-	in := func(name string) string { return filepath.Join(opts.StateDir, name) }
+	in := func(name string) string { return filepath.Join(opts.StateDir, state.LoginDir, name) }
+	must(t, os.Mkdir(in("."), 0o700))
 	must(t, os.Symlink("anywhere", in("its-own")))
 	must(t, os.Symlink("anywhere", in("roots")))
 	must(t, os.WriteFile(in("theirs\x1b[2J\nleft"), nil, 0o600))
@@ -477,8 +510,9 @@ func TestWhatIsLeftIsNamedUpToANumber(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			opts, runner, _ := replacing(t, "linux")
+			must(t, os.Mkdir(filepath.Join(opts.StateDir, state.LoginDir), 0o700))
 			for i := range c.links {
-				must(t, os.Symlink("anywhere", filepath.Join(opts.StateDir, fmt.Sprintf("link-%d", i))))
+				must(t, os.Symlink("anywhere", filepath.Join(opts.StateDir, state.LoginDir, fmt.Sprintf("link-%d", i))))
 			}
 			out := &strings.Builder{}
 			opts.Out = out
@@ -506,80 +540,198 @@ func TestWhatIsLeftIsNamedUpToANumber(t *testing.T) {
 	}
 }
 
-// How many more were left is said too where the giving then fails.
+// How many more were left is said too where the giving then fails, to either
+// account.
 func TestWhatIsLeftIsCountedWhereTheGivingFails(t *testing.T) {
-	opts, _ := onLinux(t, false)
-	for i := range mostLeft + 2 {
-		must(t, os.Symlink("anywhere", filepath.Join(opts.StateDir, fmt.Sprintf("link-%d", i))))
-	}
-	out := &strings.Builder{}
-	opts.Out = out
-	// The directory goes last.
-	opts.look.give = func(f *os.File, uid, gid int) error {
-		if f.Name() == opts.StateDir {
-			return unix.EIO
-		}
-		return nil
-	}
-	if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); !errors.Is(err, unix.EIO) {
-		t.Fatalf("PrepareDirectories = %v, want EIO", err)
-	}
-	if !strings.HasSuffix(out.String(), "\nleft the same way, and not named here: 2 more\n") {
-		t.Errorf("it said:\n%s", out)
-	}
-}
-
-// A directory this program knows nothing of is gone down into and given with
-// everything in it, to either account, and its modes stay.
-func TestADirectoryOfAnotherProgramsIsGivenWithEverythingInIt(t *testing.T) {
 	for _, iface := range []bool{true, false} {
 		opts, _ := onLinux(t, iface)
-		in := func(name string) string { return filepath.Join(opts.StateDir, name) }
-		theirs := []string{"jobs", "jobs/42", "jobs/42/output", "jobs/42/spec.json", "jobs/43", "jobs/43/spec.json"}
-		to := uint32(serviceUID)
-		for _, name := range theirs {
-			if filepath.Ext(name) == "" && name != "jobs/42/output" {
-				must(t, os.Mkdir(in(name), 0o700))
-			} else {
-				must(t, os.WriteFile(in(name), nil, 0o600))
-			}
-			if iface {
-				belongs(serviceUID, in(name))
-			}
+		must(t, os.Mkdir(filepath.Join(opts.StateDir, state.LoginDir), 0o700))
+		for i := range mostLeft + 2 {
+			must(t, os.Symlink("anywhere", filepath.Join(opts.StateDir, state.LoginDir, fmt.Sprintf("link-%d", i))))
 		}
+		// To the service user the directory goes last, and to root a state file
+		// goes after the login.
+		last := opts.StateDir
 		if iface {
-			to = 0
-			belongs(serviceUID, opts.StateDir)
+			last = filepath.Join(opts.StateDir, "status.json")
+			belongs(serviceUID, append(strings.Split(everything(t, opts.StateDir), "\n"), opts.StateDir)...)
 		}
 		out := &strings.Builder{}
 		opts.Out = out
-		if err := handsOver(t.Context(), opts, &fakeRunner{}); err != nil {
-			t.Fatalf("interface %t: handsOver = %v", iface, err)
-		}
-		for _, name := range theirs {
-			info, err := os.Lstat(in(name))
-			must(t, err)
-			want := os.FileMode(0o600)
-			if info.IsDir() {
-				want = 0o700
+		opts.look.give = func(f *os.File, uid, gid int) error {
+			if f.Name() == last {
+				return unix.EIO
 			}
-			if got := whose(t, opts, in(name)); got != to || info.Mode().Perm() != want {
-				t.Errorf("interface %t: %s is uid %d's with mode %v, want %d and %v", iface, name, got, info.Mode(), to, want)
+			return nil
+		}
+		if err := handsOver(t.Context(), opts, &fakeRunner{}); !errors.Is(err, unix.EIO) {
+			t.Fatalf("interface %t: handsOver = %v, want EIO", iface, err)
+		}
+		if !strings.HasSuffix(out.String(), "\nleft the same way, and not named here: 2 more\n") {
+			t.Errorf("interface %t: it said:\n%s", iface, out)
+		}
+	}
+}
+
+// What was left is kept as it was found too, every one, with where and why.
+func TestWhatIsLeftIsKept(t *testing.T) {
+	for _, iface := range []bool{true, false} {
+		opts, top := onLinux(t, iface)
+		mixed(t, opts, top)
+		in := func(name string) string { return filepath.Join(opts.StateDir, name) }
+		from := uint32(0)
+		if iface {
+			from = serviceUID
+			belongs(serviceUID, append(strings.Split(everything(t, opts.StateDir), "\n"), opts.StateDir)...)
+		}
+		belongs(person, in("accounts/person"), in("accounts/theirs"))
+		want := []leftThere{
+			{path: unfinished, why: otherName, uid: from},
+			{path: "accounts/link", why: symbolicLink, uid: from},
+			{path: "accounts/person", why: thirdAccounts, uid: person},
+			{path: "accounts/theirs", why: thirdAccounts, uid: person, dir: true},
+		}
+		for i := range mostLeft {
+			name := fmt.Sprintf("accounts/z-%02d", i)
+			must(t, os.Symlink("anywhere", in(name)))
+			belongs(from, in(name))
+			want = append(want, leftThere{path: name, why: symbolicLink, uid: from})
+		}
+		g, dir, err := opts.withDefaults().toGive(t.Context(), &fakeRunner{}, nil)
+		must(t, err)
+		defer dir.Close()
+		must(t, g.clients(dir))
+		slices.SortFunc(g.so.left, func(a, b leftThere) int { return strings.Compare(a.path, b.path) })
+		if !slices.Equal(g.so.left, want) {
+			t.Errorf("interface %t: kept %+v\nwant %+v", iface, g.so.left, want)
+		}
+	}
+}
+
+// others puts another program's things in the state directory, an account's: a
+// file, a directory with something in it, one that nobody can look into, a
+// link, a pipe, and names that are nearly this program's. It answers what
+// fails the test unless every one is as it was.
+func others(t *testing.T, opts Options, uid uint32) (asTheyWere func()) {
+	t.Helper()
+	in := func(name string) string { return filepath.Join(opts.StateDir, name) }
+	names := []string{"jobs", "jobs/42", "closed"}
+	for _, name := range names {
+		must(t, os.Mkdir(in(name), 0o770))
+	}
+	for _, name := range []string{"jobs/42/spec.json", "closed/inside", "machine.json", "machine.json.previous", "serve.lock",
+		".node.json.old", "node.json.7", ".machine.json.7", "accounts.7", "tailscale.old"} {
+		must(t, os.WriteFile(in(name), []byte("theirs"), 0o666))
+		names = append(names, name)
+	}
+	must(t, os.Symlink(opts.LogDir, in("link")))
+	must(t, unix.Mkfifo(in("pipe"), 0o622))
+	names = append(names, "link", "pipe")
+	all := make([]string, len(names))
+	for i, name := range names {
+		all[i] = in(name)
+		belongs(uid, all[i])
+	}
+	must(t, os.Chmod(in("closed"), 0))
+	t.Cleanup(func() { os.Chmod(in("closed"), 0o700) })
+
+	look := func() (found []string) {
+		for _, path := range all {
+			if strings.HasPrefix(path, in("closed/")) && os.Geteuid() != 0 {
+				continue
+			}
+			var st unix.Stat_t
+			must(t, unix.Lstat(path, &st))
+			found = append(found, fmt.Sprintf("%s: uid %d for %d:%d, mode %o, %d names, %d bytes, written %v, changed %v, inode %d",
+				path, opts.look.owner(path, st.Uid), st.Uid, st.Gid, st.Mode, st.Nlink, st.Size, st.Mtim, st.Ctim, st.Ino))
+		}
+		return found
+	}
+	before := look()
+	return func() {
+		t.Helper()
+		for i, now := range look() {
+			if now != before[i] {
+				t.Errorf("%s\nwas\n%s", now, before[i])
 			}
 		}
-		if strings.Contains(out.String(), "jobs") {
-			t.Errorf("interface %t: it said %q of what was given", iface, out)
+	}
+}
+
+// Another program's names in the state directory are left as they are, whoever's
+// they are and whatever they are: none is opened, asked about or spoken of, to
+// either account.
+func TestAnotherProgramsNamesAreLeftAsTheyAre(t *testing.T) {
+	for _, iface := range []bool{true, false} {
+		for whom, uid := range map[string]uint32{"root's": 0, "the service user's": serviceUID, "a third account's": person} {
+			t.Run(fmt.Sprintf("interface %t, %s", iface, whom), func(t *testing.T) {
+				opts, top := onLinux(t, iface)
+				if iface {
+					belongs(serviceUID, append(strings.Split(everything(t, opts.StateDir), "\n"), opts.StateDir)...)
+				}
+				ours := strings.Split(everything(t, top), "\n")
+				asTheyWere := others(t, opts, uid)
+				out, was := &strings.Builder{}, opts.look.owner
+				opts.Out = out
+				opts.look.owner = func(at string, uid uint32) uint32 {
+					if strings.HasPrefix(at, opts.StateDir+"/") && !slices.Contains(ours, at) {
+						t.Errorf("asked whose %s is", at)
+					}
+					return was(at, uid)
+				}
+				gave := gives(t, &opts)
+				if err := handsOver(t.Context(), opts, &fakeRunner{}); err != nil {
+					t.Fatalf("handsOver = %v", err)
+				}
+				opts.look.owner = was
+				if want := []string{".", "status.json", "tailscale", "tailscale/profile-data", "tailscale/profile-data/1",
+					"tailscale/profile-data/1/some", "tailscale/tailscaled.state"}; !slices.Equal(slices.Sorted(slices.Values(*gave)), want) {
+					t.Errorf("gave %q\nwant %q", *gave, want)
+				}
+				asTheyWere()
+				if got := sortedLines(out.String()); len(got) != 0 {
+					t.Errorf("it said %q", got)
+				}
+			})
+		}
+	}
+}
+
+// A directory whose names cannot be listed is an error, and not one with
+// nothing in it: what it holds would be left with nothing said.
+func TestADirectoryThatCannotBeListedIsNotGivenAsEmpty(t *testing.T) {
+	opts, _ := onLinux(t, false)
+	g, dir, err := opts.withDefaults().toGive(t.Context(), &fakeRunner{}, nil)
+	must(t, err)
+	must(t, dir.Close())
+	for name, give := range map[string]func(*os.File) error{"the state directory": g.clients, "one in it": g.below} {
+		if err := give(dir); err == nil {
+			t.Errorf("%s was given as one with nothing in it", name)
+		}
+	}
+}
+
+// A directory by the name of a file of this program's, or of one it had not
+// finished, is given, and what is in it is not.
+func TestADirectoryInTheNameOfAFileIsGivenAlone(t *testing.T) {
+	for _, name := range []string{"mode.json", unfinished} {
+		opts, _ := onLinux(t, false)
+		at := filepath.Join(opts.StateDir, name)
+		must(t, os.MkdirAll(filepath.Join(at, "deep"), 0o700))
+		must(t, handsOver(t.Context(), opts, &fakeRunner{}))
+		if it, in := whose(t, opts, at), whose(t, opts, filepath.Join(at, "deep")); it != serviceUID || in != 0 {
+			t.Errorf("%s is uid %d's and what is in it uid %d's, want %d and 0", name, it, in, serviceUID)
 		}
 	}
 }
 
 // A name that was listed, and is gone when it is looked at or opened, is
 // skipped: a daemon may be running, which writes a file under another name and
-// renames it. It is so at the top, in the engine's directory and in one this
-// program knows nothing of, in the look and in the giving.
+// renames it. It is so at the top, in the engine's directory and under the
+// login, in the look and in the giving.
 func TestANameThatIsGoneIsSkipped(t *testing.T) {
 	for _, iface := range []bool{true, false} {
-		for _, where := range []string{".", state.TSNetDir, "jobs/42"} {
+		for _, where := range []string{".", state.TSNetDir, "accounts/42"} {
 			for _, kind := range []string{"files", "directories"} {
 				for _, phase := range []string{"look", "giving"} {
 					if phase == "look" && where != state.TSNetDir {
@@ -594,7 +746,7 @@ func TestANameThatIsGoneIsSkipped(t *testing.T) {
 							belongs(serviceUID, opts.StateDir, dir)
 						}
 						// Whichever is come to first, the other was listed.
-						one, other := filepath.Join(dir, "going-1"), filepath.Join(dir, "going-2")
+						one, other := filepath.Join(dir, ".node.json.1"), filepath.Join(dir, ".node.json.2")
 						for _, path := range []string{one, other} {
 							if kind == "files" {
 								must(t, os.WriteFile(path, nil, 0o600))
@@ -637,7 +789,7 @@ func TestTheDirectoryIsGivenBesideADaemonThatWrites(t *testing.T) {
 		opts, _ := onLinux(t, iface)
 		opts.handing = nil
 		var dirs []string
-		for _, where := range []string{".", state.TSNetDir, "jobs/42"} {
+		for _, where := range []string{".", state.TSNetDir, "accounts/42"} {
 			dir := filepath.Join(opts.StateDir, where)
 			must(t, os.MkdirAll(dir, 0o700))
 			dirs = append(dirs, dir)
@@ -652,8 +804,8 @@ func TestTheDirectoryIsGivenBesideADaemonThatWrites(t *testing.T) {
 				default:
 				}
 				for _, dir := range dirs {
-					tmp := filepath.Join(dir, fmt.Sprintf("status.json.tmp%d", wrote))
-					if err := errors.Join(os.WriteFile(tmp, []byte("{}"), 0o600), os.Rename(tmp, filepath.Join(dir, "written"))); err != nil {
+					tmp := filepath.Join(dir, fmt.Sprintf(".status.json.%d", wrote))
+					if err := errors.Join(os.WriteFile(tmp, []byte("{}"), 0o600), os.Rename(tmp, filepath.Join(dir, "status.json"))); err != nil {
 						t.Error(err)
 						return
 					}
@@ -989,7 +1141,7 @@ func TestAServiceUserThatCannotBeMadeIsNoRefusalOfADirectory(t *testing.T) {
 func TestAFileThatIsOpenAndLockedIsGiven(t *testing.T) {
 	for _, iface := range []bool{true, false} {
 		opts, _ := onLinux(t, iface)
-		held := filepath.Join(opts.StateDir, "held.lock")
+		held := filepath.Join(opts.StateDir, ".watch.lock")
 		f, err := os.OpenFile(held, os.O_CREATE|os.O_RDWR, 0o600)
 		must(t, err)
 		defer f.Close()

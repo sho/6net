@@ -1641,12 +1641,12 @@ what belongs to another account is not taken over. To put it right:
 
 ### The daemon's directories on Linux
 
-Root's install gives the state directory, with what is in it, to the account
-the daemon runs as: to root with an interface, which is how `6net install`
-installs it, and to the service user (`6net`) without one, as a program that
-embeds the client may install it. So it takes only a state directory that is
-that account's to have. It looks before it writes or stops anything, and again
-as it gives the directory.
+Root's install gives the state directory, and the client's own files in it, to
+the account the daemon runs as: to root with an interface, which is how
+`6net install` installs it, and to the service user (`6net`) without one, as a
+program that embeds the client may install it. So it takes only a state
+directory that is that account's to have. It looks before it writes or stops
+anything, and again as it gives the directory.
 
 - **A daemon that runs as root.** Every directory on the way, from `/` down,
   belongs to root and can be written by nobody else. The state directory is
@@ -1654,6 +1654,8 @@ as it gives the directory.
   nobody else. The same is asked of the files `6net` keeps its state in and of
   everything under `tailscale`. One that is a symbolic link has to belong to
   root, and may not be in a directory that belongs to the service user.
+  `tailscale` is the directory itself or is missing: a symbolic link by that
+  name is refused, whoever it belongs to.
 - **A daemon that runs as the service user.** The state directory is that
   account's already, wherever it is, or it is missing or root's, in directories
   that root alone can change. The files `6net` keeps its state in and everything
@@ -1664,24 +1666,31 @@ as it gives the directory.
 - A symbolic link on the way is followed when root owns it, and has to lead to a
   directory that is there. The state directory itself may not be a link.
 
-Anything else in the state directory is given with it where it belongs to root
-or to the service user. Links and devices are left, and so are a file with
-another name as well and what belongs to another account, a directory with
-everything in it. The install prints a line for each that is not the daemon's
-account's already: it names the first 20, and then says how many more there are.
+The client's own files are those `6net` keeps its state in, any it had not
+finished writing, and everything under `tailscale` and under `accounts`, which
+holds the login of `6net login`. Of these, links and devices are left, and so
+are a file with another name as well and what belongs to another account, a
+directory with everything in it. The install prints a line for each that is not
+the daemon's account's already: it names the first 20, and then says how many
+more there are.
+
+Another program's files in the same directory are left as they are. The install
+does not look at them or print anything of them, and they keep their owner,
+their mode and their contents.
 
 An install that gives root a directory that belongs to the service user, or in
-which one of those files does, stops the service first and takes the directory's
+which one of the files the daemon opens does (those with its state, and
+everything under `tailscale`), stops the service first and takes the directory's
 lock. Then root takes the directory, looks at it and at those files again, and
-takes what is in it. Only then is the unit written, and the service started. An
-install that is refused before root has the files leaves the directory and the
-unit as they were, and starts the service again if it stopped it. One that fails
-after that leaves the service stopped, and the same install run again goes on
-from there.
+takes the client's own. Only then is the unit written, and the service started.
+An install that is refused before root has the files leaves the directory and
+the unit as they were, and starts the service again if it stopped it. One that
+fails after that leaves the service stopped, and the same install run again goes
+on from there.
 
-What is another program's in the directory, and cannot be given to root (on a
-file system that is read-only, or marked so that nothing may change it), is left,
-with a line that says so.
+A state directory the install makes has mode 0711 whatever the umask. One that
+is there keeps its mode, except that an install that stages an enrollment in it
+sets it to 0711, as the client does whenever it writes there.
 
 The log directory is never refused, since the daemon's output goes to the
 journal. One that is there is left as it is. One the install makes belongs to
@@ -1714,11 +1723,13 @@ The refusal names the path and what is wrong with it. To put it right:
   The copies belong to root, whoever wrote what is in them. A directory another
   account can write may hold files and links that account put there, so look at
   what is in it first, and copy none that you would not have root use.
-- A symbolic link in the state directory that you put there yourself, where the
-  link or the directory it is in belongs to the service user since the daemon ran
-  as that account: with the service stopped, see that the link leads where you
-  had it lead, and `sudo chown -h root:root` on the directory and then on the
-  link.
+- A symbolic link by the name `tailscale`, for a daemon that runs as root: with
+  the service stopped, remove the link and put the directory itself there.
+- Another symbolic link in the state directory that you put there yourself,
+  where the link or the directory it is in belongs to the service user since the
+  daemon ran as that account: with the service stopped, see that the link leads
+  where you had it lead, and `sudo chown -h root:root` on the directory and then
+  on the link.
 - `attach.json` in the state directory, where it has another name as well: a
   command that was leaving an enrollment for the daemon was cut off. With no
   daemon running, remove `attach.json`, install, and run that command again.
