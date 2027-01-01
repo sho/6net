@@ -1,13 +1,14 @@
 defmodule SixnetWeb.Api.LetGoEventsTest do
   @moduledoc """
-  What `GET /events` says of a node the tenant lets go of, by each call that
-  lets go of nodes and removes no subject. Removals are
+  What `GET /events` says of a node the tenant lets go of, by everything that
+  lets go of one but the removal of a computer, a machine or a runtime, which is
   `SixnetWeb.Api.RemoveSubjectTest`'s.
   """
 
   # Not async: these revoke nodes that have keys, which takes one lock for the
   # whole installation (see `SixnetWeb.Api.SharedDeviceTest`).
   use SixnetWeb.ConnCase, async: false
+  use Oban.Testing, repo: Sixnet.Repo
 
   import Ecto.Query
   import SixnetWeb.ApiHelpers
@@ -19,11 +20,14 @@ defmodule SixnetWeb.Api.LetGoEventsTest do
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.Nodes
+  alias Sixnet.Overlay.ReplacementWorker
   alias Sixnet.Repo
+  alias Sixnet.Subjects.Subject
 
   # Each call, and whose nodes it can let go of.
   @calls [
     {"DELETE /nodes/:node_id", [:machine, :computer, :person, :runtime]},
+    {"DELETE /networks/:network_id/nodes/:node_id", [:machine, :computer, :person]},
     {"DELETE /computers/:computer_id/nodes", [:computer]},
     {"DELETE /enrollments/:enrollment_id", [:machine, :computer, :person]}
   ]
@@ -46,12 +50,13 @@ defmodule SixnetWeb.Api.LetGoEventsTest do
     actor = Actor.system(:test, network_id: ctx.network)
     attrs = %{case_runtime_id: id, name: "run", head_node_id: "hn-run"}
     {:ok, %{id: node}} = Overlay.enroll_node(actor, attrs)
-    %{node: node}
+    %{node: node, runtime: id}
   end
 
   defp joined!(ctx, :machine) do
     machine = machine!(ctx.owner, ctx.network)
-    enrolled!(ctx, "#{ctx.base}/subjects/#{machine}/enrollments", %{})
+    made = enrolled!(ctx, "#{ctx.base}/subjects/#{machine}/enrollments", %{})
+    Map.put(made, :machine, machine)
   end
 
   defp joined!(ctx, :person) do
@@ -66,7 +71,7 @@ defmodule SixnetWeb.Api.LetGoEventsTest do
 
     ctx
     |> enrolled!("#{ctx.base}/computers/#{computer}/enrollments", %{machine_id: machine})
-    |> Map.put(:computer, computer)
+    |> Map.merge(%{computer: computer, machine: machine})
   end
 
   defp enrolled!(ctx, path, body) do
@@ -82,6 +87,9 @@ defmodule SixnetWeb.Api.LetGoEventsTest do
 
   defp let_go!(ctx, "DELETE /nodes/:node_id", made),
     do: call!(ctx.owner, :delete, "/nodes/#{made.node}", 200)
+
+  defp let_go!(ctx, "DELETE /networks/:network_id/nodes/:node_id", made),
+    do: call!(ctx.owner, :delete, "#{ctx.base}/nodes/#{made.node}", 200)
 
   defp let_go!(ctx, "DELETE /computers/:computer_id/nodes", made),
     do: call!(ctx.owner, :delete, "#{ctx.base}/computers/#{made.computer}/nodes", 200)
@@ -140,6 +148,70 @@ defmodule SixnetWeb.Api.LetGoEventsTest do
       assert_read_as_revoked(ctx, node)
       assert told(ctx.owner, let_go) == %{}
     end
+  end
+
+  test "a machine's node with no address is told of once when another replaces it", ctx do
+    %{node: node, machine: machine} = joined!(ctx, :machine)
+    path = "#{ctx.base}/subjects/#{machine}/enrollments"
+    %{node: newer, enrollment: enrollment} = enrolled!(ctx, path, %{replace: true})
+    assert {places(node), places(newer)} == {[], []}
+    replace = fn -> assert :ok = perform_job(ReplacementWorker, %{enrollment_id: enrollment}) end
+
+    assert told(ctx.owner, replace) == %{{ctx.network, node} => 1}
+    assert_read_as_revoked(ctx, node)
+    assert %{"status" => "active"} = call!(ctx.owner, :get, "/nodes/#{newer}", 200)
+    assert told(ctx.owner, replace) == %{}
+  end
+
+  test "a computer's node with no address is told of once when it is enrolled again", ctx do
+    %{node: node, computer: computer, machine: machine} = joined!(ctx, :computer)
+    path = "#{ctx.base}/computers/#{computer}/enrollments"
+    enrol = fn -> call!(ctx.owner, :post, path, 201, %{machine_id: machine}) end
+
+    assert told(ctx.owner, enrol) == %{{ctx.network, node} => 1}
+    assert_read_as_revoked(ctx, node)
+  end
+
+  test "a person's node with no address is told of once when their last membership ends", ctx do
+    %{node: node, person: person} = joined!(ctx, :person)
+    assert places(node) == []
+    leave = fn -> call!(ctx.owner, :delete, "#{ctx.base}/members/#{person}", 200) end
+
+    assert told(ctx.owner, leave) == %{{ctx.network, node} => 1}
+    assert_read_as_revoked(ctx, node)
+  end
+
+  test "a person's node with no address is told of once when the person is removed", ctx do
+    %{node: node, person: person} = joined!(ctx, :person)
+    assert places(node) == []
+    remove = fn -> call!(ctx.owner, :delete, "/people/#{person}", 200) end
+
+    assert told(ctx.owner, remove) == %{{ctx.network, node} => 1}
+    assert_read_as_revoked(ctx, node)
+    assert told(ctx.owner, remove) == %{}
+  end
+
+  test "a runtime's node with no address is told of once when the runtime is revoked", ctx do
+    %{node: node, runtime: runtime} = joined!(ctx, :runtime)
+    assert places(node) == []
+    revoke = fn -> assert {:ok, _} = Overlay.revoke_runtime(Repo.get!(Subject, runtime)) end
+
+    assert told(ctx.owner, revoke) == %{{ctx.network, node} => 1}
+    assert_read_as_revoked(ctx, node)
+    assert told(ctx.owner, revoke) == %{}
+  end
+
+  # It was enrolled in no network, and a person is of none.
+  test "a person's node with no address and no enrolment is no event, and reads as revoked",
+       ctx do
+    attrs = %{user_id: member!(ctx.owner, ctx.network), name: "phone", head_node_id: "hn-phone"}
+    {:ok, %{id: node}} = Overlay.enroll_node(Actor.system(:test, network_id: ctx.network), attrs)
+    assert places(node) == []
+
+    assert told(ctx.owner, fn -> let_go!(ctx, "DELETE /nodes/:node_id", %{node: node}) end) ==
+             %{}
+
+    assert_read_as_revoked(ctx, node)
   end
 
   test "DELETE /computers/:computer_id/nodes tells of each of several", ctx do

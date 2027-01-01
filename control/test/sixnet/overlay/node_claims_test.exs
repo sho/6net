@@ -485,6 +485,39 @@ defmodule Sixnet.Overlay.NodeClaimsTest do
     end
   end
 
+  describe "the network a claim was made in" do
+    for {kind, key} <- [{"machine", :machine_id}, {"runtime", :case_runtime_id}] do
+      test "by an enrolment is its #{kind}'s own, and no other network enrols the #{kind}" do
+        platform!()
+        owner = credential!()
+        [home, other] = [network!(owner), network!(owner)]
+        id = UUIDv7.generate()
+        made = %{kind: unquote(kind), label: "one"}
+        call!(owner, :put, "/networks/#{home}/subjects/#{id}", 200, made)
+        enrolled = Actor.system(:test, network_id: home)
+
+        enrollment = enrollment_fixture(enrolled, %{unquote(key) => id, state: :issued})
+        key = Repo.reload!(enrollment).preauth_key_id
+        joins = %{head_node_id: "hn-#{id}", machine_key: "mkey:1", node_key: "nodekey:1"}
+        registration = Map.put(joins, :preauth_key_id, key)
+        %{"node_id" => node} = as_head(:post, "/register", registration)
+
+        assert [%NodeClaim{enrollment_id: enrollment_id} = claim] = NodeClaims.live(node)
+        assert enrollment_id == enrollment.id
+        assert NodeClaims.home(claim) == home
+        assert Repo.get!(Subjects.Subject, id).organization_id == home
+
+        # What keeps the two the same: no other network may enrol the subject,
+        # and the subject never moves.
+        elsewhere = Actor.system(:test, network_id: other)
+        attrs = %{unquote(key) => id, nonce_hash: "sha256:x"}
+        refused = {:error, :subject_not_in_organization}
+        assert Overlay.mint_enrollment(elsewhere, attrs) == refused
+        call!(owner, :put, "/networks/#{other}/subjects/#{id}", 404, made)
+      end
+    end
+  end
+
   test "a network's tenant is none for the platform" do
     platform!()
     assert is_nil(NodeClaims.tenant_of(Network.platform_id()))
