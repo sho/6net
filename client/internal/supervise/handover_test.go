@@ -318,7 +318,7 @@ func mixed(t *testing.T, opts Options, top string) {
 
 // What is given is everything that is root's or the service user's, however
 // deep. Links, a third account's things with what is in them, and a file with
-// a second name are left, and the last is said. To root the directory goes
+// a second name are left, and a line says so of each. To root the directory goes
 // first, and to the service user it goes last: while anything in it is looked
 // at and changed, it is root's.
 func TestTheStateDirectoryIsGivenWithWhatIsInIt(t *testing.T) {
@@ -358,9 +358,14 @@ func TestTheStateDirectoryIsGivenWithWhatIsInIt(t *testing.T) {
 					t.Errorf("%s is uid %d's, want %d", path, got, uid)
 				}
 			}
-			line := "left " + in("second") + " as it is, and did not give it to " + name + ": it has another name as well\n"
-			if strings.Count(out.String(), line) != 1 {
-				t.Errorf("it said:\n%s\nwant one line:\n%s", out, line)
+			said := leftLines(opts, name, map[string]string{
+				"second":      "it has another name as well",
+				"jobs/person": "it is owned by uid 65534",
+				"theirs":      "it is a directory owned by uid 65534, and nothing in it was given either",
+				"jobs/link":   "it is a symbolic link",
+			})
+			if got := sortedLines(out.String()); !slices.Equal(got, said) {
+				t.Errorf("it said:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(said, "\n"))
 			}
 
 			// What is right already is not touched.
@@ -369,6 +374,202 @@ func TestTheStateDirectoryIsGivenWithWhatIsInIt(t *testing.T) {
 				t.Errorf("PrepareDirectories again = %v, and gave %q", err, *names)
 			}
 		})
+	}
+}
+
+// leftLines is what is said of the things that are left, by their names below
+// the state directory, in order.
+func leftLines(opts Options, to string, why map[string]string) (lines []string) {
+	for name, why := range why {
+		lines = append(lines, "left "+filepath.Join(opts.StateDir, name)+" as it is, and did not give it to "+to+": "+why)
+	}
+	slices.Sort(lines)
+	return lines
+}
+
+// sortedLines is what was said of things left in the state directory, in order.
+func sortedLines(said string) (lines []string) {
+	for line := range strings.SplitSeq(said, "\n") {
+		if strings.Contains(line, "did not give it to") {
+			lines = append(lines, line)
+		}
+	}
+	slices.Sort(lines)
+	return lines
+}
+
+// What is the account's that the directory goes to is not spoken of, nor what
+// was given. An install that gives the directory twice says a line once, and a
+// name somebody chose is fit to print.
+func TestWhatIsLeftIsSaidOnce(t *testing.T) {
+	opts, runner, _ := replacing(t, "linux")
+	in := func(name string) string { return filepath.Join(opts.StateDir, name) }
+	must(t, os.Symlink("anywhere", in("its-own")))
+	must(t, os.Symlink("anywhere", in("roots")))
+	must(t, os.WriteFile(in("theirs\x1b[2J\nleft"), nil, 0o600))
+	belongs(serviceUID, in("its-own"))
+	belongs(person, in("theirs\x1b[2J\nleft"))
+	out := &strings.Builder{}
+	opts.Out = out
+	if err := Install(t.Context(), opts, runner); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(strings.Join(runner.argv(), "\n"), "give 6net "); got != 2 {
+		t.Fatalf("the directory was given %d times, and the test wants two", got)
+	}
+	var left []string
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(line, "left ") {
+			left = append(left, line)
+		}
+	}
+	if len(left) != 2 || strings.Count(out.String(), "left "+in("roots")+" as it is, and did not give it to 6net: it is a symbolic link\n") != 1 || strings.Contains(out.String(), "\x1b") {
+		t.Errorf("it said of what it left: %q", left)
+	}
+}
+
+// A directory this program knows nothing of is gone down into and given with
+// everything in it, to either account, and its modes stay.
+func TestADirectoryOfAnotherProgramsIsGivenWithEverythingInIt(t *testing.T) {
+	for _, iface := range []bool{true, false} {
+		opts, _ := onLinux(t, iface)
+		in := func(name string) string { return filepath.Join(opts.StateDir, name) }
+		theirs := []string{"jobs", "jobs/42", "jobs/42/output", "jobs/42/spec.json", "jobs/43", "jobs/43/spec.json"}
+		to := uint32(serviceUID)
+		for _, name := range theirs {
+			if filepath.Ext(name) == "" && name != "jobs/42/output" {
+				must(t, os.Mkdir(in(name), 0o700))
+			} else {
+				must(t, os.WriteFile(in(name), nil, 0o600))
+			}
+			if iface {
+				belongs(serviceUID, in(name))
+			}
+		}
+		if iface {
+			to = 0
+			belongs(serviceUID, opts.StateDir)
+		}
+		out := &strings.Builder{}
+		opts.Out = out
+		if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); err != nil {
+			t.Fatalf("interface %t: PrepareDirectories = %v", iface, err)
+		}
+		for _, name := range theirs {
+			info, err := os.Lstat(in(name))
+			must(t, err)
+			want := os.FileMode(0o600)
+			if info.IsDir() {
+				want = 0o700
+			}
+			if got := whose(t, opts, in(name)); got != to || info.Mode().Perm() != want {
+				t.Errorf("interface %t: %s is uid %d's with mode %v, want %d and %v", iface, name, got, info.Mode(), to, want)
+			}
+		}
+		if strings.Contains(out.String(), "jobs") {
+			t.Errorf("interface %t: it said %q of what was given", iface, out)
+		}
+	}
+}
+
+// A name that was listed, and is gone when it is looked at or opened, is
+// skipped: a daemon may be running, which writes a file under another name and
+// renames it. It is so at the top, in the engine's directory and in one this
+// program knows nothing of, in the look and in the giving.
+func TestANameThatIsGoneIsSkipped(t *testing.T) {
+	for _, iface := range []bool{true, false} {
+		for _, where := range []string{".", state.TSNetDir, "jobs/42"} {
+			for _, kind := range []string{"files", "directories"} {
+				for _, phase := range []string{"look", "giving"} {
+					if phase == "look" && where != state.TSNetDir {
+						// The look goes by names it knows everywhere else.
+						continue
+					}
+					t.Run(fmt.Sprintf("interface %t, %s in %s, in the %s", iface, kind, where, phase), func(t *testing.T) {
+						opts, _ := onLinux(t, iface)
+						dir := filepath.Join(opts.StateDir, where)
+						must(t, os.MkdirAll(dir, 0o700))
+						if iface {
+							belongs(serviceUID, opts.StateDir, dir)
+						}
+						// Whichever is come to first, the other was listed.
+						one, other := filepath.Join(dir, "going-1"), filepath.Join(dir, "going-2")
+						for _, path := range []string{one, other} {
+							if kind == "files" {
+								must(t, os.WriteFile(path, nil, 0o600))
+							} else {
+								must(t, os.Mkdir(path, 0o700))
+							}
+						}
+						armed, gone := phase == "look", 0
+						opts.handing = func(context.Context, Runner, string, string) error { armed = true; return nil }
+						was := opts.look.owner
+						opts.look.owner = func(at string, uid uint32) uint32 {
+							if armed && (at == one || at == other) {
+								// Both: the one that is being looked at too.
+								must(t, os.RemoveAll(one))
+								must(t, os.RemoveAll(other))
+								gone++
+							}
+							return was(at, uid)
+						}
+						call := func() error { return PrepareDirectories(t.Context(), opts, &fakeRunner{}) }
+						if phase == "look" {
+							call = func() error { return CheckDirectories(opts) }
+						}
+						if err := call(); err != nil {
+							t.Errorf("with names that go: %v", err)
+						}
+						if gone != 1 {
+							t.Errorf("came to %d of the two names, want one, and the other gone", gone)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// The same beside a program that writes as a daemon does, all the while.
+func TestTheDirectoryIsGivenBesideADaemonThatWrites(t *testing.T) {
+	for _, iface := range []bool{true, false} {
+		opts, _ := onLinux(t, iface)
+		opts.handing = nil
+		var dirs []string
+		for _, where := range []string{".", state.TSNetDir, "jobs/42"} {
+			dir := filepath.Join(opts.StateDir, where)
+			must(t, os.MkdirAll(dir, 0o700))
+			dirs = append(dirs, dir)
+		}
+		stop, stopped, wrote := make(chan struct{}), make(chan struct{}), 0
+		go func() {
+			defer close(stopped)
+			for ; ; wrote++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				for _, dir := range dirs {
+					tmp := filepath.Join(dir, fmt.Sprintf("status.json.tmp%d", wrote))
+					if err := errors.Join(os.WriteFile(tmp, []byte("{}"), 0o600), os.Rename(tmp, filepath.Join(dir, "written"))); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+			}
+		}()
+		for range 300 {
+			if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); err != nil {
+				t.Errorf("interface %t: beside a daemon that writes: %v", iface, err)
+				break
+			}
+		}
+		close(stop)
+		<-stopped
+		if wrote < 10 {
+			t.Errorf("interface %t: the daemon wrote %d times, which shows nothing", iface, wrote)
+		}
 	}
 }
 

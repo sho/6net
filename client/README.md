@@ -1659,9 +1659,10 @@ as it gives the directory.
   directory that is there. The state directory itself may not be a link.
 
 Anything else in the state directory is given with it where it belongs to root
-or to the service user. Links and devices are left, and so is what belongs to
-another account. A file with another name as well is left, and the install says
-so.
+or to the service user. Links and devices are left, and so are a file with
+another name as well and what belongs to another account, a directory with
+everything in it. The install prints a line for each that is not the daemon's
+account's already.
 
 The log directory is never refused, since the daemon's output goes to the
 journal. One that is there is left as it is. One the install makes belongs to

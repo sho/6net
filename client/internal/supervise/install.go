@@ -200,6 +200,8 @@ type Options struct {
 	// an account, by name. Nothing sets it but a test. An error it answers is
 	// the giving's.
 	handing func(ctx context.Context, runner Runner, to, dir string) error
+	// told is what this install has said of things it left (giving.left).
+	told map[string]bool
 	// Account answers the uid and the gid of the service user, by its name,
 	// and a user.UnknownUserError where there is no such account. Empty means
 	// asking the system (getent), which is the only thing a real install ever
@@ -391,6 +393,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.Out == nil {
 		o.Out = io.Discard
+	}
+	if o.told == nil {
+		o.told = map[string]bool{}
 	}
 	return o
 }

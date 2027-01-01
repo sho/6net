@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/terminal"
 )
 
 // PrepareDirectories makes the daemon's state and log directories and gives
@@ -401,7 +402,8 @@ func namesInside(dir *os.File) ([]string, error) {
 // handOver gives the state directory, and what is in it, to the account the
 // daemon runs as: to root from the service user, or to the service user from
 // root. What is a third account's is left, and so are links, devices, and a
-// file with a second name, which is said on Out. It is held to the rule again
+// file with a second name. Each that is not the daemon's account's already is
+// said on Out. It is held to the rule again
 // as it goes (stateDirectory), and everything is changed by way of what was
 // opened, so a name that has come to lead elsewhere changes nothing there.
 //
@@ -414,7 +416,7 @@ func (o Options) handOver(ctx context.Context, runner Runner, p platform, held *
 		return nil
 	}
 	l, d := o.looks(), o.daemonsAccount(ctx)
-	g := giving{l: l, d: d, to: d.name, out: o.Out}
+	g := giving{l: l, d: d, to: d.name, out: o.Out, told: o.told}
 	giving := fmt.Sprintf("giving %s its directories", d.name)
 	if d.root {
 		g.to, giving = "root", "giving root the interface daemon's directories"
@@ -473,6 +475,8 @@ type giving struct {
 	to       string
 	uid, gid int
 	out      io.Writer
+	// told is every line said so far (left).
+	told map[string]bool
 }
 
 // directory gives the state directory.
@@ -563,38 +567,11 @@ func (g giving) entry(in *os.File, name string) error {
 	if err := lookAt(in, name, &st); err != nil {
 		return err
 	}
-	switch st.Mode & unix.S_IFMT {
-	case unix.S_IFDIR:
-		dir, err := openToLook(in, name, unix.O_DIRECTORY)
-		if err != nil {
-			return err
-		}
-		defer dir.Close()
-		if err := fstat(dir, &st); err != nil {
-			return err
-		}
-		uid := g.l.owner(dir.Name(), st.Uid)
-		changes, err := g.given(uid)
-		if err != nil {
-			return err
-		}
-		if !changes && uid != uint32(g.uid) {
-			return nil // A third account's, with what is in it.
-		}
-		if changes && g.d.root {
-			if err := g.give(dir); err != nil {
-				return err
-			}
-		}
-		if err := g.below(dir); err != nil {
-			return err
-		}
-		if changes && !g.d.root {
-			return g.give(dir)
-		}
-		return nil
-	case unix.S_IFREG, unix.S_IFSOCK, unix.S_IFIFO:
-	default:
+	at := path.Join(in.Name(), name)
+	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
+		return g.under(in, name)
+	}
+	if g.neverGiven(at, &st) {
 		return nil
 	}
 	f, err := openToGive(in, name)
@@ -607,20 +584,91 @@ func (g giving) entry(in *os.File, name string) error {
 	if err := fstat(f, &st); err != nil {
 		return err
 	}
-	switch st.Mode & unix.S_IFMT {
-	case unix.S_IFREG, unix.S_IFSOCK, unix.S_IFIFO:
-	default:
+	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
+		return g.under(in, name)
+	}
+	if g.neverGiven(at, &st) {
 		return nil
 	}
-	changes, err := g.given(g.l.owner(f.Name(), st.Uid))
-	if err != nil || !changes {
+	uid := g.l.owner(at, st.Uid)
+	changes, err := g.given(uid)
+	switch {
+	case err != nil:
 		return err
-	}
-	if st.Nlink > 1 {
-		fmt.Fprintf(g.out, "left %s as it is, and did not give it to %s: it has another name as well\n", f.Name(), g.to)
+	case !changes && uid != uint32(g.uid):
+		g.left(at, fmt.Sprintf("it is owned by uid %d", uid))
+		return nil
+	case !changes:
+		return nil
+	case st.Nlink > 1:
+		g.left(at, "it has another name as well")
 		return nil
 	}
 	return g.give(f)
+}
+
+// under gives the directory by name in the open directory in, with what is in
+// it. A third account's is left with what is in it.
+func (g giving) under(in *os.File, name string) error {
+	dir, err := openToLook(in, name, unix.O_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	var st unix.Stat_t
+	if err := fstat(dir, &st); err != nil {
+		return err
+	}
+	uid := g.l.owner(dir.Name(), st.Uid)
+	changes, err := g.given(uid)
+	if err != nil {
+		return err
+	}
+	if !changes && uid != uint32(g.uid) {
+		g.left(dir.Name(), fmt.Sprintf("it is a directory owned by uid %d, and nothing in it was given either", uid))
+		return nil
+	}
+	if changes && g.d.root {
+		if err := g.give(dir); err != nil {
+			return err
+		}
+	}
+	if err := g.below(dir); err != nil {
+		return err
+	}
+	if changes && !g.d.root {
+		return g.give(dir)
+	}
+	return nil
+}
+
+// neverGiven reports whether st is of a thing that is given to nobody, a link
+// or a device, and says that it is left where it is not the account's already.
+func (g giving) neverGiven(at string, st *unix.Stat_t) bool {
+	why := ""
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFREG, unix.S_IFSOCK, unix.S_IFIFO:
+		return false
+	case unix.S_IFLNK:
+		why = "it is a symbolic link"
+	default:
+		why = "it is a device"
+	}
+	if g.l.owner(at, st.Uid) != uint32(g.uid) {
+		g.left(at, why)
+	}
+	return true
+}
+
+// left says that what is at a path was not given, once for an install however
+// often it gives the directory. Who named it may be anybody, so the name is
+// made fit to print.
+func (g giving) left(at, why string) {
+	line := fmt.Sprintf("left %s as it is, and did not give it to %s: %s\n", terminal.Text(at), g.to, why)
+	if !g.told[line] {
+		g.told[line] = true
+		io.WriteString(g.out, line)
+	}
 }
 
 // makeLogDir makes the log directory where there is none, and gives the one it

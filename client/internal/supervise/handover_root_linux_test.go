@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -41,6 +42,11 @@ func reallyOnLinux(t *testing.T, iface bool) (opts Options, top string) {
 	socket, err := net.Listen("unix", in("socket"))
 	must(t, err)
 	t.Cleanup(func() { socket.Close() })
+	must(t, unix.Mknod(in("device"), unix.S_IFCHR|0o600, int(unix.Mkdev(1, 3))))
+	// Another program's, which nobody but its owner can look into.
+	must(t, os.MkdirAll(in("jobs/42"), 0o700))
+	must(t, os.Chmod(in("jobs"), 0o700))
+	must(t, os.WriteFile(in("jobs/42/spec.json"), nil, 0o600))
 	if iface {
 		for _, path := range append(strings.Split(everything(t, opts.StateDir), "\n"), opts.StateDir) {
 			must(t, os.Lchown(path, serviceUID, serviceGID))
@@ -76,18 +82,31 @@ func TestRootGivesTheStateDirectory(t *testing.T) {
 			must(t, held.Chown(int(from[0]), int(from[1])))
 			must(t, unix.Flock(int(held.Fd()), unix.LOCK_EX|unix.LOCK_NB))
 			outside := owner(t, top)
+			out := &strings.Builder{}
+			opts.Out = out
 
 			if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); err != nil {
 				t.Fatalf("PrepareDirectories = %v", err)
 			}
 			for name, want := range map[string][2]uint32{
 				".": to, "status.json": to, "tailscale": to, "tailscale/profile-data/1/some": to, "jobs": to, "jobs/deep/file": to,
+				"jobs/42": to, "jobs/42/spec.json": to, "device": from,
 				"pipe": to, "socket": to, "held.lock": to,
 				"jobs/person": {person, person}, "theirs": {person, person}, "theirs/deep/file": from, "jobs/link": from, "second": from,
 			} {
 				if got := owner(t, in(name)); got != want {
 					t.Errorf("%s is %v's, want %v", name, got, want)
 				}
+			}
+			said := leftLines(opts, map[bool]string{true: "root", false: "6net"}[iface], map[string]string{
+				"second":      "it has another name as well",
+				"jobs/person": "it is owned by uid 65534",
+				"theirs":      "it is a directory owned by uid 65534, and nothing in it was given either",
+				"jobs/link":   "it is a symbolic link",
+				"device":      "it is a device",
+			})
+			if got := sortedLines(out.String()); !slices.Equal(got, said) {
+				t.Errorf("it said:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(said, "\n"))
 			}
 			if got := owner(t, top); got != outside {
 				t.Errorf("where a link leads is %v's, and was %v's", got, outside)

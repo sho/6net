@@ -69,8 +69,8 @@ var (
 	// Any other name in a directory is not looked at, and is the caller's to
 	// answer for. On Linux it is given with the directory where it is root's or
 	// the service user's. A link, a device and what is a third account's are
-	// left, and so is a file with another name as well, which Options.Out is
-	// told of.
+	// left, and so is a file with another name as well. Options.Out is told of
+	// each that is not the daemon's account's already.
 	//
 	// Nothing is mended: a directory that is a third account's is refused and
 	// not taken over. No option turns it off. CheckDirectories asks the same
@@ -258,11 +258,13 @@ func CheckDirectories(opts Options) error { return internal.CheckDirectories(opt
 //     it made is given to the service user where the daemon runs as that
 //     account, and one that was there is left as it is.
 //
-// What was left as it was, and might be looked for, is said on Options.Out, a
-// line each: a file with another name as well, and a log directory that is not
-// the service user's. What is right already is not touched, so it can be called
-// again, beside a daemon that runs: a file that is open or locked is given like
-// any other. On macOS the daemon is root, and nothing is given.
+// What was left as it was, and is not the daemon's account's already, is said
+// on Options.Out, a line each: what is a third account's (a directory once, and
+// not what is in it), a symbolic link, a device, a file with another name as
+// well, and a log directory that was there. What is right already is not
+// touched, so it can be called again, beside a daemon that runs: a file that is
+// open or locked is given like any other, and a name that goes meanwhile is
+// skipped. On macOS the daemon is root, and nothing is given.
 func PrepareDirectories(ctx context.Context, opts Options, runner Runner) error {
 	return internal.PrepareDirectories(ctx, opts, runner)
 }
