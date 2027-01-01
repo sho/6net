@@ -206,6 +206,9 @@ type connection struct {
 	net.Conn
 	life context.Context
 	end  context.CancelFunc
+	// over is closed once it is served no more: whatever its peer is told is on
+	// the node by then.
+	over chan struct{}
 	// peer is where it has been connected to, and empty until it has.
 	peer string
 	// finished is when the program ended its stream, and zero until it has.
@@ -292,6 +295,7 @@ func (p *Proxy) accept() {
 			continue
 		}
 		p.each.Go(func() {
+			defer close(c.over)
 			defer p.over(c)
 			p.serve(c)
 		})
@@ -320,7 +324,7 @@ func (p *Proxy) admit(conn net.Conn) *connection {
 		}
 		p.overLocked(out)
 	}
-	c := &connection{Conn: conn}
+	c := &connection{Conn: conn, over: make(chan struct{})}
 	c.life, c.end = context.WithCancel(p.life)
 	p.open = append(p.open, c)
 	p.mu.Unlock()
@@ -415,8 +419,13 @@ func (p *Proxy) serve(c *connection) {
 	}
 	p.alive.Ask(peer)
 	from, _ := tsnode.AddrPort(peer.LocalAddr())
-	reply(client, succeeded, from)
-	if !p.connected(c, target) || !unwatched() {
+	// Before the client is told, so that Close has it among those with a peer
+	// from when it can say something.
+	there := p.connected(c, target)
+	if there {
+		reply(client, succeeded, from)
+	}
+	if !there || !unwatched() {
 		// Closed since.
 		carry.Reset(peer)
 		carry.Reset(client)
@@ -453,14 +462,16 @@ const (
 	pause = 50 * time.Millisecond
 )
 
-// closing is how long Close waits for what it has ended to be over: a dial that
-// does not end when it is told to is left.
+// closing is how long Close waits for what it has ended to be over, for all of it
+// together: what does not end when it is told to is left.
 const closing = 2 * time.Second
 
 // Close stops accepting, removes a unix socket, and ends every connection there
 // is: both sides are reset, except one whose stream had ended, which is closed
 // the ordinary way. A client that has no peer is ended at once, and the others a
-// batch at a time, the oldest first.
+// batch at a time, the oldest first. Each batch is over before its pause begins,
+// until closing is spent. After that a batch's pause begins when it was told to
+// end.
 //
 // It returns when the last batch has had its pause too, so the node is to be
 // closed after it: a node that is closed drops what it has not sent. On a
@@ -481,9 +492,15 @@ func (p *Proxy) Close() {
 		}
 	}
 	p.mu.Unlock()
+	left := closing
 	for some := range slices.Chunk(carried, batch) {
 		for _, c := range some {
 			c.end()
+		}
+		// The pause is for resets that have been made, and each connection makes
+		// its own.
+		for _, c := range some {
+			left = wait(c.over, left)
 		}
 		time.Sleep(pause)
 	}
@@ -494,10 +511,18 @@ func (p *Proxy) Close() {
 		p.each.Wait()
 		close(over)
 	}()
+	wait(over, left)
+}
+
+// wait waits until over is closed, for within at the most, and answers what is
+// left of that.
+func wait(over <-chan struct{}, within time.Duration) time.Duration {
+	began := time.Now()
 	select {
 	case <-over:
-	case <-time.After(closing):
+	case <-time.After(within):
 	}
+	return max(0, within-time.Since(began))
 }
 
 // only is the whole of what the proxy will dial: TCP, to an address written

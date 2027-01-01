@@ -30,18 +30,28 @@ func newPeers(t *testing.T) *peers {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
 	p := &peers{t: t, ln: ln, far: make(chan *net.TCPConn, 16)}
+	var accepted []net.Conn
 	go func() {
+		defer close(p.far)
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			t.Cleanup(func() { conn.Close() })
+			accepted = append(accepted, conn)
 			p.far <- conn.(*net.TCPConn)
 		}
 	}()
+	// Every far end is closed, also one that the test did not wait for.
+	t.Cleanup(func() {
+		ln.Close()
+		for range p.far {
+		}
+		for _, conn := range accepted {
+			conn.Close()
+		}
+	})
 	return p
 }
 
