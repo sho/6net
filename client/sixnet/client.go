@@ -362,6 +362,9 @@ func (c Client) lastWord(store *state.Store, ended error) {
 		if code, fatal := exitcodes.Of(ended); fatal {
 			word.ExitCode = code
 		}
+		if errors.Is(ended, ErrIngressFilterLost) {
+			word.Reason = state.StoppedFilterLost
+		}
 	}
 	if err := store.MarkStopped(version.Connector, word); err != nil && c.Log != nil {
 		c.Log("could not write down that the daemon stopped, so its status will say it runs until that is %s old: %v", status.StaleAfter, err)

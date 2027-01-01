@@ -638,10 +638,10 @@ func (n *Node) selfStatus(ctx context.Context) (*ipnstate.Status, error) {
 	return status, nil
 }
 
-// closeLimit is how long Close waits for the engine of a node in userspace mode,
+// CloseLimit is how long Close waits for the engine of a node in userspace mode,
 // and for the netstack that answers names in interface mode. Neither sets a limit
 // itself to how long it takes to close.
-const closeLimit = 5 * time.Second
+const CloseLimit = 5 * time.Second
 
 // Close releases every explicit listener, and the engine too where this Node
 // built it. It is safe to call twice: the second call finds nothing left to
@@ -651,7 +651,7 @@ const closeLimit = 5 * time.Second
 // those still to come, and each says net.ErrClosed: the engine's close waits for
 // a connection that is being opened.
 //
-// In userspace mode it returns after closeLimit whether the engine is down or
+// In userspace mode it returns after CloseLimit whether the engine is down or
 // not, and says so. What is left then is the engine as far as it came, with its
 // goroutines, its sockets and its session with the head. It goes with the
 // process, and in a process that goes on it may stay: AfterClose is for what

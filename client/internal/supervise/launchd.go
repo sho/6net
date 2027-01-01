@@ -31,6 +31,9 @@ import (
 // panicked on locks held by goroutines that were runnable but never ran
 // (T-450). Unset would mean Standard, priority 20, still below the agents and
 // builds it competes with.
+//
+// ExitTimeOut is how long a stop may take before launchd kills the daemon
+// (launchdStopSeconds).
 func RenderLaunchd(u Unit) (string, error) {
 	if err := u.validate(); err != nil {
 		return "", err
@@ -45,6 +48,17 @@ func RenderLaunchd(u Unit) (string, error) {
 	}
 	return renderLaunchd(u), nil
 }
+
+// launchdStopSeconds is how long launchd lets the daemon take to stop. It is
+// longer than the daemon's own limits add up to (serve.StopLimit), with time
+// over for putting the machine's routes and resolver back in interface mode,
+// and shorter than an install waits for launchd to let go of the label
+// (unloadGrace). A plist reads back only as it is written (launchdUnit), so a
+// change of this number makes another plist to read.
+const launchdStopSeconds = 25
+
+// launchdStop is the key that says so, as it stands in the plist.
+var launchdStop = fmt.Sprintf("\t<key>ExitTimeOut</key>\n\t<integer>%d</integer>\n", launchdStopSeconds)
 
 // renderLaunchd is the plist for u as it is written, with nothing about u
 // checked. RenderLaunchd checks, and is the only one that writes a file; the
@@ -73,6 +87,7 @@ func renderLaunchd(u Unit) string {
 	b.WriteString("\t</dict>\n")
 	b.WriteString("\t<key>ThrottleInterval</key>\n")
 	b.WriteString("\t<integer>30</integer>\n")
+	b.WriteString(launchdStop)
 	b.WriteString("\t<key>ProcessType</key>\n")
 	b.WriteString("\t<string>Interactive</string>\n")
 	b.WriteString("\t<key>StandardOutPath</key>\n")

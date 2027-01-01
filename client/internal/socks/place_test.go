@@ -217,7 +217,7 @@ func (c resets) Reset() error {
 // A client that has no peer is not kept for that.
 func TestClosingItTellsThePeersAFewAtATime(t *testing.T) {
 	for name, late := range map[string]int32{
-		"each is told at once": 0,
+		"each is told at once":                                  0,
 		"the first of a batch is told later than a pause lasts": 1,
 		"the last of a batch is told later than a pause lasts":  batch,
 	} {

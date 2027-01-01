@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The library's lines reach the connector's log with a prefix, and a format
@@ -75,5 +76,13 @@ func TestOverlayLoggerOnNilIsQuiet(t *testing.T) {
 	deps := Default(nil)
 	if deps.Log != nil {
 		t.Fatal("Default(nil).Log should stay nil")
+	}
+}
+
+// The README says that the parts of a daemon in userspace mode take sixteen
+// seconds to stop at most, and a container's stop timeout is chosen by that.
+func TestAStopTakesNoLongerThanTheREADMESays(t *testing.T) {
+	if StopLimit > 16*time.Second {
+		t.Fatalf("a stop may take %s: the README says sixteen seconds", StopLimit)
 	}
 }

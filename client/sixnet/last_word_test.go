@@ -254,13 +254,15 @@ func TestADaemonToldToStopWhileItJoinsWasAskedToStop(t *testing.T) {
 func TestADaemonThatFailsSaysSoWithItsExitCode(t *testing.T) {
 	secret := "dial fd06:6e7:0:9::1 at https://head.example/key?token=hunter2"
 	for name, c := range map[string]struct {
-		err  error
-		code int
+		err    error
+		code   int
+		reason string
 	}{
-		"an error with no code":         {errors.New(secret), exitcodes.Failure},
-		"a connector too old":           {exitcodes.Wrap(exitcodes.CapverTooOld, errors.New(secret)), exitcodes.CapverTooOld},
-		"a temporary failure":           {exitcodes.Wrap(exitcodes.Temporary, errors.New(secret)), exitcodes.Temporary},
-		"a usage error from the daemon": {exitcodes.Wrap(exitcodes.Usage, errors.New(secret)), exitcodes.Usage},
+		"an error with no code":         {errors.New(secret), exitcodes.Failure, state.StoppedFailed},
+		"a connector too old":           {exitcodes.Wrap(exitcodes.CapverTooOld, errors.New(secret)), exitcodes.CapverTooOld, state.StoppedFailed},
+		"a temporary failure":           {exitcodes.Wrap(exitcodes.Temporary, errors.New(secret)), exitcodes.Temporary, state.StoppedFailed},
+		"a usage error from the daemon": {exitcodes.Wrap(exitcodes.Usage, errors.New(secret)), exitcodes.Usage, state.StoppedFailed},
+		"a lost ingress filter":         {fmt.Errorf("%w: %s", ErrIngressFilterLost, secret), exitcodes.Failure, state.StoppedFilterLost},
 	} {
 		for _, where := range []string{"attend", "join"} {
 			t.Run(name+" from "+where, func(t *testing.T) {
@@ -279,7 +281,7 @@ func TestADaemonThatFailsSaysSoWithItsExitCode(t *testing.T) {
 				if err := client.run(t.Context(), deps); !errors.Is(err, c.err) {
 					t.Fatalf("run = %v, want %v", err, c.err)
 				}
-				want := state.Stopped{Reason: state.StoppedFailed, ExitCode: c.code}
+				want := state.Stopped{Reason: c.reason, ExitCode: c.code}
 				got, err := client.Status()
 				if err != nil || got.State != StateStopped || got.Stopped == nil || said(t, got.Stopped) != want {
 					t.Fatalf("status = %+v (%+v), %v; want stopped, %+v", got, got.Stopped, err, want)

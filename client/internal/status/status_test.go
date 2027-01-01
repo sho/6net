@@ -1030,4 +1030,9 @@ func TestAnErrorThatCanPassIsLeftToTheService(t *testing.T) {
 			t.Errorf("exit code %d: a command to start it by, want %v:\n%s", code, command, got)
 		}
 	}
+	// So does one that lost the filter it has to run behind, whatever its code.
+	got := Render(Snapshot{State: Stopped, Stopped: &state.Stopped{Reason: state.StoppedFilterLost, ExitCode: exitcodes.Failure}})
+	if strings.Contains(got, "6net serve") || !strings.Contains(got, "the service starts it again by itself") || !strings.Contains(got, "failed with exit code 1") {
+		t.Errorf("a lost filter reads:\n%s", got)
+	}
 }

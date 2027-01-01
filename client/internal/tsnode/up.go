@@ -374,7 +374,7 @@ func up(ctx context.Context, opts Options) (*Node, error) {
 		return nil, err
 	}
 	node.close = func() { closeServer(srv) }
-	node.closeWithin = closeLimit
+	node.closeWithin = CloseLimit
 	node.revoked = revoked.ch
 
 	return node, nil

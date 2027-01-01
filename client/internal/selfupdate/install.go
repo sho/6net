@@ -67,9 +67,10 @@ const (
 	// document, and then the two heartbeats AwaitHealthy can need.
 	defaultHealthWait = 2 * time.Minute
 	downloadTimeout   = 15 * time.Minute
-	// restartTimeout is the restart's own: a supervisor gives a daemon a
-	// minute and a half to stop before it kills it.
-	restartTimeout = 2 * time.Minute
+	// RestartTimeout is the restart's own. It is longer than the service file
+	// of this client lets a stop take, with the clean-up after it (supervise.RenderSystemd,
+	// supervise.RenderLaunchd).
+	RestartTimeout = 2 * time.Minute
 )
 
 // Install fetches the manifest at manifestURL and, if a release key signed it
@@ -223,7 +224,7 @@ func (i Installer) healthWait() time.Duration {
 // restart is the service's restart under its own deadline, which is not the
 // time the daemon then has to come up.
 func (i Installer) restart(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, restartTimeout)
+	ctx, cancel := context.WithTimeout(ctx, RestartTimeout)
 	defer cancel()
 	return i.Service.Restart(ctx)
 }
@@ -244,7 +245,7 @@ func (i Installer) healthy(ctx context.Context, version string, since time.Time)
 // seen running it, back on the old binary with a daemon that has not come up,
 // or still on the new binary with the old one beside it.
 func (i Installer) rollBack(ctx context.Context, previous, old, target string, failure error) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restartTimeout+i.healthWait()+time.Minute)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), RestartTimeout+i.healthWait()+time.Minute)
 	defer cancel()
 	restart := i.Service.RestartCommand()
 

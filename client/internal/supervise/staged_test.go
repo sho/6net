@@ -927,7 +927,7 @@ func TestARestartThatFailsAfterARefusalIsReported(t *testing.T) {
 }
 
 // The enrollment's life can run out while the daemon is being stopped, which
-// systemd allows a minute and a half. It is looked at again once the
+// can take a while. It is looked at again once the
 // directory is held, and an identity is not discarded for material that is
 // about to be dead.
 func TestAnEnrollmentThatRunsOutDuringTheStopDiscardsNothing(t *testing.T) {
