@@ -3439,6 +3439,14 @@ if errors.Is(err, sixnet.ErrNodeRevoked) {
 }
 ```
 
+In interface mode Run starts the engine on the node's identity and on nothing
+else. The engine's directory is `tailscale` in the state directory. What is in
+it beside the identity is removed at every such start, and named in the log
+unless it is the engine's own leavings, so a program keeps nothing of its own
+there. Where the engine's state holds no identity the engine could have
+written, or `tailscale` is a link and not a directory, Run changes nothing and
+returns `sixnet.ErrEngineState`, also with EnrollRefused.
+
 Customize a copy of ProductConfig for another product. The label determines
 the service name. A Lifecycle extension gets a new Binding on adoption and
 refresh, including the home organization, pinned client and credential.
@@ -3486,7 +3494,8 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   `HintDefaultRoute`, `CleanUpInterface`).
 - `sixnet/join` — headless foreground `OVERLAY_*` runner (`Run`, `Read`,
   `ReadOrRejoin`, `EnvFromEnrollment`, `EnvFromNode`, optional `Forward`). `Run`
-  ends with `sixnet.ErrNodeRevoked` on a revocation, as `Client.Run` does.
+  ends with `sixnet.ErrNodeRevoked` on a revocation, and with
+  `sixnet.ErrEngineState` in interface mode, as `Client.Run` does.
 - `sixnet/egress` — approved egress CONNECT relays (`RunRelay`, which follows
   each config document as the daemon does) and loopback
   preflight proxy (`RunProxy` with optional `SiteRuntime` forward and
