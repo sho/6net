@@ -55,11 +55,12 @@ func CheckStart(opts Options) error {
 
 // InstallGivesRoot is what a daemon with an interface says to do about a state
 // directory in which something is not root's, in a sentence without its full
-// stop.
+// stop. The directory is named wherever it is not the one an install takes when
+// it is given none. What the configuration names says nothing of that: a command
+// that was given a directory has put it there.
 func InstallGivesRoot(p product.ProductConfig, dir string) string {
-	p = p.Resolve()
-	command := "sudo " + p.Name + " install"
-	if dir != p.StateDir {
+	command := "sudo " + p.Resolve().Name + " install"
+	if dir != product.Default().StateDir {
 		command += " --state-dir " + shellWord(dir)
 	}
 	return "Run `" + command + "`, which gives it to root"

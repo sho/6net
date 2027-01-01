@@ -1735,9 +1735,10 @@ service for, and prints a line that says so.
 A daemon with an interface asks again at its start. By root on Linux it starts
 only on a state directory that is root's and that nobody else may write in, in
 which the files `6net` keeps its state in, and everything under `tailscale`, are
-root's. A link is its own owner's, whatever it leads to. Any other name in the
+root's and nobody else's to write. A link is its own owner's, whatever it leads
+to, so see where one leads before you give it to root. Any other name in the
 directory may be anyone's. A start that is refused names the first of them that
-is not root's and whose it is, and writes nothing in the directory: no lock
+fails and whose it is, or its mode, and writes nothing in the directory: no lock
 file, and no last word for `6net status`. It ends with exit code 2, which the
 unit does not start it again on, or with 1 where it is the directory itself that
 is another account's or that others may write in. Give the directory to root by

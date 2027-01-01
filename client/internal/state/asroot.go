@@ -14,18 +14,20 @@ import (
 
 // ErrStateNotRoots reports a start of a node with an interface, by root on
 // Linux, on a state directory that is not root's, or in which something this
-// program keeps is not. Such a node starts only where all of it is root's
-// (NotRoots).
+// program keeps is not, or may be written by its group or others. Such a node
+// starts only where all of it is root's (NotRoots) and root's alone to write.
 //
 // Nothing is made or written by a start that is refused with it. What is
 // another program's in the directory is not asked about.
-var ErrStateNotRoots = errors.New("a node with an interface runs as root and starts only on a state directory in which all that the client keeps is root's")
+var ErrStateNotRoots = errors.New("a node with an interface runs as root and starts only on a state directory in which all that the client keeps is root's, and nobody else's to write")
 
 // notRootsError is ErrStateNotRoots with the first thing that is not root's,
 // whose it is, and what to do. It says no more of the directory than that.
 type notRootsError struct {
-	at     string
-	uid    uint32
+	at  string
+	uid uint32
+	// mode is that of a thing that is root's and that others may write to.
+	mode   uint32
 	remedy string
 	// other is set where that thing is the state directory itself, which is
 	// what every other taking of the directory says of one.
@@ -34,6 +36,9 @@ type notRootsError struct {
 
 func (e *notRootsError) Error() string {
 	// A name under the engine's directory may be another account's choice.
+	if e.uid == 0 {
+		return fmt.Sprintf("%s may be written by more than root (mode %04o), and %v. Take that away with `chmod go-w`. Nothing in the directory was changed", terminal.Text(e.at), e.mode, ErrStateNotRoots)
+	}
 	return fmt.Sprintf("%s belongs to uid %d, and %v. %s. Nothing in the directory was changed", terminal.Text(e.at), e.uid, ErrStateNotRoots, e.remedy)
 }
 
@@ -73,34 +78,37 @@ func rootsStart() bool { return onLinux && euid() == 0 }
 
 // rootsAlone is the error a start with an interface is refused with for the
 // open state directory d, or nil: the directory is root's, is writable by
-// nobody else (ErrOpenDir), and everything the client keeps in it is root's.
+// nobody else (ErrOpenDir), and so is everything the client keeps in it. A
+// link's own mode says nothing, and is not asked.
 //
-// One look is enough. Once it has passed, nobody but root can add a name to the
-// directory, take one out of it or put another thing in a name's place, and
-// that is as true of each directory under the engine's that is root's with
-// such a mode. So a start looks before it takes the lock, which would leave a
-// file there, and goes on from what it found.
+// One look is enough of what is in the directory. Once it has passed, nobody but
+// root can add a name to the directory or to one under the engine's, take one
+// out, put another thing in a name's place or open a file there to write to it.
+// So a start looks before it takes the lock, which would leave a file there, and
+// goes on from what it found. It is not a look at what is outside: where a link
+// of root's leads, and who may rename the directory itself.
 func rootsAlone(d *os.File, remedy string) error {
-	at, uid, err := NotRoots(d, nil)
-	refused := &notRootsError{at: at, uid: uid, remedy: remedy}
-	if at != "" && at == d.Name() {
-		refused.other = &OtherOwnerError{Dir: at, UID: int(uid)}
-		return exitcodes.Wrap(exitcodes.Usage, refused)
-	}
-	var stat unix.Stat_t
-	if err := unix.Fstat(int(d.Fd()), &stat); err != nil {
-		return err
-	}
-	if stat.Mode&0o022 != 0 {
-		return ErrOpenDir
-	}
+	at, st, err := firstKept(d, func(at string, st *unix.Stat_t) bool {
+		return whose(at, st.Uid) != 0 || st.Mode&unix.S_IFMT != unix.S_IFLNK && st.Mode&0o022 != 0
+	})
 	if err != nil {
+		// A name under the engine's directory may be another account's choice.
+		if of := new(os.PathError); errors.As(err, &of) {
+			err = &os.PathError{Op: of.Op, Path: terminal.Text(of.Path), Err: of.Err}
+		}
 		return fmt.Errorf("whose everything in the state directory is could not be told: %w", err)
 	}
-	if at != "" {
-		return exitcodes.Wrap(exitcodes.Usage, refused)
+	if at == "" {
+		return nil
 	}
-	return nil
+	refused := &notRootsError{at: at, uid: whose(at, st.Uid), mode: uint32(st.Mode) & 0o7777, remedy: remedy}
+	if at == d.Name() {
+		if refused.uid == 0 {
+			return ErrOpenDir
+		}
+		refused.other = &OtherOwnerError{Dir: at, UID: int(refused.uid)}
+	}
+	return exitcodes.Wrap(exitcodes.Usage, refused)
 }
 
 // openForRoot is OpenFit, and rootsAlone where that applies. A directory that

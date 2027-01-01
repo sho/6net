@@ -63,8 +63,10 @@ var (
 	ErrEngineState = tsnode.ErrEngineState
 	// ErrStateNotRoots reports a start in interface mode, by root on Linux, on
 	// a state directory that is not root's, or in which one of the names the
-	// client keeps its state by, or something under `tailscale`, is not. The
-	// error names the first that is not and whose it is. Nothing was made or
+	// client keeps its state by, or something under `tailscale`, is not, or may
+	// be written by its group or others. The error names the first of them, and
+	// whose it is or its mode. Where a link of root's leads, and whose the
+	// directories above are, is the caller's to know. Nothing was made or
 	// written there. Any other name in the directory is the caller's and is
 	// not asked about.
 	//

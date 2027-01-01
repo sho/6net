@@ -12,6 +12,7 @@ import (
 
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
+	internal "github.com/sho/6net/client/internal/supervise"
 	"github.com/sho/6net/client/sixnet/supervise"
 )
 
@@ -125,11 +126,17 @@ func TestTheDaemonsRefusalNamesTheInstall(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), ". Run `sudo 6net install --state-dir "+c.Dir+"`, which gives it to root. ") {
 		t.Errorf("the refusal says %q", err)
 	}
+	// As `6net serve --state-dir` has it: in the configuration.
+	dir := c.Dir
 	c.Product = DefaultProduct()
-	c.Product.StateDir, c.Dir = c.Dir, ""
-	err = c.hold(never)
-	if err == nil || !strings.Contains(err.Error(), ". Run `sudo 6net install`, which gives it to root. ") {
-		t.Errorf("the refusal on the product's directory says %q", err)
+	c.Product.StateDir, c.Dir = dir, ""
+	for how, err := range map[string]error{"the start": c.hold(never), "CheckStart": supervise.CheckStart(supervise.Options{Product: c.Product, Interface: true})} {
+		if err == nil || !strings.Contains(err.Error(), ". Run `sudo 6net install --state-dir "+dir+"`, which gives it to root. ") {
+			t.Errorf("%s on a directory the configuration names says %q", how, err)
+		}
+	}
+	if says := internal.InstallGivesRoot(DefaultProduct(), DefaultProduct().StateDir); says != "Run `sudo 6net install`, which gives it to root" {
+		t.Errorf("the refusal of the default directory says %q", says)
 	}
 }
 

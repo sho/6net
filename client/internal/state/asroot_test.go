@@ -2,6 +2,7 @@ package state
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -125,6 +126,66 @@ func TestAStartWithAnInterfaceTakesOnlyWhatIsRoots(t *testing.T) {
 	}
 }
 
+// A thing of the client's that is root's, and that its group or others may write
+// to, refuses the start by name and mode. A link's own mode is nothing.
+func TestAStartWithAnInterfaceTakesNothingOthersMayWriteTo(t *testing.T) {
+	defer AsRootOnLinux(func(string, uint32) uint32 { return 0 })()
+	for name, mode := range map[string]os.FileMode{"node.json": 0o602, "tailscale": 0o770, "tailscale/tailscaled.state": 0o620} {
+		dir := kept(t)
+		at := filepath.Join(dir, name)
+		if err := os.Chmod(at, mode); err != nil {
+			t.Fatal(err)
+		}
+		before := listed(t, dir)
+		for how, start := range starts(dir) {
+			ran, err := start()
+			if code, _ := exitcodes.Of(err); ran || !errors.Is(err, ErrStateNotRoots) || code != exitcodes.Usage {
+				t.Errorf("%s with %s of mode %o = %t, %v, want ErrStateNotRoots", how, name, mode, ran, err)
+			} else if !strings.HasPrefix(err.Error(), fmt.Sprintf("%s may be written by more than root (mode %04o), ", at, mode)) {
+				t.Errorf("%s with %s of mode %o says %q", how, name, mode, err)
+			}
+		}
+		if after := listed(t, dir); !slices.Equal(before, after) {
+			t.Errorf("the directory held %q and holds %q", before, after)
+		}
+	}
+	dir := kept(t)
+	if err := os.Symlink("nowhere", filepath.Join(dir, TSNetDir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckRootsStart(dir, remedy); err != nil {
+		t.Errorf("CheckRootsStart with a link of root's = %v", err)
+	}
+}
+
+// The lock is taken on the directory that was looked at, whatever its name has
+// come to lead to, and the store knows that it has.
+func TestAStartWithAnInterfaceLocksWhatItLookedAt(t *testing.T) {
+	dir := kept(t)
+	was, swapped := dir+".was", false
+	t.Cleanup(func() { os.RemoveAll(was) })
+	defer AsRootOnLinux(func(path string, _ uint32) uint32 {
+		if path == filepath.Join(dir, TSNetDir) && !swapped {
+			swapped = true
+			if err := errors.Join(os.Rename(dir, was), os.Mkdir(dir, 0o711)); err != nil {
+				t.Error(err)
+			}
+		}
+		return 0
+	})()
+	ran := false
+	err := ExclusiveForRoot(dir, remedy, func(store *Store) (func(func()), error) {
+		ran = true
+		if err := store.Held(); !errors.Is(err, ErrReplaced) {
+			t.Errorf("Held = %v, want ErrReplaced", err)
+		}
+		return nil, nil
+	})
+	if _, made := os.Lstat(filepath.Join(was, lockFile)); err != nil || !ran || !swapped || made != nil {
+		t.Errorf("the start = %t, %v, with the lock file in the directory that was looked at: %v", ran, err, made)
+	}
+}
+
 // Another program's files in the directory are whoever's they are. Where
 // everything of the client's is root's, the start has the directory.
 func TestAStartWithAnInterfaceAsksNothingOfAnotherProgramsFiles(t *testing.T) {
@@ -220,17 +281,20 @@ func TestAStartWithAnInterfaceOnADirectoryThatIsMissingOrALink(t *testing.T) {
 // takes the directory is what it is without an interface.
 func TestOnlyRootOnLinuxIsHeldToWhatIsRoots(t *testing.T) {
 	dir := kept(t)
-	for name, system := range map[string]bool{"another system": false, "another account": true} {
-		back := AsRootOnLinux(func(path string, uid uint32) uint32 {
+	for name, tc := range map[string]struct {
+		linux   bool
+		account int
+	}{"root on another system": {false, 0}, "another account": {true, 4243}} {
+		back := AsRootOnLinux(func(path string, _ uint32) uint32 {
 			if path == dir {
-				return uid
+				return uint32(tc.account)
 			}
 			return 4242
 		})
-		onLinux = system
-		account := As(os.Geteuid())
+		onLinux = tc.linux
+		account := As(tc.account)
 		for how, start := range starts(dir) {
-			if ran, err := start(); !ran && os.Geteuid() != 0 {
+			if ran, err := start(); !ran {
 				t.Errorf("%s: %s = %v, want the directory", name, how, err)
 			}
 		}
@@ -263,16 +327,16 @@ func TestAStartWithAnInterfaceOnWhatCannotBeLookedAt(t *testing.T) {
 		t.Skip("root reads every directory")
 	}
 	dir := kept(t)
-	closed := filepath.Join(dir, TSNetDir)
-	if err := os.Chmod(closed, 0); err != nil {
+	closed := filepath.Join(dir, TSNetDir, "a\x1b[2J")
+	if err := os.Mkdir(closed, 0); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Chmod(closed, 0o700) })
 	before := len(Names())
 	defer AsRootOnLinux(func(string, uint32) uint32 { return 0 })()
 	for how, start := range starts(dir) {
-		if ran, err := start(); ran || !errors.Is(err, os.ErrPermission) || errors.Is(err, ErrStateNotRoots) {
-			t.Errorf("%s of %d names and a directory nobody can read = %t, %v, want the system's own error", how, before, ran, err)
+		if ran, err := start(); ran || !errors.Is(err, os.ErrPermission) || errors.Is(err, ErrStateNotRoots) || strings.Contains(err.Error(), "\x1b") {
+			t.Errorf("%s of %d names and a directory nobody can read = %t, %q, want the system's own error", how, before, ran, err)
 		}
 	}
 }

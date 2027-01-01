@@ -30,56 +30,66 @@ func NotRoots(dir *os.File, owner func(path string, uid uint32) uint32) (at stri
 	if owner == nil {
 		owner = whose
 	}
-	var st unix.Stat_t
-	if err := fstatat(int(dir.Fd()), ".", &st); err != nil {
-		return "", 0, &os.PathError{Op: "stat", Path: dir.Name(), Err: err}
+	at, st, err := firstKept(dir, func(at string, st *unix.Stat_t) bool { return owner(at, st.Uid) != 0 })
+	if err != nil || at == "" {
+		return "", 0, err
 	}
-	if uid := owner(dir.Name(), st.Uid); uid != 0 {
-		return dir.Name(), uid, nil
-	}
-	for _, name := range append(Names(), TSNetDir) {
-		if at, uid, err := notRootsAt(dir, name, name == TSNetDir, owner); err != nil || at != "" {
-			return at, uid, err
-		}
-	}
-	return "", 0, nil
+	return at, owner(at, st.Uid), nil
 }
 
-// notRootsAt is NotRoots of name in the open directory in, and where under
+// firstKept is the first thing NotRoots asks about that is so, by its path, with
+// what the system says of it, and "" where none is.
+func firstKept(dir *os.File, is func(at string, st *unix.Stat_t) bool) (string, unix.Stat_t, error) {
+	var st unix.Stat_t
+	if err := fstatat(int(dir.Fd()), ".", &st); err != nil {
+		return "", st, &os.PathError{Op: "stat", Path: dir.Name(), Err: err}
+	}
+	if is(dir.Name(), &st) {
+		return dir.Name(), st, nil
+	}
+	for _, name := range append(Names(), TSNetDir) {
+		if at, st, err := firstKeptAt(dir, name, name == TSNetDir, is); err != nil || at != "" {
+			return at, st, err
+		}
+	}
+	return "", st, nil
+}
+
+// firstKeptAt is firstKept of name in the open directory in, and where under
 // says so, of everything below it.
-func notRootsAt(in *os.File, name string, under bool, owner func(string, uint32) uint32) (string, uint32, error) {
+func firstKeptAt(in *os.File, name string, under bool, is func(string, *unix.Stat_t) bool) (string, unix.Stat_t, error) {
 	at := filepath.Join(in.Name(), name)
 	var st unix.Stat_t
 	switch err := fstatat(int(in.Fd()), name, &st); {
 	case errors.Is(err, os.ErrNotExist):
-		return "", 0, nil
+		return "", st, nil
 	case err != nil:
-		return "", 0, &os.PathError{Op: "stat", Path: at, Err: err}
+		return "", st, &os.PathError{Op: "stat", Path: at, Err: err}
 	}
-	if uid := owner(at, st.Uid); uid != 0 {
-		return at, uid, nil
+	if is(at, &st) {
+		return at, st, nil
 	}
 	if !under || st.Mode&unix.S_IFMT != unix.S_IFDIR {
-		return "", 0, nil
+		return "", st, nil
 	}
 	fd, err := openat(int(in.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW)
 	if errors.Is(err, os.ErrNotExist) {
-		return "", 0, nil // Gone since, which is missing.
+		return "", st, nil // Gone since, which is missing.
 	}
 	if err != nil {
-		return "", 0, &os.PathError{Op: "open", Path: at, Err: err}
+		return "", st, &os.PathError{Op: "open", Path: at, Err: err}
 	}
 	dir := os.NewFile(uintptr(fd), at)
 	defer dir.Close()
 	names, err := dir.Readdirnames(-1)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", 0, err
+		return "", st, err
 	}
 	slices.Sort(names)
 	for _, name := range names {
-		if at, uid, err := notRootsAt(dir, name, true, owner); err != nil || at != "" {
-			return at, uid, err
+		if at, st, err := firstKeptAt(dir, name, true, is); err != nil || at != "" {
+			return at, st, err
 		}
 	}
-	return "", 0, nil
+	return "", st, nil
 }
