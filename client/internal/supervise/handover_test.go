@@ -1106,29 +1106,32 @@ func TestAGivingThatFailsPartWaySaysSo(t *testing.T) {
 		}
 	}
 	inside := fails(func(name string, _ int) bool { return name == "some" })
-	first := ""
+	refuses := func(t *testing.T, o *Options) {
+		o.handing = func(context.Context, Runner, string, string) error {
+			belongs(person, filepath.Join(o.StateDir, "status.json"))
+			return nil
+		}
+	}
+	// By count: what is in a directory is given in the order the system lists it.
+	nth := func(n int) func(*testing.T, *Options) {
+		return fails(func(string, int) bool { n--; return n == 0 })
+	}
 	for name, c := range map[string]struct {
-		iface, roots bool
-		how          func(*testing.T, *Options)
-		want         bool
+		iface, roots  bool
+		how           func(*testing.T, *Options)
+		want, refused bool
 	}{
-		"to the service user, something in it":      {how: inside, want: true},
-		"to the service user, the directory itself": {how: fails(func(name string, _ int) bool { return name == "6net" }), want: true},
-		"to the service user, the first thing": {how: fails(func(name string, _ int) bool {
-			if first == "" {
-				first = name
-			}
-			return name == first
-		})},
+		"to the service user, the second thing":           {how: nth(2), want: true},
+		"to the service user, the directory itself":       {how: fails(func(name string, _ int) bool { return name == "6net" }), want: true},
+		"to the service user, the first thing":            {how: nth(1)},
 		"to root, something in it":                        {iface: true, how: inside, want: true},
 		"to root, something in a directory that is its":   {iface: true, roots: true, how: inside, want: true},
 		"to root, the directory itself":                   {iface: true, how: fails(func(name string, _ int) bool { return name == "6net" })},
 		"to root, and the directory cannot be given back": {iface: true, how: fails(func(name string, uid int) bool { return name == "some" || name == "6net" && uid != 0 })},
-		"to root, and a path in it is refused": {iface: true, how: func(t *testing.T, o *Options) {
-			o.handing = func(context.Context, Runner, string, string) error {
-				belongs(person, filepath.Join(o.StateDir, "status.json"))
-				return nil
-			}
+		"to root, and a path in it is refused":            {iface: true, refused: true, how: refuses},
+		"to root, a path in it is refused, and the directory cannot be given back": {iface: true, refused: true, how: func(t *testing.T, o *Options) {
+			refuses(t, o)
+			fails(func(name string, uid int) bool { return name == "6net" && uid != 0 })(t, o)
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1143,6 +1146,9 @@ func TestAGivingThatFailsPartWaySaysSo(t *testing.T) {
 			err := PrepareDirectories(t.Context(), opts, &fakeRunner{})
 			if err == nil {
 				t.Fatal("PrepareDirectories passed")
+			}
+			if got := errors.Is(err, ErrUntrustedDirectory); got != c.refused {
+				t.Errorf("PrepareDirectories = %v; that it is ErrUntrustedDirectory: %t, want %t", err, got, c.refused)
 			}
 			if got := strings.Count(err.Error(), partWay) == 1; got != c.want {
 				t.Errorf("PrepareDirectories = %v; that it may be given in part: %t, want %t", err, got, c.want)

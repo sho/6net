@@ -28,6 +28,32 @@ func TestTheLogDirectoryThatIsMadeHasItsModeWhereverItIs(t *testing.T) {
 	}
 }
 
+// The log directory that was made is told from another of root's by its mode,
+// and by being empty.
+func TestTheLogDirectoryThatWasMadeIsKnown(t *testing.T) {
+	for mode, want := range map[uint32]bool{
+		0o500: true, unix.S_ISGID | 0o500: true,
+		unix.S_ISUID | 0o500: false, unix.S_ISVTX | 0o500: false, 0o700: false, 0o550: false, 0o755: false,
+	} {
+		for _, empty := range []bool{true, false} {
+			at := filepath.Join(t.TempDir(), "6net")
+			must(t, os.Mkdir(at, 0o700))
+			if !empty {
+				must(t, os.WriteFile(filepath.Join(at, "file"), nil, 0o600))
+			}
+			must(t, unix.Chmod(at, mode))
+			dir, err := os.Open(at)
+			must(t, err)
+			defer dir.Close()
+			l := &rootsLook{owner: func(string, uint32) uint32 { return 0 }}
+			if got, err := l.justMade(dir); err != nil || got != (want && empty) {
+				t.Errorf("mode %o, empty %t: %t, %v, want %t", mode, empty, got, err, want && empty)
+			}
+			must(t, unix.Chmod(at, 0o700))
+		}
+	}
+}
+
 // What is opened to be given is what has the name, and not what it leads to,
 // and a pipe is not waited for.
 func TestWhatIsOpenedToBeGivenIsWhatHasTheName(t *testing.T) {

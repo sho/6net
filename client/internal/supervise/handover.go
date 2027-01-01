@@ -516,7 +516,7 @@ func (g giving) directory(dir *os.File) error {
 			back := g
 			back.uid, back.gid = g.d.uid, g.d.gid
 			if undone := back.give(dir); undone != nil {
-				return fmt.Errorf("%w. The directory is root's by now, and could not be given back: %w", err, undone)
+				return fmt.Errorf("%w. The directory is root's by now, and could not be given back: %w", g.d.sortedGiving(err), undone)
 			}
 			return g.partWay(err)
 		}
