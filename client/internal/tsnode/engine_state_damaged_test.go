@@ -33,7 +33,7 @@ func TestAnInterfaceStartRefusesALinkInPlaceOfTheEnginesDirectory(t *testing.T) 
 			t.Fatal(err)
 		}
 		for _, named := range []string{dir, dir + "/"} {
-			err := identityOnly(named, rejoin, t.Errorf)
+			err := identityOnly(named, rejoin, ipn.NewPrefs(), t.Errorf)
 			if !errors.Is(err, ErrEngineState) || !strings.Contains(err.Error(), "is a link") || !strings.Contains(err.Error(), "Nothing was changed") {
 				t.Errorf("%s, rejoin %t: %v, want ErrEngineState saying it is a link", named, rejoin, err)
 			}
@@ -86,7 +86,7 @@ func TestAnInterfaceStartRefusesKeysTheEngineCannotRead(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := everything(t, dir)
-			if err := identityOnly(dir, true, t.Errorf); !errors.Is(err, ErrEngineState) || !strings.Contains(err.Error(), tc.says) {
+			if err := identityOnly(dir, true, ipn.NewPrefs(), t.Errorf); !errors.Is(err, ErrEngineState) || !strings.Contains(err.Error(), tc.says) {
 				t.Errorf("%v, want ErrEngineState saying %q", err, tc.says)
 			}
 			if got := everything(t, dir); !reflect.DeepEqual(got, before) {
@@ -115,7 +115,7 @@ func TestAnInterfaceStartDoesWithoutPrefsTheEngineCannotRead(t *testing.T) {
 			state := anIdentity(t, "0a9f", ipn.NewPrefs())
 			change(state)
 			writeState(t, dir, state)
-			if err := identityOnly(dir, true, t.Errorf); err != nil {
+			if err := identityOnly(dir, true, ipn.NewPrefs(), t.Errorf); err != nil {
 				t.Fatal(err)
 			}
 			if err := startBackend(engineStartsOn(t, dir, "0a9f"), Options{ControlURL: "http://127.0.0.1:1", Hostname: "device"}); err != nil {
@@ -134,7 +134,7 @@ func TestAFirstJoinGoesOnFromAnEmptyStateFile(t *testing.T) {
 		if err := os.WriteFile(path, []byte(holds), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := identityOnly(dir, false, t.Errorf); err != nil {
+		if err := identityOnly(dir, false, ipn.NewPrefs(), t.Errorf); err != nil {
 			t.Fatalf("%q: %v", holds, err)
 		}
 		s, err := store.New(logger.Discard, path)
@@ -156,7 +156,7 @@ func TestAnInterfaceStartReadsAndSaysNoMoreThanItsLimits(t *testing.T) {
 	if err := os.Truncate(path, 1<<40); err != nil {
 		t.Skipf("no sparse file here: %v", err)
 	}
-	if err := identityOnly(dir, true, t.Errorf); !errors.Is(err, ErrEngineState) || !strings.Contains(err.Error(), "larger than") {
+	if err := identityOnly(dir, true, ipn.NewPrefs(), t.Errorf); !errors.Is(err, ErrEngineState) || !strings.Contains(err.Error(), "larger than") {
 		t.Errorf("%v, want ErrEngineState saying it is too large", err)
 	}
 
@@ -164,7 +164,7 @@ func TestAnInterfaceStartReadsAndSaysNoMoreThanItsLimits(t *testing.T) {
 	state[ipn.StateKey(strings.Repeat("k", 100_000))] = []byte("1")
 	writeState(t, dir, state)
 	said := ""
-	if err := identityOnly(dir, true, func(format string, args ...any) { said += fmt.Sprintf(format, args...) }); err != nil {
+	if err := identityOnly(dir, true, ipn.NewPrefs(), func(format string, args ...any) { said += fmt.Sprintf(format, args...) }); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(said, `kkk..." in `) || len(said) > 1000 {
@@ -232,7 +232,7 @@ func TestAnInterfaceStartFailsWhereItsDirectoryCannotBeCleaned(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer os.Chmod(closed, 0o700)
-			if err := identityOnly(dir, true, t.Errorf); err == nil || errors.Is(err, ErrEngineState) {
+			if err := identityOnly(dir, true, ipn.NewPrefs(), t.Errorf); err == nil || errors.Is(err, ErrEngineState) {
 				t.Errorf("%v, want an error that is not ErrEngineState", err)
 			}
 			if got := readState(t, dir); !reflect.DeepEqual(got, state) {
@@ -257,7 +257,7 @@ func TestTheStateFileIsReplacedAndNotWrittenOver(t *testing.T) {
 	if err := os.Link(path, was); err != nil {
 		t.Skipf("no hard links here: %v", err)
 	}
-	if err := identityOnly(dir, true, func(string, ...any) {}); err != nil {
+	if err := identityOnly(dir, true, ipn.NewPrefs(), func(string, ...any) {}); err != nil {
 		t.Fatal(err)
 	}
 	if after, err := os.ReadFile(was); err != nil || string(after) != string(before) {

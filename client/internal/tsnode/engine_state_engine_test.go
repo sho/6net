@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,7 +54,8 @@ func TestANodeComesBackOnItsIdentityAlone(t *testing.T) {
 
 	var said string
 	warnf := func(format string, args ...any) { said += fmt.Sprintf(format, args...) }
-	if err := tsnode.IdentityOnly(dir, true, warnf); err != nil {
+	opts := tsnode.Options{ControlURL: head.URL, Hostname: "device", Dir: dir, Warnf: warnf}
+	if err := tsnode.ReadyEngineState(opts); err != nil {
 		t.Fatal(err)
 	}
 	if said != "" {
@@ -68,7 +70,7 @@ func TestANodeComesBackOnItsIdentityAlone(t *testing.T) {
 		}
 	})
 
-	again, err := tsnode.Up(ctx, tsnode.Options{ControlURL: head.URL, Hostname: "device", Dir: dir})
+	again, err := tsnode.Up(ctx, opts)
 	if err != nil {
 		t.Fatalf("coming back: %v", err)
 	}
@@ -79,5 +81,58 @@ func TestANodeComesBackOnItsIdentityAlone(t *testing.T) {
 	}
 	if fmt.Sprint(before) != fmt.Sprint(after) {
 		t.Errorf("came back at %v, want %v", after, before)
+	}
+}
+
+// A node that is started on another URL of its head's, and by another name, is
+// the same node there: with no key to join with, the key it had and the address
+// it had.
+func TestANodeComesBackOnAnotherControlURL(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	head := tsnodetest.NewHead(t)
+	dir := t.TempDir()
+	node := head.Up(t, ctx, dir, nil)
+	before, err := node.AdoptAddresses(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsnodetest.Close(t, node)
+
+	stored := func() (prefs ipn.Prefs) {
+		t.Helper()
+		changeState(t, dir, func(profile string, state map[string][]byte) {
+			if err := json.Unmarshal(state[profile], &prefs); err != nil || prefs.Persist == nil {
+				t.Fatalf("the profile on disk has no key block (%v)", err)
+			}
+		})
+		return prefs
+	}
+	nodeKey := stored().Persist.PrivateNodeKey
+	opts := tsnode.Options{ControlURL: strings.Replace(head.URL, "127.0.0.1", "localhost", 1), Hostname: "renamed", Dir: dir, Warnf: t.Errorf}
+	if opts.ControlURL == head.URL {
+		t.Fatalf("the head is at %s, and this test knows no other URL of it", head.URL)
+	}
+	if err := tsnode.ReadyEngineState(opts); err != nil {
+		t.Fatal(err)
+	}
+	if got := stored(); got.ControlURL != opts.ControlURL || got.Hostname != opts.Hostname {
+		t.Errorf("the engine finds %s and %q, want %s and %q", got.ControlURL, got.Hostname, opts.ControlURL, opts.Hostname)
+	}
+
+	again, err := tsnode.Up(ctx, opts)
+	if err != nil {
+		t.Fatalf("coming back: %v", err)
+	}
+	defer tsnodetest.Close(t, again)
+	after, err := again.AdoptAddresses(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(before) != fmt.Sprint(after) {
+		t.Errorf("came back at %v, want %v", after, before)
+	}
+	if !stored().Persist.PrivateNodeKey.Equal(nodeKey) {
+		t.Error("the node came back on another key")
 	}
 }

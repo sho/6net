@@ -153,7 +153,8 @@ func TestAnInterfaceStartKeepsTheIdentityAndNothingElse(t *testing.T) {
 
 	var said []string
 	warnf := func(format string, args ...any) { said = append(said, fmt.Sprintf(format, args...)) }
-	if err := identityOnly(dir, true, warnf); err != nil {
+	starts := interfacePrefs(Options{ControlURL: "http://127.0.0.1:1", Hostname: "device"})
+	if err := identityOnly(dir, true, starts, warnf); err != nil {
 		t.Fatal(err)
 	}
 
@@ -183,8 +184,12 @@ func TestAnInterfaceStartKeepsTheIdentityAndNothingElse(t *testing.T) {
 	if err := errors.Join(json.Unmarshal(kept["profile-0a9f"], &block), json.Unmarshal(identity["profile-0a9f"], &was)); err != nil {
 		t.Fatal(err)
 	}
-	if len(block) != 1 || string(asJSON(t, block["Config"])) != string(asJSON(t, was["Config"])) {
-		t.Errorf("the profile holds %d things, want the keys alone and as they were", len(block))
+	if string(asJSON(t, block["Config"])) != string(asJSON(t, was["Config"])) {
+		t.Error("the profile's keys are not as they were")
+	}
+	block["Config"] = []byte("null")
+	if got, want := string(asJSON(t, block)), asJSON(t, starts); !sameJSON(t, got, string(want)) {
+		t.Errorf("the profile's prefs are %s, want %s", got, want)
 	}
 
 	// What is said names what nobody expects there, each on the one line.
@@ -211,7 +216,7 @@ func TestAnInterfaceStartKeepsTheIdentityAndNothingElse(t *testing.T) {
 		t.Fatal(err)
 	}
 	said = nil
-	if err := identityOnly(dir, true, warnf); err != nil || said != nil {
+	if err := identityOnly(dir, true, starts, warnf); err != nil || said != nil {
 		t.Errorf("the next start: %v, and says %q", err, said)
 	}
 	if after, err := os.Stat(filepath.Join(dir, stateFile)); err != nil || !os.SameFile(before, after) {
@@ -231,7 +236,7 @@ func TestAnInterfaceStartListsTheCurrentProfileAlone(t *testing.T) {
 	profiles["beef"] = ipn.LoginProfile{ID: "beef", Key: "profile-beef"}
 	state[ipn.KnownProfilesStateKey] = asJSON(t, profiles)
 	writeState(t, dir, state)
-	if err := identityOnly(dir, true, t.Logf); err != nil {
+	if err := identityOnly(dir, true, ipn.NewPrefs(), t.Logf); err != nil {
 		t.Fatal(err)
 	}
 	profiles = nil
@@ -250,7 +255,7 @@ func TestWhatIsRemovedIsNamedUpToALimit(t *testing.T) {
 		}
 	}
 	said := ""
-	if err := identityOnly(dir, false, func(format string, args ...any) { said += fmt.Sprintf(format, args...) }); err != nil {
+	if err := identityOnly(dir, false, ipn.NewPrefs(), func(format string, args ...any) { said += fmt.Sprintf(format, args...) }); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Count(said, "dir-") != removedNamed || !strings.HasSuffix(said, ", and 3 more") {
@@ -364,7 +369,7 @@ func TestAnInterfaceStartRefusesAnIdentityTheEngineDidNotWrite(t *testing.T) {
 					t.Fatal(err)
 				}
 				before := everything(t, dir)
-				err := identityOnly(dir, rejoin, func(string, ...any) {})
+				err := identityOnly(dir, rejoin, ipn.NewPrefs(), func(string, ...any) {})
 				if !rejoin && !tc.first {
 					if err != nil {
 						t.Errorf("a first join: %v, want it to go on", err)
@@ -420,7 +425,7 @@ func TestAnInterfaceStartRefusesAStateFileThatIsNone(t *testing.T) {
 			if err := tc.make(filepath.Join(dir, stateFile)); err != nil {
 				t.Fatal(err)
 			}
-			if err := identityOnly(dir, true, t.Errorf); !errors.Is(err, ErrEngineState) || !strings.Contains(err.Error(), tc.says) {
+			if err := identityOnly(dir, true, ipn.NewPrefs(), t.Errorf); !errors.Is(err, ErrEngineState) || !strings.Contains(err.Error(), tc.says) {
 				t.Errorf("%v, want ErrEngineState saying %q", err, tc.says)
 			}
 		})
@@ -435,15 +440,16 @@ func TestAnInterfaceStartRefusesAStateFileThatIsNone(t *testing.T) {
 		if err := os.Chmod(filepath.Join(dir, stateFile), 0); err != nil {
 			t.Fatal(err)
 		}
-		if err := identityOnly(dir, true, t.Errorf); err == nil || errors.Is(err, ErrEngineState) {
+		if err := identityOnly(dir, true, ipn.NewPrefs(), t.Errorf); err == nil || errors.Is(err, ErrEngineState) {
 			t.Errorf("%v, want an error that is not ErrEngineState", err)
 		}
 	})
 }
 
-// A start in interface mode sets every pref, so none that the state file holds
-// is the engine's. identityOnly rests on it: it leaves the current profile's
-// other prefs where they are when nothing else has to go.
+// No pref that the state file holds is the engine's in interface mode: not once
+// it has started, and not in the time before, when it has been made and not yet
+// told what to start with. Each of the two is held by itself: the state file is
+// put right before the engine reads it, and the start sets every pref.
 //
 // Each field of the engine's prefs is stored as something the start does not
 // set, whatever fields the engine has: all of them at once, and then one at a
@@ -473,10 +479,12 @@ func TestNoStoredPrefSurvivesAnInterfaceStart(t *testing.T) {
 	}
 }
 
-// startsWithout starts an engine in interface mode on a state file that has
-// stored in it something else than the start sets for each of the fields named,
-// and fails the test where, of all of them, one is not then what the start
-// sets. It answers those stored that the engine did not have before the start.
+// startsWithout has a state file with something else stored in it than the start
+// sets for each of the fields named. It starts an engine on the file as it is,
+// and looks at one on the file that identityOnly leaves, and fails the test
+// where, of all of them, one is not what the start sets: after the start, and
+// before it. It answers those stored that an engine on the file as it is did
+// not have, of which the test says nothing.
 func startsWithout(t *testing.T, all, stored []string) (notTaken []string) {
 	t.Helper()
 	opts := Options{ControlURL: "http://127.0.0.1:1", Hostname: "device"}
@@ -486,13 +494,8 @@ func startsWithout(t *testing.T, all, stored []string) (notTaken []string) {
 	for _, name := range stored {
 		fillOtherThan(t, name, planted.FieldByName(name), sets.FieldByName(name))
 	}
-
-	dir := t.TempDir()
-	writeState(t, dir, anIdentity(t, "0a9f", prefs))
-	if err := identityOnly(dir, true, t.Errorf); err != nil {
-		t.Fatal(err)
-	}
-	onDisk := func() *ipn.Prefs {
+	identity := anIdentity(t, "0a9f", prefs)
+	onDisk := func(dir string) *ipn.Prefs {
 		t.Helper()
 		prefs := new(ipn.Prefs)
 		if err := ipn.PrefsFromBytes(readState(t, dir)["profile-0a9f"], prefs); err != nil || prefs.Persist == nil {
@@ -500,8 +503,19 @@ func startsWithout(t *testing.T, all, stored []string) (notTaken []string) {
 		}
 		return prefs
 	}
-	nodeKey := onDisk().Persist.PrivateNodeKey
+	asTheStartSets := func(when, where string, got *ipn.Prefs) {
+		t.Helper()
+		for _, name := range all {
+			value, want := reflect.ValueOf(got).Elem().FieldByName(name), sets.FieldByName(name)
+			if string(asJSON(t, value.Interface())) != string(asJSON(t, want.Interface())) {
+				t.Errorf("%s the start %s %s %v, want %v, which the start sets", when, where, name, value, want)
+			}
+		}
+	}
 
+	dir := t.TempDir()
+	writeState(t, dir, identity)
+	nodeKey := onDisk(dir).Persist.PrivateNodeKey
 	lb := engineStartsOn(t, dir, "0a9f")
 	before := reflect.ValueOf(lb.Prefs().AsStruct()).Elem()
 	for _, name := range stored {
@@ -512,18 +526,133 @@ func startsWithout(t *testing.T, all, stored []string) (notTaken []string) {
 	if err := startBackend(lb, opts); err != nil {
 		t.Fatal(err)
 	}
-	for where, got := range map[string]*ipn.Prefs{"the engine has": lb.Prefs().AsStruct(), "the state file has": onDisk()} {
-		for _, name := range all {
-			value, want := reflect.ValueOf(got).Elem().FieldByName(name), sets.FieldByName(name)
-			if string(asJSON(t, value.Interface())) != string(asJSON(t, want.Interface())) {
-				t.Errorf("after the start %s %s %v, want %v, which the start sets", where, name, value, want)
+	asTheStartSets("after", "the engine has", lb.Prefs().AsStruct())
+	asTheStartSets("after", "the state file has", onDisk(dir))
+
+	clean := t.TempDir()
+	writeState(t, clean, identity)
+	if err := identityOnly(clean, true, interfacePrefs(opts), t.Errorf); err != nil {
+		t.Fatal(err)
+	}
+	asTheStartSets("before", "the engine has", engineStartsOn(t, clean, "0a9f").Prefs().AsStruct())
+	asTheStartSets("before", "the state file has", onDisk(clean))
+
+	for _, dir := range []string{dir, clean} {
+		if nodeKey.IsZero() || !onDisk(dir).Persist.PrivateNodeKey.Equal(nodeKey) {
+			t.Error("the node's key was not kept")
+		}
+	}
+	return notTaken
+}
+
+// A start on what the one before it left writes nothing: the engine stores the
+// prefs it was started with, in its own form. Another name for the device is
+// other prefs.
+func TestAnInterfaceStartWritesThePrefsOnlyWhereTheyAreOthers(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{Dir: dir, ControlURL: "http://127.0.0.1:1", Hostname: "device", Warnf: t.Errorf}
+	writeState(t, dir, anIdentity(t, "0a9f", ipn.NewPrefs()))
+	path := filepath.Join(dir, stateFile)
+	start := func(opts Options) (wrote bool) {
+		t.Helper()
+		before, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := readyEngineState(opts); err != nil {
+			t.Fatal(err)
+		}
+		after, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrote = !os.SameFile(before, after)
+		lb := engineStartsOn(t, dir, "0a9f")
+		if err := startBackend(lb, opts); err != nil {
+			t.Fatal(err)
+		}
+		lb.Shutdown() // It writes to the file no more.
+		return wrote
+	}
+	if !start(opts) {
+		t.Error("a first start in interface mode left the prefs of another mode")
+	}
+	for range 2 {
+		if start(opts) {
+			t.Error("a start on the prefs of the one before wrote the state file")
+		}
+	}
+	opts.Hostname = "renamed"
+	if !start(opts) || start(opts) {
+		t.Error("a start by another name writes the state file, and the next by that name does not")
+	}
+	opts.ControlURL = "http://localhost:1"
+	if !start(opts) || start(opts) {
+		t.Error("a start on another control URL writes the state file, and the next on that one does not")
+	}
+}
+
+// One pref that is not the start's, whichever it is, is reason enough to write
+// the state file, and what is written is the start's prefs.
+func TestAnInterfaceStartWritesThePrefsWhereAnyOneIsAnother(t *testing.T) {
+	want := interfacePrefs(Options{ControlURL: "http://127.0.0.1:1", Hostname: "device"})
+	sets := reflect.ValueOf(want).Elem()
+	for _, field := range reflect.VisibleFields(sets.Type()) {
+		// The node's keys, and a field with nothing in it.
+		if field.Name == "Persist" || field.Name == "AllowSingleHosts" {
+			continue
+		}
+		// A struct's fields are prefs of their own.
+		parts := [][]int{field.Index}
+		if field.Name == "AutoUpdate" || field.Name == "AppConnector" {
+			parts = nil
+			for i := range field.Type.NumField() {
+				parts = append(parts, append(slices.Clone(field.Index), i))
+			}
+		}
+		for _, part := range parts {
+			prefs := want.Clone()
+			fillOtherThan(t, field.Name, reflect.ValueOf(prefs).Elem().FieldByIndex(part), sets.FieldByIndex(part))
+			dir := t.TempDir()
+			writeState(t, dir, anIdentity(t, "0a9f", prefs))
+			if err := identityOnly(dir, true, want, t.Errorf); err != nil {
+				t.Fatal(err)
+			}
+			got := ipn.NewPrefs()
+			if err := ipn.PrefsFromBytes(readState(t, dir)["profile-0a9f"], got); err != nil {
+				t.Fatal(err)
+			}
+			got.Persist = nil
+			if !got.Equals(want) {
+				t.Errorf("with another %s stored, part %v, the state file is left with %s", field.Name, part, got.Pretty())
 			}
 		}
 	}
-	if nodeKey.IsZero() || !onDisk().Persist.PrivateNodeKey.Equal(nodeKey) {
-		t.Error("the start did not keep the node's key")
+}
+
+// With no key to join with, a start needs the identity to be there. With one it
+// is a first join, and goes on.
+func TestAnInterfaceStartWithNoKeyNeedsTheIdentity(t *testing.T) {
+	for authKey, want := range map[string]error{"": ErrEngineState, "key": nil} {
+		opts := Options{Dir: t.TempDir(), ControlURL: "http://127.0.0.1:1", Hostname: "device", AuthKey: authKey, Warnf: t.Errorf}
+		state := anIdentity(t, "0a9f", ipn.NewPrefs())
+		delete(state, ipn.CurrentProfileStateKey)
+		delete(state, ipn.KnownProfilesStateKey)
+		delete(state, "profile-0a9f")
+		writeState(t, opts.Dir, state)
+		if err := readyEngineState(opts); !errors.Is(err, want) {
+			t.Errorf("with the key %q: %v, want %v", authKey, err, want)
+		}
 	}
-	return notTaken
+}
+
+func sameJSON(t *testing.T, a, b string) bool {
+	t.Helper()
+	var x, y any
+	if err := errors.Join(json.Unmarshal([]byte(a), &x), json.Unmarshal([]byte(b), &y)); err != nil {
+		t.Fatal(err)
+	}
+	return reflect.DeepEqual(x, y)
 }
 
 // fillOtherThan sets v to something that is neither nothing nor what other is,

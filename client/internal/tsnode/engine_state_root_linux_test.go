@@ -81,6 +81,17 @@ func TestAJoinedNodeStartsInInterfaceModeOnItsIdentityAlone(t *testing.T) {
 			}
 		}
 		node.Close()
+		// The next start finds the state as it wants it.
+		left, err := os.Stat(filepath.Join(dir, "tailscaled.state"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tsnode.ReadyEngineState(opts); err != nil {
+			t.Fatal(err)
+		}
+		if now, err := os.Stat(filepath.Join(dir, "tailscaled.state")); err != nil || !os.SameFile(left, now) {
+			t.Errorf("a start on what a start left wrote the engine's state (%v)", err)
+		}
 	}
 	if len(said) != 1 || !strings.Contains(said[0], "_serve/") {
 		t.Errorf("said %q, want the serve configuration named once", said)

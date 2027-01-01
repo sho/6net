@@ -35,6 +35,10 @@ import (
 // the name of the current profile, that profile's one entry in the list of
 // profiles, and the node's key in the profile itself. The name is also a
 // directory's (profile-data/<id>), so it is taken only as the engine makes it.
+//
+// Beside the key the profile holds the engine's prefs, and the engine has those
+// as soon as it is made, before it is told what to start with. So by then they
+// are the ones interface mode starts with (interfacePrefs).
 
 // ErrEngineState is a start in interface mode on a state directory whose engine
 // state does not hold an identity the engine could have written, or whose
@@ -59,14 +63,22 @@ const removedNamed = 20
 // no more than that into memory.
 const maxEngineState = 16 << 20
 
+// readyEngineState readies the engine's directory for a start in interface mode
+// with opts: the node's identity and the prefs of the start, and nothing else.
+func readyEngineState(opts Options) error {
+	return identityOnly(opts.Dir, opts.AuthKey == "", interfacePrefs(opts), warnTo(opts.Warnf))
+}
+
 // identityOnly has the engine's directory dir hold this node's identity and
-// nothing else. rejoin says that the identity has to be there: the node has no
-// key to join with.
+// nothing else, with prefs for the prefs of its profile. rejoin says that the
+// identity has to be there: the node has no key to join with.
 //
-// The state file is written only where something in it has to go. Every step is
-// taken inside dir and follows no symbolic link in it, and dir is itself a
-// directory and not a link: only the engine's own is emptied.
-func identityOnly(dir string, rejoin bool, warnf func(string, ...any)) error {
+// The state file is written only where something in it has to go, or is not as
+// prefs has it, and a start whose file cannot be written then fails. That is not
+// ErrEngineState: nothing is wrong with the identity. Every step is taken inside
+// dir and follows no symbolic link in it, and dir is itself a directory and not a
+// link: only the engine's own is emptied.
+func identityOnly(dir string, rejoin bool, prefs *ipn.Prefs, warnf func(string, ...any)) error {
 	root, err := openEngineDir(dir)
 	if err != nil {
 		return err
@@ -77,7 +89,7 @@ func identityOnly(dir string, rejoin bool, warnf func(string, ...any)) error {
 	if err != nil {
 		return refusedState(dir, err)
 	}
-	identity, err := identityIn(held, rejoin)
+	identity, err := identityIn(held, rejoin, prefs)
 	if err != nil {
 		return refusedState(dir, err)
 	}
@@ -226,16 +238,15 @@ type keyBlock struct {
 	DisallowedTKAStateIDs []string
 }
 
-// identityIn is the identity in held, and nothing else of it, or a notAnIdentity.
+// identityIn is the identity in held, with want for its profile's prefs, and
+// nothing else of held, or a notAnIdentity.
 //
-// Where held has nothing beside the identity it is answered as it is. What else
-// is in the current profile is then left there, and is no reason to write the
-// file again: the start replaces all of it but the node's keys (startBackend).
-// Prefs the engine cannot read are taken out, as it would not come to a start.
+// Where held is that already it is answered as it is, and is no reason to write
+// the file again. Prefs the engine cannot read are not want.
 //
 // With no current profile there is no identity yet, and only the machine's key
 // is kept. That is a first join's; a rejoin is refused.
-func identityIn(held map[ipn.StateKey][]byte, rejoin bool) (map[ipn.StateKey][]byte, error) {
+func identityIn(held map[ipn.StateKey][]byte, rejoin bool, want *ipn.Prefs) (map[ipn.StateKey][]byte, error) {
 	identity := map[ipn.StateKey][]byte{}
 	machine, hasMachine := held[ipn.MachineKeyStateKey]
 	if hasMachine {
@@ -272,15 +283,15 @@ func identityIn(held map[ipn.StateKey][]byte, rejoin bool) (map[ipn.StateKey][]b
 		return nil, notAnIdentity{errors.New("it holds a node's profile and no machine's key")}
 	}
 
-	// The key block is kept as it is written. That the engine can read it, and
-	// that it holds a node's key, is all that is asked of it here.
-	var prefs struct{ Config json.RawMessage }
+	// The key block is kept with all that is in it. That the engine can read it,
+	// and that it holds a node's key, is all that is asked of it here.
+	var stored struct{ Config json.RawMessage }
 	var keys keyBlock
-	if err := json.Unmarshal(held[ipn.StateKey(current)], &prefs); err != nil {
+	if err := json.Unmarshal(held[ipn.StateKey(current)], &stored); err != nil {
 		return nil, notAnIdentity{fmt.Errorf("its current profile, %q, is not in the form the engine writes: %w", current, err)}
 	}
-	if len(prefs.Config) > 0 {
-		if err := json.Unmarshal(prefs.Config, &keys); err != nil {
+	if len(stored.Config) > 0 {
+		if err := json.Unmarshal(stored.Config, &keys); err != nil {
 			return nil, notAnIdentity{fmt.Errorf("the node's key in its current profile, %q, is not in the form the engine writes: %w", current, err)}
 		}
 	}
@@ -291,18 +302,56 @@ func identityIn(held map[ipn.StateKey][]byte, rejoin bool) (map[ipn.StateKey][]b
 	identity[ipn.CurrentProfileStateKey] = held[ipn.CurrentProfileStateKey]
 	identity[ipn.KnownProfilesStateKey] = held[ipn.KnownProfilesStateKey]
 	identity[ipn.StateKey(current)] = held[ipn.StateKey(current)]
-	readable := ipn.PrefsFromBytes(held[ipn.StateKey(current)], ipn.NewPrefs()) == nil
-	if len(profiles) == 1 && len(identity) == len(held) && readable {
+	same, err := holdsPrefs(held[ipn.StateKey(current)], want)
+	if err != nil {
+		return nil, err
+	}
+	if len(profiles) == 1 && len(identity) == len(held) && same {
 		return identity, nil
 	}
-	var err error
 	if identity[ipn.KnownProfilesStateKey], err = json.Marshal(map[ipn.ProfileID]*ipn.LoginProfile{ipn.ProfileID(id): profile}); err != nil {
 		return nil, err
 	}
-	if identity[ipn.StateKey(current)], err = json.Marshal(prefs); err != nil {
+	if identity[ipn.StateKey(current)], err = profileOf(want, stored.Config); err != nil {
 		return nil, err
 	}
 	return identity, nil
+}
+
+// keysIn is the name of the node's key block in a profile.
+const keysIn = "Config"
+
+// profileOf is a profile as the engine reads one: prefs, and beside them the key
+// block keys with every field and value it has, whether this program knows it or
+// not. Its bytes may differ: they are set out as encoding/json does it. prefs has
+// no key block of its own.
+func profileOf(prefs *ipn.Prefs, keys json.RawMessage) ([]byte, error) {
+	raw, err := json.Marshal(prefs)
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	fields[keysIn] = keys
+	return json.Marshal(fields)
+}
+
+// holdsPrefs says whether the prefs in profile, read as the engine reads them,
+// are want in every field the engine stores.
+func holdsPrefs(profile []byte, want *ipn.Prefs) (bool, error) {
+	got := ipn.NewPrefs()
+	if ipn.PrefsFromBytes(profile, got) != nil {
+		return false, nil
+	}
+	got.Persist = nil
+	a, err := json.Marshal(got)
+	if err != nil {
+		return false, err
+	}
+	b, err := json.Marshal(want)
+	return bytes.Equal(a, b), err
 }
 
 // isProfileID says whether id is one the engine makes.
@@ -359,7 +408,7 @@ func writeEngineState(root *os.Root, state map[ipn.StateKey][]byte) (err error) 
 }
 
 // startBackend starts lb with the prefs of interface mode in place of every
-// pref the state file holds. Of what it holds, the start keeps the node's keys.
+// pref it has. Of what the state file holds, the start keeps the node's keys.
 func startBackend(lb *ipnlocal.LocalBackend, opts Options) error {
 	return lb.Start(ipn.Options{UpdatePrefs: interfacePrefs(opts), AuthKey: opts.AuthKey})
 }

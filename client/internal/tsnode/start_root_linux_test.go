@@ -4,6 +4,8 @@ package tsnode
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -15,7 +17,9 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/overlayingress"
+	"github.com/sho/6net/client/internal/product"
 
+	"tailscale.com/ipn"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tstun"
 	"tailscale.com/tsd"
@@ -139,4 +143,48 @@ func TestAFailedStartClosesARouterThatWasNeverUp(t *testing.T) {
 	}
 	// It must return: whether with an error is the engine's.
 	t.Logf("closing it: %v", (&overlayRouter{Router: rtr, logf: t.Logf}).Close())
+}
+
+// A start in interface mode puts the engine's stored prefs right before the
+// engine is made: one that fails at making its interface, which is earlier, has
+// left the state file with the start's prefs, and with the node's key.
+func TestAFailedStartHasPutTheStoredPrefsRight(t *testing.T) {
+	if os.Geteuid() != 0 || !JoinAsked {
+		t.Skip("needs root, and OVERLAY_INGRESS_JOIN=1 on a machine that is thrown away")
+	}
+	// The filter is another test's.
+	was := installIngress
+	t.Cleanup(func() { installIngress = was })
+	installIngress = func(string, netip.Prefix, func(string, ...any)) (*overlayingress.Filter, error) {
+		return nil, errors.New("not in this test")
+	}
+	stored := ipn.NewPrefs()
+	stored.RunSSH = true
+	stored.AdvertiseRoutes = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+	opts := Options{
+		ControlURL: "http://127.0.0.1:1", Hostname: "node", Dir: t.TempDir(), Interface: true, RanOnInterface: true, Warnf: t.Logf,
+		Product: product.ProductConfig{TunName: "too-long-for-an-interface"},
+	}
+	state := anIdentity(t, "0a9f", stored)
+	writeState(t, opts.Dir, state)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	node, err := Up(ctx, opts)
+	if err == nil {
+		node.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "creating the TUN") {
+		t.Fatalf("the rig: the start ended with %v, want it to fail at making the interface", err)
+	}
+	var before, after ipn.Prefs
+	if err := errors.Join(json.Unmarshal(state["profile-0a9f"], &before), json.Unmarshal(readState(t, opts.Dir)["profile-0a9f"], &after)); err != nil {
+		t.Fatal(err)
+	}
+	if after.Persist == nil || !after.Persist.Equals(before.Persist) {
+		t.Error("the node's keys are not as they were")
+	}
+	after.Persist = nil
+	if want := interfacePrefs(opts); !after.Equals(want) {
+		t.Errorf("the state file has %s, want %s", after.Pretty(), want.Pretty())
+	}
 }
