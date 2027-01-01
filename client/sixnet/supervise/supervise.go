@@ -88,10 +88,12 @@ var (
 	// Install called again goes on from there. Until it has, the unit is the old
 	// one. The daemon it runs does not start on a directory that is the other
 	// account's, at a boot of the machine either, and root's does not start on
-	// one that is root's with something the daemon opens in it that is not. A
-	// directory that goes to the service user is root's until the client's files
-	// in it are given, and root's daemon starts on it until then. An enrollment
-	// that goes with it is not staged by then.
+	// one that is root's with something the client keeps in it that is not
+	// (sixnet.ErrStateNotRoots). A directory that goes to the service user is
+	// root's until the client's files in it are given, and root's daemon starts
+	// on it until then. An enrollment the install brings there is not staged by
+	// then. One that is staged in the directory already keeps its name
+	// throughout (Options.ReplaceIdentity).
 	//
 	// Nothing is mended: a directory that is a third account's is refused and
 	// not taken over. No option turns it off. CheckDirectories asks the same

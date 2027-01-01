@@ -104,7 +104,8 @@ func TestRealSystemdInstallKilledBeforeTheEnrollmentIsStaged(t *testing.T) {
 			if users {
 				// The stand-in for the daemon asks less than the daemon does.
 				var others *state.OtherOwnerError
-				if err := state.Exclusive(m.dir, func(*state.Store) error { return nil }); !errors.As(err, &others) {
+				err := state.ExclusiveForRoot(m.dir, "", func(*state.Store) (func(func()), error) { return nil, nil })
+				if !errors.As(err, &others) || !errors.Is(err, state.ErrStateNotRoots) {
 					t.Errorf("root's daemon gets %v, want it refused the service user's directory", err)
 				}
 			} else {

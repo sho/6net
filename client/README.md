@@ -1701,11 +1701,14 @@ the unit as they were, and starts the service again if it stopped it. One that
 fails after that leaves the service stopped and takes back nothing it gave, and
 the same install run again goes on from there. Until then the unit is the old
 one. The daemon it runs does not start on a directory that is the other
-account's, at a boot of the machine either, and root's does not start on one that
-is root's with a file in it that the daemon opens and that is not. A directory
-that goes to the service user is root's until the client's files in it are given,
-and root's daemon starts on it until then. An enrollment that goes with it is not
-staged by then, so that daemon does not join with it.
+account's, at a boot of the machine either. Root's does not start on one that is
+root's either, where one of the client's own files in it, or anything under
+`tailscale`, is not: it asks that at its start, as said below. A directory that
+goes to the service user is root's until the client's files in it are given, and
+root's daemon starts on it until then. An enrollment the install brings there is
+not staged by then, so that daemon does not join with it. One that is staged in
+the directory already keeps its name throughout, and that daemon can join with
+it.
 
 A state directory the install makes has mode 0711 whatever the umask. One that
 is there keeps its mode, except that an install that stages an enrollment in it
@@ -4260,7 +4263,7 @@ was killed:
 | Part of the discard | `node.json` without the rest. | Stopped. | Refused by the head. | The same command with `ReplaceIdentity` discards the rest and goes on. Without it, the refusal names a node that is half gone. |
 | The discard, before staging | Neither an identity nor an enrollment. | Stopped. | Ends at once with 2, and is not started again. | The same command stages. A plain install refuses a machine that is not enrolled. |
 | Staging, for a daemon that runs as root | The enrollment, and its copy where it came from. | Stopped. | Joins, where the unit that was there runs it as root. The service user's cannot open the directory, and is restarted every two seconds. | Any install gives root the rest and starts the service. |
-| Writing the enrollment for the service user's daemon, before the directory is that account's | No identity, and the enrollment under a name no daemon reads. What was on offer is still where it came from. | Stopped. | Joins on nothing. | The same command removes that file, stages the enrollment and goes on. A plain install refuses a machine that is not enrolled. |
+| Writing the enrollment for the service user's daemon, before the directory is that account's | No identity, and the enrollment under a name no daemon reads. What was on offer is still where it came from. | Stopped. | Joins on nothing, or with an enrollment that was staged in that directory before the install. | The same command removes that file, stages the enrollment and goes on. A plain install refuses a machine that is not enrolled. |
 | The hand-over, before the enrollment is cleared from where it came | The enrollment, and its copy where it came from. | Stopped. | Joins, by the unit that was there. | The same command stages the same one again, while no daemon has joined on it. After one has, the copy is spent: see above. |
 | The unit is written, before the start | The enrollment. | Stopped. | Joins, if in time. | A plain install starts the service. |
 

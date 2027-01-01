@@ -100,8 +100,9 @@ func TestRootGivesTheLockFileAfterTheDirectory(t *testing.T) {
 	m.next(t)
 }
 
-// takes is what state.Exclusive, which a daemon takes its directory by, answers
-// the account.
+// takes is what a daemon that runs as the account is answered as it takes its
+// directory: root's, which has an interface, by state.ExclusiveForRoot, and the
+// service user's by state.Exclusive.
 func takes(t *testing.T, uid int, dir string) error {
 	t.Helper()
 	answer := make(chan error)
@@ -111,6 +112,10 @@ func takes(t *testing.T, uid int, dir string) error {
 		runtime.LockOSThread()
 		if _, _, errno := unix.RawSyscall(unix.SYS_SETRESUID, ^uintptr(0), uintptr(uid), ^uintptr(0)); errno != 0 {
 			answer <- fmt.Errorf("becoming uid %d: %w", uid, errno)
+			return
+		}
+		if uid == 0 {
+			answer <- state.ExclusiveForRoot(dir, "", func(*state.Store) (func(func()), error) { return nil, nil })
 			return
 		}
 		answer <- state.Exclusive(dir, func(*state.Store) error { return nil })
@@ -155,7 +160,6 @@ func TestRootRefusesTheOldDaemonADirectoryThatWasGiven(t *testing.T) {
 // user's already is one an install ended part of the way through giving. Root's
 // daemon does not start on it.
 func TestRootRefusesItsDaemonADirectoryThatWasGivenInPart(t *testing.T) {
-	t.Skip("switched on with #344, which has a daemon ask as it starts whether everything of its own in the directory is root's")
 	m := rootsChange(t, changesBack)
 	m.runner.letGo()
 	given := 0
@@ -173,8 +177,8 @@ func TestRootRefusesItsDaemonADirectoryThatWasGivenInPart(t *testing.T) {
 	if got := owner(t, m.opts.StateDir); got != [2]uint32{0, 0} {
 		t.Fatalf("the directory is %v's: the test set up something else", got)
 	}
-	if err := takes(t, 0, m.opts.StateDir); err == nil {
-		t.Error("root's daemon takes it")
+	if err := takes(t, 0, m.opts.StateDir); !errors.Is(err, state.ErrStateNotRoots) {
+		t.Errorf("root's daemon gets %v, want %v", err, state.ErrStateNotRoots)
 	}
 }
 

@@ -154,6 +154,8 @@ func mkStateDir(dir string) error {
 	case err != nil:
 		return err
 	}
+	// By no link: whoever can write above may have put one there since. No test
+	// holds this, since none comes between the two calls.
 	made, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return err

@@ -158,6 +158,12 @@ type Options struct {
 	// (WouldReplaceError), because choosing between two identities on an
 	// operator's behalf means ending one of them. A program that calls Install
 	// gives it whatever spelling it likes, or none: `6net install` has none.
+	//
+	// The new material can be the enrollment that is staged in the state
+	// directory already. That one keeps its name throughout, also where the
+	// directory goes to the service user: root's daemon, where it starts on the
+	// directory after the identity is discarded and before the client's files
+	// are given, joins with it.
 	ReplaceIdentity bool
 	// Interface installs the daemon to run with a real network interface —
 	// `--interface`, for a person's machine. The daemon then runs as root on
