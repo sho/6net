@@ -2672,6 +2672,8 @@ first config it receives. So does one that an install [changed to run as
 root](#what-root-keeps-of-the-service-users-directory), however it joined. The
 origin of that first config is adopted unchecked: there is nothing kept to
 compare it with, and a config that names another is refused only from then on.
+Until a device holds one, `6net leave` removes nothing and says that the machine
+has not been told yet where to leave.
 `6net leave` sends the device's credential there, so nothing a device is told
 later may change it. For a device that joined with
 `6net login` that origin is the accounts service, which passes the request on

@@ -57,8 +57,12 @@ func withdrawalOf(store identity) (*withdrawal, error) {
 	if err != nil {
 		return nil, errors.New("Couldn't read this machine's saved connection details. Nothing was removed. Check file permissions and run leave again.")
 	}
-	if node.NodeID == "" || node.Origin == "" {
+	if node.NodeID == "" {
 		return nil, errors.New("This machine's saved connection details are incomplete. Nothing was removed. Restore its original connection details, then run leave again. If they cannot be restored, ask an admin to remove this machine in control.")
+	}
+	if node.Origin == "" {
+		// The daemon takes one from its first configuration (state.Store.RecordOrigin).
+		return nil, errors.New("This machine has not been told yet where to leave. It is told with its first configuration. Nothing was removed. Start the 6net service if it is not running, and run leave again in a minute. If it says this again, ask an admin to remove this machine in control.")
 	}
 	base, err := origin.Normalize(node.Origin)
 	if err != nil {
