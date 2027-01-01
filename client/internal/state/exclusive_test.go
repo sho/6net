@@ -482,6 +482,10 @@ func TestADirectoryHeldPastTheEndIsLetGoOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The umask may make it one that its group can write in, which is refused.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	ours := func(what string, err error) {
 		t.Helper()
 		if !errors.Is(err, ErrBusy) || !strings.Contains(err.Error(), "this same program") {
