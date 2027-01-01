@@ -93,6 +93,8 @@ func TestADaemonKeepsTheVariablesItKnows(t *testing.T) {
 			want = append(want, name+"="+value)
 		}
 	}
+	// Out of order, since what it names is sorted.
+	slices.Reverse(given)
 	given = append(given, "PATH=/somebody/elses:/usr/bin", "SIXNET_ANY=own", "LANG=de_DE.UTF-8", "LANGUAGE=de", "LC_ALL=de_DE.UTF-8", "LC_MESSAGES=de_DE.UTF-8", "=nameless", "no value")
 	slices.Sort(want)
 

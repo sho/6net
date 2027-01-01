@@ -49,7 +49,8 @@ var keptVariables = []string{
 // engine holds as a number or asks once as it is loaded: TS_DEBUG_MAP,
 // TS_DEBUG_MAGICSOCK_RING_BUFFER_MAX_SIZE_BYTES, TS_DEBUG_FILTER_RATE_LIMIT_LOGS
 // and TS_DEBUG_NETSTACK_LEAK_MODE, and NLDEBUG of the netlink library, which are
-// about what is logged and what is kept for debugging.
+// about what is logged and what is kept for debugging, and TS_DEBUG_CONTROL_FLAGS,
+// whose words the engine sends the control plane with each request for the map.
 //
 // It is for a program whose whole job from here on is the daemon, and is called
 // before anything else can be reading the environment. Like sysenv.Fix, it is not put back.

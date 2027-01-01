@@ -286,6 +286,17 @@ func TestADaemonInInterfaceModeRunsInAnEnvironmentOfItsOwn(t *testing.T) {
 			t.Errorf("%q said %q, want %d lines with %s", tc.args, said, wanted, named)
 		}
 	}
+
+	// With nothing to drop there is nothing to say.
+	setEnvironment(system)
+	var output bytes.Buffer
+	args := []string{"serve", "--state-dir", filepath.Join(t.TempDir(), "state")}
+	if err := command(t.Context(), args, nil, &output, &output, func(sixnet.Service) error { return nil }, defaultAccountDeps(&output)); err != nil {
+		t.Fatalf("%q: %v %s", args, err, &output)
+	}
+	if said := output.String(); strings.Contains(said, "Not kept") {
+		t.Errorf("with nothing to drop it said %q", said)
+	}
 }
 
 // A join on a device that is on 6net already runs no node, and changes nothing.

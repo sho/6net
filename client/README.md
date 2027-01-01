@@ -1270,8 +1270,9 @@ In interface mode `6net serve`, `6net daemon` and a `6net join` that goes on to
 run settle their own environment before the node starts, whatever the supervisor
 or a shell gave them. `PATH` is those same five directories, and every command
 they run is found there. `LC_ALL` is `C`. Of the rest they keep these. The
-commands are given no others but `TS_NO_LOGS_NO_SUPPORT`, by which the daemon
-itself keeps the engine's logs on the machine:
+commands are given no others but two the daemon sets itself:
+`TS_NO_LOGS_NO_SUPPORT`, which keeps the engine's logs on the machine, and, until
+the node is up, `TS_LOGS_DIR`, which is its state directory:
 
 | Variable | What it is for |
 |---|---|
@@ -1284,8 +1285,9 @@ itself keeps the engine's logs on the machine:
 
 The log names the variables that were there and are not kept, once, without what
 they held. The engine's own (`TS_*`) are among them, and are taken back in the
-engine too, but for a few that it has read before the program begins and that only
-change what it logs and keeps for debugging. In userspace mode the environment is
+engine too, but for a few that it has read before the program begins. Those only
+change what it logs and keeps for debugging, and (`TS_DEBUG_CONTROL_FLAGS`) the
+debugging words it sends the control plane. In userspace mode the environment is
 what the daemon was started with. A program that embeds the client sets `PATH` with
 `sixnet.UseSystemPath()` before it runs a node in interface mode, and what else
 is in its environment is its own to see to.
