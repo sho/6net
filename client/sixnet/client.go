@@ -34,6 +34,17 @@ type Lifecycle = serve.Lifecycle
 type Binding = serve.Binding
 type Gateway = config.Gateway
 type Status = status.Snapshot
+
+// EnrollmentsStatus is whether a daemon takes the enrollments that a command here
+// leaves for it (Status.Enrollments).
+type EnrollmentsStatus = state.EnrollmentsStatus
+
+// The reasons in an EnrollmentsStatus.
+const (
+	EnrollmentsLeftOver     = state.EnrollmentsLeftOver
+	EnrollmentsNotAnnounced = state.EnrollmentsNotAnnounced
+)
+
 type StatusState = status.State
 type Enrollment = state.Enrollment
 type ForwardSpec = forward.Spec
@@ -496,16 +507,25 @@ func (c Client) held(ctx context.Context, store *state.Store, proxy socks.Spec, 
 	// goes before this one says that it takes them, so that what a command
 	// leaves from then on, while the node is still coming up too, is there for
 	// the watcher to present.
-	attach.Watcher{Store: store, Log: c.Log}.DiscardWaiting()
+	// One that cannot be taken away is not presented either, and the daemon
+	// takes none until it is started again.
+	gone := attach.Watcher{Store: store, Log: c.Log}.DiscardWaiting()
 	// This is the program that takes an enrolment a command leaves in
 	// the directory (attach.Watcher, once the node is up), and it says
 	// so for as long as it holds the directory: a command leaves one
 	// only for a program that does (state.Store.LockWatch). Not being
 	// able to say it stops nothing here. A command then leaves nothing
-	// and says why.
-	if release, err := store.LockWatch(); err == nil {
+	// and says why, and so does this daemon's status.
+	var enrollments *state.EnrollmentsStatus
+	if !gone {
+		enrollments = &state.EnrollmentsStatus{Reason: state.EnrollmentsLeftOver}
+		if c.Log != nil {
+			c.Log("this daemon takes no enrolment that a command leaves for it until it is started again: what was left in %s before its start could not be taken away. Remove that file, and start the daemon again",
+				filepath.Join(c.store().Dir, "attach.json"))
+		}
+	} else if release, err := store.LockWatch(); err == nil {
 		defer release()
-	} else if c.Log != nil {
+	} else if enrollments = (&state.EnrollmentsStatus{Reason: state.EnrollmentsNotAnnounced}); c.Log != nil {
 		c.Log("this daemon cannot say that it takes enrolments, so a command that adds this device to an organisation will leave it none while it runs: %v", err)
 	}
 	if _, err := store.LoadNode(); state.IsNotEnrolled(err) {
@@ -531,6 +551,7 @@ func (c Client) held(ctx context.Context, store *state.Store, proxy socks.Spec, 
 		Forward:       c.Forward,
 		Socks5:        proxy,
 		ForwardShares: c.ForwardShares,
+		Enrollments:   enrollments,
 	}
 	opts.LeaveWithdrawnOpen = c.LeaveWithdrawnOpen
 	opts.RequireIngressFilter = c.RequireIngressFilter

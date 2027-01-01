@@ -2496,6 +2496,8 @@ The one given (https://control.example) is not used.`
   after that time, or with one that claims a longer wait than any command has
   (five minutes). A daemon that starts discards, unused, one that was left
   for an earlier daemon, and a command still waiting is told to try again.
+  Where it cannot take that one away it runs all the same and
+  [takes none](#a-daemon-that-takes-no-enrollments) until it is started again.
   One left from then on, while the daemon's node is still coming up, it
   presents once the node is up. Where the node comes up late in the
   command's wait, the daemon may still be presenting the enrollment when that
@@ -2650,6 +2652,27 @@ words:
 A program that reads `state` must treat a value it does not know as a daemon
 that is not running normally. A later client can add one, as this one adds
 `stopped`.
+
+<a id="a-daemon-that-takes-no-enrollments"></a>
+**A daemon that takes no enrollments says so.** While it runs, `status.json` and
+`6net status --json` have
+
+    "enrollments": {"taken": false, "reason": "left_over"}
+
+- `"reason": "left_over"` is a daemon that found an enrollment left from before
+  its start and could not take it away. Its log has the error and names the
+  file, and so does `6net status`: remove `attach.json` from the state
+  directory, then restart the daemon.
+- `"reason": "not_announced"` is a daemon that could not tell commands that it
+  takes enrollments. Its log has the error.
+
+A `6net join` or `6net login` that would add the device to another organization
+then leaves it none and exits 75, as with any program that takes none, and the
+enrollment is not spent. Everything else the daemon does goes on. A later client
+can add a reason. Where there is no `enrollments`, nothing is said: the daemon may
+take them, may be from before this, or may not have written a status yet. A
+daemon that has stopped has none in `6net status --json`. It is not about the
+enrollment that `6net join --stage` leaves for a first start.
 
 **A daemon that stops says so.** The last thing it does with the state
 directory is add its last word to `status.json`:

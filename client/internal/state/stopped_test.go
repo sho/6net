@@ -471,3 +471,45 @@ func TestTheWordAloneNamesNoOrganization(t *testing.T) {
 		t.Fatalf("status = %+v, %v; want nothing but the word", got, err)
 	}
 }
+
+// That a daemon takes no enrollments is that daemon's, and goes with a start:
+// with its last word, and where it was killed and left none. Nothing else in the
+// file changes, and the last word itself leaves it there.
+func TestAStartTakesOutThatTheDaemonBeforeTookNoEnrollments(t *testing.T) {
+	at := time.Now().UTC().Truncate(time.Second)
+	for name, stopped := range map[string]bool{"it stopped": true, "it was killed": false} {
+		t.Run(name, func(t *testing.T) {
+			store := joinedStore(t)
+			if err := store.SaveStatus(running(at)); err != nil {
+				t.Fatal(err)
+			}
+			want := onDisk(t, store)
+			if _, there := want["enrollments"]; there {
+				t.Fatalf("a daemon that says nothing of enrollments wrote %s", want["enrollments"])
+			}
+
+			without := running(at)
+			without.Enrollments = &EnrollmentsStatus{Reason: EnrollmentsLeftOver}
+			if err := store.SaveStatus(without); err != nil {
+				t.Fatal(err)
+			}
+			if stopped {
+				if err := store.MarkStopped("0.3.5", Stopped{At: at, Reason: StoppedAsked}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var wire map[string]any
+			if err := json.Unmarshal(onDisk(t, store)["enrollments"], &wire); err != nil ||
+				!reflect.DeepEqual(wire, map[string]any{"taken": false, "reason": "left_over"}) {
+				t.Fatalf("status.json has %v, %v", wire, err)
+			}
+
+			if err := store.ClearStopped(); err != nil {
+				t.Fatal(err)
+			}
+			if got := onDisk(t, store); !reflect.DeepEqual(got, want) {
+				t.Errorf("after a start the file is %s, want %s", got, want)
+			}
+		})
+	}
+}

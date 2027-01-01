@@ -41,6 +41,26 @@ type Watcher struct {
 	Ticks <-chan time.Time
 	// Now is the clock. Nil is time.Now.
 	Now func() time.Time
+
+	// What the last look and the last sweep could not do, where the watcher
+	// runs: each is said once, and again when it is something else.
+	taking, sweeping *failing
+}
+
+// failing is the error something goes on ending with.
+type failing struct{ said string }
+
+func (w Watcher) failed(f *failing, err error) {
+	now := ""
+	if err != nil {
+		now = err.Error()
+	}
+	if err != nil && (f == nil || f.said != now) {
+		w.logf("attach: %v", err)
+	}
+	if f != nil {
+		f.said = now
+	}
 }
 
 func (w Watcher) logf(format string, args ...any) {
@@ -63,11 +83,10 @@ func (w Watcher) Run(ctx context.Context) {
 	if w.Store == nil {
 		return
 	}
+	w.taking, w.sweeping = new(failing), new(failing)
 	// What a daemon that stopped between taking and deleting left. Whether it
 	// was presented is not known, and it is not presented again.
-	if err := w.Store.DiscardStaleAttach(); err != nil {
-		w.logf("attach: %v", err)
-	}
+	w.failed(w.sweeping, w.Store.DiscardStaleAttach())
 
 	ticks := w.Ticks
 	if ticks == nil {
@@ -86,9 +105,7 @@ func (w Watcher) Run(ctx context.Context) {
 			w.Once(ctx)
 			if time.Since(swept) >= sweepEvery {
 				swept = time.Now()
-				if err := w.Store.DiscardStaleAttach(); err != nil {
-					w.logf("attach: %v", err)
-				}
+				w.failed(w.sweeping, w.Store.DiscardStaleAttach())
 			}
 		}
 	}
@@ -105,9 +122,8 @@ func (w Watcher) RunWithNoPlace(ctx context.Context) {
 	if w.Store == nil {
 		return
 	}
-	if err := w.Store.DiscardStaleAttach(); err != nil {
-		w.logf("attach: %v", err)
-	}
+	w.taking, w.sweeping = new(failing), new(failing)
+	w.failed(w.sweeping, w.Store.DiscardStaleAttach())
 	w.discard(reasonNoPlace)
 
 	ticks := w.Ticks
@@ -125,9 +141,7 @@ func (w Watcher) RunWithNoPlace(ctx context.Context) {
 			w.discard(reasonNoPlace)
 			if time.Since(swept) >= sweepEvery {
 				swept = time.Now()
-				if err := w.Store.DiscardStaleAttach(); err != nil {
-					w.logf("attach: %v", err)
-				}
+				w.failed(w.sweeping, w.Store.DiscardStaleAttach())
 			}
 		}
 	}
@@ -141,22 +155,26 @@ func (w Watcher) RunWithNoPlace(ctx context.Context) {
 // it takes handoffs (state.Store.LockWatch), which is what tells the two
 // apart: a command leaves nothing for this daemon before that. HTTP and BaseURL
 // are not used.
-func (w Watcher) DiscardWaiting() {
+//
+// It answers whether nothing waits any more. Where something does, or that cannot
+// be told, the program does not say that it takes handoffs and runs no Watcher:
+// what waits would be taken for one that was left for it.
+func (w Watcher) DiscardWaiting() (gone bool) {
 	if w.Store == nil {
-		return
+		return true
 	}
 	w.discard(reasonDaemonStarted)
+	waiting, err := w.Store.AttachWaiting()
+	w.failed(nil, err)
+	return err == nil && !waiting
 }
 
 // discard takes the waiting handoff, if there is one, presents nothing, and
 // writes down why.
 func (w Watcher) discard(reason string) {
 	request, found, err := w.Store.TakeAttach()
-	if err != nil {
-		w.logf("attach: %v", err)
-		return
-	}
-	if !found {
+	w.failed(w.taking, err)
+	if err != nil || !found {
 		return
 	}
 	nonce := request.Enrollment.Nonce
@@ -180,11 +198,8 @@ const sweepEvery = time.Minute
 // Once takes the waiting handoff, if there is one, and sees it through.
 func (w Watcher) Once(ctx context.Context) {
 	request, found, err := w.Store.TakeAttach()
-	if err != nil {
-		w.logf("attach: %v", err)
-		return
-	}
-	if !found {
+	w.failed(w.taking, err)
+	if err != nil || !found {
 		return
 	}
 
