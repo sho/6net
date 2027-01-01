@@ -49,7 +49,7 @@ func TestUninstallCleansUpWithTheRunningBuildAndNoOther(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const replaced = "the system's resolver configuration was not restored: the file this program was started from has been replaced since"
+	const replaced = "the system's resolver configuration was not restored: the copy made of this program could not be confirmed as the build that is running (codesign: "
 	for _, tc := range []struct {
 		name   string
 		become func(program string, another []byte) error
@@ -114,7 +114,7 @@ func TestUninstallCleansUpWithTheRunningBuildAndNoOther(t *testing.T) {
 			}
 			_, as, ran := strings.Cut(string(out), cleanedUpAs)
 			if runtime.GOOS == "darwin" && tc.mac != "" {
-				if err == nil || ran || !strings.Contains(string(out), tc.mac) || !strings.Contains(string(out), "`sudo 6net cleanup --interface`") || strings.Contains(string(out), "not a ResolverError") {
+				if err == nil || ran || !strings.Contains(string(out), tc.mac) || strings.Contains(string(out), "`sudo 6net cleanup --interface`") == (tc.mac == replaced) || strings.Contains(string(out), "not a ResolverError") {
 					t.Fatalf("the uninstall ended with %v:\n%s", err, out)
 				}
 				return
@@ -123,8 +123,8 @@ func TestUninstallCleansUpWithTheRunningBuildAndNoOther(t *testing.T) {
 				t.Fatalf("the uninstall ended with %v, and did not clean up with the running build:\n%s", err, out)
 			}
 			if as, _, _ = strings.Cut(as, "\n"); runtime.GOOS == "darwin" {
-				if as == program || filepath.Base(as) != "6net" {
-					t.Errorf("the cleanup was started as %s, want a copy by the program's name", as)
+				if !strings.HasPrefix(as, "/private/tmp/6net-") || filepath.Base(as) != "6net" {
+					t.Errorf("the cleanup was started as %s, want a copy by the program's name under /private/tmp, whatever TMPDIR says", as)
 				}
 				if _, err := os.Lstat(filepath.Dir(as)); !os.IsNotExist(err) {
 					t.Errorf("the copy at %s was not removed: %v", as, err)
@@ -134,19 +134,66 @@ func TestUninstallCleansUpWithTheRunningBuildAndNoOther(t *testing.T) {
 	}
 }
 
-// A file that was replaced is named as the reason, and as not having been run.
-func TestUninstallSaysWhenItsOwnFileWasReplaced(t *testing.T) {
+// A copy that was not confirmed is not run, and nobody is sent to the file it
+// was made of.
+func TestUninstallSaysWhenItsCopyWasNotConfirmed(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "state")
 	unitFor(t, "darwin", root, dir)
 	var out bytes.Buffer
 	service := serviceOn(dir)
 	service.Output = &out
-	service.self = func() (string, error) { return "", thisbuild.ErrReplaced }
+	service.Executable = func() (string, error) { return "", thisbuild.ErrUnconfirmed }
 	err := service.uninstall(t.Context(), "darwin", root, 0, &ranCommands{})
 	var resolver *ResolverError
-	const want = "the installed service was stopped and removed, and the system's resolver configuration was not restored: the file this program was started from has been replaced since, and what is there now was not run. Run `sudo 6net cleanup --interface` to restore it"
+	const want = "the installed service was stopped and removed, and the system's resolver configuration was not restored: the copy made of this program could not be confirmed as the build that is running, and it was not run. A program that is a universal binary, or the main executable of an app bundle, has to name its file (Service.Executable). To restore it, install `6net` again from a source you trust, and run its `cleanup --interface` as root"
 	if !errors.As(err, &resolver) || err.Error() != want {
 		t.Errorf("uninstall = %v\nwant %s", err, want)
+	}
+}
+
+// A program that names its file has it used for the install and for the
+// cleanup, by every way the service is asked about a directory.
+func TestAServiceUsesTheProgramThatWasNamed(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "state")
+	unitFor(t, "darwin", root, dir)
+	program := filepath.Join(root, "theirs")
+	if err := os.WriteFile(program, []byte("#!/bin/sh\necho \"$0 $*\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	held, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	service := serviceOn(dir)
+	service.Output = &out
+	service.Executable = func() (string, error) { return program, nil }
+	service = service.On(held)
+	opts := service.installing(service.Product.Resolve(), "/usr/local/bin/6net")
+	if opts.Executable == nil {
+		t.Error("the install is not told of the program")
+	} else if got, err := opts.Executable(); err != nil || got != program {
+		t.Errorf("the install is told of %s (%v), want %s", got, err, program)
+	}
+	if err := service.uninstall(t.Context(), "darwin", root, 0, &ranCommands{}); err != nil {
+		t.Fatalf("uninstall = %v", err)
+	}
+	if want := program + " cleanup --interface\n"; !strings.Contains(out.String(), want) {
+		t.Errorf("the uninstall said %q, want it to have run %q", out.String(), want)
+	}
+
+	// A bare name is not looked for in the caller's PATH.
+	t.Setenv("PATH", root)
+	unitFor(t, "darwin", root, dir)
+	out.Reset()
+	service.Executable = func() (string, error) { return "theirs", nil }
+	var resolver *ResolverError
+	if err := service.uninstall(t.Context(), "darwin", root, 0, &ranCommands{}); !errors.As(err, &resolver) || strings.Contains(out.String(), "cleanup --interface\n") {
+		t.Errorf("uninstall by a program named without its directory = %v\n%s", err, out.String())
 	}
 }

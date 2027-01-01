@@ -15,11 +15,10 @@ import (
 	"github.com/sho/6net/client/internal/sysenv"
 )
 
-const (
-	codesign = "/usr/bin/codesign"
-	// codesignTime is far more than a check of one program takes.
-	codesignTime = time.Minute
-)
+const codesign = "/usr/bin/codesign"
+
+// codesignTime is far more than a check of one program takes.
+var codesignTime = time.Minute
 
 // Running is the build this process is running.
 //
@@ -83,13 +82,10 @@ func hasCodeHash(ctx context.Context, codesign string, hash [20]byte, path strin
 	}
 	said := strings.Join(strings.Fields(strings.ReplaceAll(string(out), path+": ", "")), " ")
 	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		switch exit.ExitCode() {
-		case 3: // whole, and another program
-			return ErrReplaced
-		case 1: // not whole, or not signed
-			return fmt.Errorf("%w (codesign: %s)", ErrReplaced, said)
-		}
+	if errors.As(err, &exit) && (exit.ExitCode() == 1 || exit.ExitCode() == 3) {
+		// 3 is a program that is whole and has another hash. 1 is every
+		// other no, and says which.
+		return fmt.Errorf("%w (codesign: %s)", ErrUnconfirmed, said)
 	}
 	if ctx.Err() != nil {
 		err = ctx.Err()

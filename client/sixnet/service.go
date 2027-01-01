@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -34,6 +35,14 @@ type Service struct {
 	// (Client.AllowUnfilteredInterface). With RequireIngressFilter the
 	// install is refused.
 	AllowUnfilteredInterface bool
+	// Executable answers where the program is that Install places or names in
+	// the unit (supervise.Options.Executable), and whose `cleanup
+	// --interface` an uninstall of an interface service runs at its end. Empty
+	// means the build that is running. On macOS that is told by the code
+	// signature, for a program built for one architecture that is not the
+	// main executable of an app bundle. Another kind of program names its
+	// file here, by an absolute path, and its cleanup is run from where it is.
+	Executable func() (string, error)
 
 	// show and property stand in for the machine's systemd, in a test whose
 	// unit is a file under a directory of its own (supervise.Options.Show).
@@ -48,9 +57,6 @@ type Service struct {
 	// cleanup stands in for the resolver cleanup after an uninstall, which
 	// is this machine's resolver and no test's to restore.
 	cleanup func() error
-	// self stands in for the program that is running (thisbuild.Program):
-	// the one whose `cleanup --interface` that cleanup is run as.
-	self func() (string, error)
 
 	// held is the state directory a leave holds open, as the system knows
 	// it, and absent is a leave whose directory was not there (Of). With
@@ -364,11 +370,15 @@ func (s Service) Install(ctx context.Context, placeBinary string) error {
 		return err
 	}
 	p := s.Product.Resolve()
+	return supervise.Install(ctx, s.installing(p, placeBinary), supervise.Exec{Stderr: s.Output})
+}
+
+// installing is the install of this service.
+func (s Service) installing(p ProductConfig, placeBinary string) supervise.Options {
 	// Accept only the explicitly staged identity. Never import environment
 	// enrollment or the invoking user's files into a privileged daemon.
-	opts := supervise.Options{Product: p, Interface: true, PlaceBinary: placeBinary, SourceStateDir: p.StateDir, Out: s.Output, LookupEnv: func(string) (string, bool) { return "", false },
-		RequireIngressFilter: s.RequireIngressFilter, AllowUnfilteredInterface: s.AllowUnfilteredInterface}
-	return supervise.Install(ctx, opts, supervise.Exec{Stderr: s.Output})
+	return supervise.Options{Product: p, Interface: true, PlaceBinary: placeBinary, SourceStateDir: p.StateDir, Out: s.Output, LookupEnv: func(string) (string, bool) { return "", false },
+		RequireIngressFilter: s.RequireIngressFilter, AllowUnfilteredInterface: s.AllowUnfilteredInterface, Executable: s.Executable}
 }
 
 func (s Service) Uninstall(ctx context.Context) error {
@@ -438,7 +448,12 @@ type ResolverError struct {
 }
 
 func (e *ResolverError) Error() string {
-	return fmt.Sprintf("the installed service was stopped and removed, and the system's resolver configuration was not restored: %v. Run `sudo %s cleanup --interface` to restore it", e.Err, e.Product)
+	restore := fmt.Sprintf("Run `sudo %s cleanup --interface` to restore it", e.Product)
+	if errors.Is(e.Err, thisbuild.ErrUnconfirmed) {
+		// That command may be the file that was not confirmed.
+		restore = fmt.Sprintf("To restore it, install `%s` again from a source you trust, and run its `cleanup --interface` as root", e.Product)
+	}
+	return fmt.Sprintf("the installed service was stopped and removed, and the system's resolver configuration was not restored: %v. %s", e.Err, restore)
 }
 func (e *ResolverError) Unwrap() error { return e.Err }
 
@@ -459,7 +474,8 @@ func (e *ResolverError) Unwrap() error { return e.Err }
 // The command is the one the unit's ExecStopPost names, which every program
 // that installs an interface service therefore has, and it is this program
 // that is run: the build that is running, and not whatever is at the path it
-// was started from by now (thisbuild.Program).
+// was started from by now (thisbuild.Program). A program that names its file
+// (Executable) is run from there.
 //
 // One that is not that build, that cannot be started, or that fails, is a
 // ResolverError.
@@ -473,8 +489,8 @@ func (s Service) cleanUpApart(ctx context.Context) error {
 	defer done()
 	name := s.Product.Resolve().Name
 	program, remove, err := s.program(own, name)
-	if errors.Is(err, thisbuild.ErrReplaced) {
-		return &ResolverError{Product: name, Err: fmt.Errorf("%w, and what is there now was not run", err)}
+	if errors.Is(err, thisbuild.ErrUnconfirmed) {
+		return &ResolverError{Product: name, Err: fmt.Errorf("%w, and it was not run. A program that is a universal binary, or the main executable of an app bundle, has to name its file (Service.Executable)", err)}
 	}
 	if err != nil {
 		return &ResolverError{Product: name, Err: fmt.Errorf("this program could not find itself to run its cleanup: %w", err)}
@@ -492,8 +508,12 @@ func (s Service) cleanUpApart(ctx context.Context) error {
 
 // program is what cleanUpApart starts, and what to call once it has ended.
 func (s Service) program(ctx context.Context, name string) (program string, done func(), err error) {
-	if s.self != nil {
-		program, err = s.self()
+	if s.Executable != nil {
+		program, err = s.Executable()
+		if err == nil && !filepath.IsAbs(program) {
+			// A bare name would be looked for in the caller's PATH.
+			err = fmt.Errorf("Service.Executable answers %q, which is not an absolute path", program)
+		}
 		return program, func() {}, err
 	}
 	out := s.Output

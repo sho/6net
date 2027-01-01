@@ -65,7 +65,7 @@ func TestUninstallRunsTheResolverCleanupApartWithItsOwnEnvironment(t *testing.T)
 	var out strings.Builder
 	service := serviceOn(dir)
 	service.Output = &out
-	service.self = func() (string, error) { return program, nil }
+	service.Executable = func() (string, error) { return program, nil }
 	if err := service.uninstall(t.Context(), "linux", root, 0, &ranCommands{}); err != nil {
 		t.Fatalf("uninstall = %v\n%s", err, out.String())
 	}
@@ -111,7 +111,7 @@ func TestUninstallRunsTheResolverCleanupApartWithItsOwnEnvironment(t *testing.T)
 	}
 	// And a program that cannot find itself.
 	unitFor(t, "linux", root, dir)
-	service.self = func() (string, error) { return "", os.ErrNotExist }
+	service.Executable = func() (string, error) { return "", os.ErrNotExist }
 	if err := service.uninstall(t.Context(), "linux", root, 0, &ranCommands{}); !errors.As(err, &resolver) || !strings.Contains(err.Error(), "could not find itself") {
 		t.Errorf("uninstall by a program that cannot find itself = %v", err)
 	}
@@ -120,7 +120,7 @@ func TestUninstallRunsTheResolverCleanupApartWithItsOwnEnvironment(t *testing.T)
 	}
 	// And one whose file is gone by then.
 	unitFor(t, "linux", root, dir)
-	service.self = func() (string, error) { return filepath.Join(t.TempDir(), "removed"), nil }
+	service.Executable = func() (string, error) { return filepath.Join(t.TempDir(), "removed"), nil }
 	if err := service.uninstall(t.Context(), "linux", root, 0, &ranCommands{}); !errors.As(err, &resolver) || !strings.Contains(err.Error(), "`sudo 6net cleanup --interface`") {
 		t.Errorf("uninstall by a program whose file is gone = %v", err)
 	}

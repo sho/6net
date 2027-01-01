@@ -17,9 +17,11 @@ import (
 )
 
 var (
-	// ErrReplaced is a copy that is not the build that is running: the file
-	// it was read from is not the one this process was started from.
-	ErrReplaced = errors.New("the file this program was started from has been replaced since")
+	// ErrUnconfirmed is a copy that was asked about and not confirmed. The
+	// file it was read from is not the one this process was started from any
+	// more, or the program is of a kind that no copy of can be confirmed: a
+	// universal binary, or the main executable of an app bundle.
+	ErrUnconfirmed = errors.New("the copy made of this program could not be confirmed as the build that is running")
 	// ErrUnsigned is a copy nobody can answer for, because the build that is
 	// running has no code signature to know it by. Only macOS on Intel runs
 	// such a build.
@@ -32,7 +34,7 @@ type Build struct {
 	File *os.File
 	// Confirm answers for a copy that was made of File, at a path that
 	// nobody but this process's user can change: nil when it is the build it
-	// should be, ErrReplaced when it is not, ErrUnsigned when there is no
+	// should be, ErrUnconfirmed when that is not so, ErrUnsigned when there is no
 	// telling, and another error when the question could not be asked.
 	Confirm func(ctx context.Context, copied string) error
 }

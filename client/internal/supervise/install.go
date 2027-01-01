@@ -169,10 +169,10 @@ type Options struct {
 	// one that person can rewrite, so the daemon runs a copy root owns.
 	//
 	// What is placed is the build that is running, or nothing: an install
-	// whose own file is another by then is refused with ErrReplaced. On macOS
-	// that is told by the code signature, for a program built for one
-	// architecture that is not the main executable of an app bundle. Another
-	// kind of program names its file with Executable.
+	// whose copy is not confirmed as that build is refused with
+	// ErrUnconfirmed. On macOS that is told by the code signature, for a
+	// program built for one architecture that is not the main executable of
+	// an app bundle. Another kind of program names its file with Executable.
 	PlaceBinary string
 	// Executable answers where the binary is that PlaceBinary copies, and
 	// that the unit names when there is neither PlaceBinary nor BinaryPath.
@@ -437,10 +437,10 @@ func (o Options) program() (*thisbuild.Build, error) {
 	return thisbuild.Named(path)
 }
 
-// ErrReplaced is an Install with PlaceBinary refused because the file this
-// program was started from is not the build that is running any more. Nothing
+// ErrUnconfirmed is an Install with PlaceBinary refused because the copy made
+// of this program could not be confirmed as the build that is running. Nothing
 // is placed, and nothing is stopped.
-var ErrReplaced = thisbuild.ErrReplaced
+var ErrUnconfirmed = thisbuild.ErrUnconfirmed
 
 // placeBinary copies this binary to PlaceBinary under Root, and says whether
 // the bytes there changed — the daemon still running the old ones is then
@@ -500,8 +500,8 @@ func placeBinary(ctx context.Context, o Options) (bool, error) {
 	switch err := source.Confirm(ctx, tmp.Name()); {
 	case errors.Is(err, thisbuild.ErrUnsigned):
 		fmt.Fprintf(o.Out, "note: this build has no code signature, so it could not be confirmed that the binary placed at %s is the one that is running\n", o.PlaceBinary)
-	case errors.Is(err, ErrReplaced):
-		return false, fmt.Errorf("supervise: %w; nothing was placed. Run the install again", err)
+	case errors.Is(err, ErrUnconfirmed):
+		return false, fmt.Errorf("supervise: %w; nothing was placed. If the program was updated meanwhile, run the install again. A program that is a universal binary, or the main executable of an app bundle, has to name its file (Options.Executable)", err)
 	case err != nil:
 		return false, fmt.Errorf("supervise: %w; nothing was placed", err)
 	}
@@ -519,10 +519,14 @@ func placeBinary(ctx context.Context, o Options) (bool, error) {
 	if err := tmp.Close(); err != nil {
 		return false, fmt.Errorf("supervise: placing %s: %w", target, err)
 	}
+	// Another install may have put its own build here since before was read,
+	// and restarted the daemon on it: that is a change too.
+	now, err := os.Lstat(target)
+	same := err == nil && existing != nil && os.SameFile(existing, now)
 	if err := os.Rename(tmp.Name(), target); err != nil {
 		return false, fmt.Errorf("supervise: placing %s: %w", target, err)
 	}
-	return after != before, nil
+	return after != before || !same, nil
 }
 
 // dirOwner is one directory above a placed binary: who owns it, who may write

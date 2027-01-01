@@ -74,8 +74,8 @@ func TestARefusedPlacementLeavesTheDaemonAndItsBinaryAlone(t *testing.T) {
 		says string
 	}{
 		{"another build", func(_ *testing.T, o *Options, newer string) {
-			o.Executable, o.thisBuild = nil, stillThere(newer, thisbuild.ErrReplaced)
-		}, "supervise: the file this program was started from has been replaced since; nothing was placed. Run the install again"},
+			o.Executable, o.thisBuild = nil, stillThere(newer, thisbuild.ErrUnconfirmed)
+		}, "supervise: the copy made of this program could not be confirmed as the build that is running; nothing was placed. If the program was updated meanwhile, run the install again. A program that is a universal binary, or the main executable of an app bundle, has to name its file (Options.Executable)"},
 		{"no answer", func(_ *testing.T, o *Options, newer string) {
 			o.Executable, o.thisBuild = nil, stillThere(newer, errors.New("codesign does not run"))
 		}, "supervise: codesign does not run; nothing was placed"},
@@ -261,6 +261,41 @@ func TestInstallFromThePlacedPathRepairsItsOwnerAndMode(t *testing.T) {
 	}
 }
 
+// A binary that another install put in place while this one was making its
+// copy is replaced, and that is a change, also where this one's bytes are
+// those that were there when it began: the daemon is on the other's by then.
+func TestABinaryPlacedMeanwhileIsAChange(t *testing.T) {
+	opts, target := inPlace(t, options(t, "darwin"))
+	program := filepath.Join(t.TempDir(), "program")
+	if err := os.WriteFile(program, []byte("the build in place"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opts.Executable = nil
+	for _, meanwhile := range []bool{false, true} {
+		opts.thisBuild = func() (*thisbuild.Build, error) {
+			b, err := thisbuild.Named(program)
+			if err != nil {
+				return nil, err
+			}
+			b.Confirm = func(context.Context, string) error {
+				if !meanwhile {
+					return nil
+				}
+				other := filepath.Join(t.TempDir(), "other")
+				if err := os.WriteFile(other, []byte("another build"), 0o755); err != nil {
+					return err
+				}
+				return os.Rename(other, target)
+			}
+			return b, nil
+		}
+		changed, err := placeBinary(t.Context(), opts)
+		if err != nil || changed != meanwhile || read(t, target) != "the build in place" {
+			t.Errorf("with another placed meanwhile %t: changed = %t, %v, and %q is there", meanwhile, changed, err, read(t, target))
+		}
+	}
+}
+
 // An install places the build that is running. Here it is a copy of this
 // program that installs itself, whose file is another by the time it is
 // placed. Linux has the running build in hand whatever became of the file;
@@ -292,7 +327,7 @@ func TestInstallPlacesTheRunningBuildAndNoOther(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const refused, gone = "refused: supervise: the file this program was started from has been replaced since", "refused: supervise: opening the file this program was started from"
+	const refused, gone = "refused: supervise: the copy made of this program could not be confirmed as the build that is running (codesign: ", "refused: supervise: opening the file this program was started from"
 	renamedOver := func(program, _ string) error {
 		if err := os.WriteFile(program+".new", []byte("another program"), 0o755); err != nil {
 			return err

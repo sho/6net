@@ -27,7 +27,7 @@ func TestTheProgramToStartIsACopyThatWasConfirmed(t *testing.T) {
 	}{
 		{"the running build", nil, nil, false},
 		{"without a signature", ErrUnsigned, nil, true},
-		{"another build", ErrReplaced, ErrReplaced, false},
+		{"another build", ErrUnconfirmed, ErrUnconfirmed, false},
 		{"no answer", unasked, unasked, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

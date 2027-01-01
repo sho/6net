@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // The copy that is confirmed is a copy of the program this test is, and
@@ -42,9 +43,9 @@ func TestOnlyACopyOfTheRunningBuildIsConfirmed(t *testing.T) {
 		want    error
 	}{
 		{"the running build", self, nil},
-		{"the running build with one bit changed", altered, ErrReplaced},
-		{"another program, signed", other, ErrReplaced},
-		{"a file without a signature", []byte("#!/bin/sh\n"), ErrReplaced},
+		{"the running build with one bit changed", altered, ErrUnconfirmed},
+		{"another program, signed", other, ErrUnconfirmed},
+		{"a file without a signature", []byte("#!/bin/sh\n"), ErrUnconfirmed},
 	} {
 		// As an install makes it: nobody but its owner can read it yet.
 		copied := filepath.Join(t.TempDir(), "copy")
@@ -80,7 +81,7 @@ func TestACodesignThatDoesNotAnswerConfirmsNothing(t *testing.T) {
 		{"is called off", script("fine", "exit 0"), calledOff},
 	} {
 		err := hasCodeHash(tc.ctx, tc.codesign, [20]byte{}, filepath.Join(dir, "copy"))
-		if err == nil || errors.Is(err, ErrReplaced) || errors.Is(err, ErrUnsigned) {
+		if err == nil || errors.Is(err, ErrUnconfirmed) || errors.Is(err, ErrUnsigned) {
 			t.Errorf("with a codesign that %s: %v, want an error that says it could not be asked", tc.name, err)
 		}
 	}
@@ -123,5 +124,41 @@ func TestOnlyAnIntelBuildMayHaveNoSignature(t *testing.T) {
 		if got := noCodeHash(tc.arch, tc.err); got == nil || errors.Is(got, ErrUnsigned) != tc.unsigned {
 			t.Errorf("noCodeHash(%s, %v) = %v, want unsigned %t", tc.arch, tc.err, got, tc.unsigned)
 		}
+	}
+}
+
+// codesign is asked about the whole of a copy, strictly, for the one hash. It
+// is asked from a directory and in a session that are not the caller's.
+func TestWhatCodesignIsAsked(t *testing.T) {
+	dir := t.TempDir()
+	codesign, copied := filepath.Join(dir, "codesign"), filepath.Join(dir, "copy")
+	const script = `#!/bin/sh
+[ "$(ps -o pgid= -p $$ | tr -d ' ')" = $$ ] && session=its-own
+echo "$5: in $(pwd), session $session, $1 $2 $3 $4"
+exit 1
+`
+	if err := os.WriteFile(codesign, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := hasCodeHash(t.Context(), codesign, [20]byte{0xab}, copied)
+	const want = `(codesign: in /, session its-own, --verify --strict -R =cdhash H"ab00000000000000000000000000000000000000")`
+	if !errors.Is(err, ErrUnconfirmed) || !strings.HasSuffix(err.Error(), want) || strings.Contains(err.Error(), copied) {
+		t.Errorf("hasCodeHash = %v\nwant it to end with %s", err, want)
+	}
+}
+
+// A codesign that does not end is given up on, and that is what is said.
+func TestACodesignThatHangsIsGivenUpOn(t *testing.T) {
+	was := codesignTime
+	t.Cleanup(func() { codesignTime = was })
+	codesignTime = 200 * time.Millisecond
+	codesign := filepath.Join(t.TempDir(), "codesign")
+	if err := os.WriteFile(codesign, []byte("#!/bin/sh\nexec /bin/sleep 20\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	err := hasCodeHash(t.Context(), codesign, [20]byte{}, "copy")
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrUnconfirmed) || time.Since(began) > 10*time.Second {
+		t.Errorf("hasCodeHash = %v after %s, want it given up on", err, time.Since(began))
 	}
 }

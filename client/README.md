@@ -825,7 +825,7 @@ it, and an install without `/proc` is refused. On macOS it is copied from the
 path the program was started from, and before the copy takes its place it is
 held to the running program's code signature: the system says which code hash
 it started, and `/usr/bin/codesign` whether the copy is whole and has that
-hash. When it is another build, or that cannot be asked, the install ends with
+hash. When that is not confirmed, or cannot be asked, the install ends with
 status 1, nothing is placed, and a daemon that was running runs on. A build
 without a code signature, which only an Intel Mac runs, is placed with a note
 that it could not be confirmed. The file that is placed is root's with mode
@@ -1269,7 +1269,7 @@ after the command began. On macOS it is a copy of the file the program was
 started from, in a directory under `/private/tmp` that only root can enter,
 which goes when the cleanup has ended. The copy is held to the running
 program's code signature before it is started, as [an install](#join-and-reconnect)
-holds what it places. When it is another build, or that cannot be asked, it is
+holds what it places. When that is not confirmed, or cannot be asked, it is
 not run, and the cleanup counts as one that cannot be started. A build without
 a code signature, which only an Intel Mac runs, is started with a note that it
 could not be confirmed.
@@ -1278,7 +1278,9 @@ When the cleanup cannot be started, or ends with an error, the service is
 gone all the same, and nothing else the command had to do is given up.
 `uninstall` says that the service was stopped and removed, that the
 resolver configuration was not restored and why, and to run `sudo 6net
-cleanup --interface`, and ends with status 1. `leave` goes on to withdraw
+cleanup --interface`, and ends with status 1. Where the copy was not
+confirmed, it says instead to install `6net` again from a source you trust, and
+to run the cleanup of that one. `leave` goes on to withdraw
 the device and delete its key, and `logout` to delete the key and the login,
 and each then ends with that same message and status 1, having said what it
 did. When the rest fails as well, both are said. What the cleanup does not
@@ -3396,7 +3398,16 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   only; consuming applications keep their own login/OAuth auth store separately.
 - `sixnet/supervise` — launchd/systemd installer (`Install`, `Uninstall`,
   `UnitInstalled`, `UnitIsInterface`, `CheckPlacement`) plus companion unit
-  activation (`Activation`, `Activate`).
+  activation (`Activation`, `Activate`). On macOS, what `Options.PlaceBinary`
+  places, and what an uninstall of a `sixnet.Service` starts to clean up, is
+  held to the running program's code signature, which works for a program built
+  for one architecture that is not the main executable of an app bundle. A
+  program of another kind is refused with `ErrUnconfirmed`, and its uninstall
+  ends with a `sixnet.ResolverError`, unless it names its file: with
+  `Options.Executable` for `Install`, and with `Service.Executable` for
+  `Service.Install` and for the cleanup of an uninstall, a leave or a logout.
+  A file that is named must be a regular file to be placed, is opened once, and
+  is not held to anything.
 - `sixnet/exitcodes` — fatal vs retryable process exit vocabulary (`Wrap`, `Of`,
   `OK`, `Usage`, `EnrollRefused`, `MaterialExpired`, `CapverTooOld`, `Restart`,
   `Temporary`).

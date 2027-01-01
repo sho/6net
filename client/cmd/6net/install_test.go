@@ -257,13 +257,13 @@ func TestNothingTheClientSaysNamesAReplaceFlag(t *testing.T) {
 	}
 }
 
-// An install whose own file is another by now says so in the library's words,
+// An install whose own copy was not confirmed says so in the library's words,
 // which are this command's too, and ends with status 1: it has no status of
 // its own.
-func TestInstallSaysThatItsOwnFileWasReplaced(t *testing.T) {
-	refusal := fmt.Errorf("supervise: %w; nothing was placed. Run the install again", supervise.ErrReplaced)
+func TestInstallSaysThatItsCopyWasNotConfirmed(t *testing.T) {
+	refusal := fmt.Errorf("supervise: %w; nothing was placed", supervise.ErrUnconfirmed)
 	err := installSays(refusal)
-	if !errors.Is(err, supervise.ErrReplaced) || !strings.Contains(err.Error(), "the file this program was started from has been replaced since; nothing was placed. Run the install again") {
+	if !errors.Is(err, supervise.ErrUnconfirmed) || !strings.Contains(err.Error(), "the copy made of this program could not be confirmed as the build that is running; nothing was placed") {
 		t.Errorf("installSays = %v", err)
 	}
 	if code, coded := exitcodes.Of(err); coded {

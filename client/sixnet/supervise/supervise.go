@@ -15,12 +15,14 @@ var (
 	ErrPlaceBinaryPath      = internal.ErrPlaceBinaryPath
 	ErrBinaryAndPlaceBinary = internal.ErrBinaryAndPlaceBinary
 	ErrUntrustedBinary      = internal.ErrUntrustedBinary
-	// ErrReplaced is an Install with Options.PlaceBinary refused, with
-	// nothing placed and nothing stopped, because the file this program was
-	// started from is not the build that is running any more. Only macOS
-	// refuses one: Linux has the running build in hand whatever became of its
-	// file. It is never the answer when Options.Executable names the file.
-	ErrReplaced = internal.ErrReplaced
+	// ErrUnconfirmed is an Install with Options.PlaceBinary refused, with
+	// nothing placed and nothing stopped, because the copy made of this
+	// program could not be confirmed as the build that is running: its file is
+	// another by now, or it is a universal binary or the main executable of an
+	// app bundle, which names its file with Options.Executable and is then
+	// never refused so. Only macOS answers it: Linux has the running build in
+	// hand whatever became of its file.
+	ErrUnconfirmed = internal.ErrUnconfirmed
 	// ErrUnitMasked is an Install refused, before anything is written,
 	// because the unit is masked: the first file by its name that systemd
 	// would read is a link to /dev/null or an empty file, wherever that
