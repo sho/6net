@@ -31,13 +31,11 @@ func rootsInstall(t *testing.T) (opts Options, top string) {
 	seedEnrollment(t, opts.SourceStateDir)
 	top = filepath.Dir(opts.StateDir)
 	opts.StateDir, opts.LogDir = filepath.Join(top, "lib", "6net"), filepath.Join(top, "logs", "6net")
-	for dir, mode := range map[string]os.FileMode{
-		opts.LogDir: 0o755, opts.StateDir: 0o711, filepath.Join(opts.StateDir, state.TSNetDir, "profile-data", "1"): 0o700,
-	} {
-		if err := os.MkdirAll(dir, mode); err != nil {
-			t.Fatal(err)
-		}
-	}
+	// In this order: a directory is made with those above it, in one mode.
+	must(t, os.MkdirAll(opts.LogDir, 0o755))
+	must(t, os.MkdirAll(filepath.Dir(opts.StateDir), 0o755))
+	must(t, os.Mkdir(opts.StateDir, 0o711))
+	must(t, os.MkdirAll(filepath.Join(opts.StateDir, state.TSNetDir, "profile-data", "1"), 0o700))
 	for path, mode := range map[string]os.FileMode{
 		outLog(opts): 0o644, errLog(opts): 0o644,
 		filepath.Join(opts.StateDir, "status.json"):                         0o644,

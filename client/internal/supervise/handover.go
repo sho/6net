@@ -170,15 +170,16 @@ func (e *untrustedState) Unwrap() error { return e.not }
 //     writable by nobody else, as on macOS, and the directory is missing, or
 //     is root's or the service user's and writable by nobody else. What the
 //     daemon opens in it is root's or the service user's too, and no link but
-//     root's;
+//     root's in a directory that is not the service user's;
 //   - for a daemon that is the service user, the directory is that account's
 //     already, wherever it is, or it passes as it does for root's daemon.
 //     What the daemon opens in it is root's or that account's.
 //
 // The service user could have given a file another name, or another file a name
-// in its directory. So a file the daemon opens that has a second name is
-// refused where its owner would change, and where the directory it is in comes
-// from the service user to root.
+// in its directory, and can move what is root's there to a name the daemon
+// opens. So a file the daemon opens that has a second name is refused where its
+// owner would change, and like a link where the directory it is in comes from
+// the service user to root.
 func (o Options) stateDirectory(ctx context.Context, held *os.File) error {
 	l, d := o.looks(), o.daemonsAccount(ctx)
 	dir, err := l.daemonsDir(o.StateDir, d, held)
@@ -348,6 +349,8 @@ func (l *rootsLook) daemonsOwn(in *os.File, name string, d *daemonsAccount, take
 			return nil
 		case uid != 0:
 			return &notRoots{at, fmt.Sprintf("it is a symbolic link owned by uid %d, not root, so that account could repoint it", uid)}
+		case taken:
+			return &notRoots{at, fmt.Sprintf("it is a symbolic link in a directory that is %s's, and that account may have put it there", d.name)}
 		}
 	}
 	roots, err := d.whose(at, uid, "")
@@ -490,21 +493,23 @@ func (g giving) directory(dir *os.File) error {
 		if err != nil {
 			return err
 		}
-		if taken {
-			if err := g.give(dir); err != nil {
-				return err
+		if !taken {
+			return g.take(dir, false)
+		}
+		if err := g.give(dir); err != nil {
+			return err
+		}
+		if err := g.take(dir, true); err != nil {
+			// The directory goes back, so that the next look is told whose it
+			// was and asks the same of what is in it.
+			back := g
+			back.uid, back.gid = g.d.uid, g.d.gid
+			if undone := back.give(dir); undone != nil {
+				return fmt.Errorf("%w. The directory is root's by now, and could not be given back: %w", err, undone)
 			}
-		}
-		// With the directory root's, nobody else changes what is found in it.
-		// In a directory below it that was the service user's, it is so once
-		// that one is root's too, so the daemon's are looked at after as well.
-		if err := g.l.daemonsNames(dir, g.d, taken); err != nil {
 			return err
 		}
-		if err := g.below(dir); err != nil {
-			return err
-		}
-		return g.l.daemonsNames(dir, g.d, taken)
+		return nil
 	}
 	if err := g.l.daemonsNames(dir, g.d, false); err != nil {
 		return err
@@ -517,6 +522,27 @@ func (g giving) directory(dir *os.File) error {
 		return err
 	}
 	return g.give(dir)
+}
+
+// take gives root what is in the state directory, which is root's by now. taken
+// says it was the service user's until then.
+//
+// Nobody else changes what is found in it any more, or its mode, which was the
+// service user's to change. In a directory below it that was the service
+// user's, it is so once that one is root's too, so the daemon's are looked at
+// after as well.
+func (g giving) take(dir *os.File, taken bool) error {
+	var st unix.Stat_t
+	if err := fstat(dir, &st); err != nil {
+		return err
+	}
+	if err := worst(writableByOthers(dir.Name(), &st), g.l.access(dir, dir.Name()), g.l.daemonsNames(dir, g.d, taken)); err != nil {
+		return err
+	}
+	if err := g.below(dir); err != nil {
+		return err
+	}
+	return g.l.daemonsNames(dir, g.d, taken)
 }
 
 // changes reports whether what is open as f is given: it is root's or the
@@ -683,6 +709,14 @@ func (o Options) makeLogDir(ctx context.Context, p platform) error {
 		return nil
 	}
 	l, d := o.looks(), o.daemonsAccount(ctx)
+	failed := func(err error) error {
+		return fmt.Errorf("supervise: giving %s its log directory: %w", d.name, err)
+	}
+	// Before anything is made: a directory that is there is left.
+	uid, gid, err := d.ids()
+	if err != nil {
+		return failed(err)
+	}
 	above, base := filepath.Dir(o.LogDir), filepath.Base(o.LogDir)
 	if err := os.MkdirAll(above, 0o755); err != nil {
 		return creating(err)
@@ -693,7 +727,7 @@ func (o Options) makeLogDir(ctx context.Context, p platform) error {
 	}
 	defer in.Close()
 	made := false
-	switch err := unix.Mkdirat(int(in.Fd()), base, 0o755); err {
+	switch err := unix.Mkdirat(int(in.Fd()), base, logDirMade); err {
 	case nil:
 		made = true
 	case unix.EEXIST:
@@ -704,13 +738,6 @@ func (o Options) makeLogDir(ctx context.Context, p platform) error {
 	default:
 		return creating(&os.PathError{Op: "mkdir", Path: o.LogDir, Err: err})
 	}
-	failed := func(err error) error {
-		return fmt.Errorf("supervise: giving %s its log directory: %w", d.name, err)
-	}
-	uid, gid, err := d.ids()
-	if err != nil {
-		return failed(err)
-	}
 	var st unix.Stat_t
 	if made {
 		dir, err := openToLook(in, base, unix.O_DIRECTORY)
@@ -718,23 +745,19 @@ func (o Options) makeLogDir(ctx context.Context, p platform) error {
 			return failed(err)
 		}
 		defer dir.Close()
-		if err := fstat(dir, &st); err != nil {
-			return failed(err)
-		}
 		// Others may be able to change the directory it is in, and have put
-		// another in its place. An empty one of root's is as good as the one
-		// that was made, and any other is not given.
-		if l.owner(dir.Name(), st.Uid) == 0 {
-			names, err := namesInside(dir)
-			if err != nil {
+		// another in its place, which is not given.
+		switch is, err := l.justMade(dir); {
+		case err != nil:
+			return failed(err)
+		case is:
+			if err := dir.Chmod(0o755); err != nil {
 				return failed(err)
 			}
-			if len(names) == 0 {
-				if err := (giving{l: l, d: d, uid: uid, gid: gid}).give(dir); err != nil {
-					return failed(err)
-				}
-				return nil
+			if err := (giving{l: l, d: d, uid: uid, gid: gid}).give(dir); err != nil {
+				return failed(err)
 			}
+			return nil
 		}
 	}
 	if err := unix.Stat(o.LogDir, &st); err != nil {
@@ -744,6 +767,25 @@ func (o Options) makeLogDir(ctx context.Context, p platform) error {
 		fmt.Fprintf(o.Out, "left the log directory %s as it is: it was there already, and it is not %s's\n", o.LogDir, d.name)
 	}
 	return nil
+}
+
+// logDirMade is the mode a log directory is made with, until it is known to be
+// the one that was made. No directory is kept with it, so it tells that one
+// from another of root's that was moved to its name.
+const logDirMade = 0o500
+
+// justMade reports whether dir is a log directory that was made and not yet
+// given: root's, empty, and with the mode it is made with.
+func (l *rootsLook) justMade(dir *os.File) (bool, error) {
+	var st unix.Stat_t
+	if err := fstat(dir, &st); err != nil {
+		return false, err
+	}
+	if l.owner(dir.Name(), st.Uid) != 0 || st.Mode&0o7777 != logDirMade {
+		return false, nil
+	}
+	names, err := namesInside(dir)
+	return err == nil && len(names) == 0, err
 }
 
 // accountOf asks the system for an account's uid and gid: getent, which knows

@@ -144,6 +144,17 @@ func TestTheStateDirectoryOnLinuxIsOneTheDaemonsAccountMayHave(t *testing.T) {
 			belongs(serviceUID, status(o))
 			return status(o)
 		}},
+		"the service user's, with a state file that is a link of root's": {refused{root: "it is a symbolic link in a directory that is 6net's, and that account may have put it there"}, func(t *testing.T, o *Options, top string) string {
+			replace(t, status(o), filepath.Join(top, "anything"))
+			belongs(serviceUID, o.StateDir)
+			return status(o)
+		}},
+		"with an engine's directory of the service user's, and a link of root's in it": {refused{root: "it is a symbolic link in a directory that is 6net's, and that account may have put it there"}, func(t *testing.T, o *Options, top string) string {
+			at := filepath.Join(engine(o), "link")
+			must(t, os.Symlink(top, at))
+			belongs(serviceUID, engine(o))
+			return at
+		}},
 		"with a state file everybody can write": {refused{root: written}, func(t *testing.T, o *Options, top string) string {
 			must(t, os.Chmod(status(o), 0o666))
 			return status(o)
@@ -152,6 +163,11 @@ func TestTheStateDirectoryOnLinuxIsOneTheDaemonsAccountMayHave(t *testing.T) {
 			at := filepath.Join(o.StateDir, state.Names()[len(state.Names())-1])
 			must(t, unix.Mkfifo(at, 0o600))
 			return at
+		}},
+		"with a directory for a state file": {refused{root: "it is not a regular file, where there has to be one or nothing"}, func(t *testing.T, o *Options, top string) string {
+			must(t, os.Remove(status(o)))
+			must(t, os.Mkdir(status(o), 0o700))
+			return status(o)
 		}},
 		// It is root's, and goes to the service user alone.
 		"with a file of root's with a second name": {refused{user: second}, func(t *testing.T, o *Options, top string) string {
@@ -283,7 +299,8 @@ func TestAServiceUserWhoCannotBeLookedUpIsNoPass(t *testing.T) {
 }
 
 // gives records what is given, in order, by its path below the state
-// directory, `.` being the directory itself.
+// directory, `.` being the directory itself, and `back` the directory given
+// back to the service user.
 func gives(t *testing.T, opts *Options) *[]string {
 	t.Helper()
 	var names []string
@@ -292,8 +309,11 @@ func gives(t *testing.T, opts *Options) *[]string {
 	opts.look.give = func(f *os.File, uid, gid int) error {
 		name, err := filepath.Rel(dir, f.Name())
 		must(t, err)
-		if want := [2]int{serviceUID, serviceGID}; !opts.Interface && [2]int{uid, gid} != want {
-			t.Errorf("%s was given to %d:%d, want %v", name, uid, gid, want)
+		users := [2]int{uid, gid} == [2]int{serviceUID, serviceGID}
+		if back := opts.Interface && name == "." && len(names) > 0 && users; back {
+			name = "back"
+		} else if !opts.Interface && !users {
+			t.Errorf("%s was given to %d:%d, want %d:%d", name, uid, gid, serviceUID, serviceGID)
 		} else if opts.Interface && (uid != 0 || gid != 0) {
 			t.Errorf("%s was given to %d:%d, want root", name, uid, gid)
 		}
@@ -589,8 +609,9 @@ func TestTheStateDirectoryIsLookedAtAgainAsItIsGiven(t *testing.T) {
 			t.Fatalf("interface %t: PrepareDirectories = %v, want ErrUntrustedDirectory", iface, err)
 		}
 		says(t, err, status+": it is owned by uid 65534, which is neither root nor 6net")
-		// Root has taken the directory by then, and takes nothing in it.
-		if got := strings.Join(*names, " "); (iface && got != ".") || (!iface && got != "") {
+		// Root has taken the directory by then. It takes nothing in it, and gives
+		// it back.
+		if got := strings.Join(*names, " "); (iface && got != ". back") || (!iface && got != "") {
 			t.Errorf("interface %t: gave %q", iface, got)
 		}
 	}
@@ -651,7 +672,8 @@ func TestAnInstallLooksAtAndGivesTheDirectoryItHolds(t *testing.T) {
 }
 
 // A directory of the engine's that was the service user's is looked at once
-// more when it is root's: what that account put in it last is found then.
+// more when it is root's: what that account put in it last is found then, and
+// the next time.
 func TestWhatTheServiceUserPutThereLastIsFound(t *testing.T) {
 	opts, top := onLinux(t, true)
 	engines := filepath.Join(opts.StateDir, state.TSNetDir)
@@ -665,35 +687,117 @@ func TestWhatTheServiceUserPutThereLastIsFound(t *testing.T) {
 		}
 		return give(f, uid, gid)
 	}
-	err := PrepareDirectories(t.Context(), opts, &fakeRunner{})
-	if !errors.Is(err, ErrUntrustedDirectory) {
-		t.Fatalf("PrepareDirectories = %v, want ErrUntrustedDirectory", err)
+	// And the next time too: the directory is the service user's again.
+	for range 2 {
+		err := PrepareDirectories(t.Context(), opts, &fakeRunner{})
+		if !errors.Is(err, ErrUntrustedDirectory) {
+			t.Fatalf("PrepareDirectories = %v, want ErrUntrustedDirectory", err)
+		}
+		says(t, err, late+": the file has another name as well, in a place that is not known")
+		if got := whose(t, opts, opts.StateDir); got != serviceUID {
+			t.Errorf("the state directory is uid %d's, want it given back", got)
+		}
 	}
-	says(t, err, late+": the file has another name as well, in a place that is not known")
 }
 
-// A log directory that has something in it is not the one that was made,
-// whatever its name says.
+// A log directory that is another account's, has something in it or was kept
+// with a mode of its own is not the one that was made, whatever its name says.
 func TestALogDirectoryThatIsNotTheOneMadeIsNotGiven(t *testing.T) {
+	for name, c := range map[string]struct {
+		mode   os.FileMode
+		uid    uint32
+		inside bool
+		want   bool
+	}{
+		"just made":             {mode: logDirMade, want: true},
+		"private and empty":     {mode: 0o700},
+		"as a log directory is": {mode: 0o755},
+		"a third account's":     {mode: logDirMade, uid: person},
+		"with something in it":  {mode: logDirMade, inside: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts, _ := onLinux(t, false)
+			must(t, os.RemoveAll(opts.LogDir))
+			must(t, os.Mkdir(opts.LogDir, 0o700))
+			if c.inside {
+				must(t, os.WriteFile(filepath.Join(opts.LogDir, "another's"), nil, 0o600))
+				t.Cleanup(func() { os.Chmod(opts.LogDir, 0o700) })
+			}
+			must(t, os.Chmod(opts.LogDir, c.mode))
+			belongs(c.uid, opts.LogDir)
+			dir, err := os.Open(opts.LogDir)
+			must(t, err)
+			defer dir.Close()
+			if got, err := opts.looks().justMade(dir); err != nil || got != c.want {
+				t.Errorf("justMade = %t, %v, want %t", got, err, c.want)
+			}
+		})
+	}
+}
+
+// Whom to give the log directory to is known before it is made: one that is
+// there is never given.
+func TestALogDirectoryIsNotMadeForAnAccountThatIsNotKnown(t *testing.T) {
 	opts, _ := onLinux(t, false)
 	must(t, os.RemoveAll(opts.LogDir))
-	was := opts.look.owner
-	opts.look.owner = func(at string, uid uint32) uint32 {
-		if at == opts.LogDir {
-			must(t, os.WriteFile(filepath.Join(at, "another's"), nil, 0o600))
+	broken, asked, account := errors.New("the directory service does not answer"), 0, opts.Account
+	opts.Account = func(ctx context.Context, name string) (int, int, error) {
+		if asked++; asked > 1 {
+			return 0, 0, broken
 		}
-		return was(at, uid)
+		return account(ctx, name)
 	}
-	must(t, PrepareDirectories(t.Context(), opts, &fakeRunner{}))
-	if got := whose(t, opts, opts.LogDir); got != 0 {
-		t.Errorf("a directory that was not made here is uid %d's, want it left", got)
+	if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); !errors.Is(err, broken) {
+		t.Errorf("PrepareDirectories = %v, want %v", err, broken)
+	}
+	if _, err := os.Lstat(opts.LogDir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the log directory: %v, want it not made", err)
+	}
+}
+
+// The service user can change its directory until it is root's. What it did last
+// is found then, and the directory is given back: root's install refuses it the
+// next time too, and not only the first.
+func TestWhatTheServiceUserDidLastIsRefusedEveryTime(t *testing.T) {
+	for name, c := range map[string]struct {
+		last func(t *testing.T, o Options, top string)
+		why  string
+	}{
+		"everybody can write the directory": {func(t *testing.T, o Options, top string) {
+			must(t, os.Chmod(o.StateDir, 0o777))
+		}, "writable by accounts other than root"},
+		"a link of root's moved to a daemon's name": {func(t *testing.T, o Options, top string) {
+			replace(t, filepath.Join(o.StateDir, "status.json"), top)
+		}, "it is a symbolic link in a directory that is 6net's"},
+		"a file of root's with a second name": {func(t *testing.T, o Options, top string) {
+			must(t, os.Link(filepath.Join(o.StateDir, "status.json"), filepath.Join(top, "second")))
+		}, "the file has another name as well"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts, top := onLinux(t, true)
+			belongs(serviceUID, opts.StateDir)
+			opts.handing = func(context.Context, Runner, string, string) error { c.last(t, opts, top); return nil }
+			names := gives(t, &opts)
+			for range 2 {
+				err := PrepareDirectories(t.Context(), opts, &fakeRunner{})
+				if !errors.Is(err, ErrUntrustedDirectory) {
+					t.Fatalf("PrepareDirectories = %v, want ErrUntrustedDirectory", err)
+				}
+				says(t, err, c.why)
+				if got := whose(t, opts, opts.StateDir); got != serviceUID || strings.Join(*names, " ") != ". back" {
+					t.Errorf("the state directory is uid %d's, and it gave %q, want it given back", got, *names)
+				}
+				opts.handing = nil
+			}
+		})
 	}
 }
 
 // Where the name leads to another directory of root's as the one that is held
 // is given, neither is.
 func TestTheDirectoryThatIsGivenIsTheOneThatIsHeld(t *testing.T) {
-	for _, iface := range []bool{true, false} {
+	for _, c := range []struct{ iface, users bool }{{true, false}, {false, false}, {true, true}, {false, true}} {
+		iface := c.iface
 		opts, top := onLinux(t, iface)
 		opts = opts.withDefaults()
 		held, err := os.Open(opts.StateDir)
@@ -701,6 +805,9 @@ func TestTheDirectoryThatIsGivenIsTheOneThatIsHeld(t *testing.T) {
 		defer held.Close()
 		must(t, os.Rename(opts.StateDir, filepath.Join(top, "was")))
 		must(t, os.Mkdir(opts.StateDir, 0o711))
+		if c.users {
+			belongs(serviceUID, filepath.Join(top, "was"), opts.StateDir)
+		}
 		names := gives(t, &opts)
 		p, err := platformFor(opts)
 		must(t, err)
@@ -718,21 +825,26 @@ func TestTheDirectoryThatIsGivenIsTheOneThatIsHeld(t *testing.T) {
 // to a daemon that is not root.
 func TestTheLogDirectoryOnLinuxIsGivenOnlyWhereItIsMade(t *testing.T) {
 	for name, c := range map[string]struct {
-		there, iface bool
-		uid          uint32
-		says         bool
+		there, empty, iface bool
+		uid                 uint32
+		says                bool
 	}{
-		"made, for the service user":              {uid: serviceUID},
-		"made, for root":                          {iface: true},
-		"there and root's, for the service user":  {there: true, says: true},
-		"there and its own, for the service user": {there: true, uid: serviceUID},
-		"there and a third account's":             {there: true, uid: person, says: true},
-		"there and the service user's, for root":  {there: true, iface: true, uid: serviceUID},
+		"made, for the service user":                    {uid: serviceUID},
+		"made, for root":                                {iface: true},
+		"there and root's, for the service user":        {there: true, says: true},
+		"there, root's and empty, for the service user": {there: true, empty: true, says: true},
+		"there and its own, for the service user":       {there: true, uid: serviceUID},
+		"there and a third account's":                   {there: true, uid: person, says: true},
+		"there and the service user's, for root":        {there: true, iface: true, uid: serviceUID},
 	} {
 		t.Run(name, func(t *testing.T) {
 			opts, _ := onLinux(t, c.iface)
 			inside := filepath.Join(opts.LogDir, "inside")
 			must(t, os.WriteFile(inside, nil, 0o600))
+			if c.empty {
+				must(t, os.RemoveAll(opts.LogDir))
+				must(t, os.Mkdir(opts.LogDir, 0o755))
+			}
 			if c.there {
 				belongs(c.uid, opts.LogDir)
 			} else {
@@ -753,7 +865,7 @@ func TestTheLogDirectoryOnLinuxIsGivenOnlyWhereItIsMade(t *testing.T) {
 			if got := strings.Contains(out.String(), line); got != c.says {
 				t.Errorf("it said %q; that the directory was left: %t, want %t", out, got, c.says)
 			}
-			if c.there {
+			if c.there && !c.empty {
 				if got := whose(t, opts, inside); got != 0 {
 					t.Errorf("what is in the log directory is uid %d's, want it left", got)
 				}
@@ -869,4 +981,94 @@ func TestAnAccountIsLookedUp(t *testing.T) {
 			t.Errorf("accountOf with no time = %v, want an error that is no answer", err)
 		}
 	}
+}
+
+// What could not be given is an error, and so is a caller whose time is up: no
+// part of a directory is left ungiven with no word of it.
+func TestWhatCouldNotBeGivenIsAnError(t *testing.T) {
+	for _, iface := range []bool{true, false} {
+		opts, _ := onLinux(t, iface)
+		opts.handing = nil
+		if iface {
+			belongs(serviceUID, append(strings.Split(everything(t, opts.StateDir), "\n"), opts.StateDir)...)
+		}
+		names := gives(t, &opts)
+		ended, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := PrepareDirectories(ended, opts, &fakeRunner{}); !errors.Is(err, context.Canceled) || len(*names) != 0 {
+			t.Errorf("interface %t: PrepareDirectories with no time = %v, and gave %q", iface, err, *names)
+		}
+		give := opts.look.give
+		opts.look.give = func(f *os.File, uid, gid int) error {
+			if filepath.Base(f.Name()) == "some" {
+				return &os.PathError{Op: "chown", Path: f.Name(), Err: unix.EPERM}
+			}
+			return give(f, uid, gid)
+		}
+		if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); !errors.Is(err, unix.EPERM) || errors.Is(err, ErrUntrustedDirectory) {
+			t.Errorf("interface %t: PrepareDirectories = %v, want EPERM", iface, err)
+		}
+		// It goes on from there, and to the service user the directory went last.
+		want := uint32(0)
+		if iface {
+			want = serviceUID
+		}
+		if got := whose(t, opts, opts.StateDir); got != want {
+			t.Errorf("interface %t: the state directory is uid %d's, want %d", iface, got, want)
+		}
+		opts.look.give = give
+		must(t, PrepareDirectories(t.Context(), opts, &fakeRunner{}))
+	}
+}
+
+// PrepareDirectories takes no state directory by a name an install refuses.
+func TestPrepareDirectoriesRefusesTheNamesAnInstallDoes(t *testing.T) {
+	opts, top := onLinux(t, true)
+	link := filepath.Join(top, "link")
+	must(t, os.Symlink(opts.StateDir, link))
+	opts.StateDir = link
+	if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); !errors.Is(err, state.ErrLinkedDir) {
+		t.Errorf("PrepareDirectories of a link = %v, want ErrLinkedDir", err)
+	}
+	if _, err := os.Lstat("/proc/self/cwd"); err != nil {
+		return
+	}
+	opts.StateDir = "/proc/self/cwd/state"
+	want := stateDirNotByProc(opts.withDefaults())
+	if err := PrepareDirectories(t.Context(), opts, &fakeRunner{}); want == nil || err == nil || err.Error() != want.Error() {
+		t.Errorf("PrepareDirectories by /proc = %v, want %v", err, want)
+	}
+}
+
+// A directory that is gone since it was opened has nothing in it.
+func TestADirectoryThatIsGoneHasNothingInIt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "going")
+	must(t, os.Mkdir(path, 0o700))
+	dir, err := os.Open(path)
+	must(t, err)
+	defer dir.Close()
+	must(t, os.Remove(path))
+	if names, err := namesInside(dir); err != nil || len(names) != 0 {
+		t.Errorf("namesInside = %q, %v", names, err)
+	}
+}
+
+// The uid and the gid of an account are two numbers.
+func TestAnAccountsGroupIsItsOwn(t *testing.T) {
+	passwd, err := os.ReadFile("/etc/passwd")
+	if err != nil {
+		t.Skip(err)
+	}
+	for line := range strings.SplitSeq(string(passwd), "\n") {
+		f := strings.Split(line, ":")
+		if len(f) < 4 || f[2] == f[3] {
+			continue
+		}
+		uid, gid, err := accountOf(t.Context(), f[0])
+		if got := fmt.Sprintf("%d:%d", uid, gid); err != nil || got != f[2]+":"+f[3] {
+			t.Errorf("accountOf(%s) = %s, %v, want %s:%s", f[0], got, err, f[2], f[3])
+		}
+		return
+	}
+	t.Skip("no account here has a gid that is not its uid")
 }

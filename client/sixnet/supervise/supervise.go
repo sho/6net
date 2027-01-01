@@ -53,7 +53,8 @@ var (
 	//     root's or the service user's and writable by nobody else. The names
 	//     this library keeps its state by, and everything under `tailscale`, are
 	//     missing, or are files of root's or the service user's that nobody else
-	//     can write, or links that root owns;
+	//     can write, or links that root owns, in directories that are not the
+	//     service user's;
 	//   - without it the daemon runs as the service user. The state directory is
 	//     that account's already, whatever is above it, or it is missing or
 	//     root's, where only root can change it. The same names are missing, or

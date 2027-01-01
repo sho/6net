@@ -1647,7 +1647,7 @@ as it gives the directory.
   missing, or belongs to root or to the service user and can be written by
   nobody else. The same is asked of the files `6net` keeps its state in and of
   everything under `tailscale`. One that is a symbolic link has to belong to
-  root.
+  root, and may not be in a directory that belongs to the service user.
 - **A daemon that runs as the service user.** The state directory is that
   account's already, wherever it is, or it is missing or root's, in directories
   that root alone can change. The files `6net` keeps its state in and everything
@@ -1694,9 +1694,11 @@ The refusal names the path and what is wrong with it. To put it right:
   The copies belong to root, whoever wrote what is in them. A directory another
   account can write may hold files and links that account put there, so look at
   what is in it first, and copy none that you would not have root use.
-- A symbolic link in the state directory that you put there yourself, and that
-  belongs to the service user since the daemon ran as that account: `sudo chown
-  -h root:root` on the link.
+- A symbolic link in the state directory that you put there yourself, where the
+  link or the directory it is in belongs to the service user since the daemon ran
+  as that account: with the service stopped, see that the link leads where you
+  had it lead, and `sudo chown -h root:root` on the directory and then on the
+  link.
 - `attach.json` in the state directory, where it has another name as well: a
   command that was leaving an enrollment for the daemon was cut off. With no
   daemon running, remove `attach.json`, install, and run that command again.
