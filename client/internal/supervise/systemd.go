@@ -23,11 +23,13 @@ var refusals = []int{
 }
 
 // systemdStopSeconds is how long systemd lets the daemon take to stop. It is
-// longer than the daemon's own limits add up to (serve.StopLimit). It is long
-// because putting the machine's routes and resolver back in interface mode has
-// no limit of the daemon's, and waits for other services of the machine. An
-// install and an update wait for a stop longer than this.
-const systemdStopSeconds = 90
+// longer than the daemon's own limits add up to (serve.StopLimit), with time
+// over for putting the machine's routes and resolver back in interface mode.
+//
+// systemd allows the same again to ExecStopPost, and once more from telling it
+// to end to killing it. So a stop in interface mode can take three times this,
+// and an update waits longer than that (selfupdate.RestartTimeout).
+const systemdStopSeconds = 35
 
 // RenderSystemd renders the systemd service unit for u.
 //

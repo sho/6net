@@ -8,26 +8,40 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sho/6net/client/internal/selfupdate"
 	"github.com/sho/6net/client/internal/serve"
 )
 
 // What a service manager allows the daemon to stop in is longer than the
-// daemon's own limits add up to, with time over, and shorter than what waits
-// for that stop. A limit in the daemon that grows past it fails here.
+// daemon's own limits add up to, with time over. A whole stop is shorter, with
+// time over, than what waits for it: an install waits for launchd to let go of
+// the label, and an update waits for the restart. Under systemd a whole stop has
+// the limit once for the daemon, and for each ExecStopPost twice: until it is
+// told to end, and until it is killed.
 func TestAServiceAllowsTheDaemonItsWholeStop(t *testing.T) {
 	const over = 5 * time.Second
-	for name, c := range map[string]struct {
-		allows, waited time.Duration
-	}{
-		"launchd": {launchdStopSeconds * time.Second, unloadGrace},
-		"systemd": {systemdStopSeconds * time.Second, finishTime},
-	} {
-		if c.allows < serve.StopLimit+over {
-			t.Errorf("%s allows a stop %s, and the daemon may take %s: want %s over", name, c.allows, serve.StopLimit, over)
+	holds := func(name string, allows, whole, waited time.Duration) {
+		t.Helper()
+		if allows < serve.StopLimit+over {
+			t.Errorf("%s allows the daemon %s to stop, and it may take %s: want %s over", name, allows, serve.StopLimit, over)
 		}
-		if c.allows+over > c.waited {
-			t.Errorf("%s allows a stop %s, and an install waits %s for it: want %s over", name, c.allows, c.waited, over)
+		if whole+over > waited {
+			t.Errorf("%s: a whole stop may take %s, and is waited for %s: want %s over", name, whole, waited, over)
 		}
+	}
+	const launchd = launchdStopSeconds * time.Second
+	holds("launchd", launchd, launchd, min(unloadGrace, selfupdate.RestartTimeout))
+	for _, iface := range []bool{true, false} {
+		unit, err := RenderSystemd(Unit{Label: DefaultLabel, BinaryPath: "/usr/local/bin/6net", StateDir: "/var/lib/6net", LogDir: "/var/log/6net", Interface: iface})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleanups := strings.Count(unit, "\nExecStopPost=")
+		if iface != (cleanups == 1) {
+			t.Fatalf("interface %t: the unit has %d commands after a stop:\n%s", iface, cleanups, unit)
+		}
+		const systemd = systemdStopSeconds * time.Second
+		holds(fmt.Sprintf("systemd, interface %t", iface), systemd, systemd*time.Duration(1+2*cleanups), selfupdate.RestartTimeout)
 	}
 }
 
@@ -60,7 +74,7 @@ func TestAServiceFileNamesItsStopAndStartLimits(t *testing.T) {
 	}
 }
 
-// A plist as a client up to v0.3.3 wrote it has no ExitTimeOut, and is read as
+// A plist as clients before this one wrote it has no ExitTimeOut, and is read as
 // this program's own. One with another limit than this client's is not.
 func TestAPlistWithoutAStopLimitIsRead(t *testing.T) {
 	for _, release := range []string{"v0.3.2", "v0.3.3"} {

@@ -226,11 +226,13 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 	})
 }
 
-// StopLimit is the longest that a daemon in userspace mode takes to stop: the
-// parts that end stops, one after the other, and then the engine. It counts the
-// shares and not a forward, since a node has one of the two and both have
-// parting.Limit. What starts a daemon has to allow it longer than this to stop
-// (supervise.RenderSystemd, supervise.RenderLaunchd).
+// StopLimit is the longest that what a serving daemon stops takes, one part after
+// the other: the parts that end stops, and then the engine in userspace mode. A
+// document that is being applied, and a join that is under way, are ended first
+// and are not counted, and nor is putting the machine's routes and resolver back
+// in interface mode. It counts the shares and not a forward, since a node has one
+// of the two and both have parting.Limit. What starts a daemon has to allow it
+// longer than this to stop (supervise.RenderSystemd, supervise.RenderLaunchd).
 const StopLimit = socks.CloseLimit + parting.Limit + (parting.Limit + egress.LastReports) + tsnode.CloseLimit
 
 // end stops what the node serves, before the node is closed. Each part tells its

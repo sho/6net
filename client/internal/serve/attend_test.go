@@ -79,8 +79,8 @@ func TestOverlayLoggerOnNilIsQuiet(t *testing.T) {
 	}
 }
 
-// The README says that a daemon in userspace mode stops within sixteen seconds,
-// and a container's stop timeout is chosen by that.
+// The README says that the parts of a daemon in userspace mode take sixteen
+// seconds to stop at most, and a container's stop timeout is chosen by that.
 func TestAStopTakesNoLongerThanTheREADMESays(t *testing.T) {
 	if StopLimit > 16*time.Second {
 		t.Fatalf("a stop may take %s: the README says sixteen seconds", StopLimit)

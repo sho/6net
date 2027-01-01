@@ -877,15 +877,14 @@ way, one edited by hand or written by something else, is a refusal: the
 command names the file, says what in it could not be read, and removes
 nothing.
 
-On macOS that is the whole of the check, so it is the whole plist that is
-held to it: the command is read from `ProgramArguments`, the plist `6net
-install` writes for that command is written out again, and the file must be
-that, byte for byte. A key added, changed or taken away is a refusal, since
-what such a key does to the daemon cannot be asked of launchd; `sudo 6net
-install` with the same `--state-dir` writes the plist again. The one plist read
-besides is the same without `ExitTimeOut`, as clients up to `v0.3.3` wrote it.
-Those clients do not read a plist that has the key. With no plist at
-that path, `6net uninstall` boots nothing out: nothing then says which state
+On macOS that is the whole of the check, so it is the whole plist that is held
+to it: the command is read from `ProgramArguments`, the plist `6net install`
+writes for that command is written out again, and the file must be that, byte
+for byte. A key added, changed or taken away is a refusal, since what such a
+key does to the daemon cannot be asked of launchd; `sudo 6net install` with the
+same `--state-dir` writes the plist again. The one plist read besides is the
+same without `ExitTimeOut`, as clients before this one wrote it. With no plist
+at that path, `6net uninstall` boots nothing out: nothing then says which state
 directory a job of that label runs. It says there is no plist, and if launchd
 has a job loaded by the label all the same, it says so, removes nothing, and
 gives the command for the person who knows what the job is (`sudo launchctl
@@ -2367,21 +2366,27 @@ the other, and most stops are over much sooner than this. At most it is three
 seconds for the shares, or for the forward of a device that forwards, three for
 the connections through `--socks5`, five for the exits of a device that is one,
 and then five for the engine. That is sixteen seconds in userspace mode for a
-daemon that has all of them. An engine that has not closed by then is not waited
-for: the daemon says so in its log and ends, and what was left of the engine
-goes with it. In interface mode the five seconds are for the part of the engine
-that answers names. What puts the machine's routes and resolver back comes after
-it, and is waited for for as long as it takes; on Linux the overlay ingress
-filter is removed after that. Whatever stops the daemon has to allow it that
-long before it kills it. The ten seconds that Docker allows can be
-too few for a device that is an exit. They are too few for one that shares ports
-as well, and for one with `--socks5` beside `--forward-shares` or `--forward`,
-which may take eleven. Start such a container with `--stop-timeout 20`.
+daemon that has all of them. A document that is being applied, and a join that
+is under way, are ended first and are not counted. An engine that has not
+closed by then is not waited for: the daemon says so in its log and ends, and
+what was left of the engine goes with it. In interface mode the five seconds
+are for the part of the engine that answers names. What puts the machine's
+routes and resolver back comes after it, and is waited for for as long as it
+takes; on Linux the overlay ingress filter is removed after that. Whatever
+stops the daemon has to allow it that long before it kills it. The ten seconds
+that Docker allows can be too few for a device that is an exit. They are too
+few for one that shares ports as well, and for one with `--socks5` beside
+`--forward-shares` or `--forward`, which may take eleven. Start such a
+container with `--stop-timeout 20`.
 
 The service that `6net install` writes allows it, whatever the host's own
 settings are: `ExitTimeOut` in the plist is 25 seconds, and `TimeoutStopSec` in
-the unit is 90. Both are longer than the sixteen seconds and leave time for the
-routes and the resolver, which have no limit of their own.
+the unit is 35. Both are longer than the sixteen seconds and leave time for the
+routes and the resolver, which have no limit of their own. In interface mode
+systemd also runs `6net cleanup --interface` after the daemon, and allows it 35
+seconds before it tells it to end and 35 more before it kills it. A stop in
+which everything hangs is then over after 105 seconds, and `6net update` waits
+longer than that.
 
 **How often a service is started again.** Without limit, for as long as the
 daemon ends with an error. Under systemd it is started again two seconds after
@@ -2394,7 +2399,7 @@ to the next (`ThrottleInterval`).
 
 An installed service has the service file of the client that wrote it, and
 `6net update` replaces the binary and restarts the service without writing that
-file. To get the limits above on a service that a client up to `v0.3.3`
+file. To get the limits above on a service that a client before this one
 installed, run `sudo 6net install` again with the flags it was installed with.
 
 The last word is written only by a program that holds the state directory:
