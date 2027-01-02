@@ -72,7 +72,7 @@ func TestADirectoryThisProgramHasIsRefusedWhateverTheLocksSay(t *testing.T) {
 			if then != nil {
 				then(t, filepath.Join(dir, lockFile))
 				unlock(s.taken.dir)
-				// Another program would have it: the system has no lock left there.
+				// No lock of the system's is left there.
 				d, err := os.Open(dir)
 				must(t, err)
 				h, err := takeBoth(d, unix.LOCK_EX, false)

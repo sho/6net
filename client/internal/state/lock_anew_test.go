@@ -71,8 +71,8 @@ func TestTheLockFileIsMadeAnew(t *testing.T) {
 	made, err := os.OpenFile(file, os.O_RDWR, 0)
 	must(t, err)
 	defer made.Close()
-	if err := unix.Flock(int(made.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != unix.EWOULDBLOCK {
-		t.Errorf("a lock on the new file = %v, want it held", err)
+	if err := unix.Flock(int(made.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != unix.EWOULDBLOCK {
+		t.Errorf("a shared lock on the new file = %v, want it held by one that has it alone", err)
 	}
 	// Once more, over the one it has made itself, and in a directory that is not root's.
 	whose = func(string, uint32) uint32 { return 4242 }
