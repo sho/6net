@@ -4267,8 +4267,8 @@ what it leads to. On Linux:
 | a link to another unit, where systemd still has the service under its own name | stops the service, removes the link, and has systemd read its units again; the other unit is left as it is |
 
 A link leads to another unit when the file has another name and is in a directory systemd
-loads units from. Where systemd does not say whose the name is, the link is taken for
-another unit's, and the error says so (`Unconfirmed`). A daemon that was running when
+loads units from. Where systemd does not say whose the name is, or does not run, the link
+is taken for another unit's, and the error says so (`Unconfirmed`). A daemon that was running when
 systemd read the name as another unit's is one that systemd knows no longer, and no
 `systemctl` command stops it; the error names it where the system's lock table does.
 

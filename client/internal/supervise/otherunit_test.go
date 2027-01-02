@@ -243,14 +243,39 @@ func TestUninstallOverALinkThatCannotBeFollowedDoesNothing(t *testing.T) {
 	}
 }
 
-// Where systemd does not run there is no service by any name: the link is a file.
-func TestUninstallOfALinkToAnotherUnitWhereSystemdDoesNotRun(t *testing.T) {
-	opts, path, _ := uninstalled(t, linkTo("another.service"))
-	opts.Booted = func() bool { return false }
-	runner := &fakeRunner{}
-	must(t, Uninstall(context.Background(), opts, runner))
-	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) || len(runner.calls) != 0 {
-		t.Errorf("the link: %v, after %v", err, runner.argv())
+// A systemd that does not run does not say whose the service's name is, and is not
+// asked. What is no link to another unit is removed there as it ever was.
+func TestUninstallWhereSystemdDoesNotRun(t *testing.T) {
+	for what, c := range map[string]struct {
+		put  func(t *testing.T, path, aside string)
+		unit string
+	}{
+		"another unit":                    {linkTo("another.service"), "another.service"},
+		"a file":                          {func(*testing.T, string, string) {}, ""},
+		"a link to a file kept elsewhere": {keptAs("kept.service"), ""},
+		"a link that leads nowhere":       {linkTo("gone.service"), ""},
+		"a mask":                          {linkTo(os.DevNull), ""},
+	} {
+		t.Run(what, func(t *testing.T) {
+			opts, path, said := uninstalled(t, c.put)
+			asked := 0
+			calling(&opts, "Id="+ourName+"\n", &asked)
+			opts.Booted = func() bool { return false }
+			runner := &fakeRunner{}
+			err := Uninstall(context.Background(), opts, runner)
+			var other *OtherUnitError
+			if c.unit == "" && err != nil {
+				t.Errorf("Uninstall = %v", err)
+			} else if c.unit != "" && (!errors.As(err, &other) || other.Unit != c.unit || !other.Unconfirmed) {
+				t.Errorf("Uninstall = %v, want an OtherUnitError for %s, unconfirmed", err, c.unit)
+			}
+			if none := strings.Contains(said.String(), "there was no service to stop"); none != (c.unit == "") || !strings.Contains(said.String(), "systemd is not running here") {
+				t.Errorf("it says:\n%s", said)
+			}
+			if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) || len(runner.calls) != 0 || asked != 0 {
+				t.Errorf("the path: %v, after %v, systemd asked %d times", err, runner.argv(), asked)
+			}
+		})
 	}
 }
 

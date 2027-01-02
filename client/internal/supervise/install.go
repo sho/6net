@@ -2464,7 +2464,7 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 	// other is the unit the link leads to, where the name is that one's.
 	var other *OtherUnitError
 	var refused []error
-	if installed && booted {
+	if installed {
 		to, err := opts.otherUnit(p.unitPath)
 		if err != nil {
 			return err
@@ -2472,10 +2472,16 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 		unit := filepath.Base(p.unitPath)
 		id := unit
 		if to != "" {
-			id = opts.unitID(unit)
+			// A systemd that does not run is one more that does not say.
+			if id = ""; booted {
+				id = opts.unitID(unit)
+			}
 		}
 		switch id {
 		case unit:
+			if !booted {
+				break
+			}
 			// What a refused stop means is the caller's to judge (StopError).
 			refused = run(p.stop)
 			if to == "" {
@@ -2545,6 +2551,8 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 	}
 
 	switch {
+	case !booted && other != nil:
+		fmt.Fprintln(opts.Out, "systemd is not running here, so nothing was stopped")
 	case !booted:
 		fmt.Fprintln(opts.Out, "systemd is not running here, so there was no service to stop")
 	case !installed:

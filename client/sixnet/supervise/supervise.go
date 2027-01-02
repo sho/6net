@@ -230,7 +230,7 @@ type (
 	// OtherUnitError is an Uninstall on Linux that found a link to another unit at the
 	// path of the service's own: a link to a file by another name in a directory systemd
 	// loads units from. It is returned last, when the rest was done: the link is removed,
-	// and systemd has read its units again. Unit, which is never empty, names the other
+	// and a systemd that runs has read its units again. Unit, which is never empty, names the other
 	// unit, which was neither stopped nor disabled. It is no StopError, and a caller
 	// tells it with errors.As.
 	//
@@ -241,8 +241,8 @@ type (
 	//     systemd came to read the name that way is one it knows no longer, and no
 	//     command to systemd reaches it. Where the system's lock table names a process
 	//     for the state directory, the error's text names it.
-	//   - true: systemd did not say whose the name is, and Unit is the name of the file
-	//     the link led to. The service by this name may still be running.
+	//   - true: systemd did not say whose the name is, or does not run, and Unit is the
+	//     name of the file the link led to. The service by this name may still be running.
 	//
 	// Where the link cannot be removed or systemd cannot be told, that failure is the
 	// error, and not this one.
