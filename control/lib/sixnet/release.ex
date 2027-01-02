@@ -402,6 +402,85 @@ defmodule Sixnet.Release do
     end
   end
 
+  @doc """
+  Ends a move: the node the gateway was moved from leaves every network and is
+  revoked, once it is the gateway of none. Run it with `dry_run: true` first,
+  which names the node and each network its place would end in, and writes
+  nothing:
+
+      bin/sixnet eval 'Sixnet.Release.gateway_move_end("<old node id>", dry_run: true)'
+      bin/sixnet eval 'Sixnet.Release.gateway_move_end("<old node id>")'
+
+  The id is the one `gateway_move_begin/1` and `gateway_move_out_of/2` print
+  for the old node, and not the head's. The node is revoked, here and at the
+  head, and cannot be brought back. Nothing of its state directory is needed.
+
+  Its places end one after another, and the revocation comes last. An enrolment
+  waits while that step runs, so run it at a quiet time. Stopped part way, it
+  leaves the node active with the places that are left. Run again, it ends
+  those, and once the node is revoked it changes nothing and says so.
+
+  It refuses the installation's gateway, a node that is the gateway of any
+  network still, each of which it names, and a node that never was a gateway.
+  """
+  def gateway_move_end(node_id, opts \\ []) when is_binary(node_id) do
+    case with_services(fn -> GatewayMove.finish(node_id, opts) end) do
+      {:ok, {:would_revoke, node, ended}} ->
+        IO.puts(
+          Enum.join(
+            [
+              "would end the place of node #{node.id} (#{node.name}, head node " <>
+                "#{node.head_node_id}, joined #{DateTime.to_iso8601(node.inserted_at)}) in " <>
+                places_ended(ended) <> ", and revoke it:"
+            ] ++ Enum.map(ended.networks, &place_line/1) ++ ["Nothing was changed."],
+            "\n"
+          )
+        )
+
+      {:ok, {:revoked, node, ended}} ->
+        IO.puts(
+          "ended the place of node #{node.id} (#{node.name}, head node #{node.head_node_id}) " <>
+            "in #{places_ended(ended)}, and revoked it. The move is over."
+        )
+
+      {:ok, {:already_revoked, node}} ->
+        IO.puts("node #{node.id} (#{node.name}) is revoked already. Nothing was changed.")
+
+      {:error, {:part_way, reason, ended}} ->
+        raise "Node #{node_id} was not revoked. Its place was ended in " <>
+                places_ended(ended) <>
+                ", which stays so, and then this stopped. Run it again once the reason is " <>
+                "put right, and it ends the places that are left: " <> not_over(reason)
+
+      {:error, reason} ->
+        raise "Node #{node_id} was not revoked, and nothing was changed: " <> not_over(reason)
+    end
+  end
+
+  defp places_ended(%{networks: networks, before: 0}), do: "#{length(networks)} network(s)"
+
+  defp places_ended(%{networks: networks, before: before}),
+    do: "#{length(networks)} network(s), beside #{before} where it had ended before"
+
+  defp not_over(:not_found),
+    do:
+      "there is no such node. The id is the one gateway_move_out_of/2 prints for the old " <>
+        "node, and not the head's."
+
+  defp not_over({:gateway_of, networks}) do
+    "it is the gateway of #{length(networks)} network(s) still. gateway_move_out_of/2 moves " <>
+      "them, or says why it does not:\n" <> Enum.map_join(networks, "\n", &place_line/1)
+  end
+
+  defp not_over(:never_gateway),
+    do:
+      "it never was a gateway, so no move came from it. gateway_move_discard/1 ends a node " <>
+        "that joined for a move and is not the one you started."
+
+  defp not_over(reason), do: kept_node(reason)
+
+  defp place_line(network), do: "  network #{network.id} (#{network.slug})"
+
   defp move_step(%{network: network, node_id: node_id, result: result}) do
     did =
       case result do

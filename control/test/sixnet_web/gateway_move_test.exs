@@ -1,8 +1,8 @@
 defmodule SixnetWeb.GatewayMoveTest do
   @moduledoc """
   The gateway moved from one node to another by the operator's commands alone
-  (`Sixnet.Release.gateway_move_key/1`, `gateway_move_begin/1` and
-  `gateway_move_out_of/2`), as `docs/gateway-move.md` has them: the head
+  (`Sixnet.Release.gateway_move_key/1`, `gateway_move_begin/1`,
+  `gateway_move_out_of/2` and `gateway_move_end/2`), as `docs/gateway-move.md` has them: the head
   reports the node that joins with the key, each network is moved in one
   transaction, and a tenant enrols over HTTP before, during and after.
   """
@@ -24,17 +24,20 @@ defmodule SixnetWeb.GatewayMoveTest do
 
   alias Sixnet.Actor
   alias Sixnet.Overlay
+  alias Sixnet.Overlay.Change
   alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.GatewayBootstrap
   alias Sixnet.Overlay.GatewayMove
   alias Sixnet.Overlay.GatewayPlacementWorker
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.HeadRemovalWorker
+  alias Sixnet.Overlay.Inspection
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
+  alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.Platform
@@ -87,6 +90,9 @@ defmodule SixnetWeb.GatewayMoveTest do
     do: capture_io(fn -> Release.gateway_move_out_of(target, opts) end)
 
   defp discard(node), do: capture_io(fn -> Release.gateway_move_discard(node) end)
+
+  defp finish(node, opts \\ []),
+    do: capture_io(fn -> Release.gateway_move_end(node, opts) end)
 
   # The file as `docker run --env-file` reads it.
   defp env(path) do
@@ -183,6 +189,15 @@ defmodule SixnetWeb.GatewayMoveTest do
 
     {:ok, _removed} = Services.remove(Actor.system(:test, network_id: network), listener, "test")
     :ok
+  end
+
+  # The node's gateway listener in the network again, after its removal.
+  defp stands!(node, network) do
+    actor = Actor.system(:test, network_id: network)
+    node = Repo.get!(Node, node)
+    attrs = %{organization_id: network, kind: :gateway, port: 443}
+    {:ok, _declared} = Services.declare_or_reenter(actor, node, attrs)
+    {:ok, _placed} = Platform.place_gateway(actor, node, Repo.get!(Network, network))
   end
 
   # The facts the ledgers a move writes hold for one network.
@@ -898,11 +913,7 @@ defmodule SixnetWeb.GatewayMoveTest do
       assert gateway_of(one) == new
 
       :ok = remove!(one, new)
-      actor = Actor.system(:test, network_id: one)
-      old_node = Repo.get!(Node, old)
-      attrs = %{organization_id: one, kind: :gateway, port: 443}
-      {:ok, _declared} = Services.declare_or_reenter(actor, old_node, attrs)
-      {:ok, _placed} = Platform.place_gateway(actor, old_node, Repo.get!(Network, one))
+      stands!(old, one)
       run_jobs()
       assert gateway_of(one) == old
 
@@ -1287,6 +1298,302 @@ defmodule SixnetWeb.GatewayMoveTest do
       minute!()
       assert gateway_of(one) == new and gateway_of(two) == old
     end
+  end
+
+  describe "the end of a move" do
+    test "revokes the old node and ends its place in every network, a closed one among " <>
+           "them, and leaves each its gateway and what its tenant has",
+         %{old: old, credential: credential, devices: devices, one: one} = context do
+      {new, networks} = begun!(context)
+      closed = Enum.max(networks -- [one])
+      {:ok, %{address: address}} = Grants.gateway_endpoint(one)
+      %{dns_label: name} = Repo.get_by!(NodeGrant, node_id: old, organization_id: one)
+
+      policy = %{
+        policy:
+          Jason.encode!(%{
+            hosts: %{was: address},
+            acls: [%{action: "accept", src: ["*"], dst: ["was:443", "#{name}:443"]}]
+          })
+      }
+
+      call!(credential, :put, "/networks/#{one}/policy", 200, policy)
+      call!(credential, :put, "/networks/#{closed}/closure", 200)
+      out_of(:all)
+      run_jobs()
+      held = world(Map.fetch!(devices, one))
+
+      every = Enum.sort([Network.platform_id() | networks])
+      before = everything()
+      kept = for network <- networks, do: {approved_in(network), held(network)}
+
+      would = finish(old, dry_run: true)
+      joined = DateTime.to_iso8601(Repo.get!(Node, old).inserted_at)
+      assert would =~ "would end the place of node #{old} (gateway, head node "
+      assert would =~ "joined #{joined}) in 4 network(s), and revoke it:"
+
+      assert Regex.scan(~r/^  network (\S+) \(/m, would, capture: :all_but_first) ==
+               Enum.map(every, &[&1])
+
+      assert would =~ "Nothing was changed."
+      assert everything() == before
+
+      did = finish(old)
+      assert did =~ "ended the place of node #{old} (gateway, head node "
+      assert did =~ ") in 4 network(s), and revoked it. The move is over."
+      assert Repo.get!(Node, old).status == :revoked
+      assert_enqueued(worker: HeadRemovalWorker, args: %{node_id: old})
+      for network <- every, do: refute(placed?(old, network))
+      run_jobs()
+
+      assert Overlay.platform_gateway_node().id == new
+      assert for(network <- networks, do: {approved_in(network), held(network)}) == kept
+      assert world(Map.fetch!(devices, one)).rendered == held.rendered
+
+      # A policy that names the old node is good still, and opens nothing.
+      call!(credential, :put, "/networks/#{one}/policy", 200, policy)
+      run_jobs()
+      assert world(Map.fetch!(devices, one)).rendered == held.rendered
+
+      # Nothing is left for a second run, nor for the commands before it.
+      before = everything()
+
+      for opts <- [[], [dry_run: true]] do
+        assert finish(old, opts) =~
+                 "node #{old} (gateway) is revoked already. Nothing was changed."
+      end
+
+      assert begin() =~ "no node has joined after it. Nothing was removed."
+      assert out_of(:all) =~ "0 listeners removed, 0 would be."
+      assert everything() == before
+    end
+
+    test "is refused for a node that is a gateway anywhere and for one that never was, and " <>
+           "why is said",
+         %{path: path, old: old, one: one, two: two, devices: devices} do
+      refused = fn node, why ->
+        for opts <- [[], [dry_run: true]] do
+          before = everything()
+          {"", said} = failed(fn -> Release.gateway_move_end(node, opts) end)
+          assert said =~ "Node #{node} was not revoked, and nothing was changed: "
+          for line <- List.wrap(why), do: assert(said =~ line)
+          assert everything() == before
+        end
+      end
+
+      refused.(old, "it is the installation's gateway")
+      refused.(Map.fetch!(devices, one), "it never was a gateway")
+      refused.(UUIDv7.generate(), "there is no such node")
+      refused.("hn-1", "there is no such node")
+
+      new = joined!(path)
+      refused.(new, "it never was a gateway")
+      begin()
+      refused.(new, "it is the installation's gateway")
+      refused.(old, ["of 2 network(s) still", "network #{one} (", "network #{two} ("])
+
+      # A network that keeps the old node's listener is one of these.
+      out_of(:all)
+      assert gateway_of(two) == new
+      :ok = remove!(two, new)
+      stands!(old, two)
+      assert out_of(:all) =~ "0 listeners removed, 0 would be, 1 kept"
+      refused.(old, ["of 1 network(s) still", "network #{two} ("])
+    end
+
+    test "leaves what one revocation of the whole leaves", %{old: old} = context do
+      {_new, networks} = begun!(context)
+      out_of(:all)
+      run_jobs()
+      assert world(old)
+      every = [Network.platform_id() | networks]
+
+      {:error, whole} =
+        Repo.transaction(fn ->
+          actor = Actor.system(:test, network_id: Network.platform_id())
+          seeded = MapSet.new(Nodes.revocation_org_ids(old))
+          :ok = Grants.lock_organizations(every)
+          {:ok, _revoked} = Nodes.release(actor, Repo.get!(Node, old), nil, "test", seeded)
+          Repo.rollback(outcome(old, every))
+        end)
+
+      assert Repo.get!(Node, old).status == :active
+      finish(old)
+      mine = outcome(old, every)
+      for {part, left} <- whole, do: assert({part, mine[part]} == {part, left})
+      assert %{head_told: ["removed"], removals: [^old], places: [_, _, _, _]} = whole
+      assert Enum.all?(whole.told, &({:node_events, "revoked"} in &1))
+    end
+
+    # The database refusing what is asked stands for whatever ends a run.
+    test "stopped after some places leaves the others, and the next run ends those",
+         %{old: old} = context do
+      {_new, [first, second, third]} = begun!(context)
+      out_of(:all)
+      run_jobs()
+
+      stop = fn _query ->
+        if Process.get(:stopped) != true and Repo.in_transaction?() and not placed?(old, second) do
+          Process.put(:stopped, true)
+          {:error, %Postgrex.Error{}} = Repo.query("SELECT 1/0")
+        end
+      end
+
+      stepped(fn -> assert_raise Postgrex.Error, fn -> finish(old) end end, stop)
+      assert Process.get(:stopped)
+
+      platform = Network.platform_id()
+
+      places = fn ->
+        for network <- [first, second, third, platform], do: placed?(old, network)
+      end
+
+      assert places.() == [false, true, true, true]
+      assert Repo.get!(Node, old).status == :active
+
+      assert finish(old, dry_run: true) =~
+               "in 3 network(s), beside 1 where it had ended before, and revoke it:"
+
+      assert finish(old) =~
+               "in 3 network(s), beside 1 where it had ended before, and revoked it."
+
+      assert places.() == [false, false, false, false]
+      assert Repo.get!(Node, old).status == :revoked
+    end
+
+    test "stops at a node that is made a gateway part way, and says what it ended",
+         %{old: old} = context do
+      {new, [first, second, third]} = begun!(context)
+      out_of(:all)
+      run_jobs()
+
+      # In the first place's own transaction, once the place is ended.
+      made = fn _query ->
+        if Process.get(:made) != true and Repo.in_transaction?() and not placed?(old, first) do
+          Process.put(:made, true)
+          :ok = remove!(third, new)
+          stands!(old, third)
+        end
+      end
+
+      {"", said} = stepped(fn -> failed(fn -> Release.gateway_move_end(old) end) end, made)
+
+      assert said =~
+               "Node #{old} was not revoked. Its place was ended in 1 network(s), which stays"
+
+      assert said =~ "it is the gateway of 1 network(s) still."
+      assert said =~ "network #{third} ("
+      assert Repo.get!(Node, old).status == :active
+      assert Enum.map([first, second, third], &placed?(old, &1)) == [false, true, true]
+      assert gateway_of(third) == old
+    end
+
+    # The listener is a gateway's again inside the last step, before it asks.
+    test "asks again under the revocation's locks", %{old: old, one: one} = context do
+      {new, networks} = begun!(context)
+      out_of(:all)
+      run_jobs()
+      platform = Network.platform_id()
+      listeners = from(s in NodeService, where: s.kind == :gateway and s.organization_id == ^one)
+
+      again = fn
+        %{query: "SELECT pg_try_advisory_xact_lock" <> _rest, params: [_class, ^platform]} ->
+          {1, _} = Repo.update_all(where(listeners, node_id: ^new), set: [status: :removed])
+          {1, _} = Repo.update_all(where(listeners, node_id: ^old), set: [status: :approved])
+
+        _query ->
+          :ok
+      end
+
+      {"", said} = stepped(fn -> failed(fn -> Release.gateway_move_end(old) end) end, again)
+      assert said =~ "Its place was ended in 3 network(s), which stays so"
+      assert said =~ "network #{one} ("
+      assert Repo.get!(Node, old).status == :active
+      assert placed?(old, platform)
+      for network <- networks, do: refute(placed?(old, network))
+
+      assert finish(old) =~ "in 1 network(s), beside 3 where it had ended before, and revoked it."
+    end
+
+    @tag gateway: :another_machine
+    test "is for a gateway that was another machine's too", %{path: path, old: old} do
+      joined!(path)
+      begin()
+      out_of(:all)
+      assert finish(old) =~ "ended the place of node #{old} ("
+      assert Repo.get!(Node, old).status == :revoked
+    end
+
+    test "is asked about under the placement's lock, and then the ledgers' in their one order",
+         %{path: path, old: old} do
+      joined!(path)
+      begin()
+      out_of(:all)
+      run_jobs()
+
+      stepped(fn -> finish(old) end, fn %{query: query, params: params} ->
+        cond do
+          query =~ "advisory_xact_lock" -> send(self(), {:seen, params})
+          query =~ ~s(FROM "node_services") -> send(self(), {:seen, :listeners})
+          true -> :ok
+        end
+      end)
+
+      platform = Network.platform_id()
+
+      # The last step's, after those of each place.
+      last = Enum.drop_while(seen(), &(not match?([_class, ^platform], &1)))
+      {locks, [:listeners | _rest]} = Enum.split_while(last, &(&1 != :listeners))
+      assert [[_class, ^platform], [first] | _ledgers] = locks
+      assert first =~ "node_grant_events:org:"
+    end
+  end
+
+  # What the end of a node leaves: the rows, what is queued, and what each
+  # network is told of it.
+  defp outcome(node, networks) do
+    rows = fn schema, fields ->
+      Repo.all(from(row in schema, order_by: row.id, select: map(row, ^fields)))
+    end
+
+    jobs = fn worker ->
+      for(job <- all_enqueued(worker: worker), do: job.args["node_id"])
+      |> Enum.uniq()
+      |> Enum.sort()
+    end
+
+    %{
+      nodes: rows.(Node, [:id, :status]),
+      places:
+        Enum.filter(
+          rows.(NodeGrant, [:node_id, :organization_id, :status]),
+          &(&1.node_id == node)
+        ),
+      everybodys: rows.(NodeGrant, [:id, :status]),
+      services: rows.(NodeService, [:id, :status]),
+      paths: rows.(ReachGrant, [:id, :status]),
+      world: Store.latest_world(node),
+      head_told:
+        Repo.all(
+          from(c in Change, where: c.node_id == ^node and c.kind == "removed", select: c.kind)
+        ),
+      removals: jobs.(HeadRemovalWorker),
+      renders: jobs.(RenderWorker),
+      told:
+        for network <- networks do
+          Network
+          |> Repo.get!(network)
+          |> Inspection.timeline(node_id: node)
+          |> Enum.map(&{&1.ledger, &1.type})
+          |> Enum.sort()
+        end
+    }
+  end
+
+  # What a command that changes nothing leaves as it was.
+  defp everything do
+    {ledgers(), Repo.aggregate(NodeEvent, :count),
+     Repo.all(from(node in Node, order_by: node.id, select: {node.id, node.status}))}
   end
 
   defp mode(path), do: File.lstat!(path).mode &&& 0o777

@@ -4,7 +4,7 @@ defmodule Sixnet.Overlay.GatewayMove do
 
   The gateway is one node with a listener in every network it serves, and the
   listener in the platform's own network says which node it is. A move is
-  three acts, each an operator's, and a job:
+  four acts, each an operator's, and a job:
 
     1. another node joins as the gateway's machine, with a key
        `Sixnet.Overlay.GatewayBootstrap.another/1` mints;
@@ -15,7 +15,9 @@ defmodule Sixnet.Overlay.GatewayMove do
     3. `out_of/2` moves a network, or all of them: it removes the old node's
        listener there, revokes the ways the old node had to services there as
        the gateway, and places the new node, which is given them. The old
-       node keeps its place there, with its address.
+       node keeps its place there, with its address;
+    4. `finish/2` ends the old node's places, once it is the gateway nowhere,
+       and revokes it. The move is over.
 
   In each network, the platform's own among them, the removal, the
   revocations and the placement are one transaction. So no network is committed without a
@@ -54,6 +56,7 @@ defmodule Sixnet.Overlay.GatewayMove do
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
+  alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.Platform
@@ -62,6 +65,7 @@ defmodule Sixnet.Overlay.GatewayMove do
   alias Sixnet.Repo
 
   @reason "the gateway moved to another node"
+  @finished "the gateway moved to another node, and the move is over"
   @discarded "it joined to take the gateway and was discarded"
 
   @typedoc """
@@ -161,17 +165,25 @@ defmodule Sixnet.Overlay.GatewayMove do
              | :was_gateway
              | term()}
   def discard(node_id) when is_binary(node_id) do
+    with {:ok, node} <- fetch(node_id), do: revoke(node, @discarded, &discardable/1)
+  end
+
+  defp fetch(node_id) do
     with {:ok, id} <- Ecto.UUID.cast(node_id),
          %Node{} = node <- Repo.get(Node, id) do
-      Nodes.with_fresh_orgs(fn -> discard_together(node) end)
+      {:ok, node}
     else
       _none -> {:error, :not_found}
     end
   end
 
+  # Revokes the node where `allowed` answers `:ok` for it under the locks.
+  defp revoke(%Node{id: id}, reason, allowed),
+    do: Nodes.with_fresh_orgs(fn -> revoke_together(id, reason, allowed) end)
+
   # The placement's lock first and the ledgers after it, as in `together/2`.
   # The ledgers are those of every network the node is in, for a revocation.
-  defp discard_together(%Node{id: id}) do
+  defp revoke_together(id, reason, allowed) do
     platform = Overlay.platform_organization()
 
     AfterCommit.transact(fn ->
@@ -180,9 +192,9 @@ defmodule Sixnet.Overlay.GatewayMove do
 
         with :ok <- Grants.lock_organizations(MapSet.to_list(seeded)),
              %Node{status: :active} = node <- Repo.get!(Node, id),
-             :ok <- discardable(node),
+             :ok <- allowed.(node),
              {:ok, revoked} <-
-               Nodes.release(actor(platform.id), node, platform.tenant_id, @discarded, seeded) do
+               Nodes.release(actor(platform.id), node, platform.tenant_id, reason, seeded) do
           {:ok, {:revoked, revoked}}
         else
           %Node{} = node -> {:ok, {:already_revoked, node}}
@@ -192,7 +204,17 @@ defmodule Sixnet.Overlay.GatewayMove do
     end)
   end
 
-  defp discardable(%Node{id: id} = node) do
+  defp discardable(%Node{} = node) do
+    case listened(node) do
+      :was_gateway -> {:error, :was_gateway}
+      :never -> if GatewayBootstrap.joined?(node), do: :ok, else: {:error, :not_the_gateways}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  # What the node is to the networks as their gateway: an error where it is
+  # the gateway of one, and otherwise whether it ever was.
+  defp listened(%Node{id: id}) do
     listeners =
       Repo.all(
         from(service in NodeService,
@@ -209,10 +231,155 @@ defmodule Sixnet.Overlay.GatewayMove do
     cond do
       Enum.any?(serves, &(&1.id == Network.platform_id())) -> {:error, :gateway}
       serves != [] -> {:error, {:gateway_of, serves}}
-      listeners != [] -> {:error, :was_gateway}
-      not GatewayBootstrap.joined?(node) -> {:error, :not_the_gateways}
-      true -> :ok
+      listeners != [] -> :was_gateway
+      true -> :never
     end
+  end
+
+  @typedoc """
+  The places a run of `finish/2` ended, or with `:dry_run` would end, by their
+  networks in the order of their ids, and how many had ended before it.
+  """
+  @type ended :: %{networks: [Network.t()], before: non_neg_integer()}
+
+  @doc """
+  Ends a move: the node the gateway was moved from leaves every network and is
+  revoked, once it is the gateway of none. The revocation is final, and the
+  node's addresses are not given out again. It needs nothing of the node's own,
+  so it is the way where its state directory is lost.
+
+  The node's place in each network but the platform's own is ended first, each
+  in a transaction of its own. The revocation is the last, and ends the place in
+  the platform's own. A run that stops part way leaves the node active with the
+  places that are left, and the next run ends those.
+
+    * `{:ok, {:revoked, node, ended}}`, or `{:ok, {:already_revoked, node}}`
+      with nothing written.
+    * `{:ok, {:would_revoke, node, ended}}` with `dry_run: true`, and nothing
+      written.
+    * `{:error, :not_found}`: there is no such node.
+    * `{:error, :gateway}`: it is the installation's gateway.
+    * `{:error, {:gateway_of, networks}}`: it has the gateway's listener in
+      these networks, which `out_of/2` has not moved.
+    * `{:error, :never_gateway}`: it has had the listener nowhere, so no move
+      came from it. `discard/1` ends one that joined for a move.
+    * `{:error, {:part_way, reason, ended}}`: it stopped for `reason`, any of
+      these or another, and `ended` are the places it had ended by then.
+
+  That the node is the gateway nowhere is asked before the first place, under
+  the locks of each place that is ended, and under `discard/1`'s for the
+  revocation.
+  """
+  @spec finish(Ecto.UUID.t(), dry_run: boolean()) ::
+          {:ok,
+           {:revoked | :would_revoke, Node.t(), ended()}
+           | {:already_revoked, Node.t()}}
+          | {:error,
+             :not_found
+             | :gateway
+             | {:gateway_of, [Network.t()]}
+             | :never_gateway
+             | {:part_way, term(), ended()}
+             | term()}
+  def finish(node_id, opts \\ []) when is_binary(node_id) do
+    with {:ok, %Node{status: :active} = node} <- fetch(node_id),
+         :ok <- finishable(node) do
+      places = places(node)
+      before = ended_places(node)
+
+      if Keyword.get(opts, :dry_run, false),
+        do: {:ok, {:would_revoke, node, %{networks: networks(places), before: before}}},
+        else: finish(node, places, before)
+    else
+      {:ok, %Node{} = node} -> {:ok, {:already_revoked, node}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp finish(%Node{} = node, places, before) do
+    {last, first} =
+      Enum.split_with(places, fn {_place, network} -> network.id == Network.platform_id() end)
+
+    {ended, stopped} = end_each(node, first)
+    told = fn networks -> %{networks: networks, before: before} end
+
+    with nil <- stopped,
+         {:ok, {done, revoked}} <- revoke(node, @finished, &finishable/1) do
+      if done == :revoked,
+        do: {:ok, {:revoked, revoked, told.(Enum.sort_by(networks(last) ++ ended, & &1.id))}},
+        else: {:ok, {:already_revoked, revoked}}
+    else
+      {:error, reason} when ended == [] -> {:error, reason}
+      {:error, reason} -> {:error, {:part_way, reason, told.(ended)}}
+    end
+  end
+
+  # The networks whose place this ended, and the error it stopped at or nil. A
+  # place that another run ended meanwhile is that run's.
+  defp end_each(node, places) do
+    {ended, stopped} =
+      Enum.reduce_while(places, {[], nil}, fn {place, network}, {ended, nil} ->
+        case end_place(node, place) do
+          {:ok, :ended} -> {:cont, {[network | ended], nil}}
+          {:ok, :gone} -> {:cont, {ended, nil}}
+          {:error, reason} -> {:halt, {ended, {:error, reason}}}
+        end
+      end)
+
+    {Enum.reverse(ended), stopped}
+  end
+
+  # As a revocation ends it: the place names the node it ends with.
+  defp end_place(%Node{id: node_id} = node, %NodeGrant{id: id, organization_id: network_id}) do
+    together(network_id, fn ->
+      with %NodeGrant{status: :active} = place <- Repo.get!(NodeGrant, id),
+           :ok <- if(gateway_anywhere?(node), do: finishable(node), else: :ok),
+           {:ok, _ended} <-
+             Grants.deactivate(
+               actor(network_id),
+               place,
+               "the node was revoked: #{@finished}",
+               ended_with: node_id
+             ) do
+        {:ok, :ended}
+      else
+        %NodeGrant{} -> {:ok, :gone}
+        {:error, reason} -> {:error, reason}
+      end
+    end)
+  end
+
+  defp gateway_anywhere?(%Node{id: id}),
+    do: Repo.exists?(from(service in standing(), where: service.node_id == ^id))
+
+  defp finishable(%Node{} = node) do
+    case listened(node) do
+      :was_gateway -> :ok
+      :never -> {:error, :never_gateway}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  # The node's places that stand, each with its network.
+  defp places(%Node{id: id}) do
+    Repo.all(
+      from(place in NodeGrant,
+        join: network in Network,
+        on: network.id == place.organization_id,
+        where: place.node_id == ^id and place.status == :active,
+        order_by: network.id,
+        select: {place, network}
+      )
+    )
+  end
+
+  defp networks(places), do: for({_place, network} <- places, do: network)
+
+  defp ended_places(%Node{id: id}) do
+    Repo.aggregate(
+      from(place in NodeGrant, where: place.node_id == ^id and place.status != :active),
+      :count
+    )
   end
 
   @typedoc """

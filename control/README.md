@@ -341,10 +341,12 @@ From this release a tenant's policy gives nothing to a machine of the
 platform's that has a place in the organization and is not its gateway:
 nothing at it and nothing from it, however a rule names it (see
 [`docs/policy.md`](../docs/policy.md)). That machine is the node a move of the
-gateway took the listener from. It keeps its place during the move and after
-it. `*` leaves it out at both ends, and a rule that names it by address or by
-name opens nothing. Where the gateway has never been moved there is no such
-machine and nothing changes. The same three steps as [the rule before it](#no-policy-opens-the-gateway-at-the-deploy-that-first-has-that-rule).
+gateway took the listener from. It keeps its place until the move is ended
+(`Sixnet.Release.gateway_move_end/2`). `*` leaves it out at both ends, and a
+rule that names it by address or by name opens nothing. Where the gateway has
+never been moved there is no such machine and nothing changes. The same three
+steps as [the rule before
+it](#no-policy-opens-the-gateway-at-the-deploy-that-first-has-that-rule).
 
 **1. The report, before this release takes writes:**
 
