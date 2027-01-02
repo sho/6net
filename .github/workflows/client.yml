@@ -55,8 +55,16 @@ jobs:
           set -o pipefail
           go test -tags directories_root -exec sudo -count=1 -timeout 5m -v \
             -run '^TestRootStarts' ./sixnet ./sixnet/join ./sixnet/egress | tee "$RUNNER_TEMP/starts.log"
-          for name in WithAnInterfaceOnlyWhereTheStateIsRoots JoinRunOnlyWhereTheStateIsRoots EgressOnlyWhereTheStateIsRoots; do
+          for name in WithAnInterfaceOnlyWhereTheStateIsRoots BesideAnothersLock JoinRunOnlyWhereTheStateIsRoots EgressOnlyWhereTheStateIsRoots; do
             grep -F -e "--- PASS: TestRootStarts$name " "$RUNNER_TEMP/starts.log"
+          done
+      - name: Root's daemon passes a lock over where it is no daemon's
+        run: |
+          set -o pipefail
+          go test -tags directories_root -exec sudo -count=1 -timeout 5m -v \
+            -run '^TestRoot' ./internal/state | tee "$RUNNER_TEMP/locks.log"
+          for name in PassesOverWhoIsNoDaemon OfANamespaceIsRefusedByAnAccountItHasNoNumberFor TakesWhatItPassedOver StartsBesideALockThatComesAndGoes; do
+            grep -F -e "--- PASS: TestRoot$name " "$RUNNER_TEMP/locks.log"
           done
       - run: go build ./cmd/6net
       - run: go build ./cmd/6net-gateway

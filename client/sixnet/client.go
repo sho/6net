@@ -464,6 +464,7 @@ func (c Client) daemon(ctx context.Context, deps serve.Deps, said *bool) error {
 		defer release()
 	}
 	return c.hold(func(store *state.Store) (func(func()), error) {
+		ctx, taken := c.besideAnother(ctx, store)
 		// The daemon before this one may have left its last word. It goes
 		// first, before anything that can fail: from here a daemon runs.
 		if err := store.ClearStopped(); err != nil && c.Log != nil {
@@ -483,12 +484,52 @@ func (c Client) daemon(ctx context.Context, deps serve.Deps, said *bool) error {
 			return session, err
 		}
 		err := c.held(ctx, store, proxy, deps)
+		// What is in the directory is the other program's to write by then.
+		if other := taken(); other != nil {
+			return after, other
+		}
 		// No defer: a daemon that panics has not stopped by its own account,
 		// and writes nothing.
 		c.lastWord(store, err)
 		*said = true
 		return after, err
 	})
+}
+
+// besideAnother ends the daemon's context where a 6net that knows no lock file takes
+// the state directory's own lock, which this daemon passed over as it took the
+// directory (state.PassedOver). taken is asked once the daemon has ended, and answers
+// what it was ended for then, which is state.ErrBusy.
+func (c Client) besideAnother(ctx context.Context, store *state.Store) (_ context.Context, taken func() error) {
+	over := store.PassedOver()
+	if over == nil {
+		return ctx, func() error { return nil }
+	}
+	say := c.Log
+	if say == nil {
+		say = func(string, ...any) {}
+	}
+	say("%s has a lock on the state directory. This daemon holds the directory's lock file, which decides, and runs.", over.Holder)
+	ctx, end := context.WithCancel(ctx)
+	ended := make(chan error, 1)
+	go func() {
+		var err error
+		select {
+		case <-ctx.Done():
+		case err = <-over.Ended:
+			if err == nil {
+				say("nothing else has a lock on the state directory now. This daemon has it.")
+			}
+		}
+		ended <- err
+		if err != nil {
+			end()
+		}
+	}()
+	return ctx, func() error {
+		end()
+		return <-ended
+	}
 }
 
 // hold takes the state directory for the daemon, until its engine is down. With
