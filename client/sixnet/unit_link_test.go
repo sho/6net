@@ -90,3 +90,33 @@ func TestTheWaysOutWhereTheServicesFileIsNotAFile(t *testing.T) {
 		}
 	}
 }
+
+// A link that leads nowhere is no installed service on Linux. With no process of the
+// service left the uninstall clears the link away, and with one it is refused.
+func TestUninstallWhereTheServicesFileLeadsNowhere(t *testing.T) {
+	for _, runs := range []bool{false, true} {
+		root, dir := t.TempDir(), t.TempDir()
+		path := unitFor(t, "linux", root, dir)
+		if err := errors.Join(os.Remove(path), os.Symlink(filepath.Join(t.TempDir(), "gone"), path)); err != nil {
+			t.Fatal(err)
+		}
+		s := serviceOn(dir).loaded(root)
+		s.show = func(_ string, properties []string) (string, error) {
+			said := ""
+			for _, name := range properties {
+				said += name + "=" + map[string]string{"LoadState": "not-found", "ActiveState": map[bool]string{true: "active", false: "inactive"}[runs], "MainPID": map[bool]string{true: "4242", false: "0"}[runs]}[name] + "\n"
+			}
+			return said, nil
+		}
+		runner := &ranCommands{}
+		err := s.uninstall(t.Context(), "linux", root, 0, runner)
+		_, left := os.Lstat(path)
+		if runs {
+			if err == nil || !strings.Contains(err.Error(), "still runs the service") || left != nil || len(runner.ran) != 0 {
+				t.Errorf("with a process: uninstall = %v, after %v; the link: %v", err, runner.ran, left)
+			}
+		} else if err != nil || !errors.Is(left, os.ErrNotExist) {
+			t.Errorf("with none: uninstall = %v; the link: %v", err, left)
+		}
+	}
+}

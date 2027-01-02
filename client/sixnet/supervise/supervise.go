@@ -227,6 +227,31 @@ type (
 	Exec       = internal.Exec
 	StopError  = internal.StopError
 	Activation = internal.Activation
+	// OtherUnitError is an Uninstall on Linux that found the service's name to be another
+	// unit's: systemd has it as that one's, whatever is at the service's path, or systemd
+	// does not say and there is a link to another unit there, which is a link to a file by
+	// another name in a directory systemd loads units from, or through a link by such a
+	// name there. Its text says which it found. It is returned last, when the rest was
+	// done: what was at the path is removed, and a systemd that runs has read its units
+	// again. Unit, which is never empty, names the other unit, which was neither stopped
+	// nor disabled. Where systemd's answer does not tell this service from another, Unit is
+	// the name it has, which may be that of this service's own file, kept elsewhere. It is
+	// no StopError, and a caller tells it with errors.As.
+	//
+	// What it says of this service depends on Unconfirmed:
+	//
+	//   - false: systemd had the service's name as one of Unit's, and knew no process
+	//     by it that is not Unit's. A daemon of this service that was running when
+	//     systemd came to read the name that way is one it may know no longer, and then no
+	//     command to systemd reaches it, or may have as Unit's, and then a stop of Unit
+	//     stops it too. Where the system's lock table names a process for the state
+	//     directory, the error's text names it.
+	//   - true: systemd did not say whose the name is, or does not run, and Unit is the
+	//     name of the file the link led to. The service by this name may still be running.
+	//
+	// Where what is at the path cannot be removed or systemd cannot be told, that failure is the
+	// error, and not this one.
+	OtherUnitError = internal.OtherUnitError
 	// WouldReplaceError is an Install refused because going on would replace
 	// the identity the machine holds, and Options.ReplaceIdentity was not
 	// set. Its text names no command-line flag: a program that gives its
@@ -557,6 +582,48 @@ func CheckTakeable(ctx context.Context, opts Options) error {
 }
 
 // Uninstall stops supervision and removes the unit without removing identity state.
+//
+// On Linux systemd is asked first what unit it has by the service's name. Where that is
+// another unit, or the answer does not tell this service from another, nothing is stopped
+// or disabled by the name: what is at the unit's path is removed, systemd reads its units
+// again, and the error is an *OtherUnitError. A daemon of this service may then be left
+// running, and the error names the process that holds the state directory where the
+// system's lock table does.
+//
+// Where the name is this service's, or systemd does not say, it goes by what is at the
+// unit's path:
+//
+//   - A regular file, a link to a file kept outside the directories systemd loads units
+//     from, or a link that leads nowhere: the service is stopped, then disabled, the path
+//     is removed, and systemd reads its units again. A stop that is refused is a
+//     *StopError. A disable that fails after it is a line in Options.Out.
+//     Where that file has the name of an installed unit, no disable is run, which would
+//     be one of that unit too: the link that enabled the service is removed from
+//     multi-user.target.wants, and one a person made for another target is not.
+//   - A directory: the same. One that is not empty cannot be removed, which is the error
+//     once the service is stopped and disabled.
+//   - A link to another unit, also one that is itself a link: the link is removed and
+//     systemd reads its units again. The other unit is neither stopped nor disabled, and
+//     the error is an *OtherUnitError. Where systemd still has this service under its own
+//     name, it is stopped first, and that is no error.
+//   - Nothing: nothing is stopped.
+//
+// What a link leads to is never removed or changed. A link that cannot be followed ends
+// it with nothing stopped and nothing removed, and so does a unit file that is itself a
+// mount point, which cannot be removed: that error matches EBUSY, and says "is itself a
+// mount point" and that nothing was stopped. Do not take EBUSY for an uninstall that
+// changed nothing. Where /proc cannot be read, or the mount was made on the file by another
+// path to its directory, it is not found then, and the removal fails after the service is
+// stopped and disabled: that matches EBUSY as well, and says neither.
+//
+// A removal that fails is the error. Where the stop was refused before it, that error
+// matches *StopError too.
+//
+// Uninstall does not restore the system's resolver configuration. The unit does, in its
+// ExecStopPost, when systemd stops an interface service it has the unit of, and so does
+// sixnet.Service.Uninstall, after the service. A program that calls this one for an
+// interface service runs its own `cleanup --interface`, or sixnet.Service.Cleanup, when
+// the daemon is gone.
 func Uninstall(ctx context.Context, opts Options, runner Runner) error {
 	return internal.Uninstall(ctx, opts, runner)
 }
