@@ -493,8 +493,8 @@ func TestADirectoryHeldPastTheEndIsLetGoOnce(t *testing.T) {
 	}
 	ours := func(what string, err error) {
 		t.Helper()
-		if !errors.Is(err, ErrBusy) || !strings.Contains(err.Error(), "this same program") {
-			t.Errorf("%s = %v, want ErrBusy, saying that the holder is this program", what, err)
+		if !errors.Is(err, ErrBusy) || !errors.Is(err, ErrHeldHere) || !strings.Contains(err.Error(), "this same program") {
+			t.Errorf("%s = %v, want ErrBusy and ErrHeldHere, saying that the holder is this program", what, err)
 		}
 	}
 	var letGo func()

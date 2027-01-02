@@ -461,7 +461,23 @@ func TestADaemonRefusedAHeldDirectoryWritesNothing(t *testing.T) {
 	}
 
 	// The refusal itself is never a last word, with the directory free again
-	// by the time it could be written.
+	// by the time it could be written, whoever held it.
+	for want, hold := range map[error]func(t *testing.T, dir string, fn func()){
+		state.ErrHeldHere: func(t *testing.T, dir string, fn func()) {
+			if err := state.Exclusive(dir, func(*state.Store) error { fn(); return nil }); err != nil {
+				t.Fatal(err)
+			}
+		},
+		state.ErrBusy: func(t *testing.T, dir string, fn func()) { defer heldByAnother(t, dir)(); fn() },
+	} {
+		refusedStartSaysNothing(t, want, hold)
+	}
+}
+
+// refusedStartSaysNothing has a daemon start while hold has its directory, for which it
+// is refused with want.
+func refusedStartSaysNothing(t *testing.T, want error, hold func(t *testing.T, dir string, fn func())) {
+	t.Helper()
 	c := aDevice(t)
 	if err := c.store().SaveStatus(aSnapshot(time.Now())); err != nil {
 		t.Fatal(err)
@@ -471,14 +487,9 @@ func TestADaemonRefusedAHeldDirectoryWritesNothing(t *testing.T) {
 	}
 	before := statusBytes(t, c)
 	var busy error
-	if err := state.Exclusive(c.Dir, func(*state.Store) error {
-		busy = Client{Dir: c.Dir}.run(t.Context(), serve.Deps{})
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if code, _ := exitcodes.Of(busy); !errors.Is(busy, state.ErrBusy) || code != exitcodes.Temporary {
-		t.Fatalf("a daemon on a held directory = %v (exit %d), want %v as exit %d", busy, code, state.ErrBusy, exitcodes.Temporary)
+	hold(t, c.Dir, func() { busy = Client{Dir: c.Dir}.run(t.Context(), serve.Deps{}) })
+	if code, _ := exitcodes.Of(busy); !errors.Is(busy, want) || code != exitcodes.Temporary {
+		t.Fatalf("a daemon on a held directory = %v (exit %d), want %v as exit %d", busy, code, want, exitcodes.Temporary)
 	}
 	c.failedStart(busy)
 	if after := statusBytes(t, c); !bytes.Equal(before, after) {

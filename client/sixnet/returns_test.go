@@ -46,7 +46,8 @@ func TestAStartWithNoIdentityInTheEnginesStateIsReturned(t *testing.T) {
 }
 
 // Run is state.ErrBusy where another program has the state directory, and nowhere else:
-// a program that embeds the client ends for that one to be started again. What an
+// a program that embeds the client ends for that one to be started again. Where that
+// program has it itself is TestRunBesideWhatItsOwnProgramHoldsIsNotBusy. What an
 // interface asks of the directory has its rows in
 // TestCheckStartAnswersWhatTheDaemonsStartDoes.
 func TestOnlyAHeldStateDirectoryIsBusy(t *testing.T) {
@@ -155,6 +156,9 @@ func TestOnlyAHeldStateDirectoryIsBusy(t *testing.T) {
 			err := client.run(t.Context(), deps)
 			if err == nil || errors.Is(err, state.ErrBusy) != c.busy {
 				t.Fatalf("Run = %v, want an error that is state.ErrBusy: %t", err, c.busy)
+			}
+			if errors.Is(err, state.ErrHeldHere) {
+				t.Errorf("Run = %v, which is state.ErrHeldHere, and this program holds nothing", err)
 			}
 			if code, typed := exitcodes.Of(err); c.code > 0 && code != c.code || c.code < 0 && typed {
 				t.Errorf("its code is (%d, %t), want %d", code, typed, c.code)

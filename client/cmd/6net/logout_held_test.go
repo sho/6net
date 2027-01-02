@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -188,15 +189,17 @@ type holder struct{ release func() }
 
 func (h holder) Close() error { h.release(); return nil }
 
-// running holds a state directory as a program of this version that is
-// running the device there does, its lock file and the directory both
-// (state.Occupy), until it is closed.
+// running holds a state directory as another program of this version that is
+// running the device there does, its lock file and the directory both, until it
+// is closed. state.Occupy would hold it for this one (state.ErrHeldHere).
 func running(t *testing.T, dir string) holder {
 	t.Helper()
-	release, err := state.Occupy(dir)
+	file, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_RDONLY|os.O_CREATE, 0o600)
 	mustDo(t, err)
-	t.Cleanup(release)
-	return holder{release: release}
+	t.Cleanup(func() { file.Close() })
+	mustDo(t, unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+	held := runningBefore(t, dir)
+	return holder{release: func() { held.Close(); file.Close() }}
 }
 
 // runningBefore holds a state directory as every program from before the
