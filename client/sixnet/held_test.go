@@ -229,6 +229,23 @@ func TestTheDaemonHoldsItsStateDirectoryUntilItsEngineIsDown(t *testing.T) {
 	})
 }
 
+// So it does where it panics, for a program that recovers and goes on.
+func TestTheDaemonThatPanicsHoldsItsStateDirectoryUntilItsEngineIsDown(t *testing.T) {
+	c := aDevice(t)
+	deps := attending(t, func(context.Context, *state.Store) error { panic("in the daemon") })
+	tsnodetest.HeldWhileClosing(t, c.Dir, func(node *tsnode.Node) {
+		deps.Join = func(context.Context, enroll.Env, func(context.Context) bool) (serve.Session, error) {
+			return serve.Session{Node: node, Close: node.Close}, nil
+		}
+		defer func() {
+			if recover() != "in the daemon" {
+				t.Error("the panic did not reach the caller")
+			}
+		}()
+		c.run(t.Context(), deps)
+	})
+}
+
 // So it does where its node did not come up, and where it was stopped while its
 // node was coming up, which is no error of the daemon's.
 func TestTheDaemonHoldsItsStateDirectoryUntilTheEngineOfAFailedJoinIsDown(t *testing.T) {

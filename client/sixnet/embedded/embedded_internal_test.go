@@ -155,6 +155,67 @@ func TestStartNodeLifecycleAndUnexpectedEnd(t *testing.T) {
 	}
 }
 
+// A panic that passes through a start whose loops are running, here one of the
+// program's own context, finds the node closed, and the loops end with it.
+func TestAPanicThatPassesThroughAStartEndsItsLoops(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	const ownAddr, gwAddr = "fd06:6e7:0:1::a", "fd06:6e7:0:1::1"
+	var closed atomic.Bool
+	tsNode := tsnode.SeamedClosing(func() { closed.Store(true) }, time.Minute)
+	store := &state.Store{Dir: t.TempDir()}
+	stored := state.Node{
+		NodeID: "phone-1", NodeCredential: "cred", HeadURL: "https://head.example", Hostname: "iphone",
+		LastRevision: state.NoRevision, GatewayAddr: gwAddr, GatewayPort: 443,
+	}
+	if err := store.SaveNode(stored); err != nil {
+		t.Fatal(err)
+	}
+	following, left := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != config.Path {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		close(following)
+		<-r.Context().Done()
+		close(left)
+	}))
+	defer srv.Close()
+	base, hop := plaintextHop(t, srv)
+
+	func() {
+		defer func() {
+			if got := recover(); got != "the program's own" {
+				t.Errorf("what came through the start was %v, want the panic as it was", got)
+			}
+			if !closed.Load() {
+				t.Error("the node was still up when the panic came through")
+			}
+		}()
+		_, _, err := startNode(panicsInWait{ctx, following}, tsNode, []netip.Addr{netip.MustParseAddr(ownAddr)}, stored, store, base, hop,
+			time.Now(), 0, 0, 5*time.Second, t.Logf, nil)
+		t.Errorf("the start returned (%v)", err)
+	}()
+	select {
+	case <-left:
+	case <-ctx.Done():
+		t.Error("the config channel was still followed after the panic")
+	}
+}
+
+// panicsInWait is a context of the program's own, which panics as it is asked whether
+// it has ended, once the start's config channel is open.
+type panicsInWait struct {
+	context.Context
+	following <-chan struct{}
+}
+
+func (c panicsInWait) Done() <-chan struct{} {
+	<-c.following
+	panic("the program's own")
+}
+
 func TestStartNodeDoesNotInvokeOnEndedWhenStartupFails(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

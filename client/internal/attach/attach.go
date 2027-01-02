@@ -378,6 +378,7 @@ func inline(ctx context.Context, store *state.Store, opts Options, deps Deps) (_
 			fmt.Errorf("bringing this machine up on 6net to add the organisation: %w", err)
 	}
 	defer session.Close()
+	store.LetGoAfter(session.AfterClose)
 
 	result, err := present(ctx, session, store, identity, opts, deps)
 	return result, session.AfterClose, err

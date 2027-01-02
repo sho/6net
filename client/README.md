@@ -694,7 +694,8 @@ used, or is turned off for new interfaces, as the overlay's is one
 before they write anything, with the head not asked. Make the system's IPv6
 usable and join again, or run the node in userspace mode, which needs none:
 join with `--userspace`, and start it with `6net serve --userspace` every time
-after. A program asks beforehand with `sixnet.CheckIPv6`.
+after. A program asks beforehand with `sixnet.CheckIPv6`. It tells the refused
+join by `sixnet.ErrNoIPv6`, and the refused install by `supervise.ErrNoIPv6`.
 
 On Linux the interface comes with a filter of its own: an nftables table
 `ip6 overlay_ingress_6net0`, which drops packets to or from the overlay's
@@ -2046,7 +2047,11 @@ In userspace mode `Run` waits for its engine to close, but not for as long as th
 may take. An engine that is not down when `Run` returns keeps the directory, and lets
 it go as soon as it is down. Until then another `Run` in that process ends with
 `state.ErrHeldHere`. So does one beside a `Run` that has not returned, beside a node of `embedded` that has not
-been closed, and beside a call that is changing the directory.
+been closed, and beside a call that is changing the directory. A `Run` that panicked
+once its node had joined, in a program that recovers, keeps the directory until its
+engine is down too. One that panicked while its node was joining, as from a `Log` of
+the program's own, keeps it until the engine is down or for as long as `Run` waits
+for an engine, whichever is shorter.
 
 With an interface, `Run` takes the interface's lock before the directory's. Where a
 daemon has that one, this program's or another's, `Run` ends with
@@ -2986,6 +2991,10 @@ directory is add its last word to `status.json`:
   overlay ingress filter (`--require-ingress-filter`) that lost it. `exit_code`
   is 1. Its service starts it again, and `6net status` says so, as it does
   after an exit code of 75.
+- `"reason": "no_overlay_address"` is a daemon with an interface that ended its
+  start because the interface had not got the device's address. `exit_code` is 1.
+  Its service starts it again, and `6net status` says so, as for a lost filter.
+  It comes up once the interface can have the address.
 
 `6net status` then says `stopped 3m0s ago, asked to stop`, or `failed with
 exit code 75`, with the organizations the device is in as the daemon last

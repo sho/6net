@@ -3,6 +3,7 @@ package attach
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -259,3 +260,23 @@ func TestAnAttachHoldsTheDirectoryUntilTheEngineOfItsNodeIsDown(t *testing.T) {
 		}
 	})
 }
+
+// So it does where it panics, for a program that recovers and goes on.
+func TestAnAttachThatPanicsHoldsTheDirectoryUntilItsEngineIsDown(t *testing.T) {
+	store := joined(t)
+	tsnodetest.HeldWhileClosing(t, store.Dir, func(node *tsnode.Node) {
+		defer func() {
+			if recover() != "in the attach" {
+				t.Error("the panic did not reach the caller")
+			}
+		}()
+		Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment},
+			Deps{Session: func(context.Context, enroll.Env, state.Node) (Session, error) {
+				return Session{Base: "https://gateway.example", Client: &http.Client{Transport: panicking{}}, Close: node.Close, AfterClose: node.AfterClose}, nil
+			}})
+	})
+}
+
+type panicking struct{}
+
+func (panicking) RoundTrip(*http.Request) (*http.Response, error) { panic("in the attach") }

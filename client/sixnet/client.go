@@ -428,8 +428,11 @@ func (c Client) lastWord(store *state.Store, ended error) {
 		if code, fatal := exitcodes.Of(ended); fatal {
 			word.ExitCode = code
 		}
-		if errors.Is(ended, ErrIngressFilterLost) {
+		switch {
+		case errors.Is(ended, ErrIngressFilterLost):
 			word.Reason = state.StoppedFilterLost
+		case errors.Is(ended, ErrNoOverlayAddress):
+			word.Reason = state.StoppedNoOverlayAddress
 		}
 	}
 	if err := store.MarkStopped(version.Connector, word); err != nil && c.Log != nil {
@@ -512,6 +515,7 @@ func (c Client) daemon(ctx context.Context, deps serve.Deps, said *bool) error {
 				after = func(letGo func()) { tsnode.AfterFailed(err, letGo) }
 			} else if session.Node != nil {
 				after = session.Node.AfterClose
+				store.LetGoAfter(after)
 			}
 			return session, err
 		}

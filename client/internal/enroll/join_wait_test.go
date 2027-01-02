@@ -81,3 +81,71 @@ func TestJoinOrWaitWaitsOnANodeThatCameUpWithNoAddress(t *testing.T) {
 		t.Fatalf("join = %v after %d look(s), want ErrNoAddress after one", err, looks.Load())
 	}
 }
+
+// A panic that passes through a join whose node is up, here one of the caller's own
+// wait, finds the node closed: nobody else has it to close.
+func TestAPanicThatPassesThroughAJoinFindsTheNodeClosed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	head, dir := tsnodetest.NewHead(t), t.TempDir()
+	head.Enroll(t, ctx, dir)
+	node := head.Up(t, ctx, dir, nil)
+	head.TakeAddress(t)
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if addresses, err := node.Addresses(ctx); err == nil && len(addresses) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the node kept its address after the head took it away")
+		}
+	}
+	real := up
+	t.Cleanup(func() { up = real })
+	up = func(context.Context, tsnode.Options) (*tsnode.Node, error) { return node, nil }
+
+	defer func() {
+		if got := recover(); got != "the caller's own" {
+			t.Errorf("what came through the join was %v, want the panic as it was", got)
+		}
+		if _, err := node.Addresses(ctx); err == nil {
+			t.Error("the node was still up when the panic came through")
+		}
+	}()
+	_, _, err := JoinOrWait(ctx, Env{HeadURL: head.URL, StateDir: t.TempDir()}, nil, func(context.Context) bool {
+		panic("the caller's own")
+	})
+	t.Fatalf("the join returned (%v)", err)
+}
+
+// It waits no longer than CloseLimit for that, also for a node with an interface,
+// whose Close waits for as long as it takes.
+func TestAPanicThatPassesThroughAJoinIsNotKeptByAnEngineThatDoesNotClose(t *testing.T) {
+	closing, ending := make(chan struct{}), make(chan struct{})
+	defer close(ending)
+	node := tsnode.SeamedPlaceless(tsnode.SeamedClosing(func() { close(closing); <-ending }, 0))
+	real := up
+	t.Cleanup(func() { up = real })
+	up = func(context.Context, tsnode.Options) (*tsnode.Node, error) { return node, nil }
+
+	through := make(chan any, 1)
+	go func() {
+		defer func() { through <- recover() }()
+		_, _, err := JoinOrWait(t.Context(), Env{StateDir: t.TempDir()}, nil, func(context.Context) bool {
+			panic("the caller's own")
+		})
+		t.Errorf("the join returned (%v)", err)
+	}()
+	select {
+	case got := <-through:
+		if got != "the caller's own" {
+			t.Errorf("what came through the join was %v, want the panic as it was", got)
+		}
+	case <-time.After(tsnode.CloseLimit + 20*time.Second):
+		t.Fatal("the panic never came through")
+	}
+	select {
+	case <-closing:
+	default:
+		t.Error("the node was not closed")
+	}
+}
