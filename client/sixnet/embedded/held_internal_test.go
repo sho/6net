@@ -362,3 +362,56 @@ func TestADirectoryIsHeldUntilTheEngineOfAFailedJoinIsDown(t *testing.T) {
 		}
 	})
 }
+
+// A panic that passes through Rejoin with the node up, here one of the program's own
+// Log, finds the node closed, and the directory held until its engine is down.
+func TestAPanicThatPassesThroughAJoinHoldsTheStateDirectoryUntilTheEngineIsDown(t *testing.T) {
+	real := join
+	t.Cleanup(func() { join = real })
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	identityIn(t, dir)
+	tsnodetest.HeldWhileClosing(t, dir, func(node *tsnode.Node) {
+		join = func(context.Context, enroll.Env, func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+			return node, []netip.Addr{netip.MustParseAddr("fd06:6e7:0:1::a")}, nil
+		}
+		defer func() {
+			if got := recover(); got != "the program's own" {
+				t.Errorf("what came through Rejoin was %v, want the panic as it was", got)
+			}
+		}()
+		_, _, err := Rejoin(t.Context(), Options{StateDir: dir, Log: func(string, ...any) { panic("the program's own") }})
+		t.Errorf("Rejoin returned (%v)", err)
+	})
+}
+
+// So it does where the join itself panics, which has closed what it made: the
+// directory is free again once the panic has passed.
+func TestAPanicInTheJoinItselfLetsTheStateDirectoryGo(t *testing.T) {
+	real := join
+	t.Cleanup(func() { join = real })
+	join = func(context.Context, enroll.Env, func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+		panic("the program's own")
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	identityIn(t, dir)
+	func() {
+		defer func() {
+			if got := recover(); got != "the program's own" {
+				t.Errorf("what came through Rejoin was %v, want the panic as it was", got)
+			}
+		}()
+		_, _, err := Rejoin(t.Context(), Options{StateDir: dir})
+		t.Errorf("Rejoin returned (%v)", err)
+	}()
+	release, err := internal.Occupy(dir)
+	if err != nil {
+		t.Fatalf("after a join that panicked the directory is not free: %v", err)
+	}
+	release()
+}

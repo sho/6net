@@ -63,16 +63,22 @@ func JoinOrWait(
 //
 // The engine of a join that failed may still be closing when this returns. What
 // must not be given to another node before it is down is let go with
-// tsnode.AfterFailed.
+// tsnode.AfterFailed. A panic that passes through, as one of noAddress, finds the
+// node closed.
 func JoinWith(
 	ctx context.Context, env Env, logf, warnf func(string, ...any), noAddress func(context.Context) bool,
-) (*tsnode.Node, []netip.Addr, error) {
+) (joined *tsnode.Node, _ []netip.Addr, reterr error) {
 	opts := options(env, logf, noAddress)
 	opts.Warnf = warnf
 	node, err := up(ctx, opts)
 	if err != nil {
 		return nil, nil, upRefusal(err)
 	}
+	defer func() {
+		if joined == nil && reterr == nil {
+			node.Close() // A panic is passing, as of noAddress.
+		}
+	}()
 
 	addresses, err := node.AdoptAddresses(ctx)
 	if noAddress != nil && errors.Is(err, tsnode.ErrNoAddress) {

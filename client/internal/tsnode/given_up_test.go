@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -147,4 +148,35 @@ func TestAfterFailedRunsAtOnceWhereNoEngineIsLeft(t *testing.T) {
 	done := make(chan struct{})
 	tsnode.AfterFailed(err, func() { close(done) })
 	<-done
+}
+
+// A panic that passes through Up, here one of the caller's own NoAddress, finds the
+// engine closed: nobody else has it to close.
+func TestAPanicThatPassesThroughUpFindsTheEngineClosed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	head, dir := tsnodetest.NewHead(t), t.TempDir()
+	head.Enroll(t, ctx, dir)
+	head.NoAddress()
+
+	var closed atomic.Int32
+	defer tsnode.WatchClosing(func(_ *tsnet.Server, closes func()) {
+		closes()
+		closed.Add(1)
+	})()
+	defer func() {
+		if got := recover(); got != "the caller's own" {
+			t.Errorf("what came through Up was %v, want the panic as it was", got)
+		}
+		if got := closed.Load(); got != 1 {
+			t.Errorf("the engine had been closed %d times when the panic came through, want once", got)
+		}
+	}()
+	node, err := tsnode.Up(ctx, tsnode.Options{ControlURL: head.URL, Hostname: "device", Dir: dir, NoAddress: func(context.Context) bool {
+		panic("the caller's own")
+	}})
+	if node != nil {
+		node.Close()
+	}
+	t.Fatalf("Up returned (%v)", err)
 }

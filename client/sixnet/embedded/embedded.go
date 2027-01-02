@@ -228,22 +228,28 @@ func bring(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool
 // bringHeld is bring with the state directory held. A node it answers lets
 // the directory go when it is closed, after its engine is down (release). On
 // an error it is let go here, once the engine is down, whether or not the node
-// came up.
-func bringHeld(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool, opts Options, logf func(string, ...any), readyTimeout time.Duration, release func()) (_ *Node, _ JoinMetrics, reterr error) {
+// came up, and so it is where a panic passes, as one of logf, with the node closed
+// first.
+func bringHeld(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool, opts Options, logf func(string, ...any), readyTimeout time.Duration, release func()) (made *Node, _ JoinMetrics, reterr error) {
 	letGo := release
+	var tsNode *tsnode.Node
 	defer func() {
-		if reterr != nil {
-			letGo()
+		if made != nil {
+			return
 		}
+		if reterr == nil && tsNode != nil {
+			tsNode.Close() // A panic is passing, and nobody else has the node.
+		}
+		letGo()
 	}()
 	t0 := time.Now()
 	tsNode, addresses, err := join(ctx, env, logf)
 	store := &state.Store{Dir: env.StateDir}
 	if err != nil {
+		letGo = func() { tsnode.AfterFailed(err, release) }
 		if errors.Is(err, tsnode.ErrNodeRevoked) {
 			markRevoked(store, logf)
 		}
-		letGo = func() { tsnode.AfterFailed(err, release) }
 		return nil, JoinMetrics{}, fmt.Errorf("join: %w", err)
 	}
 	// Every way out below that is an error closes the node first.
@@ -321,7 +327,7 @@ func startNode(
 	netmap, exchange, readyTimeout time.Duration,
 	logf func(string, ...any),
 	onEnded func(error),
-) (*Node, JoinMetrics, error) {
+) (started *Node, _ JoinMetrics, reterr error) {
 	runCtx, cancel := tsNode.UntilRevoked(context.Background())
 	configs := config.New(base, stored, store, client)
 	configs.Log = logf
@@ -352,6 +358,12 @@ func startNode(
 			return attached.NetworkID, err
 		},
 	}
+
+	defer func() {
+		if started == nil && reterr == nil {
+			n.Close() // A panic is passing: the loops below end as well.
+		}
+	}()
 
 	presence := &report.Reporter{
 		BaseURL:    base,

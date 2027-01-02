@@ -269,6 +269,10 @@ func forgetNetmap(dir string) error {
 // opts.Dir. AfterFailed, given the error, is for what must not be given to another
 // node before it has gone. Interface mode returns once what it did to the machine is
 // undone, however long that takes.
+//
+// A panic that passes through Up, as one of a function in opts, finds the engine
+// closed in the same way, and in interface mode what was done to the machine undone,
+// each waited for no longer than CloseLimit.
 func Up(ctx context.Context, opts Options) (*Node, error) {
 	quietLibrary()
 	node, err := up(ctx, opts)
@@ -286,7 +290,7 @@ func Up(ctx context.Context, opts Options) (*Node, error) {
 var interfaceUp = upInterface
 
 // up is Up, with the node not yet holding its connections to its rules.
-func up(ctx context.Context, opts Options) (_ *Node, reterr error) {
+func up(ctx context.Context, opts Options) (made *Node, reterr error) {
 	if opts.Interface {
 		return interfaceUp(ctx, opts)
 	}
@@ -318,7 +322,14 @@ func up(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	closes := closeServer
 	var down <-chan struct{}
 	closeNow := func() { down = giveUpOn(func() { closes(srv) }, CloseLimit, say) }
-	defer func() { reterr = whileClosing(reterr, down) }()
+	defer func() {
+		if made == nil && reterr == nil {
+			// A panic is passing, as of the caller's own NoAddress. Nobody else has
+			// the server.
+			closeNow()
+		}
+		reterr = whileClosing(reterr, down)
+	}()
 
 	if err := startOwn(srv); err != nil {
 		closeNow()
