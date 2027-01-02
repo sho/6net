@@ -248,8 +248,9 @@ func TestAnInstallRefusesWhatIsNotTheServicesFile(t *testing.T) {
 					if !errors.Is(err, ErrUnitNotAFile) {
 						t.Fatalf("%s = %v, want ErrUnitNotAFile", name, err)
 					}
-					says(t, err, s.unit+" "+other.says, led, "has to be a regular file at that path itself", other.remedy+", then install again",
+					says(t, err, s.unit+" "+other.says, led, "has to be a regular file at that path itself", other.remedy,
 						"Nothing was written, and nothing was stopped")
+					saysNoCommandToRunAgain(t, err)
 				}
 				atOnce(t, func() {
 					plan, err := s.opts.withDefaults().planned(context.Background(), s.runner)
@@ -507,9 +508,12 @@ func TestWhatTakesTheServicesFilesPlaceIsNotRead(t *testing.T) {
 				return info, nil
 			}
 			atOnce(t, func() {
-				if text, err := readUnitBy(path, look, unix.O_NOFOLLOW); !errors.Is(err, ErrUnitNotAFile) {
+				text, err := readUnitBy(path, look, unix.O_NOFOLLOW)
+				if !errors.Is(err, ErrUnitNotAFile) {
 					t.Errorf("read as %q, %v, want ErrUnitNotAFile", text, err)
+					return
 				}
+				saysNoCommandToRunAgain(t, err)
 			})
 		})
 	}
@@ -543,6 +547,17 @@ func TestWhatIsNoFileIsNotOpened(t *testing.T) {
 		must(t, err)
 		defer f.Close()
 		must(t, <-opened)
+	}
+}
+
+// saysNoCommandToRunAgain holds an error to what has to be put right. The program that
+// asked has its own next step, which may not be the one it asked for.
+func saysNoCommandToRunAgain(t *testing.T, err error) {
+	t.Helper()
+	for _, phrase := range []string{"again", "run install", "run the install"} {
+		if strings.Contains(err.Error(), phrase) {
+			t.Errorf("it says %q: %v", phrase, err)
+		}
 	}
 }
 
@@ -584,6 +599,7 @@ func TestAnInstallOverAFileThatIsAMountPointIsRefused(t *testing.T) {
 				t.Errorf("%s = %v, want EBUSY", name, err)
 			}
 			says(t, err, s.unit, "is itself a mount point", "cannot be replaced whole", "Take the mount away", "Nothing was written, and nothing was stopped")
+			saysNoCommandToRunAgain(t, err)
 		}
 	})
 }
@@ -612,9 +628,7 @@ func TestAFirstInstallWhereNoFileCanBeLinkedIsRefused(t *testing.T) {
 			t.Errorf("Install = %v, want what the link was refused with", err)
 		}
 		says(t, err, filepath.Dir(s.unit), "cannot be given a second name (a hard link)", "has to support hard links")
-		if strings.Contains(err.Error(), "again") {
-			t.Errorf("it says to run it again: %v", err)
-		}
+		saysNoCommandToRunAgain(t, err)
 	})
 }
 

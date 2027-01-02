@@ -22,6 +22,9 @@ import (
 // be written whole.
 var ErrUnitNotAFile = errors.New("the service's file is not a regular file")
 
+// The errors here say what has to be put right, and not which command to run after it:
+// that is for the program that was asked to install, to uninstall or to leave.
+
 // unitIsAFile refuses anything but a regular file at the service's path, for an install.
 // Nothing there is nil.
 func (o Options) unitIsAFile(path string) error {
@@ -35,7 +38,7 @@ func (o Options) unitIsAFile(path string) error {
 	if err = notAFile(path, info); err == nil {
 		return nil
 	}
-	return fmt.Errorf("%w. %s, then install again", err, o.instead(path, info))
+	return fmt.Errorf("%w. %s", err, o.instead(path, info))
 }
 
 // instead is what puts right what is at the service's path, info, and is no file.
@@ -125,7 +128,7 @@ func readUnitBy(path string, look func(string) (fs.FileInfo, error), how int) ([
 	}
 	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY|how, 0)
 	if errors.Is(err, unix.ELOOP) {
-		return nil, fmt.Errorf("%w: %s has become a link since it was looked at. Take away what is there and run this again", ErrUnitNotAFile, terminal.Text(path))
+		return nil, fmt.Errorf("%w: %s has become a link since it was looked at. Take away what is there", ErrUnitNotAFile, terminal.Text(path))
 	}
 	if err != nil {
 		return nil, err
@@ -146,7 +149,7 @@ func notRead(path string, info fs.FileInfo) error {
 	if at, err := os.Lstat(path); err == nil && !at.Mode().IsRegular() {
 		info = at
 	}
-	return fmt.Errorf("%w. Take away what is there and run this again", notAFile(path, info))
+	return fmt.Errorf("%w. Take away what is there", notAFile(path, info))
 }
 
 // unitDirTakesAFile refuses a directory of the supervisor's that no file can be put in,
@@ -165,7 +168,7 @@ func unitCanBeReplaced(path string) error {
 	if !unitMountedOn(path) {
 		return nil
 	}
-	return fmt.Errorf("the service's file %s is itself a mount point, and cannot be replaced whole: %w. Take the mount away, so that the file is one in its directory, then install again", terminal.Text(path), unix.EBUSY)
+	return fmt.Errorf("the service's file %s is itself a mount point, and cannot be replaced whole: %w. Take the mount away, so that the file is one in its directory", terminal.Text(path), unix.EBUSY)
 }
 
 // unitDirLinksAFile refuses a directory in which a file cannot be given a second name,

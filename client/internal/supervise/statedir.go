@@ -177,7 +177,7 @@ func systemdUnitFile(o Options, unitPath string) (command, []string, error) {
 	}
 	if info.Mode()&fs.ModeSymlink != 0 {
 		to, _ := os.Readlink(unitPath)
-		return command{}, nil, notOurs(unitPath, fmt.Errorf("%w: it is a symbolic link, to %q, and systemd then also knows the unit by the name of the file the link leads to. %s, run `systemctl daemon-reload`, and run this again", ErrUnitNotAFile, to, o.instead(unitPath, info)))
+		return command{}, nil, notOurs(unitPath, fmt.Errorf("%w: it is a symbolic link, to %q, and systemd then also knows the unit by the name of the file the link leads to. %s. Then run `systemctl daemon-reload`", ErrUnitNotAFile, to, o.instead(unitPath, info)))
 	}
 	content, err := readUnit(unitPath)
 	if errors.Is(err, ErrUnitNotAFile) {

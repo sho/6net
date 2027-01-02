@@ -70,7 +70,7 @@ func TestTheWaysOutWhereTheServicesFileIsNotAFile(t *testing.T) {
 					}
 				} else {
 					for _, err := range []error{got.asked, got.done} {
-						if !errors.Is(err, supervise.ErrUnitNotAFile) || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "run this again") {
+						if !errors.Is(err, supervise.ErrUnitNotAFile) || !strings.Contains(err.Error(), path) || strings.Contains(err.Error(), "again") {
 							t.Errorf("the refusal is %v, want ErrUnitNotAFile", err)
 						}
 					}

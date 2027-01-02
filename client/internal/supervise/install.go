@@ -1280,16 +1280,16 @@ func (o Options) meanwhile(unitPath string, err error) error {
 		switch at, link, nowhere := o.maskOnDisk(unit); {
 		case at != unitPath:
 		case nowhere != nil:
-			return fmt.Errorf("%w: %s. %s. Remove it and run `systemctl daemon-reload`, then run the install again", ErrUnitLeadsNowhere, at, since)
+			return fmt.Errorf("%w: %s. %s. Remove it and run `systemctl daemon-reload`", ErrUnitLeadsNowhere, at, since)
 		case link:
-			return fmt.Errorf("%w: %s is a link to %s. %s. `systemctl unmask %s` unmasks it; run the install again after that", ErrUnitMasked, at, os.DevNull, since, unit)
+			return fmt.Errorf("%w: %s is a link to %s. %s. `systemctl unmask %s` unmasks it", ErrUnitMasked, at, os.DevNull, since, unit)
 		}
 	}
 	if other := o.unitIsAFile(unitPath); other != nil {
 		return fmt.Errorf("%w. %s", other, since)
 	}
 	if errors.Is(err, fs.ErrExist) {
-		return fmt.Errorf("%w. %s. Run the install again", err, since)
+		return fmt.Errorf("%w. %s", err, since)
 	}
 	return err
 }
