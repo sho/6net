@@ -767,7 +767,7 @@ range that are leaving by any other interface.
   says each time it is found missing or changed, and whether it was put back.
 - Where the filter cannot be installed (a kernel without nf_tables, no
   permission), a first join in this mode is refused, and both it and `6net
-  install` refuse before they write anything, with the enrollment unspent.
+  install` refuse before they write anything, with the head not asked.
   Until what stops the filter is mended, such a machine runs the node in
   userspace mode: join with `--userspace`, and start it with `6net serve
   --userspace` every time after. The check takes the filter's lock in `/run`

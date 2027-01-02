@@ -458,7 +458,7 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 			}
 			if err := checkIngress(p); err != nil {
 				return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
-					"interface mode is refused: %v. Nothing was written and the enrollment is unspent. "+
+					"interface mode is refused: %v. Nothing was written and the head was not asked. "+
 						"A node is not joined in interface mode while that check fails: mend what it names and join again, "+
 						"or join with --userspace, and start it with `6net serve --userspace` every time after", err))
 			}

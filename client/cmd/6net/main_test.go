@@ -397,7 +397,7 @@ func TestJoinRefusedForWantOfTheIngressFilterWritesNothing(t *testing.T) {
 	}
 	// It names the mode that works for the join and for every start after
 	// it, so that the node is not then started in interface mode.
-	for _, want := range []string{"interface mode is refused", "this kernel has no nf_tables", "Nothing was written", "A node is not joined in interface mode while that check fails", "mend what it names and join again", "join with --userspace", "`6net serve --userspace` every time after"} {
+	for _, want := range []string{"interface mode is refused", "this kernel has no nf_tables", "Nothing was written and the head was not asked", "A node is not joined in interface mode while that check fails", "mend what it names and join again", "join with --userspace", "`6net serve --userspace` every time after"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal %q does not say %q", err, want)
 		}
