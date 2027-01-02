@@ -89,6 +89,9 @@ type Node struct {
 	// iface is the kernel interface the overlay is on — utun4, tailscale0 —
 	// and empty in userspace mode, where there is none.
 	iface string
+	// lacks is why iface has not every address of the node's, or nil (overlayonly.go).
+	// It is nil itself in userspace mode.
+	lacks func() error
 
 	// revoked is closed when the head answers that it holds no such node. See
 	// revoked.go.

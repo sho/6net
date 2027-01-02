@@ -72,8 +72,11 @@ func TestAFailedStartRanTheSystemsCommandsAlone(t *testing.T) {
 	planted, ran := plant()
 	t.Setenv("PATH", planted+":"+was)
 	names, said := start(ran)
-	if !slices.Contains(names, "iptables") || !slices.Contains(names, "resolvconf") {
-		t.Fatalf("with the stand-ins first in PATH the start ran %q, want iptables and resolvconf among them: the test shows too little", names)
+	if !slices.Contains(names, "resolvconf") {
+		t.Fatalf("with the stand-ins first in PATH the start ran %q, want resolvconf among them: the test shows too little", names)
+	}
+	if slices.Contains(names, "iptables") || slices.Contains(names, "ip6tables") {
+		t.Errorf("the start ran %q: the router adds no rules, and asks the kernel what it can do", names)
 	}
 	// What sayPath says, here and below.
 	const elsewhere = "in interface mode the system's commands are run as root from this process's PATH"
@@ -142,13 +145,13 @@ func TestAFailedStartGivesItsCommandsNothingElse(t *testing.T) {
 	resolverOfResolvconf(t)
 	given := []string{
 		"PATH=" + os.Getenv("PATH"), "OVERLAY_INGRESS_JOIN=1", "HTTPS_PROXY=http://127.0.0.1:1", "TZ=UTC", "LANG=de_DE.UTF-8",
-		"XTABLES_LIBDIR=/nowhere", "BASH_ENV=/nowhere", "TS_DEBUG_FIREWALL_MODE=nftables", "TS_DEBUG_USE_IP_COMMAND=true",
+		"XTABLES_LIBDIR=/nowhere", "BASH_ENV=/nowhere", "TS_DEBUG_FIREWALL_MODE=iptables", "TS_DEBUG_USE_IP_COMMAND=true",
 	}
 	for how, want := range map[string]struct{ ran, not string }{
-		// As the process was started: routes are set by a command, and the
-		// firewall is the one that runs none.
+		// As the process was started: routes are set by a command. The firewall is
+		// the one that runs none, whatever the process was started with.
 		"as it is": {"ip", "iptables"},
-		"fixed":    {"iptables", "ip"},
+		"fixed":    {"resolvconf", "ip"},
 	} {
 		ran := t.TempDir()
 		cmd := exec.Command(os.Args[0], "-test.run", "^TestAStartAsAProgram$", "-test.v")

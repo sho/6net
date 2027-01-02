@@ -50,12 +50,12 @@ jobs:
           for name in sDaemonStartsOnWhatTheInstallLeaves FinishesAKilledInstallBesideAnOldEnrollment MakesWhatItKeepsAnew RefusesItsDaemonADirectoryThatWasGivenInPart GivesTheStateDirectory GivesNothingOfAnotherPrograms GivesNothingThatTookTheDirectorysPlace GivesTheDirectoryAtAnInstall GivesTheRestAfterAnInstallThatWasKilled GivesTheRestAfterADiscardWithNothingStaged GivesTheLockFileBack GivesTheNewLockFileBack GivesTheLockFileAfterTheDirectory GivesTheRestOfADirectoryThatIsInPartTheServiceUsers RefusesTheOldDaemonADirectoryThatWasGiven MakesTheDirectoriesThatAreMissing RefusesAThirdAccountsStateFile RefusesALinkForTheEnginesDirectory; do
             grep -F -e "--- PASS: TestRoot$name " "$RUNNER_TEMP/directories.log"
           done
-      - name: Root's node with an interface starts only where the state is root's
+      - name: Root's node with an interface starts only where the state is root's, and joins only with IPv6
         run: |
           set -o pipefail
           go test -tags directories_root -exec sudo -count=1 -timeout 5m -v \
             -run '^TestRootStarts' ./sixnet ./sixnet/join ./sixnet/egress | tee "$RUNNER_TEMP/starts.log"
-          for name in WithAnInterfaceOnlyWhereTheStateIsRoots BesideAnothersLock NoOtherUntilItsEngineIsDown NothingButTheDaemonBesideAnothersLock JoinRunOnlyWhereTheStateIsRoots EgressOnlyWhereTheStateIsRoots; do
+          for name in WithAnInterfaceOnlyWhereTheStateIsRoots NoFirstJoinWithoutIPv6 BesideAnothersLock NoOtherUntilItsEngineIsDown NothingButTheDaemonBesideAnothersLock JoinRunOnlyWhereTheStateIsRoots EgressOnlyWhereTheStateIsRoots; do
             grep -F -e "--- PASS: TestRootStarts$name " "$RUNNER_TEMP/starts.log"
           done
       - name: Root's daemon passes a lock over where it is no daemon's
@@ -99,7 +99,9 @@ jobs:
       # The node's test is built as a release is, so that the listeners it
       # finds on the overlay address are the ones an installed binary has.
       - run: go test -c -tags "interface_root,$TAGS" -o "$RUNNER_TEMP/root/tsnode.test" ./internal/tsnode
+      # A test that skips itself passes, so these have to say that they ran.
       - run: |
+          set -o pipefail
           docker run --rm --privileged -e OVERLAY_INGRESS_JOIN=1 \
             -v "$RUNNER_TEMP/root:/t:ro" docker.io/library/alpine:3.22 sh -ec '
               apk add -q iproute2 iputils
@@ -107,7 +109,10 @@ jobs:
               # Again as a kernel before 5.12 has it: one table, with no owner.
               OVERLAY_INGRESS_PLAIN=1 /t/ingress.test -test.count=1
               /t/tsnode.test -test.v -test.count=1 -test.timeout=5m -test.run "Joined|AFailedStart|Listener"
-            '
+            ' | tee "$RUNNER_TEMP/joined.log"
+          for name in AJoinedNodeHasItsAddressOnTheInterface NoNodeIsJoinedInInterfaceModeWithoutIPv6 AFailedStartRanTheSystemsCommandsAlone AFailedStartGivesItsCommandsNothingElse; do
+            grep -F -e "--- PASS: Test$name " "$RUNNER_TEMP/joined.log"
+          done
 
   # The platform gateway's image, built without publishing it.
   gateway-image:

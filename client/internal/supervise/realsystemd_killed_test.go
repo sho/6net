@@ -67,7 +67,7 @@ func TestRealSystemdInstallKilledBeforeTheEnrollmentIsStaged(t *testing.T) {
 					exec.Command("groupdel", account).Run()
 				})
 			}
-			m.opts.CheckIngress = func(string) error { return nil }
+			m.opts.CheckIngress, m.opts.CheckIPv6 = func(string) error { return nil }, func() error { return nil }
 			m.served(t, false)
 			had := read(t, m.unitPath)
 
