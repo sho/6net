@@ -48,8 +48,9 @@ config :sixnet, SixnetWeb.Endpoint, http: [port: int.("PORT", 4000)]
 # as they are set here.
 config :sixnet, Sixnet.Overlay,
   overlay_base_domain: trimmed.("OVERLAY_BASE_DOMAIN") || "overlay.internal",
-  # The one name every node reaches this service by through its gateway. It is
-  # in every World and in the gateway's certificate.
+  # The platform's one name: a DNS record in every World, with the gateway's
+  # address, and a name in the gateway's certificate. A node dials the address,
+  # and verifies that.
   platform_hostname: trimmed.("OVERLAY_PLATFORM_HOSTNAME") || "sixnet.internal",
   public_records:
     "OVERLAY_PUBLIC_RECORDS"

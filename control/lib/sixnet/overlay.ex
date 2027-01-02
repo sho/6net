@@ -2835,16 +2835,15 @@ defmodule Sixnet.Overlay do
   defdelegate gateway_ca_pem, to: CA, as: :trust_pem
 
   @doc """
-  A gateway TLS certificate for the platform's overlay hostname.
+  A TLS certificate for the gateway: its addresses, and the platform's name.
 
   The one door for `POST /internal/gateway/cert`. `addresses` are the
   gateway's own overlay addresses, and this is where they are checked: each has
   to be an address **this scheme could have issued** (`Sixnet.Overlay.Prefix`
   locates it), so a caller holding the internal bearer cannot have a
-  certificate minted for an address outside the overlay. The hostname is not
-  the caller's to choose at all — it is `platform_hostname`, the single name
-  every node's config document tells it to dial, and a leaf for any other name
-  would be a leaf no node would accept.
+  certificate minted for an address outside the overlay. A node dials its
+  gateway at an address and verifies that address against this root. The
+  hostname is not the caller's to choose at all: it is `platform_hostname`.
 
   `{:error, :invalid_address}` for an address that is not a well-formed overlay
   address, and `{:error, :no_addresses}` for none at all: a certificate with no
@@ -2866,21 +2865,8 @@ defmodule Sixnet.Overlay do
     end
   end
 
-  # An address this scheme could have ISSUED — well-formed, inside the
-  # overlay's own ULA, locatable by `Prefix` — and deliberately not an address
-  # this gateway is known to HOLD. The gateway asks at boot, when its own grant
-  # may be moments old or momentarily unreadable, and refusing then would leave
-  # it with no TLS identity at all; a certificate is not authorization, and what
-  # a gateway may reach is the World's filters, not its SANs.
-  #
-  # That is safe on one condition, which is true today and is the thing to
-  # check before it stops being: **nothing verifies a peer BY IP against this
-  # root.** Nodes verify the gateway by the `dNSName` — `platform_hostname`,
-  # which is not the caller's to choose — and the `iPAddress` SANs exist so an
-  # operator dialling a literal address is not told the certificate is wrong.
-  # The day something authenticates a peer by matching an overlay address in a
-  # certificate to this root, this check becomes an authorization decision and
-  # has to resolve to a live grant instead.
+  # An address this scheme could have issued: well-formed, inside the overlay's
+  # own ULA, locatable by `Prefix`.
   defp overlay_address?(address) when is_binary(address) do
     with {:ok, tuple} <- address |> String.to_charlist() |> :inet.parse_ipv6strict_address(),
          {:ok, _prefix, _host_index} <-

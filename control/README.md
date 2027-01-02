@@ -122,7 +122,7 @@ Settings for the pieces it talks to:
 | `OVERLAY_DERP_OPERATIONS_TOKENS` | The same for several relays: `region=token;region=token`. Never set beside the one above. See [relay regions](#relay-regions) |
 | `OVERLAY_GATEWAY_LEASE_URL` | Where the service asks the gateway for a way onto the network |
 | `OVERLAY_BASE_DOMAIN`, `OVERLAY_PUBLIC_RECORDS` | The domain nodes resolve under, and public records mirrored inside it as `name=address,name=address`, each address IPv4 or IPv6. White space around a name or an address is no part of it |
-| `OVERLAY_PLATFORM_HOSTNAME` | The name every node reaches this service by, through its gateway (`sixnet.internal`). It is in every node's World and in the gateway's certificate, so do not change it once nodes have joined. It must not be `OVERLAY_BASE_DOMAIN` or a name under it, by whole labels: [`bin/check_settings`](#running-a-release) refuses one that is. White space around it is no part of it |
+| `OVERLAY_PLATFORM_HOSTNAME` | The platform's name (`sixnet.internal`): a DNS record in every node's World, with the gateway's address, and a name in the gateway's certificate. A node dials its gateway's address, and verifies that and not the name. Do not change it once nodes have joined. It must not be `OVERLAY_BASE_DOMAIN` or a name under it, by whole labels: [`bin/check_settings`](#running-a-release) refuses one that is. White space around it is no part of it |
 | `OVERLAY_INGRESS_SECRET_PREVIOUS` | Accepted beside the current secret while it is rotated |
 | `COMPUTER_RUNNERS`, `COMPUTER_RUNNERS_RETIRED` | The runners computers are placed on |
 | `LOGIN_ORIGIN` | The origin named in every node's config, unless its tenant has one of its own: where its people sign in. It must be the origin a device was joined with. See [the origin a device holds](#the-origin-a-device-holds) |
@@ -1369,14 +1369,18 @@ never counted. What each needs before issuance moves:
    `6net serve` with its system interface (the default), and there:
 
        gateway=$(sudo jq -r '"[\(.gateway_addr)]:\(.gateway_port)"' /var/lib/6net/node.json)
+       address=$(sudo jq -r .gateway_addr /var/lib/6net/node.json)
        openssl s_client -connect "$gateway" -CAfile new-root.pem \
-         -verify_hostname sixnet.internal -verify_return_error </dev/null
+         -verify_hostname sixnet.internal -verify_ip "$address" \
+         -verify_return_error </dev/null
 
    It must end with `Verify return code: 0 (ok)`. A gateway still presenting
    a certificate the old root signed fails here with a verify error, and the
-   command exits non-zero: restart that gateway and look again. Use your
-   `OVERLAY_PLATFORM_HOSTNAME` if it is not `sixnet.internal`. If more than
-   one gateway process is running, restart and check each, from a device that
+   command exits non-zero: restart that gateway and look again. `-verify_ip` is
+   the check a device makes, of the address it dials: `IP address mismatch` is
+   a certificate that does not name that address. Use your
+   `OVERLAY_PLATFORM_HOSTNAME` if it is not `sixnet.internal`. If more than one
+   gateway process is running, restart and check each, from a device that
    reaches it.
 
    **Do not retire before every gateway passes.** `ca_status` showing that the
