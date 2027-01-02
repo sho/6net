@@ -100,6 +100,8 @@ type Options struct {
 	// name its gateway: each by itself. Zero uses DefaultReadyTimeout.
 	ReadyTimeout time.Duration
 	// Log receives lifecycle and overlay log lines. Nil is silence.
+	// Goroutines that this package and the overlay library start call it too, and a
+	// panic of it there ends the process.
 	Log func(format string, args ...any)
 	// LeaveWithdrawnOpen leaves a connection that is open when access to it
 	// is withdrawn as it is, which is what the library did before it closed
@@ -229,11 +231,10 @@ func bring(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool
 // bringHeld is bring with the state directory held. A node it answers lets
 // the directory go when it is closed, after its engine is down (release). On
 // an error it is let go here, once the engine is down, whether or not the node
-// came up, and so it is where a panic passes once the node has joined, as one of
-// logf, with the node closed first. A panic inside the join lets it go once the engine
-// is down or the join has waited for that as long as it does (tsnode.CloseLimit).
+// came up, and so it is where a panic passes, as one of logf, in the join or after it,
+// with the node closed first.
 func bringHeld(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool, opts Options, logf func(string, ...any), readyTimeout time.Duration, release func()) (made *Node, _ JoinMetrics, reterr error) {
-	letGo := release
+	letGo := func() { enroll.AfterClosing(env.StateDir, release) }
 	var tsNode *tsnode.Node
 	defer func() {
 		if made != nil {

@@ -85,10 +85,19 @@ func TestAFailedStartThatPanicsUndoesWhatItDid(t *testing.T) {
 	const tun = "6net0"
 	wasClose := closeIngress
 	t.Cleanup(func() { closeIngress = wasClose })
+	dir := t.TempDir()
 	var removed atomic.Bool
 	closeIngress = func(f *overlayingress.Filter) error {
 		if dev, err := net.InterfaceByName(tun); err != nil || dev.Flags&net.FlagUp != 0 {
 			t.Errorf("the filter is being removed with the interface still up, or gone already (%v)", err)
+		}
+		// What needs the directory to itself waits for this too.
+		free := make(chan struct{})
+		AfterClosing(dir, func() { close(free) })
+		select {
+		case <-free:
+			t.Error("the directory is let go before the start is undone")
+		case <-time.After(50 * time.Millisecond):
 		}
 		removed.Store(true)
 		return wasClose(f)
@@ -111,7 +120,7 @@ func TestAFailedStartThatPanicsUndoesWhatItDid(t *testing.T) {
 			}
 		}()
 		node, err := Up(ctx, Options{
-			ControlURL: "http://127.0.0.1:1", AuthKey: "test", Hostname: "node", Dir: t.TempDir(), Interface: true, Logf: logf, Warnf: t.Logf,
+			ControlURL: "http://127.0.0.1:1", AuthKey: "test", Hostname: "node", Dir: dir, Interface: true, Logf: logf, Warnf: t.Logf,
 			// The start is asked for no filter where there can be none.
 			RanOnInterface: NoTablesHere,
 		})

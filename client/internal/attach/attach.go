@@ -384,6 +384,7 @@ func inline(ctx context.Context, store *state.Store, opts Options, deps Deps) (_
 	}
 	expires, _ := time.Parse(time.RFC3339, opts.Enrollment.ExpiresAt)
 	ctx = enroll.WithGatewayWait(ctx, enroll.GatewayWait{Say: say, ExpiresAt: expires})
+	store.LetGoAfter(func(letGo func()) { enroll.AfterClosing(store.Dir, letGo) })
 	session, err := deps.Session(ctx, env, identity)
 	if err != nil {
 		return Result{}, func(letGo func()) { tsnode.AfterFailed(err, letGo) },

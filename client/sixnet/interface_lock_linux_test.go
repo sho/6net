@@ -9,8 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/serve"
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 	"golang.org/x/sys/unix"
 )
 
@@ -97,4 +100,48 @@ func TestRunWithAnInterfaceEndsOnWhatTheInterfaceLockAnswers(t *testing.T) {
 		t.Fatalf("the interface after Run ended: %v", err)
 	}
 	again()
+}
+
+// A daemon whose join panicked, in a program that recovers, keeps the interface as it
+// keeps its state directory: until the engine that the join left closing is down.
+func TestRunWithAnInterfaceKeepsItUntilTheEngineOfAJoinThatPanickedIsDown(t *testing.T) {
+	if os.Getenv("SIXNET_TEST_REAL_SYSTEMD") != "throwaway" {
+		t.Skip("set SIXNET_TEST_REAL_SYSTEMD=throwaway, on a machine that is nobody's, to run this: it locks " + interfaceLockPath)
+	}
+	if os.Geteuid() != 0 {
+		t.Skip("a daemon with an interface is root's")
+	}
+	if _, err := os.Lstat(interfaceLockPath); errors.Is(err, os.ErrNotExist) {
+		t.Cleanup(func() { os.Remove(interfaceLockPath) })
+	}
+	c := aDevice(t)
+	c.Interface = true
+	if err := os.Chmod(c.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	deps := attending(t, func(context.Context, *state.Store) error { return nil })
+	tsnodetest.HeldAfterPanicking(t, c.Dir, "in the join", func(panics func()) {
+		deps.Join = func(context.Context, enroll.Env, func(context.Context) bool) (serve.Session, error) {
+			panics()
+			return serve.Session{}, nil
+		}
+		defer func() {
+			if release, err := holdInterface(interfaceLockPath); !errors.Is(err, ErrInterfaceBusy) {
+				t.Errorf("the interface beside the engine that is closing = %v, want ErrInterfaceBusy", err)
+				if err == nil {
+					release()
+				}
+			}
+		}()
+		c.run(t.Context(), deps)
+	})
+	var err error
+	for until := time.Now().Add(10 * time.Second); time.Now().Before(until); time.Sleep(time.Millisecond) {
+		var release func()
+		if release, err = holdInterface(interfaceLockPath); err == nil {
+			release()
+			return
+		}
+	}
+	t.Errorf("once the engine was down the interface was not let go: %v", err)
 }

@@ -96,7 +96,8 @@ type Options struct {
 	LeaveWithdrawnOpen bool
 
 	// Logf is where tsnet's own chatter goes. Nil is silence, which is what a
-	// connector wants unless someone asked for the noise.
+	// connector wants unless someone asked for the noise. The library calls it on
+	// goroutines of its own too, where a panic of it ends the process.
 	Logf func(format string, args ...any)
 
 	// Warnf is where the node says what an operator has to read, and what
@@ -274,8 +275,9 @@ func forgetNetmap(dir string) error {
 // it was. What there is of the engine is closed before that in the same way, and in
 // interface mode what was done to the machine is undone, each waited for no longer
 // than CloseLimit. A panic that comes while the engine is being made may leave
-// goroutines of it that nothing closes. And a panic does not say, as an error does
-// (AfterFailed), that an engine is still closing.
+// goroutines of it that nothing closes. A panic does not say, as an error does
+// (AfterFailed), that an engine is still closing: AfterClosing is for what must not be
+// given to another node before that one has gone.
 func Up(ctx context.Context, opts Options) (*Node, error) {
 	quietLibrary()
 	node, err := up(ctx, opts)
@@ -324,7 +326,7 @@ func up(ctx context.Context, opts Options) (made *Node, reterr error) {
 	}
 	closes := closeServer
 	var down <-chan struct{}
-	closeNow := func() { down = giveUpOn(func() { closes(srv) }, CloseLimit, say) }
+	closeNow := func() { down = giveUpIn(opts.Dir, func() { closes(srv) }, CloseLimit, say) }
 	defer func() {
 		if made == nil && reterr == nil {
 			// A panic is passing, as of the caller's own NoAddress. Nobody else has

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -327,4 +328,30 @@ func TestAHoldOutlivesAPanicInTheCallThatTookIt(t *testing.T) {
 
 	must(t, ExclusiveUntil(dir, func(s *Store) (func(func()), error) { s.LetGoAfter(keeps); return nil, nil }))
 	free("a call that returned")
+}
+
+// A hold that its program dropped without letting it go lasts as long as the process does:
+// what it was taken for, a node that nobody closed, is still running.
+func TestAHoldThatIsDroppedIsNotLetGo(t *testing.T) {
+	for name, drop := range map[string]func(dir string) error{
+		"Occupy":      func(dir string) error { _, err := Occupy(dir); return err },
+		"OccupyNamed": func(dir string) error { _, _, err := OccupyNamed(dir); return err },
+		"ExclusiveUntil": func(dir string) error {
+			return ExclusiveUntil(dir, func(*Store) (func(func()), error) { return func(func()) {}, nil })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, dir := stateDir(t)
+			must(t, drop(dir))
+			for range 20 {
+				runtime.GC()
+				time.Sleep(5 * time.Millisecond) // What is collected is closed by a goroutine of the runtime's.
+			}
+			// What another program is told, which has only the system's locks to go by.
+			if err := anothers(t, dir); !errors.Is(err, ErrBusy) {
+				t.Errorf("another program takes the directory: %v", err)
+			}
+			heldByThis(t, dir)
+		})
+	}
 }

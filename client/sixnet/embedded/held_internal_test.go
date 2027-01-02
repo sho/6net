@@ -423,6 +423,24 @@ func TestAPanicInTheJoinItselfLetsTheStateDirectoryGo(t *testing.T) {
 	release()
 }
 
+// An engine that the join left closing as it panicked keeps the directory until it is down.
+func TestAPanicInTheJoinItselfHoldsTheStateDirectoryUntilTheEngineIsDown(t *testing.T) {
+	real := join
+	t.Cleanup(func() { join = real })
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	identityIn(t, dir)
+	tsnodetest.HeldAfterPanicking(t, dir, "the program's own", func(panics func()) {
+		join = func(context.Context, enroll.Env, func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+			panics()
+			return nil, nil, nil
+		}
+		Rejoin(t.Context(), Options{StateDir: dir})
+	})
+}
+
 // So it is where Log panics again as the node that is being closed says that it was not
 // waited for.
 func TestALogThatPanicsInTheCloseTooHoldsTheStateDirectoryUntilTheEngineIsDown(t *testing.T) {

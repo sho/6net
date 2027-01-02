@@ -247,7 +247,9 @@ type Client struct {
 	// port on this machine. Mutually exclusive with Interface, Forward and
 	// EgressPort.
 	ForwardShares bool
-	Log           func(string, ...any)
+	// Log receives lifecycle lines, and may be nil. Goroutines that this package and the
+	// overlay library start call it too, and a panic of it there ends the process.
+	Log func(string, ...any)
 	// taken is told when Leave holds the state directory and has not yet
 	// asked anything of it by name. Tests only.
 	taken func()
@@ -507,7 +509,9 @@ func (c Client) daemon(ctx context.Context, deps serve.Deps, said *bool) error {
 		if err != nil {
 			return err
 		}
-		defer release()
+		// As the directory: not before an engine is down that a panic in the join left
+		// closing.
+		defer enroll.AfterClosing(c.store().Dir, release)
 	}
 	return c.hold(func(store *state.Store, over *state.PassedOver) (func(func()), error) {
 		ctx, taken := c.besideAnother(ctx, over)
@@ -519,6 +523,7 @@ func (c Client) daemon(ctx context.Context, deps serve.Deps, said *bool) error {
 		// The engine may still be closing when the daemon has ended, and the
 		// directory is its own until it is down.
 		var after func(func())
+		store.LetGoAfter(func(letGo func()) { enroll.AfterClosing(store.Dir, letGo) })
 		join := deps.Join
 		deps.Join = func(ctx context.Context, env enroll.Env, noAddress func(context.Context) bool) (serve.Session, error) {
 			session, err := join(ctx, env, noAddress)

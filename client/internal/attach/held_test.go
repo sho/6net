@@ -282,3 +282,15 @@ func TestAnAttachThatPanicsHoldsTheDirectoryUntilItsEngineIsDown(t *testing.T) {
 type panicking struct{}
 
 func (panicking) RoundTrip(*http.Request) (*http.Response, error) { panic("in the attach") }
+
+// So it does where the join itself panics.
+func TestAnAttachWhoseJoinPanicsHoldsTheDirectoryUntilItsEngineIsDown(t *testing.T) {
+	store := joined(t)
+	tsnodetest.HeldAfterPanicking(t, store.Dir, "in the join", func(panics func()) {
+		Run(t.Context(), Options{Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment},
+			Deps{Session: func(context.Context, enroll.Env, state.Node) (Session, error) {
+				panics()
+				return Session{}, nil
+			}})
+	})
+}

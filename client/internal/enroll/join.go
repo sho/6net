@@ -64,7 +64,7 @@ func JoinOrWait(
 // The engine of a join that failed may still be closing when this returns. What
 // must not be given to another node before it is down is let go with
 // tsnode.AfterFailed. A panic that passes through, as one of noAddress, finds the
-// node closed, or still closing after tsnode.CloseLimit.
+// node closed, or still closing after tsnode.CloseLimit, and AfterClosing is for that.
 func JoinWith(
 	ctx context.Context, env Env, logf, warnf func(string, ...any), noAddress func(context.Context) bool,
 ) (joined *tsnode.Node, _ []netip.Addr, reterr error) {
@@ -76,7 +76,7 @@ func JoinWith(
 	}
 	defer func() {
 		if joined == nil && reterr == nil {
-			node.CloseInPanic() // as of noAddress
+			node.CloseInPanic(opts.Dir) // as of noAddress
 		}
 	}()
 
@@ -93,6 +93,17 @@ func JoinWith(
 
 	return node, addresses, nil
 }
+
+// AfterClosing runs letGo, which lets go of what the node on stateDir needs to itself,
+// once no engine is closing there that a join has not told the caller of, by a node or
+// by an error. So it is for a caller that has neither, because a panic passed through
+// the join (tsnode.AfterClosing). stateDir is Env.StateDir, as it was written there.
+func AfterClosing(stateDir string, letGo func()) {
+	tsnode.AfterClosing(engineDir(stateDir), letGo)
+}
+
+// engineDir is where the engine of the node on stateDir keeps what it has.
+func engineDir(stateDir string) string { return filepath.Join(stateDir, state.TSNetDir) }
 
 // awaitAddresses asks a node that is up for its addresses until it has one,
 // noAddress gives up, or the head removes the node.
@@ -124,7 +135,7 @@ func options(env Env, logf func(string, ...any), noAddress func(context.Context)
 		Product: env.Product, ControlURL: env.HeadURL,
 		AuthKey:   env.PreauthKey,
 		Hostname:  env.Hostname,
-		Dir:       filepath.Join(env.StateDir, state.TSNetDir),
+		Dir:       engineDir(env.StateDir),
 		Ephemeral: env.Ephemeral,
 		Interface: env.Interface,
 		NoAddress: noAddress,

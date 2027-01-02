@@ -251,7 +251,7 @@ func upInterface(ctx context.Context, opts Options) (made *Node, reterr error) {
 			return
 		}
 		// A panic is passing.
-		giveUpOn(undoAll, CloseLimit, warnTo(opts.Warnf))
+		giveUpIn(opts.Dir, undoAll, CloseLimit, warnTo(opts.Warnf))
 	}()
 	// tsnet makes its Dir 0700 before anything else (Server.start); so do we,
 	// so the state file lands where it would have.
