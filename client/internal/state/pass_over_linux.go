@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -20,28 +21,24 @@ var ownFiles = "/proc/self/fdinfo"
 
 // showsItsLock says whether the system shows the lock that this process has on the open
 // file f among what it keeps of that file, which is where processStands looks for
-// another's.
+// another's. What is kept there is f's own, so the file it names is not compared: on an
+// overlay a file can have another device there than stat gives.
 func showsItsLock(f *os.File) bool {
-	var st unix.Stat_t
-	if unix.Fstat(int(f.Fd()), &st) != nil {
-		return false
-	}
 	info, _ := os.ReadFile(filepath.Join(ownFiles, strconv.Itoa(int(f.Fd()))))
-	return showsLock(info, &st)
+	return len(locksIn(info)) > 0
 }
 
-// showsLock says whether info, which the system keeps of an open file, has a lock on
-// what st is of.
-func showsLock(info []byte, st *unix.Stat_t) bool {
+// locksIn are the locks (flock) in info, which the system keeps of an open file.
+func locksIn(info []byte) (all []flockHeld) {
 	for _, line := range strings.Split(string(info), "\n") {
 		// lock:	1: FLOCK  ADVISORY  WRITE 1234 fd:01:5678 0 EOF
 		if has, ok := strings.CutPrefix(line, "lock:"); ok {
-			if lock, ok := flockLine(has); ok && lock.on(st) {
-				return true
+			if lock, ok := flockLine(has); ok {
+				all = append(all, lock)
 			}
 		}
 	}
-	return false
+	return all
 }
 
 // holderStands says what the processes are that the system's lock table names for the
@@ -141,7 +138,7 @@ func processStands(pid int, dir *unix.Stat_t) standing {
 		if err != nil && !gone(err) {
 			return unread(err)
 		}
-		if showsLock(info, dir) {
+		if slices.ContainsFunc(locksIn(info), func(l flockHeld) bool { return l.on(dir) }) {
 			return older
 		}
 	}

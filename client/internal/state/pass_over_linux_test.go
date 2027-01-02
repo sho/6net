@@ -1023,14 +1023,16 @@ func TestNothingIsPassedOverWhereTheSystemShowsNoLocks(t *testing.T) {
 	was := ownFiles
 	defer func() { ownFiles = was }()
 	for name, line := range map[string]func(c *decided) string{
-		"no lock":           func(*decided) string { return "" },
-		"a lock on another": func(c *decided) string { return "lock:\t" + lineFor(t, "FLOCK", 1, c.dir) + "\n" },
+		"no lock": func(*decided) string { return "" },
 		"another kind of one": func(c *decided) string {
 			return "lock:\t" + lineFor(t, "POSIX", 1, filepath.Join(c.dir, lockFile)) + "\n"
 		},
 		"no such file": nil,
 		"its lock": func(c *decided) string {
 			return "lock:\t" + lineFor(t, "FLOCK", 1, filepath.Join(c.dir, lockFile)) + "\n"
+		},
+		"its lock, by another device than stat gives": func(*decided) string {
+			return "lock:\t1: FLOCK  ADVISORY  WRITE 1 fff:fffff:1 0 EOF\n"
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1044,7 +1046,7 @@ func TestNothingIsPassedOverWhereTheSystemShowsNoLocks(t *testing.T) {
 				}
 			}
 			h, err := c.taken(t)
-			if name == "its lock" {
+			if strings.HasPrefix(name, "its lock") {
 				if err != nil || h.over == nil {
 					t.Errorf("take = %v, want the other passed over", err)
 				}
