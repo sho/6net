@@ -3981,8 +3981,8 @@ All supported public seams live under `github.com/sho/6net/client/sixnet`:
   `Enrollment`, `Status`, `NetCheck`, `ValidateGateway`). `Store` owns node
   identity, staged enrollments, status snapshots, and net-check observations
   only; consuming applications keep their own login/OAuth auth store separately.
-- `sixnet/supervise` — launchd/systemd installer (`Install`, `Uninstall`,
-  `UnitInstalled`, `UnitIsInterface`, `CheckPlacement`, `CheckDirectories`,
+- `sixnet/supervise` — launchd/systemd installer (`Install`, `PlanInstall`
+  ([below](#what-an-install-would-do-to-the-service)), `Uninstall`, `UnitInstalled`, `UnitIsInterface`, `CheckPlacement`, `CheckDirectories`,
   `CheckStart`, `PrepareDirectories`) plus companion unit activation (`Activation`,
   `Activate`). An `Install` by root whose daemon will run as root takes only a
   binary that root owns and nobody else can write, in directories of which the
@@ -4025,6 +4025,46 @@ a route to the second only. A program that starts its node through
 `client/sixnet` has this whatever tags it is built with. One that sets the
 engine up itself has to put the same rule in front of the engine's netstack, as
 `onlyNames` in `internal/tsnode/service_address.go` does.
+
+### What an install would do to the service
+
+`supervise.PlanInstall` takes what `supervise.Install` takes and says what it would
+do to the service, for a program that has to warn somebody, or to ask, before a
+running service is interrupted. It changes nothing, may be asked beside a running
+daemon, and answers only root (`supervise.ErrPlanNeedsRoot`).
+
+```go
+plan, err := supervise.PlanInstall(ctx, opts, runner)
+if err != nil {
+	return err // There is no plan. It does not mean that the service is left alone.
+}
+if plan.Interrupts() && !agreed(plan) {
+	return errNotNow
+}
+return supervise.Install(ctx, opts, runner)
+```
+
+| `Way` | What the install does |
+| --- | --- |
+| `InstallLeaves` | Stops nothing. Starts the service if it is down. |
+| `InstallRestarts` | Writes the unit or the binary, and restarts the service. |
+| `InstallStops` | Stops the service, changes the state directory while it holds it, and starts the service. `BeforeStart` is told `Stopped` in this case and in no other. |
+
+`Reasons` has each reason there is for it: `ReasonEnrollment`, `ReasonAccount`,
+`ReasonUnit`, `ReasonBinary` and `ReasonUnspawned`. A later release may add one, so a
+program goes by `Way` for a reason it does not know. `Service` says whether the
+service is up, down, or not known to be either. `Interrupts` is true unless the
+install leaves the service or the service is down, and so also where the service is
+not known, and of the empty plan that comes with an error.
+
+With `AllowUnenrolled` and nothing to enroll from, the answer is a plan, as the
+install is not refused. What `Install` refuses before it changes anything,
+`PlanInstall` refuses with the same error, `*supervise.UnconfirmedHeadError` and
+`supervise.ErrUnfitIdentity` among them. Where the install would stop the service, and on Linux the system's lock table shows that another program has
+the state directory, that is `state.ErrBusy`.
+
+A plan is as of the moment it is made. `Install` decides again, and may still refuse:
+the package's documentation says for what.
 
 ### An install that stages an enrollment
 

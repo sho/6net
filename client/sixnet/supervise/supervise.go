@@ -190,6 +190,9 @@ var (
 	// machine is enrolled again, but for what the system did not let be read and for
 	// a record of who the device was given to that cannot be read.
 	ErrUnfitIdentity = internal.ErrUnfitIdentity
+	// ErrPlanNeedsRoot is a PlanInstall by another account than root, with the exit
+	// code exitcodes.Usage. Another account's Install does not do what root's does.
+	ErrPlanNeedsRoot = internal.ErrPlanNeedsRoot
 )
 
 type (
@@ -354,6 +357,57 @@ type (
 	//
 	// The function calls none of Install, Uninstall and PrepareDirectories.
 	Starting = internal.Starting
+
+	// InstallPlan is what an Install would do to the service (PlanInstall). Way is
+	// what it does, and Service whether there is anything for it to interrupt. Reasons
+	// are all there are for a Way that is not InstallLeaves, in the order of the
+	// constants. A later release may add one: go by Way for a reason you do not know.
+	//
+	// The plan beside an error is empty, and Interrupts is true of it: do not go by a
+	// plan that came with an error.
+	InstallPlan = internal.InstallPlan
+	// InstallWay is what an Install does to the service.
+	InstallWay = internal.InstallWay
+	// InstallReason is a reason for an Install to restart or to stop the service.
+	InstallReason = internal.InstallReason
+	// ServiceNow is whether the service is up.
+	ServiceNow = internal.ServiceNow
+)
+
+const (
+	// InstallLeaves stops nothing, and starts the service if it is down.
+	InstallLeaves = internal.InstallLeaves
+	// InstallRestarts writes the unit, or the binary, and restarts the service.
+	InstallRestarts = internal.InstallRestarts
+	// InstallStops stops the service, holds the state directory while it changes it,
+	// and starts the service. Options.BeforeStart is told Stopped in this case and in
+	// no other.
+	InstallStops = internal.InstallStops
+
+	// ReasonEnrollment is an enrollment to stage, in place of an identity or not. It
+	// stops the service.
+	ReasonEnrollment = internal.ReasonEnrollment
+	// ReasonAccount is a state directory, or something in it, that has to become
+	// another account's, or a unit that runs the daemon as the other one. It stops the
+	// service.
+	ReasonAccount = internal.ReasonAccount
+	// ReasonUnit is a unit whose text changes. By itself it restarts the service.
+	ReasonUnit = internal.ReasonUnit
+	// ReasonBinary is Options.PlaceBinary with other bytes than the file there has, or
+	// with no plain file there. By itself it restarts the service.
+	ReasonBinary = internal.ReasonBinary
+	// ReasonUnspawned is a service that launchd holds and has given up starting, on
+	// macOS. Install loads it afresh. It is a reason only where nothing stops the
+	// service and its unit does not change.
+	ReasonUnspawned = internal.ReasonUnspawned
+
+	// ServiceUp is a service that runs, or is on its way to it: between two starts, or
+	// held by launchd.
+	ServiceUp = internal.ServiceUp
+	// ServiceDown is a service that does not run, or is not installed.
+	ServiceDown = internal.ServiceDown
+	// ServiceUnknown is a service that systemd or launchd did not answer for.
+	ServiceUnknown = internal.ServiceUnknown
 )
 
 // Install installs and activates the connector's system service unit.
@@ -381,6 +435,36 @@ type (
 // whole of that while for a daemon that takes no lock, or that does not come up.
 func Install(ctx context.Context, opts Options, runner Runner) error {
 	return internal.Install(ctx, opts, runner)
+}
+
+// PlanInstall says what Install would do to the service, called now by the same program
+// with the same options and environment, and does none of it. It is for a program that
+// is to say, or to ask, before a service is interrupted (InstallPlan.Interrupts).
+//
+// It writes, makes, gives, stops and starts nothing, takes no lock, does not call
+// Options.BeforeStart, and says nothing on Options.Out. It may be asked beside a daemon
+// that runs. One thing it may do for a moment: where an interface daemon is to join for
+// the first time on a Linux system that has no rule for IPv6, it adds one and takes it
+// out again, as Install does, to find whether the system's IPv6 can be used.
+// Options.CheckIPv6 is asked in its place where it is set.
+//
+// Only root is answered (ErrPlanNeedsRoot).
+//
+// What Install refuses before it has decided what to do, PlanInstall refuses with the
+// same error and an empty plan. Where the install would stop the service, and on Linux
+// the system's lock table shows that another program than the service has the state
+// directory, that is state.ErrBusy. A file that cannot be read is an error too, and one
+// that another program has a lease on is not waited for. An error means that there is no
+// plan, and not that the service is left alone. Ask again before the install.
+//
+// A plan is as of the moment it is made, and Install decides again. Install may still
+// refuse after one, for what it finds only by doing it: whether the kernel takes the
+// overlay ingress filter, whether the state directory can be locked and is free, and
+// whether the copy of the binary is the program that runs. What a daemon was started with
+// is not asked either. The plan, like Install, goes by the unit's file: not by a User that
+// a drop-in sets, and not by a unit that was written and never loaded.
+func PlanInstall(ctx context.Context, opts Options, runner Runner) (InstallPlan, error) {
+	return internal.PlanInstall(ctx, opts, runner)
 }
 
 // Uninstall stops supervision and removes the unit without removing identity state.

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -19,10 +20,14 @@ import (
 // is who asks, as busy and by the same names, and nothing stops the service. An install
 // that stops nothing is not refused for it, and is answered as ever.
 func TestThePlanBesideAnothersLock(t *testing.T) {
+	was := startWait
+	startWait = 200 * time.Millisecond // No daemon comes up here.
+	t.Cleanup(func() { startWait = was })
 	nothing := func(t *testing.T, m *changing) {
 		belongs(m.to, append(strings.Split(everything(t, m.opts.StateDir), "\n"), m.opts.StateDir)...)
 		writeUnit(t, m.opts, unitOf(m.opts))
 		m.opts.Process = startedWith(unitOf(m.opts).args()...)
+		m.from = m.to // So is the lock file.
 	}
 	otherUnit := func(t *testing.T, m *changing) {
 		nothing(t, m)
