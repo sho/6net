@@ -497,7 +497,7 @@ func (a *asking) wait(ctx context.Context, away bool, why error) error {
 	switch {
 	case ctx.Err() != nil:
 	case other && away:
-		a.say("the control plane at %s does not answer yet: %v; asking again until it does, every %s at the latest, and listening on nothing until there is a certificate", a.control, why, controlMost)
+		a.say("the control plane at %s does not serve yet: %v; asking again until it does, every %s at the latest, and listening on nothing until there is a certificate", a.control, why, controlMost)
 		a.said = now
 	case other:
 		a.say("no certificate for this gateway's addresses yet: %v; asking again every %s, and listening on nothing until there is one", why, certAgain)

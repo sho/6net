@@ -248,12 +248,12 @@ func TestAGatewayWaitsForAControlPlaneThatIsNotUp(t *testing.T) {
 		"for long": {
 			[]func(*testing.T, http.ResponseWriter, []netip.Addr){absent, down, fails, absent, down, down, down, issues()},
 			[]time.Duration{2 * s, 4 * s, 8 * s, 16 * s, 30 * s, 30 * s, 30 * s},
-			[]string{"does not answer yet: ", "certificate issued"},
+			[]string{"does not serve yet: ", "certificate issued"},
 		},
 		"as it waits for its addresses": {
 			[]func(*testing.T, http.ResponseWriter, []netip.Addr){unknown, unknown, down, down, unknown, absent, issues()},
 			[]time.Duration{5 * s, 5 * s, 2 * s, 4 * s, 5 * s, 2 * s},
-			[]string{"422 invalid_address; asking", "does not answer yet: ", "422 invalid_address; asking", "does not answer yet: ", "certificate issued"},
+			[]string{"422 invalid_address; asking", "does not serve yet: ", "422 invalid_address; asking", "does not serve yet: ", "certificate issued"},
 		},
 	} {
 		t.Run(what, func(t *testing.T) {
@@ -279,7 +279,7 @@ func TestAGatewayWaitsForAControlPlaneThatIsNotUp(t *testing.T) {
 func TestAControlPlaneThatIsNotUpIsSaidNowAndThen(t *testing.T) {
 	waits(t, time.Millisecond, 0)
 	_, lines, err := first(t, t.Context(), answering(t, down, absent, down, issues()), []netip.Addr{low})
-	if err != nil || !slices.EqualFunc(lines, []string{"does not answer yet: ", "still no certificate after ", "still no certificate after ", "certificate issued"}, strings.Contains) ||
+	if err != nil || !slices.EqualFunc(lines, []string{"does not serve yet: ", "still no certificate after ", "still no certificate after ", "certificate issued"}, strings.Contains) ||
 		!strings.Contains(lines[1], "EOF") || !strings.Contains(lines[2], "503") {
 		t.Errorf("said %q (%v), want the first, two lines that say why, and the certificate", lines, err)
 	}
@@ -291,7 +291,7 @@ func TestAWaitIsSaidOnceInEachInterval(t *testing.T) {
 	pauses(t)
 	var lines []string
 	a := &asking{say: func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }}
-	for _, want := range []string{"does not answer yet: ", "still no certificate after 2h0m0s: "} {
+	for _, want := range []string{"does not serve yet: ", "still no certificate after 2h0m0s: "} {
 		lines = nil
 		for range 3 {
 			if err := a.wait(t.Context(), true, errors.New("not now")); err != nil {
@@ -696,7 +696,7 @@ func TestAFirstStartWaitsForTheControlPlane(t *testing.T) {
 	}
 	stop()
 	// Each of the two waits names the control plane.
-	says := "the control plane at " + control.Listener.Addr().String() + " does not answer yet"
+	says := "the control plane at " + control.Listener.Addr().String() + " does not serve yet"
 	if code := <-done; code != exitcodes.OK || exchanged.Load() != 1 || strings.Count(stdout.String(), says) != 2 {
 		t.Errorf("exit %d after %d exchanges:\n%s%s", code, exchanged.Load(), stdout.String(), stderr.String())
 	}
