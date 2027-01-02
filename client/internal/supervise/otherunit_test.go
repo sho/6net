@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/sho/6net/client/internal/state"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -240,6 +241,31 @@ func TestUninstallOverALinkThatCannotBeFollowedDoesNothing(t *testing.T) {
 	says(t, err, path, "Nothing was stopped, and nothing was removed")
 	if _, err := os.Lstat(path); err != nil || len(runner.calls) != 0 {
 		t.Errorf("the link: %v, after %v", err, runner.argv())
+	}
+}
+
+// A file that something is mounted on cannot be removed, which is said before the service
+// is stopped.
+func TestUninstallOfAFileThatIsAMountPointStopsNothing(t *testing.T) {
+	for _, booted := range []bool{true, false} {
+		opts, path, _ := uninstalled(t, func(*testing.T, string, string) {})
+		was := unitMountedOn
+		t.Cleanup(func() { unitMountedOn = was })
+		unitMountedOn = func(at string) bool { return at == path }
+		asked := 0
+		calling(&opts, "Id=\n", &asked)
+		opts.Booted = func() bool { return booted }
+		text, beside := read(t, path), names(t, filepath.Dir(path))
+		runner := &fakeRunner{}
+		err := Uninstall(context.Background(), opts, runner)
+		var stop *StopError
+		if !errors.Is(err, unix.EBUSY) || errors.As(err, &stop) {
+			t.Fatalf("Uninstall = %v, want EBUSY and no StopError", err)
+		}
+		says(t, err, path, "is itself a mount point", "Nothing was stopped, and nothing was removed", "Take the mount away")
+		if len(runner.calls) != 0 || read(t, path) != text || names(t, filepath.Dir(path)) != beside {
+			t.Errorf("after %v there is %s", runner.argv(), names(t, filepath.Dir(path)))
+		}
 	}
 }
 

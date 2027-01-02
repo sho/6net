@@ -2446,6 +2446,9 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 	_, err := os.Lstat(p.unitPath)
 	installed := err == nil
 	booted := opts.booted()
+	if unitMountedOn(p.unitPath) {
+		return fmt.Errorf("the service's file %s is itself a mount point, and cannot be removed: %w. Nothing was stopped, and nothing was removed. Take the mount away, then uninstall again", terminal.Text(p.unitPath), unix.EBUSY)
+	}
 
 	// run says what it ran, and what the supervisor refused, which is carried on
 	// from: the unit is removed all the same.

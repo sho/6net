@@ -4265,6 +4265,8 @@ what it leads to. On Linux:
 | a regular file, a link to a file kept elsewhere, or a link that leads nowhere | stops the service, disables it, removes the path, and has systemd read its units again |
 | a link to another unit | removes the link and has systemd read its units again; the other unit is neither stopped nor disabled, and the error is a `*supervise.OtherUnitError` that names it |
 | a link to another unit, where systemd still has the service under its own name | stops the service, removes the link, and has systemd read its units again; the other unit is left as it is |
+| a file that is itself a mount point | is refused, with nothing stopped and nothing removed: the file cannot be removed. The error matches `EBUSY`. Where `/proc` cannot be read the mount is not found, and the removal fails once the service is stopped |
+| a link that cannot be followed | is refused, with nothing stopped and nothing removed |
 
 A link leads to another unit when the file has another name and is in a directory systemd
 loads units from. Where systemd does not say whose the name is, or does not run, the link

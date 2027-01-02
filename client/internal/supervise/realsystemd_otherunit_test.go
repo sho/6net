@@ -156,6 +156,31 @@ func TestRealSystemdUninstallOfEachKindOfPath(t *testing.T) {
 	}
 }
 
+// A unit that something is mounted on is refused with the daemon running on, and its file
+// and what enables it left.
+func TestRealSystemdUninstallOfAUnitThatIsAMountPointStopsNothing(t *testing.T) {
+	m := machine(t).served(t, false)
+	pid, text := mainPID(t), read(t, m.unitPath)
+	over := filepath.Join(t.TempDir(), "over.service")
+	write(t, over, text)
+	if out, err := exec.Command("mount", "--bind", over, m.unitPath).CombinedOutput(); err != nil {
+		t.Fatalf("mount --bind: %v: %s", err, out)
+	}
+	t.Cleanup(func() { exec.Command("umount", m.unitPath).Run() })
+	runner := &between{}
+	err := Uninstall(t.Context(), m.opts, runner)
+	if !errors.Is(err, syscall.EBUSY) {
+		t.Fatalf("Uninstall = %v, want EBUSY", err)
+	}
+	says(t, err, m.unitPath, "is itself a mount point", "Nothing was stopped, and nothing was removed")
+	if now := mainPID(t); now != pid || is(t, "active") != "active" || len(runner.lines) != 0 {
+		t.Errorf("the daemon was %s and is %s, and %q were run", pid, now, runner.lines)
+	}
+	if out, _ := exec.Command("systemctl", "is-enabled", realUnit).Output(); strings.TrimSpace(string(out)) != "enabled" {
+		t.Errorf("the service is %s", out)
+	}
+}
+
 // statStart is when the process of a /proc/<pid>/stat started.
 func statStart(stat string) string {
 	fields := strings.Fields(stat[strings.LastIndex(stat, ")")+1:])
