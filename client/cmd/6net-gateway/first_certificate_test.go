@@ -101,6 +101,8 @@ func answering(t *testing.T, answers ...func(*testing.T, http.ResponseWriter, []
 // each reading after the first, and the last of them from then on.
 func first(t *testing.T, ctx context.Context, c *controlPlane, lists ...any) (self netip.Addr, lines []string, err error) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	upstream, err := url.Parse(c.URL)
 	if err != nil {
 		t.Fatal(err)
