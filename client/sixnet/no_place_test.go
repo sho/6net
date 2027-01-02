@@ -43,6 +43,12 @@ func waitingDaemon(t *testing.T) (Client, state.Node, Enrollment) {
 // waitForAPlace runs the daemon of waitingDaemon on a device's directory.
 func waitForAPlace(t *testing.T, c Client) (stopped func()) {
 	t.Helper()
+	// What a daemon before it wrote says the same once its last word is taken out,
+	// which is the first thing that this one does.
+	before, err := c.store().LoadStatus()
+	if err != nil && !errors.Is(err, state.ErrNoStatus) {
+		t.Fatal(err)
+	}
 	ctx, stop := context.WithCancel(t.Context())
 	ended := make(chan error, 1)
 	go func() {
@@ -75,7 +81,7 @@ func waitForAPlace(t *testing.T, c Client) (stopped func()) {
 	t.Cleanup(stopped)
 
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		if last, err := c.store().LoadStatus(); err == nil && last.State == state.StateNoPlace && last.Stopped == nil {
+		if last, err := c.store().LoadStatus(); err == nil && last.State == state.StateNoPlace && last.Stopped == nil && last.WrittenAt.After(before.WrittenAt) {
 			return stopped
 		}
 		if time.Now().After(deadline) {
