@@ -694,7 +694,8 @@ used, or is turned off for new interfaces, as the overlay's is one
 before they write anything, with the head not asked. Make the system's IPv6
 usable and join again, or run the node in userspace mode, which needs none:
 join with `--userspace`, and start it with `6net serve --userspace` every time
-after. A program asks beforehand with `sixnet.CheckIPv6`.
+after. A program asks beforehand with `sixnet.CheckIPv6`. It tells the refused
+join by `sixnet.ErrNoIPv6`, and the refused install by `supervise.ErrNoIPv6`.
 
 On Linux the interface comes with a filter of its own: an nftables table
 `ip6 overlay_ingress_6net0`, which drops packets to or from the overlay's

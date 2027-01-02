@@ -10,9 +10,18 @@ import (
 	"strings"
 	"testing"
 
+	internal "github.com/sho/6net/client/internal/supervise"
 	"github.com/sho/6net/client/sixnet"
 	"github.com/sho/6net/client/sixnet/supervise"
 )
+
+// A program that embeds the client tells an install refused for want of IPv6 by the name
+// it is given here, so that is the install's own error.
+func TestTheIPv6ErrorIsTheInstalls(t *testing.T) {
+	if supervise.ErrNoIPv6 != internal.ErrNoIPv6 {
+		t.Errorf("ErrNoIPv6 is %v, want the install's, %v", supervise.ErrNoIPv6, internal.ErrNoIPv6)
+	}
+}
 
 type fakeRunner struct {
 	ran       [][]string
