@@ -2,16 +2,21 @@ package embedded
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/enroll"
 	internal "github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
@@ -361,4 +366,167 @@ func TestADirectoryIsHeldUntilTheEngineOfAFailedJoinIsDown(t *testing.T) {
 			t.Errorf("Rejoin beside the engine of the last = %v, want state.ErrBusy, saying that this program holds the directory", err)
 		}
 	})
+}
+
+// A panic that passes through Rejoin with the node up, here one of the program's own
+// Log, finds the node closed, and the directory held until its engine is down.
+func TestAPanicThatPassesThroughAJoinHoldsTheStateDirectoryUntilTheEngineIsDown(t *testing.T) {
+	real := join
+	t.Cleanup(func() { join = real })
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	identityIn(t, dir)
+	tsnodetest.HeldWhileClosing(t, dir, func(node *tsnode.Node) {
+		join = func(context.Context, enroll.Env, func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+			return node, []netip.Addr{netip.MustParseAddr("fd06:6e7:0:1::a")}, nil
+		}
+		defer func() {
+			if got := recover(); got != "the program's own" {
+				t.Errorf("what came through Rejoin was %v, want the panic as it was", got)
+			}
+		}()
+		_, _, err := Rejoin(t.Context(), Options{StateDir: dir, Log: func(string, ...any) { panic("the program's own") }})
+		t.Errorf("Rejoin returned (%v)", err)
+	})
+}
+
+// So it does where the join itself panics, which has closed what it made: the
+// directory is free again once the panic has passed.
+func TestAPanicInTheJoinItselfLetsTheStateDirectoryGo(t *testing.T) {
+	real := join
+	t.Cleanup(func() { join = real })
+	join = func(context.Context, enroll.Env, func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+		panic("the program's own")
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	identityIn(t, dir)
+	func() {
+		defer func() {
+			if got := recover(); got != "the program's own" {
+				t.Errorf("what came through Rejoin was %v, want the panic as it was", got)
+			}
+		}()
+		_, _, err := Rejoin(t.Context(), Options{StateDir: dir})
+		t.Errorf("Rejoin returned (%v)", err)
+	}()
+	release, err := internal.Occupy(dir)
+	if err != nil {
+		t.Fatalf("after a join that panicked the directory is not free: %v", err)
+	}
+	release()
+}
+
+// So it is where Log panics again as the node that is being closed says that it was not
+// waited for.
+func TestALogThatPanicsInTheCloseTooHoldsTheStateDirectoryUntilTheEngineIsDown(t *testing.T) {
+	real := join
+	t.Cleanup(func() { join = real })
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	identityIn(t, dir)
+	tsnodetest.HeldWhileClosing(t, dir, func(node *tsnode.Node) {
+		join = func(_ context.Context, _ enroll.Env, logf func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+			node.SayClosed(logf) // as Up has it
+			return node, []netip.Addr{netip.MustParseAddr("fd06:6e7:0:1::a")}, nil
+		}
+		defer func() {
+			if recover() == nil {
+				t.Error("the panic did not reach the caller")
+			}
+		}()
+		Rejoin(t.Context(), Options{StateDir: dir, Log: func(string, ...any) { panic("the program's own") }})
+	})
+}
+
+// So it is where Log panics over a join that failed, whose engine is still closing: here
+// it is told that the revocation could not be written down.
+func TestAPanicOverAFailedJoinHoldsTheStateDirectoryUntilTheEngineIsDown(t *testing.T) {
+	real := join
+	t.Cleanup(func() { join = real })
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	identityIn(t, dir)
+	// Something stands where the revocation is written, which no file can replace.
+	if err := os.MkdirAll(filepath.Join(dir, "status.json", "in the way"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tsnodetest.HeldAfterFailing(t, dir, tsnode.ErrNodeRevoked, func(failed error) {
+		join = func(context.Context, enroll.Env, func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+			return nil, nil, failed
+		}
+		defer func() {
+			if got := recover(); got != "the program's own" {
+				t.Errorf("what came through Rejoin was %v, want the panic as it was", got)
+			}
+		}()
+		_, _, err := Rejoin(t.Context(), Options{StateDir: dir, Log: func(string, ...any) { panic("the program's own") }})
+		t.Errorf("Rejoin returned (%v)", err)
+	})
+}
+
+// A node that came up has its state directory for as long as it is open: the bringing up
+// that answers it lets nothing go.
+func TestANodeThatCameUpHoldsItsStateDirectoryUntilItIsClosed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	real := join
+	t.Cleanup(func() { join = real })
+	const ownAddr, gwAddr = "fd06:6e7:0:1::a", "fd06:6e7:0:1::1"
+	var polls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == config.Path && polls.Add(1) > 1 {
+			<-r.Context().Done()
+			return
+		}
+		if r.URL.Path == config.Path {
+			json.NewEncoder(w).Encode(config.Document{
+				RendererVersion: config.RendererVersion, Revision: 1, NodeID: "phone-1",
+				Gateway: config.Gateway{Address: gwAddr, Port: 443},
+				Grants:  []tsnode.ConfigGrant{{OrgID: "org-1", Org: "acme", Address: ownAddr, Label: "iphone"}},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	join = func(context.Context, enroll.Env, func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+		node := tsnode.Seamed(func(ctx context.Context, _ netip.Addr, _ netip.AddrPort) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+		}, nil, tsnode.Options{})
+		own := netip.MustParseAddr(ownAddr)
+		node.SetGrants([]tsnode.Grant{{Address: own}})
+		return node, []netip.Addr{own}, nil
+	}
+	dir := t.TempDir()
+	stored := internal.Node{
+		NodeID: "phone-1", NodeCredential: "cred", HeadURL: "https://head.example", Hostname: "iphone",
+		LastRevision: internal.NoRevision, GatewayAddr: gwAddr, GatewayPort: 443,
+	}
+	if err := (&internal.Store{Dir: dir}).SaveNode(stored); err != nil {
+		t.Fatal(err)
+	}
+	env := enroll.Env{StateDir: dir, GatewayAddr: netip.MustParseAddrPort("[" + gwAddr + "]:443"), GatewayInsecure: true}
+	node, _, err := bring(ctx, env, stored, true, Options{StateDir: dir, Log: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if release, err := internal.Occupy(dir); err == nil {
+		release()
+		t.Error("another node could be brought up on the directory of one that is up")
+	}
+	node.Close()
+	release, err := internal.Occupy(dir)
+	if err != nil {
+		t.Fatalf("once the node was closed the directory was not let go: %v", err)
+	}
+	release()
 }

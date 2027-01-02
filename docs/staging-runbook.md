@@ -85,6 +85,13 @@ future ACME DNS-01 certs.
      `control/README.md`, "The origin a device holds".
    - Keep `OVERLAY_BASE_DOMAIN` matched to the staging head (`staging.6net.io`
      or `staging.6node.net`).
+   - **Required, before the running version is stopped:** run the new image's
+     settings check with the environment it will be started with. Go on only if
+     it exits 0. `GET /healthz` does not stand in for it: it answers 200 on
+     settings the check refuses.
+     ```sh
+     bin/check_settings
+     ```
    - Run database migrations before starting the new version:
      ```sh
      bin/migrate

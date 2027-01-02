@@ -91,6 +91,8 @@ type Store struct {
 	// taken is the directory's lock, for a held store that has taken it
 	// (Lock). Close lets it go.
 	taken *held
+	// after is LetGoAfter's.
+	after func(letGo func())
 	// rewrites is ToRewrite's.
 	rewrites bool
 }

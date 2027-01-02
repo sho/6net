@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -147,4 +148,73 @@ func TestAfterFailedRunsAtOnceWhereNoEngineIsLeft(t *testing.T) {
 	done := make(chan struct{})
 	tsnode.AfterFailed(err, func() { close(done) })
 	<-done
+}
+
+// A panic that passes through Up, here one of the caller's own NoAddress, finds the
+// engine closed: nobody else has it to close.
+func TestAPanicThatPassesThroughUpFindsTheEngineClosed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	head, dir := tsnodetest.NewHead(t), t.TempDir()
+	head.Enroll(t, ctx, dir)
+	head.NoAddress()
+
+	var closed atomic.Int32
+	defer tsnode.WatchClosing(func(_ *tsnet.Server, closes func()) {
+		closes()
+		closed.Add(1)
+	})()
+	defer func() {
+		if got := recover(); got != "the caller's own" {
+			t.Errorf("what came through Up was %v, want the panic as it was", got)
+		}
+		if got := closed.Load(); got != 1 {
+			t.Errorf("the engine had been closed %d times when the panic came through, want once", got)
+		}
+	}()
+	node, err := tsnode.Up(ctx, tsnode.Options{ControlURL: head.URL, Hostname: "device", Dir: dir, NoAddress: func(context.Context) bool {
+		panic("the caller's own")
+	}})
+	if node != nil {
+		node.Close()
+	}
+	t.Fatalf("Up returned (%v)", err)
+}
+
+// So does one of the caller's own Logf while the engine is being started, with nothing
+// of it made yet or with its backend starting: the panic is the caller's to recover, and
+// the close of what there is brings no other.
+func TestAPanicOfLogfAsTheEngineStartsReachesTheCaller(t *testing.T) {
+	for name, at := range map[string]string{"with the first line": "", "as the backend starts": "Start"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+			defer cancel()
+			head, dir := tsnodetest.NewHead(t), t.TempDir()
+			head.Enroll(t, ctx, dir)
+
+			var closed atomic.Int32
+			defer tsnode.WatchClosing(func(_ *tsnet.Server, closes func()) {
+				closes()
+				closed.Add(1)
+			})()
+			defer func() {
+				if got := recover(); got != "the caller's own" {
+					t.Errorf("what came through Up was %v, want the panic as it was", got)
+				}
+				if got := closed.Load(); got != 1 {
+					t.Errorf("the engine had been closed %d times when the panic came through, want once", got)
+				}
+			}()
+			var panicked atomic.Bool
+			node, err := tsnode.Up(ctx, tsnode.Options{ControlURL: head.URL, Hostname: "device", Dir: dir, Logf: func(format string, _ ...any) {
+				if (at == "" || format == at) && panicked.CompareAndSwap(false, true) {
+					panic("the caller's own")
+				}
+			}})
+			if node != nil {
+				node.Close()
+			}
+			t.Errorf("Up returned (%v)", err)
+		})
+	}
 }

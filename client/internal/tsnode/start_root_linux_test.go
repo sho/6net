@@ -10,7 +10,9 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -71,6 +73,60 @@ func TestAFailedStartHasTheFilterFirstAndLast(t *testing.T) {
 	if _, err := net.InterfaceByName(tun); err == nil {
 		t.Errorf("%s is still there after a start that failed", tun)
 	}
+}
+
+// A panic that passes through a start, here one of the caller's own Logf with the
+// engine made and the backend starting, finds undone what the start did to the
+// machine, in the order in which one that fails undoes it.
+func TestAFailedStartThatPanicsUndoesWhatItDid(t *testing.T) {
+	if os.Geteuid() != 0 || !JoinAsked {
+		t.Skip("needs root, and OVERLAY_INGRESS_JOIN=1 on a machine that is thrown away")
+	}
+	const tun = "6net0"
+	wasClose := closeIngress
+	t.Cleanup(func() { closeIngress = wasClose })
+	var removed atomic.Bool
+	closeIngress = func(f *overlayingress.Filter) error {
+		if dev, err := net.InterfaceByName(tun); err != nil || dev.Flags&net.FlagUp != 0 {
+			t.Errorf("the filter is being removed with the interface still up, or gone already (%v)", err)
+		}
+		removed.Store(true)
+		return wasClose(f)
+	}
+	var panicked atomic.Bool
+	logf := func(string, ...any) {
+		// The start's own goroutine, and none that the library began.
+		if strings.Contains(string(debug.Stack()), "tsnode.startBackend(") && panicked.CompareAndSwap(false, true) {
+			panic("the caller's own")
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	before := engineGoroutines()
+	func() {
+		defer func() {
+			if got := recover(); got != "the caller's own" {
+				t.Errorf("what came through the start was %v, want the panic as it was", got)
+			}
+		}()
+		node, err := Up(ctx, Options{
+			ControlURL: "http://127.0.0.1:1", AuthKey: "test", Hostname: "node", Dir: t.TempDir(), Interface: true, Logf: logf, Warnf: t.Logf,
+			// The start is asked for no filter where there can be none.
+			RanOnInterface: NoTablesHere,
+		})
+		if node != nil {
+			node.Close()
+		}
+		t.Errorf("the start returned (%v)", err)
+	}()
+	if _, err := net.InterfaceByName(tun); err == nil {
+		t.Errorf("%s is still there after a start that panicked", tun)
+	}
+	if !removed.Load() && !NoTablesHere {
+		t.Error("the filter was left by a start that panicked")
+	}
+	noEngineMoreThan(t, before)
 }
 
 // Where the router does not come up the start ends with the router's error, and

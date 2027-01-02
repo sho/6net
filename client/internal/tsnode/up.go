@@ -269,6 +269,13 @@ func forgetNetmap(dir string) error {
 // opts.Dir. AfterFailed, given the error, is for what must not be given to another
 // node before it has gone. Interface mode returns once what it did to the machine is
 // undone, however long that takes.
+//
+// A panic that passes through Up, as one of a function in opts, reaches the caller as
+// it was. What there is of the engine is closed before that in the same way, and in
+// interface mode what was done to the machine is undone, each waited for no longer
+// than CloseLimit. A panic that comes while the engine is being made may leave
+// goroutines of it that nothing closes. And a panic does not say, as an error does
+// (AfterFailed), that an engine is still closing.
 func Up(ctx context.Context, opts Options) (*Node, error) {
 	quietLibrary()
 	node, err := up(ctx, opts)
@@ -286,7 +293,7 @@ func Up(ctx context.Context, opts Options) (*Node, error) {
 var interfaceUp = upInterface
 
 // up is Up, with the node not yet holding its connections to its rules.
-func up(ctx context.Context, opts Options) (_ *Node, reterr error) {
+func up(ctx context.Context, opts Options) (made *Node, reterr error) {
 	if opts.Interface {
 		return interfaceUp(ctx, opts)
 	}
@@ -318,7 +325,14 @@ func up(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	closes := closeServer
 	var down <-chan struct{}
 	closeNow := func() { down = giveUpOn(func() { closes(srv) }, CloseLimit, say) }
-	defer func() { reterr = whileClosing(reterr, down) }()
+	defer func() {
+		if made == nil && reterr == nil {
+			// A panic is passing, as of the caller's own NoAddress. Nobody else has
+			// the server.
+			closeNow()
+		}
+		reterr = whileClosing(reterr, down)
+	}()
 
 	if err := startOwn(srv); err != nil {
 		closeNow()
@@ -450,7 +464,8 @@ var closeServer = closeOwn
 // An ephemeral node is the exception. It tells its head that it goes as it is
 // closed, for which it needs the head, and nobody comes back on its directory.
 func closeOwn(srv *tsnet.Server) {
-	if client, err := srv.LocalClient(); err == nil && !srv.Ephemeral {
+	// A server that a panic came through as it started says no error and has no client.
+	if client, err := srv.LocalClient(); err == nil && client != nil && !srv.Ephemeral {
 		ctx, cancel := context.WithTimeout(context.Background(), leaveLimit)
 		_ = client.DisconnectControl(ctx)
 		cancel()

@@ -24,6 +24,26 @@ defmodule Sixnet.Overlay.ComputerRunnersTest do
     assert ComputerRunners.load!() == :ok
   end
 
+  for {runners, said} <- [
+        {"nope", "COMPUTER_RUNNERS is not JSON"},
+        {"5", "COMPUTER_RUNNERS is not a JSON list"},
+        {"null", "COMPUTER_RUNNERS is not a JSON list"},
+        {~s("ryzen"), "COMPUTER_RUNNERS is not a JSON list"},
+        {~s({"id": "ryzen"}), "COMPUTER_RUNNERS is not a JSON list"}
+      ] do
+    test "#{runners} is refused by the setting's name" do
+      Application.put_env(:sixnet, ComputerRunners, runners: unquote(runners), retired: "")
+      assert_raise ArgumentError, unquote(said), fn -> ComputerRunners.load!() end
+    end
+  end
+
+  test "an empty list and an empty object are no runners" do
+    for none <- [[], %{}] do
+      configure(none)
+      assert ComputerRunners.runners() == []
+    end
+  end
+
   test "loads each runner's id and host node" do
     configure([%{id: "ryzen", node_id: @node_id}, %{id: "core-2", node_id: Ecto.UUID.generate()}])
 

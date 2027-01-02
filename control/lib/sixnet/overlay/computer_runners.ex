@@ -19,6 +19,7 @@ defmodule Sixnet.Overlay.ComputerRunners do
 
   ## What loading refuses
 
+  - **What is not a JSON list.**
   - **An id outside lowercase letters, digits and hyphens, or longer than 55
     bytes.** The id is written into DERPEX's `DERPEX_GENTILITY_CONFINED_SOURCES`
     and into a lease's owner kind, `computer@<id>`, which DERPEX holds to 64
@@ -80,7 +81,15 @@ defmodule Sixnet.Overlay.ComputerRunners do
   def valid_id?(_id), do: false
 
   defp parse_runners(""), do: []
-  defp parse_runners(json) when is_binary(json), do: Jason.decode!(json)
+
+  defp parse_runners(json) when is_binary(json) do
+    case Jason.decode(json) do
+      # An empty object is no runners, as an empty list is.
+      {:ok, entries} when is_list(entries) or entries == %{} -> entries
+      {:ok, _other} -> raise ArgumentError, "COMPUTER_RUNNERS is not a JSON list"
+      {:error, _reason} -> raise ArgumentError, "COMPUTER_RUNNERS is not JSON"
+    end
+  end
 
   defp parse_retired(ids) when is_binary(ids) do
     ids |> String.split(",", trim: true) |> Enum.map(&String.trim/1) |> MapSet.new()

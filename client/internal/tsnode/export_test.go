@@ -1,11 +1,14 @@
 package tsnode
 
 import (
+	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"time"
 
 	"tailscale.com/ipn/ipnlocal"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tsnet"
 )
 
@@ -50,3 +53,15 @@ func ShutDown(lb *ipnlocal.LocalBackend, ephemeral bool) { shutDown(lb, ephemera
 // ReadyEngineState does to the engine's directory what a start in interface mode
 // does before its engine reads it.
 func ReadyEngineState(opts Options) error { return readyEngineState(opts) }
+
+// InterfaceNode is the node of interface mode on an engine.
+func InterfaceNode(lb *ipnlocal.LocalBackend) *Node { return interfaceNode(lb, "", func() {}) }
+
+// AskSelf is what the engine answers the question that DialGateway asks it, and what
+// it says of itself and its peers.
+func (n *Node) AskSelf(ctx context.Context) (self, whole *ipnstate.Status, err error) {
+	asked, _ := n.askSelf()
+	<-asked.done
+	whole, err = n.status(ctx)
+	return asked.status, whole, errors.Join(asked.err, err)
+}

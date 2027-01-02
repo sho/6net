@@ -47,7 +47,7 @@ defmodule Sixnet.Overlay.RenderFiltersTest do
     opts = %{
       revision: 1,
       base_domain: "overlay.test",
-      platform_hostname: "gateway.overlay.test",
+      platform_hostname: "core.example.com",
       public_records: [],
       gateway_addresses: %{org.id => grant_address_string(gateway.grant)},
       now: now,

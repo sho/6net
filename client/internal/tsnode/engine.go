@@ -70,6 +70,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"time"
 
 	"github.com/sho/6net/client/internal/product"
@@ -209,8 +210,9 @@ func interfacePrefs(opts Options) *ipn.Prefs {
 // Node's listens and dials are ordinary kernel sockets bound to them.
 //
 // Every error after the first thing is opened closes what was opened, in
-// reverse order.
-func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
+// reverse order. So does a panic, which waits for that no longer than CloseLimit:
+// what panicked may hold a lock that the closing needs.
+func upInterface(ctx context.Context, opts Options) (made *Node, reterr error) {
 	p := opts.Product
 	// Before anything else, and certainly before the TUN.
 	if os.Geteuid() != 0 {
@@ -230,10 +232,26 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	if err != nil {
 		return nil, err
 	}
+	// undo is what has been opened, last first. Each step that hands
+	// ownership on (the TUN, router and DNS to the engine; the engine to the
+	// backend) replaces its entries with the new owner's.
+	var undo []func()
 	defer func() {
-		if reterr != nil {
+		if made != nil {
+			return
+		}
+		undoAll := func() {
+			for _, step := range slices.Backward(undo) {
+				step()
+			}
 			ingress.close()
 		}
+		if reterr != nil {
+			undoAll()
+			return
+		}
+		// A panic is passing.
+		giveUpOn(undoAll, CloseLimit, warnTo(opts.Warnf))
 	}()
 	// tsnet makes its Dir 0700 before anything else (Server.start); so do we,
 	// so the state file lands where it would have.
@@ -251,18 +269,6 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	logf := revoked.watch(opts.Logf)
 	ctx, stop := untilClosed(ctx, revoked.ch)
 	defer stop(nil)
-
-	// undo is what has been opened, last first. Each step that hands
-	// ownership on (the TUN, router and DNS to the engine; the engine to the
-	// backend) replaces its entries with the new owner's.
-	var undo []func()
-	defer func() {
-		if reterr != nil {
-			for i := len(undo) - 1; i >= 0; i-- {
-				undo[i]()
-			}
-		}
-	}()
 
 	// run: the System and its bus first, so everything after has a bus.
 	sys := tsd.NewSystem()
@@ -348,8 +354,9 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 		OnNoPeer: onNoPeer,
 	})
 	if err != nil {
-		// A failed engine closes nothing that it was given. The undo closes the
-		// router and dev, and the interface goes with dev.
+		// A failed engine closes nothing: not what it was given, and not what it
+		// has opened itself, which is left running. The undo closes the router and
+		// dev, and the interface goes with dev.
 		return nil, fmt.Errorf("tsnode: the engine: %w", err)
 	}
 	// The engine owns the TUN, the router and the DNS configurator now, and
@@ -572,6 +579,9 @@ func interfaceNode(lb *ipnlocal.LocalBackend, iface string, closeEngine func()) 
 		},
 		status: func(context.Context) (*ipnstate.Status, error) {
 			return lb.Status(), nil
+		},
+		self: func(context.Context) (*ipnstate.Status, error) {
+			return lb.StatusWithoutPeers(), nil
 		},
 		peerMap: func(context.Context) (*netmap.NetworkMap, error) {
 			return lb.NetMapWithPeers(), nil

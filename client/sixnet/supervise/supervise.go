@@ -206,6 +206,14 @@ var (
 	// ErrPlanNeedsRoot is a PlanInstall by another account than root, with the exit
 	// code exitcodes.Usage. Another account's Install does not do what root's does.
 	ErrPlanNeedsRoot = internal.ErrPlanNeedsRoot
+	// ErrNoIPv6 is an Install with Options.Interface refused on a Linux system whose
+	// IPv6 cannot be used, for a daemon that has yet to join. It is made before
+	// anything is written or stopped, with the head not asked, and carries the exit
+	// code exitcodes.Usage. Make the system's IPv6 usable and install again, or run
+	// the node in userspace mode. A daemon that has its identity is installed, and
+	// comes up once there is IPv6. What the daemon's own first join is refused with is
+	// sixnet.ErrNoIPv6.
+	ErrNoIPv6 = internal.ErrNoIPv6
 	// ErrTakeableUnknown is a CheckTakeable that could not tell whether another program
 	// has the state directory. On a system that has no table of locks, as macOS, it is
 	// errors.ErrUnsupported as well.

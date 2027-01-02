@@ -195,6 +195,20 @@ defmodule SixnetWeb.ApiHelpers do
     %{id: node, head_node_id: registration.head_node_id}
   end
 
+  @doc """
+  What `fun` answers while the database refuses every query this process makes:
+  inside a transaction that a failed query has ended.
+  """
+  def without_database(fun) do
+    {:error, answer} =
+      Sixnet.Repo.transaction(fn ->
+        {:error, _ended} = Sixnet.Repo.query("SELECT no_such_column", [], mode: :transaction)
+        Sixnet.Repo.rollback(fun.())
+      end)
+
+    answer
+  end
+
   @doc "Marks a subject removed, at `at`, and lets go of nothing that it holds."
   def mark_removed!(id, at \\ DateTime.utc_now(:microsecond)) do
     Sixnet.Subjects.Subject

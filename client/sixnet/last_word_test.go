@@ -263,6 +263,7 @@ func TestADaemonThatFailsSaysSoWithItsExitCode(t *testing.T) {
 		"a temporary failure":           {exitcodes.Wrap(exitcodes.Temporary, errors.New(secret)), exitcodes.Temporary, state.StoppedFailed},
 		"a usage error from the daemon": {exitcodes.Wrap(exitcodes.Usage, errors.New(secret)), exitcodes.Usage, state.StoppedFailed},
 		"a lost ingress filter":         {fmt.Errorf("%w: %s", ErrIngressFilterLost, secret), exitcodes.Failure, state.StoppedFilterLost},
+		"no address on the interface":   {fmt.Errorf("%w %s", ErrNoOverlayAddress, secret), exitcodes.Failure, state.StoppedNoOverlayAddress},
 	} {
 		for _, where := range []string{"attend", "join"} {
 			t.Run(name+" from "+where, func(t *testing.T) {

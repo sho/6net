@@ -274,7 +274,9 @@ func TestTheFirstQuestionsGoABatchAtATime(t *testing.T) {
 		after := map[netip.Addr]time.Duration{}
 		for n := range 2*batch + 1 {
 			nodes = append(nodes, far(n))
-			after[far(n)] = 0
+			// At once, but for golang/go#76691: before go1.27, timers of no time at all
+			// in a synctest bubble can crash the race detector.
+			after[far(n)] = time.Nanosecond
 		}
 		delete(after, far(0)) // which is gone
 		o := newOverlay(after)

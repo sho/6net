@@ -293,3 +293,38 @@ func TestAnInstallHasTheDirectoryAgainAfterItWasLetGo(t *testing.T) {
 		}
 	}
 }
+
+// A hold outlives a panic in the call that took it, where that call had said what the
+// directory is let go with. One that had said nothing lets it go, and one that returns
+// lets it go with what it answers.
+func TestAHoldOutlivesAPanicInTheCallThatTookIt(t *testing.T) {
+	_, dir := stateDir(t)
+	letGo := func() {}
+	keeps := func(release func()) { letGo = release }
+	free := func(after string) {
+		t.Helper()
+		if err := Exclusive(dir, func(*Store) error { return nil }); err != nil {
+			t.Errorf("Exclusive after %s = %v", after, err)
+		}
+	}
+	panics := func(fn func(*Store)) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Error("the panic did not reach the caller")
+			}
+		}()
+		ExclusiveUntil(dir, func(s *Store) (func(func()), error) { fn(s); panic("in the call") })
+	}
+
+	panics(func(s *Store) { s.LetGoAfter(keeps) })
+	heldByThis(t, dir)
+	letGo()
+	free("the hold was let go")
+
+	panics(func(*Store) {})
+	free("a panic in a call that had said nothing")
+
+	must(t, ExclusiveUntil(dir, func(s *Store) (func(func()), error) { s.LetGoAfter(keeps); return nil, nil }))
+	free("a call that returned")
+}

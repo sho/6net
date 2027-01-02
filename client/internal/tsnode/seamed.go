@@ -50,6 +50,14 @@ func SeamedClosing(closeEngine func(), within time.Duration) *Node {
 	return n
 }
 
+// SeamedPlaceless has n, a seamed node, know its status: it has no address.
+func SeamedPlaceless(n *Node) *Node {
+	n.status = func(context.Context) (*ipnstate.Status, error) {
+		return &ipnstate.Status{Self: &ipnstate.PeerStatus{}}, nil
+	}
+	return n
+}
+
 // SeamedGivenUp is the error of a join that ended with err, whose engine takes
 // closeEngine to close and was waited for no longer than within.
 func SeamedGivenUp(err error, closeEngine func(), within time.Duration) error {

@@ -110,7 +110,7 @@ jobs:
               OVERLAY_INGRESS_PLAIN=1 /t/ingress.test -test.count=1
               /t/tsnode.test -test.v -test.count=1 -test.timeout=5m -test.run "Joined|AFailedStart|Listener"
             ' | tee "$RUNNER_TEMP/joined.log"
-          for name in AJoinedNodeHasItsAddressOnTheInterface NoNodeIsJoinedInInterfaceModeWithoutIPv6 AFailedStartRanTheSystemsCommandsAlone AFailedStartGivesItsCommandsNothingElse AFailedStartSaysWhatStoppedTheRouter; do
+          for name in AJoinedNodeHasItsAddressOnTheInterface NoNodeIsJoinedInInterfaceModeWithoutIPv6 AFailedStartRanTheSystemsCommandsAlone AFailedStartGivesItsCommandsNothingElse AFailedStartSaysWhatStoppedTheRouter AFailedStartThatPanicsUndoesWhatItDid; do
             grep -a -F -e "--- PASS: Test$name " "$RUNNER_TEMP/joined.log"
           done
 
