@@ -15,7 +15,9 @@ import (
 // OtherUnitError is an Uninstall that found a link to another unit at the service's
 // path. See the public package.
 type OtherUnitError struct {
-	// Unit is the other unit's name, with its suffix. It is never empty.
+	// Unit is the other unit's name, as systemd gave it, with its suffix. Where
+	// Unconfirmed is true it is the name that the link leads to, as the link has it. It
+	// is never empty.
 	Unit string
 	// Unconfirmed is true where systemd did not say whose the service's name is.
 	Unconfirmed bool
@@ -30,7 +32,8 @@ func (e *OtherUnitError) Error() string {
 	unit := terminal.Text(e.Unit)
 	text := fmt.Sprintf("the service's file was a link to another service, %s. The link was removed", unit)
 	if !e.linked {
-		text = fmt.Sprintf("systemd had the service's name as another service's, %s. What was at the service's path was removed", unit)
+		// It may be a file of this service's own, kept elsewhere or installed by that name.
+		text = fmt.Sprintf("systemd had the service's name as the unit %s. What was at the service's path was removed", unit)
 	}
 	text += fmt.Sprintf(", and %s was left as it was: it was neither stopped nor disabled", unit)
 	if e.Unconfirmed {
@@ -48,7 +51,7 @@ type OtherUnitFailure struct {
 }
 
 func (e *OtherUnitFailure) Error() string {
-	return fmt.Sprintf("supervise: the service's file or its name was another service's, %s, which was left as it was, and the uninstall did not finish: %v", terminal.Text(e.Unit), e.Err)
+	return fmt.Sprintf("supervise: the service's file or its name was the unit %s's, which was left as it was, and the uninstall did not finish: %v", terminal.Text(e.Unit), e.Err)
 }
 func (e *OtherUnitFailure) Unwrap() error { return e.Err }
 
@@ -204,7 +207,7 @@ func (o Options) stillLocked() string {
 	holders, _ := o.locksOn(o.StateDir)
 	var who []string
 	for _, h := range holders {
-		if h.PID != 0 && h.PID != os.Getpid() && !h.Ended {
+		if h.PID != 0 && h.PID != os.Getpid() && !h.Ended && !h.Waits {
 			who = append(who, holderNamed(h).String())
 		}
 	}

@@ -152,15 +152,17 @@ func TestLockedBySaysWhatIsKnownOfEach(t *testing.T) {
 		{PID: 21, Command: "a\uFFFDb\uFFFD", UID: 998, Directory: true},
 		{PID: 22, Command: "a\uFFFDb\uFFFD"},
 		{PID: 23, UID: -1, Ended: true, Directory: true, Shared: true},
+		// 25 waits, and is not here.
 		{PID: 26, UID: -1, Ended: true, Directory: true},
 	}
 	if got, err := LockedBy(dir); err != nil || !slices.Equal(got, want) {
 		t.Errorf("LockedBy = %+v, %v, want %+v", got, err, want)
 	}
 
-	// LocksOn has the one that the table names nobody for as well.
+	// LocksOn has the one that the table names nobody for as well, and the one that waits.
 	unnamed := LockHolder{UID: -1, Directory: true, Shared: true}
-	if got, err := LocksOn(dir); err != nil || !slices.Equal(got, slices.Insert(slices.Clone(want), 3, unnamed)) {
+	waits := LockHolder{PID: 25, UID: -1, Ended: true, Directory: true, Waits: true}
+	if got, err := LocksOn(dir); err != nil || !slices.Equal(got, slices.Insert(slices.Clone(want), 3, unnamed, waits)) {
 		t.Errorf("LocksOn = %+v, %v", got, err)
 	}
 

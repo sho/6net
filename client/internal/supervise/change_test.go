@@ -203,7 +203,9 @@ func TestTheDaemonIsStoppedBeforeItsDirectoryIsGiven(t *testing.T) {
 				t.Errorf("the summary speaks of an enrollment, or does not:\n%s", m.said)
 			}
 
-			// The next one finds the directory given: it stops nothing.
+			// The next one finds the directory given, and the daemon started as the unit
+			// says: it stops nothing.
+			m.opts.Process = startedWith(unitOf(m.opts).args()...)
 			m.opts.LookupEnv, m.opts.ReplaceIdentity = environment(nil), false
 			if !c.staged {
 				m.runner.calls, m.runner.before = nil, nil

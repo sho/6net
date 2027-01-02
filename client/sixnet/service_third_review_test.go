@@ -19,7 +19,7 @@ import (
 func (s Service) answering(root, running string, started []string) Service {
 	loaded := systemdtest.AsWritten(root)
 	s.show = func(unit string, properties []string) (string, error) {
-		if len(properties) == 2 && properties[0] == "ActiveState" {
+		if properties[0] == "ActiveState" {
 			return running, nil
 		}
 		return loaded(unit, properties)
@@ -62,7 +62,7 @@ func TestTheNextCommandIsNotRefusedForTheServiceTheLastOneRemoved(t *testing.T) 
 		}
 		service := serviceOn(dir)
 		service.show = func(unit string, properties []string) (string, error) {
-			if len(properties) == 2 && properties[0] == "ActiveState" {
+			if properties[0] == "ActiveState" {
 				return running, nil
 			}
 			return systemdtest.Answer{Unit: unit, LoadState: "loaded", FragmentPath: fragment, Commands: [][]string{{"/usr/local/bin/6net", "serve", "--state-dir", dir, "--interface"}}}.Show(properties), nil

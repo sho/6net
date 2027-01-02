@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -14,12 +15,12 @@ import (
 	"github.com/sho/6net/client/internal/terminal"
 )
 
-// This file reads a unit's drop-ins as systemd reads them, for the one
-// thing an install asks of them: whether any sets ExecStart
-// (dropInsLeaveCommand). It is the reading of conf-parser.c and of
-// unit_file_find_dropin_paths, and where two releases of systemd read one
-// file differently, both readings are made and either one that sets
-// ExecStart counts.
+// This file reads a unit's drop-ins as systemd reads them, for what an
+// install asks of them: whether any sets ExecStart (dropInsLeaveCommand), and
+// whether any sets another User (dropInsLeaveUser). It is the reading of
+// conf-parser.c and of unit_file_find_dropin_paths, and where two releases of
+// systemd read one file differently, both readings are made and either one
+// counts.
 
 // dropInFiles are the drop-ins systemd reads on top of a unit of this name:
 // every *.conf in the unit's drop-in directories along the load path, one
@@ -127,11 +128,11 @@ func ownDropInsEnable(root, unit string) error {
 		case err == nil && info.IsDir():
 			return fmt.Errorf("its drop-in %s is a directory: %w", terminal.Text(path), errDropInNoFile)
 		case err == nil && info.Mode().IsRegular():
-			text, err := os.ReadFile(path)
+			text, err := readDropIn(path)
 			if err != nil {
 				continue
 			}
-			if line := headingUnclosed(string(text)); line > 0 {
+			if line := headingUnclosed(text); line > 0 {
 				return fmt.Errorf("its drop-in %s has a section heading that does not end, on line %d: %w", terminal.Text(path), line, errDropInHeading)
 			}
 		}
@@ -148,8 +149,40 @@ func leadsNowhere(err error) bool {
 // errDropInGone is a drop-in that is not there at all.
 var errDropInGone = errors.New("it is not there")
 
-// dropInSetsExecStart reports whether the file at path, read as a drop-in
-// of a service, sets ExecStart.
+// errDropInNotRead is a drop-in that is there and is nothing with a text to read.
+var errDropInNotRead = errors.New("it is neither a file nor a link to " + os.DevNull)
+
+// readDropIn is the text of the drop-in at path, by way of the links there, and waits for
+// nobody: not for a pipe to be written to, and not for a lease to be given back. What is
+// no file is an error, but for the null device, which has nothing in it.
+func readDropIn(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		if null, err := os.Stat(os.DevNull); err == nil && os.SameFile(info, null) {
+			return "", nil
+		}
+		return "", errDropInNotRead
+	}
+	f, err := openNow(path, 0)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	if info, err = f.Stat(); err == nil && !info.Mode().IsRegular() {
+		err = errors.New("it is no file any more")
+	}
+	if err != nil {
+		return "", err
+	}
+	text, err := io.ReadAll(f)
+	return string(text), err
+}
+
+// dropInText is the text systemd reads in the file at path as a drop-in, and none for
+// what systemd cannot read.
 //
 // What systemd cannot read sets nothing: a link that leads nowhere, a
 // directory with a file's name, and a link to /dev/null, which is how a
@@ -158,38 +191,63 @@ var errDropInGone = errors.New("it is not there")
 // cannot be read is an error, since systemd, which is root, reads it. So is a
 // file with a byte in it that one systemd takes for the end of a line and
 // another does not (oneReading), and anything else that is no file.
-func dropInSetsExecStart(path string) (bool, error) {
+func dropInText(path string) (string, error) {
 	if _, err := os.Lstat(path); err != nil {
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-			return false, errDropInGone
+			return "", errDropInGone
 		}
-		return false, fmt.Errorf("it cannot be looked at: %w", err)
+		return "", fmt.Errorf("it cannot be looked at: %w", err)
 	}
 	info, err := os.Stat(path)
 	if err != nil {
 		if leadsNowhere(err) {
 			// A link that leads to nothing: systemd finds no file to read.
-			return false, nil
+			return "", nil
 		}
-		return false, fmt.Errorf("it cannot be looked at: %w", err)
+		return "", fmt.Errorf("it cannot be looked at: %w", err)
 	}
-	switch {
-	case info.IsDir():
-		return false, nil
-	case !info.Mode().IsRegular():
-		if null, err := os.Stat(os.DevNull); err == nil && os.SameFile(info, null) {
-			return false, nil
-		}
-		return false, errors.New("it is neither a file nor a link to " + os.DevNull)
+	if info.IsDir() {
+		return "", nil
 	}
-	text, err := os.ReadFile(path)
+	text, err := readDropIn(path)
+	if err != nil && !errors.Is(err, errDropInNotRead) {
+		err = fmt.Errorf("it cannot be read: %w", err)
+	}
+	return text, err
+}
+
+// dropInSetsExecStart reports whether the file at path, read as a drop-in of a service
+// (dropInText), sets ExecStart.
+func dropInSetsExecStart(path string) (bool, error) {
+	text, err := dropInText(path)
 	if err != nil {
-		return false, fmt.Errorf("it cannot be read: %w", err)
+		return false, err
 	}
-	if err := oneReading(string(text)); err != nil {
+	if err := oneReading(text); err != nil {
 		return false, fmt.Errorf("it cannot be read as systemd reads it: %w", err)
 	}
-	return readsAsExecStart(string(text)), nil
+	return readsAsExecStart(text), nil
+}
+
+// dropInUsers are the values of User that the file at path, read as a drop-in of a
+// service, leaves a systemd with: one, or two where the two readings (readsAsExecStart)
+// come to another each, and none where it sets none.
+func dropInUsers(path string) ([]string, error) {
+	text, err := dropInText(path)
+	if err != nil || !strings.Contains(text, "User") {
+		// However its lines are read, it has no such key.
+		return nil, err
+	}
+	if err := oneReading(text); err != nil {
+		return nil, fmt.Errorf("it cannot be read as systemd reads it: %w", err)
+	}
+	var users []string
+	for _, commentsFirst := range []bool{true, false} {
+		if set, _ := parseService(text, "User", commentsFirst); len(set) > 0 {
+			users = append(users, set[len(set)-1])
+		}
+	}
+	return slices.Compact(users), nil
 }
 
 // readsAsExecStart reports whether systemd reads a drop-in's text as
@@ -224,11 +282,11 @@ func headingUnclosed(text string) (line int) {
 // has one.
 func unendedHeading(dropIns []string) (path string, line int) {
 	for _, path := range dropIns {
-		text, err := os.ReadFile(path)
+		text, err := readDropIn(path)
 		if err != nil {
 			continue
 		}
-		if line := headingUnclosed(string(text)); line > 0 {
+		if line := headingUnclosed(text); line > 0 {
 			return path, line
 		}
 	}
@@ -239,10 +297,21 @@ func unendedHeading(dropIns []string) (path string, line int) {
 // value (WHITESPACE in its source).
 const unitWhite = " \t\n\r"
 
-// parseDropIn is conf-parser.c's config_parse and parse_line, for two
-// questions: whether the text sets ExecStart, and at which line, counted from
-// 1, the reading ended at a section heading that does not end (0 when it did
-// not). commentsFirst is the reading of the newer systemd.
+// parseDropIn is parseService for two questions: whether the text sets
+// ExecStart, and at which line the reading ended at a heading.
+//
+// What systemd makes of the value is not asked: an ExecStart it would then
+// refuse, or one that is empty and so takes the unit's own command away, is
+// an ExecStart that was set.
+func parseDropIn(text string, commentsFirst bool) (sets bool, unclosed int) {
+	values, unclosed := parseService(text, "ExecStart", commentsFirst)
+	return len(values) > 0, unclosed
+}
+
+// parseService is conf-parser.c's config_parse and parse_line: every value the
+// text gives the key wanted in the section [Service], in order, and the line,
+// counted from 1, at which the reading ended at a section heading that does not
+// end (0 when it did not). commentsFirst is the reading of the newer systemd.
 //
 // A line that ends in a backslash that is not itself escaped runs on: the
 // backslash is read as a space and the next line is joined to it. `[name]`
@@ -251,12 +320,9 @@ const unitWhite = " \t\n\r"
 // heading, and so is everything before the first. A heading that does not
 // end in `]` ends the reading of the file, with what came before it
 // standing. An assignment is a key, `=`, and a value, and the key is what
-// is left of the first `=` with the white space taken off its ends.
-//
-// What systemd makes of the value is not asked: an ExecStart it would then
-// refuse, or one that is empty and so takes the unit's own command away, is
-// an ExecStart that was set.
-func parseDropIn(text string, commentsFirst bool) (sets bool, unclosed int) {
+// is left of the first `=` with the white space taken off its ends, and the
+// value what is right of it, so taken off.
+func parseService(text, wanted string, commentsFirst bool) (values []string, unclosed int) {
 	section, joined, running := "", "", false
 	// at is the line that what is being put together begins on: the first
 	// with anything in it but white space.
@@ -281,9 +347,9 @@ func parseDropIn(text string, commentsFirst bool) (sets bool, unclosed int) {
 			}
 			return
 		}
-		key, _, assigned := strings.Cut(line, "=")
-		if assigned && section == "Service" && strings.Trim(key, unitWhite) == "ExecStart" {
-			sets = true
+		key, value, assigned := strings.Cut(line, "=")
+		if assigned && section == "Service" && strings.Trim(key, unitWhite) == wanted {
+			values = append(values, strings.Trim(value, unitWhite))
 		}
 	}
 	for i, line := range strings.Split(text, "\n") {
@@ -305,13 +371,13 @@ func parseDropIn(text string, commentsFirst bool) (sets bool, unclosed int) {
 		}
 		joined, running = "", false
 		if parse(line); unclosed > 0 {
-			return sets, unclosed
+			return values, unclosed
 		}
 	}
 	if running {
 		parse(joined)
 	}
-	return sets, unclosed
+	return values, unclosed
 }
 
 // runsOn reports whether a line ends in a backslash that no backslash
@@ -353,66 +419,15 @@ func dropInsSetNoExecStart(root, unit string) (read []string, err error) {
 // for a unit.
 var dropInProperties = []string{"DropInPaths"}
 
-// loadedDropInsSetNoExecStart asks systemd which drop-ins it has read for
-// the unit, and reads each one that read does not have, as the others were
-// read. It is nil where the systemd that could be asked does not run the
-// machine the units are on (onThisMachine).
-//
-// systemd reads drop-ins by more names than the unit's own: a unit that has
-// another name, by a link to its file, has that name's drop-in directories
-// read as well, and those are not found by the unit's name. systemd names
-// every file it read, so the ones it names are read here.
-//
-// It answers with what it read when it last read its units. A drop-in it
-// names that is not there any more sets nothing: an install has systemd read
-// its units again before it starts the service.
-//
-// The paths come in one line with spaces between them (dropInPaths). A piece
-// of the answer that is no whole path, and no piece of a path that was read,
-// is an error: the file it is a piece of cannot be found to be read.
+// loadedDropInsSetNoExecStart is nil unless a drop-in that systemd has read for
+// the unit, and read does not have (loadedDropIns), sets ExecStart, or cannot be
+// read to see whether it does. Each is read as the others were.
 func (o Options) loadedDropInsSetNoExecStart(unit string, read []string) error {
-	if o.Show == nil && o.onThisMachine() != nil {
-		return nil
-	}
-	var answer string
-	var err error
-	if o.Show != nil {
-		answer, err = o.Show(unit, dropInProperties)
-	} else {
-		answer, err = systemctlShow(unit, dropInProperties)
-	}
-	if err != nil {
-		return fmt.Errorf("%w: systemd could not be asked which drop-ins it reads for it: %w", errDropInsUnasked, err)
-	}
-	listed, found := "", 0
-	for _, line := range strings.Split(strings.TrimSuffix(answer, "\n"), "\n") {
-		name, value, ok := strings.Cut(line, "=")
-		if !ok || name != dropInProperties[0] {
-			return fmt.Errorf("%w: systemd's answer has a line that is no property that was asked for: %q", errDropInsUnasked, line)
-		}
-		listed, found = value, found+1
-	}
-	if found != 1 {
-		return fmt.Errorf("%w: systemd's answer has DropInPaths %d times, and it is asked for once", errDropInsUnasked, found)
-	}
-	known := map[string]bool{}
-	for _, path := range read {
-		known[path] = true
-		for _, piece := range strings.Fields(path) {
-			known[piece] = true
-		}
-	}
-	paths, err := dropInPaths(listed)
+	more, err := o.loadedDropIns(unit, read)
 	if err != nil {
 		return err
 	}
-	for _, path := range paths {
-		if known[path] {
-			continue
-		}
-		if !filepath.IsAbs(path) {
-			return fmt.Errorf("systemd reads a drop-in for it whose name cannot be told from its answer, which has %q in it", terminal.Text(path))
-		}
+	for _, path := range more {
 		sets, err := dropInSetsExecStart(path)
 		switch {
 		case errors.Is(err, errDropInGone):
@@ -426,6 +441,69 @@ func (o Options) loadedDropInsSetNoExecStart(unit string, read []string) error {
 		}
 	}
 	return nil
+}
+
+// loadedDropIns asks systemd which drop-ins it has read for the unit, and
+// answers with those that read does not have. There are none where the systemd
+// that could be asked does not run the machine the units are on (onThisMachine).
+//
+// systemd reads drop-ins by more names than the unit's own: a unit that has
+// another name, by a link to its file, has that name's drop-in directories
+// read as well, and those are not found by the unit's name. systemd names
+// every file it read, so the ones it names are read here.
+//
+// It answers with what it read when it last read its units. A drop-in it
+// names that is not there any more sets nothing: an install has systemd read
+// its units again before it starts the service.
+//
+// The paths come in one line with spaces between them (dropInPaths). A piece
+// of the answer that is no whole path, and no piece of a path that was read,
+// is an error: the file it is a piece of cannot be found to be read.
+func (o Options) loadedDropIns(unit string, read []string) (more []string, err error) {
+	paths, err := o.listedDropIns(unit)
+	if err != nil {
+		return nil, err
+	}
+	known := map[string]bool{}
+	for _, path := range read {
+		known[path] = true
+		for _, piece := range strings.Fields(path) {
+			known[piece] = true
+		}
+	}
+	for _, path := range paths {
+		if known[path] {
+			continue
+		}
+		if !filepath.IsAbs(path) {
+			return nil, fmt.Errorf("systemd reads a drop-in for it whose name cannot be told from its answer, which has %q in it", terminal.Text(path))
+		}
+		more = append(more, path)
+	}
+	return more, nil
+}
+
+// listedDropIns are the paths in systemd's answer, as loadedDropIns has them.
+func (o Options) listedDropIns(unit string) ([]string, error) {
+	if o.Show == nil && o.onThisMachine() != nil {
+		return nil, nil
+	}
+	answer, err := o.ask(unit, dropInProperties)
+	if err != nil {
+		return nil, fmt.Errorf("%w: systemd could not be asked which drop-ins it reads for it: %w", errDropInsUnasked, err)
+	}
+	listed, found := "", 0
+	for _, line := range strings.Split(strings.TrimSuffix(answer, "\n"), "\n") {
+		name, value, ok := strings.Cut(line, "=")
+		if !ok || name != dropInProperties[0] {
+			return nil, fmt.Errorf("%w: systemd's answer has a line that is no property that was asked for: %q", errDropInsUnasked, line)
+		}
+		listed, found = value, found+1
+	}
+	if found != 1 {
+		return nil, fmt.Errorf("%w: systemd's answer has DropInPaths %d times, and it is asked for once", errDropInsUnasked, found)
+	}
+	return dropInPaths(listed)
 }
 
 // dropInPaths are the paths in systemd's answer to DropInPaths.

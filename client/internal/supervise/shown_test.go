@@ -493,7 +493,7 @@ func TestUnitStateDirIsNotReadFromAUnitSystemdDoesNotAnswerFor(t *testing.T) {
 	}
 	want := [][]string{
 		{"LoadState", "FragmentPath", "Names", "DropInPaths", "NeedDaemonReload", "ExecStart", "BindPaths", "BindReadOnlyPaths", "RootDirectory", "RootImage", "MountImages", "TemporaryFileSystem", "ExtensionImages", "ExtensionDirectories", "DynamicUser", "PAMName", "InaccessiblePaths", "PrivateTmp", "ProtectHome", "PrivateDevices", "ProtectKernelModules", "LogNamespace"},
-		{"ActiveState", "MainPID"},
+		{"ActiveState", "MainPID", "Job"},
 	}
 	if !slices.Equal(askedUnits, []string{recordedUnit, recordedUnit}) || !slices.EqualFunc(askedProperties, want, slices.Equal[[]string]) {
 		t.Fatalf("asked about %v for %v, want %s twice for %v", askedUnits, askedProperties, recordedUnit, want)

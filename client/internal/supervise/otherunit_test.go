@@ -3,7 +3,6 @@ package supervise
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -219,12 +218,18 @@ func TestUninstallGoesByWhatIsAtTheUnitsPath(t *testing.T) {
 				if other.Unit != c.unit || other.Unconfirmed != c.unconfirmed {
 					t.Errorf("Unit %q, Unconfirmed %t, want %q, %t", other.Unit, other.Unconfirmed, c.unit, c.unconfirmed)
 				}
-				says(t, err, c.unit, "left as it was")
-				if strings.Contains(err.Error(), "systemd had the service's name as another service's") != c.path || strings.Contains(err.Error(), "file was a link to another service, "+c.unit) == c.path {
-					t.Errorf("found by systemd's word alone: %t, and it says: %v", c.path, err)
+				// It is another service where a link leads to it, and no more than a unit
+				// where systemd alone has the name as that one's.
+				want := "the service's file was a link to another service, " + c.unit + ". The link was removed"
+				if c.path {
+					want = "systemd had the service's name as the unit " + c.unit + ". What was at the service's path was removed"
 				}
-				if strings.Contains(err.Error(), "may still be running") != c.unconfirmed {
-					t.Errorf("Unconfirmed is %t, and it says: %v", c.unconfirmed, err)
+				want += ", and " + c.unit + " was left as it was: it was neither stopped nor disabled"
+				if c.unconfirmed {
+					want += ". systemd did not say whether it still had this service under its own name, so this service may still be running"
+				}
+				if err.Error() != want {
+					t.Errorf("it says: %v\nwant: %s", err, want)
 				}
 				if !strings.Contains(said.String(), "note: "+err.Error()) {
 					t.Errorf("it is not said:\n%s", said)
@@ -415,12 +420,20 @@ func (d disabling) Run(ctx context.Context, name string, args ...string) error {
 // An OtherUnitError says that the rest was done. Where the link cannot be removed, or
 // systemd not be told, that is the error, with the other unit named.
 func TestUninstallBesideAnotherUnitThatDoesNotFinishSaysAtWhat(t *testing.T) {
-	for _, id := range []string{"Id=another.service\n", "Id=\n"} {
+	aFile := func(*testing.T, string, string) {}
+	for what, c := range map[string]struct {
+		put func(t *testing.T, path, aside string)
+		id  string
+	}{
+		"a link":                {linkTo("another.service"), "Id=another.service\n"},
+		"a link, and no answer": {linkTo("another.service"), "Id=\n"},
+		"a file":                {aFile, "Id=another.service\n"},
+	} {
 		for _, fails := range []string{"the removal", "daemon-reload"} {
-			t.Run(fmt.Sprintf("%s, %q", fails, id), func(t *testing.T) {
-				opts, path, _ := uninstalled(t, linkTo("another.service"))
+			t.Run(what+", "+fails, func(t *testing.T) {
+				opts, path, _ := uninstalled(t, c.put)
 				asked := 0
-				calling(&opts, id, &asked)
+				calling(&opts, c.id, &asked)
 				runner := &only{fails: fails}
 				if fails == "the removal" {
 					if os.Getuid() == 0 {
@@ -435,7 +448,7 @@ func TestUninstallBesideAnotherUnitThatDoesNotFinishSaysAtWhat(t *testing.T) {
 				if err == nil || errors.As(err, &other) || errors.As(err, &stop) {
 					t.Fatalf("Uninstall = %v, want what failed, and neither of the two", err)
 				}
-				says(t, err, "another.service", "left as it was", "did not finish")
+				says(t, err, "supervise: the service's file or its name was the unit another.service's, which was left as it was, and the uninstall did not finish: ")
 				if fails == "the removal" {
 					if !errors.Is(err, fs.ErrPermission) || len(runner.calls) != 0 {
 						t.Errorf("Uninstall = %v, after %v", err, runner.argv())

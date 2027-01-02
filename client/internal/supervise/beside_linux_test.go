@@ -88,10 +88,13 @@ func TestAnInstallStopsNoDaemonBesideAnothersLock(t *testing.T) {
 		// ended has the process that took the lock be gone, and its open directory be
 		// another's.
 		ended bool
+		// alter is what else is so.
+		alter func(*testing.T, *changing)
 	}{
-		"for the service user":                     {how: changesBack},
-		"for the service user, and the taker gone": {how: changesBack, ended: true},
-		"for the service user, with an enrollment": {how: changesBack, staged: true},
+		"for the service user, which may be unenrolled": {how: changesBack, alter: func(t *testing.T, m *changing) { unenrolled(t, &m.opts) }},
+		"for the service user":                          {how: changesBack},
+		"for the service user, and the taker gone":      {how: changesBack, ended: true},
+		"for the service user, with an enrollment":      {how: changesBack, staged: true},
 		"for root, with an enrollment": {staged: true, how: func(t *testing.T) *changing {
 			m := changesBack(t)
 			m.opts.Interface, m.to = true, 0
@@ -102,6 +105,9 @@ func TestAnInstallStopsNoDaemonBesideAnothersLock(t *testing.T) {
 			m := c.how(t)
 			if c.staged {
 				m.stages(t)
+			}
+			if c.alter != nil {
+				c.alter(t, m)
 			}
 			other := m.beside(t, c.ended)
 			before := everything(t, m.opts.StateDir)

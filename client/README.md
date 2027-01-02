@@ -4278,14 +4278,43 @@ return supervise.Install(ctx, opts, runner)
 | `Way` | What the install does |
 | --- | --- |
 | `InstallLeaves` | Stops nothing. Starts the service if it is down. |
-| `InstallRestarts` | Writes the unit or the binary, and restarts the service. |
+| `InstallRestarts` | Writes the unit and the binary where they change, and restarts the service. |
 | `InstallStops` | Stops the service, changes the state directory while it holds it, and starts the service. `BeforeStart` is told `Stopped` in this case and in no other. |
 
 `Reasons` has each reason there is for it: `ReasonEnrollment`, `ReasonAccount`,
-`ReasonUnit`, `ReasonBinary` and `ReasonUnspawned`. `Service` says whether the
+`ReasonUnit`, `ReasonNotLoaded`, `ReasonDaemon`, `ReasonBinary` and `ReasonUnspawned`.
+`String` has the plan as a sentence for a person, with each reason in words. `Service`
+says whether the
 service is up, down, or not known to be either. `Interrupts` is true unless the
 install leaves the service or the service is down, and so also where the service is
 not known, and of the empty plan that comes with an error.
+
+On Linux an install goes by more than the unit's file: the service is to run what is
+installed.
+
+- Where the unit or a drop-in has changed since systemd loaded the unit, the install
+  restarts the service (`ReasonNotLoaded`). So an edit to a drop-in that was not loaded
+  is taken up by the next install, with a restart. It goes by what systemd reports, and
+  by the files in the unit's own drop-in directories under `/etc/systemd/system` and
+  `/run/systemd/system` that systemd has not read. An empty one is not counted there, nor
+  a masked one, nor one with a character in its name other than an ASCII letter, a digit,
+  `.`, `_`, `-` or `@`. A drop-in for every service, for the start of the unit's name or
+  in another directory counts where systemd reports it, and not by that look. (A drop-in
+  that sets another `User` is [refused](#an-install-that-stages-an-enrollment) in every directory systemd reads.) Which
+  file it is, systemd does not say, and neither does the plan.
+- Where the daemon runs with another command than the unit's, or as an account that is
+  neither root nor the service user, the install restarts it (`ReasonDaemon`). The command
+  is not compared where a drop-in sets `ExecStart`, nor where the process runs another
+  file than the one at the unit's path, as a wrapper's does.
+- Where systemd has loaded the unit for the other of root and the service user, or the
+  daemon runs as that one, the install stops the service and starts it (`ReasonAccount`).
+
+An install straight after has nothing to do. An install may restart the service once where
+systemd reports its units as changed for a reason that is not this service's, and not
+again: some releases have every unit as changed once any unit was enabled and not loaded.
+What systemd would go on reporting once it has read its units again is not counted: a
+drop-in that it cannot look at, one with a date that is still to come, and one with a
+section heading that does not end.
 
 A later release may add a reason, a way or an answer for the service. A program goes
 by `Way` for a reason it does not know, and takes a `Way` or a `Service` it does not
@@ -4300,8 +4329,8 @@ With `AllowUnenrolled` and nothing to enroll from, the answer is a plan, as the
 install is not refused. What `Install` refuses before it has decided what to do,
 `PlanInstall` refuses with the same error, `*supervise.UnconfirmedHeadError` and
 `supervise.ErrUnfitIdentity` among them. Where the install would stop the service, and
-on Linux the system's lock table shows that another program has the state directory,
-that is `state.ErrBusy`.
+on Linux the system's lock table shows that another program has the state directory, or
+waits for its lock, that is `state.ErrBusy`.
 
 A plan is as of the moment it is made. `Install` decides again, and may still refuse:
 the package's documentation says for what.
@@ -4328,11 +4357,13 @@ case err != nil:
 
 | The system's lock table, for the directory and its `.lock` | Answer |
 | --- | --- |
-| names nobody, or only processes of the service | `nil` |
+| names nobody, or only processes of the service that end with it | `nil` |
 | names another process, with a lock of its own or a shared one | `state.ErrBusy`, 75 |
 | names the calling process | `state.ErrBusy`, 75, and `state.ErrHeldHere` |
+| names another process that waits for a lock there | `state.ErrBusy`, 75 |
 | names anybody, and the service has no process or is not installed | `state.ErrBusy`, 75 |
 | has a lock and names no process for it, or names one that may be the service's | `supervise.ErrTakeableUnknown` |
+| names a process the service's daemon started, which has left the service's control group | `supervise.ErrTakeableUnknown` |
 | cannot be read, or names somebody while systemd does not answer | `supervise.ErrTakeableUnknown` |
 | is not there to read: macOS | `supervise.ErrTakeableUnknown`, and `errors.ErrUnsupported` |
 
@@ -4348,9 +4379,8 @@ promise: a program may come for the directory right after, and the table does no
 every holder. It leaves out one in another process namespace, one on another machine
 that shares the file system, any at all on a file system that reports another device
 for a file than the one it is locked by, such as btrfs, and, asked inside a container,
-a lock whose taker has ended and handed on what it opened. A program that only waits
-for the lock is not named either, and has it as soon as the service lets go. A program
-that must be sure still has to take the directory.
+a lock whose taker has ended and handed on what it opened. A program that must be sure
+still has to take the directory.
 
 ### The service's file
 
@@ -4730,8 +4760,44 @@ could show it. So the drop-ins are read before anything is written, with a
 unit there or none yet, and one that sets `ExecStart` is the refusal,
 whichever directory its command names. It names the drop-in and says to
 remove it, or take `ExecStart` out of it, and run `systemctl daemon-reload`.
-A drop-in that sets anything else is passed over. An install with nothing to
-stage is not asked: it changes nothing in the state directory.
+An install with nothing to stage is not asked: it changes nothing in the state
+directory.
+
+A drop-in that sets `User` to another account than the one the daemon is to run
+as is refused with the same error: the state directory is given to the account
+the unit names, and systemd starts the service as the one the drop-in names.
+
+| The drop-in's `User` | The unit is the service user's | The unit is root's (`Interface`) |
+| --- | --- | --- |
+| `root`, `0`, or empty | refused | passed over |
+| the service user, by its name or its number | passed over | refused |
+| any other, one written with a `%` among them | refused | refused |
+
+It is refused whether or not systemd has loaded it, and whether or not there is
+an enrollment to stage. No install that root runs goes over such a service until
+the drop-in is removed, or sets no other `User`: `Install` and `PlanInstall`
+both answer `supervise.ErrUnitDropIn`, before anything is written or stopped,
+and the service runs on as it did. The refusal names the drop-in and says to
+remove it, or to take `User` out of it, and to run `systemctl daemon-reload` and
+the install again. `Uninstall`, `Activate` and `CheckStart` do not ask it. A
+drop-in that sets anything else is passed over.
+
+- **One that cannot be read.** It is refused to root's `Install` and to
+  `PlanInstall` with the same error, whatever it would have set: what is refused
+  because it cannot be read is below. An install by another user gives the
+  directory to nobody, and is not asked about `User`. With an enrollment to stage
+  it is asked about `ExecStart` as root's is, and is refused with the same error
+  for a drop-in it cannot read. `PlanInstall` answers only root.
+- **Which ones count.** All that systemd reads for the unit: those of its own
+  name (`6net-connector.service.d`), of the start of its name
+  (`6net-.service.d`) and of every service (`service.d`), in every directory
+  systemd loads units from, `/etc`, `/run` and `/usr/lib` among them. Where
+  systemd starts the service as another account than the unit's, they are also the
+  ones it has read by another name of the unit.
+- **Not the ones of `ReasonNotLoaded`.** Whether a drop-in has changed since
+  systemd loaded the unit goes by systemd's report, for all of them, and by a look
+  for files systemd has not read, which is only at those of the unit's own name
+  under `/etc/systemd/system` and `/run/systemd/system`.
 
 One of the unit's own drop-ins (those in `6net-connector.service.d`) that is
 a link leading nowhere, a directory, a link to a directory, or a file with a
@@ -4871,7 +4937,8 @@ install goes by the property list and the lock as before.
 Every install that has an enrollment to stage goes this way, with or without
 an identity to discard, a first install included. An install with nothing to
 stage is as it was: it enables the service, and restarts it when the unit or
-the binary changed.
+the binary changed, or when, on Linux, the daemon that runs was not started by
+the unit that is there.
 
 Up to the discard a failure leaves the directory as it was, and the service
 is started again if this install stopped it. From the discard on the service
@@ -4887,6 +4954,7 @@ daemon can come up on, and the error says what is left and what to run.
 | 1, the identity is a link, is no regular file, or has a second name | As it was. Nothing was written anywhere. | As it was. | `state.ErrNodeNotAFile`, plain: 1. |
 | 1, the state directory is on a file system that takes no locks | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `state.ErrNoLocks`, 2. |
 | 1, the state directory is held and the service has no process: it is stopped, or between two starts. Or it is held and the supervisor cannot be asked whether the service has one. Or, on Linux, it is held and every process the lock table names for it is known to be no process of the service | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `state.ErrBusy`, 75. |
+| 1, on Linux, the service's daemon runs and the lock table names a process that waits for the directory's lock and is known to be none of the service's | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `state.ErrBusy`, 75. |
 | 1, on Linux, nothing holds the state directory and the lock table names a process of the service as holding another | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | `supervise.ErrDaemonElsewhere`, plain. |
 | 1, on Linux, nothing holds the state directory and systemd cannot be asked whether the service has a process | As it was, but for an empty `.lock` where it had none. Nothing of the installation was written. | As it was. | Plain. |
 | 2, the binary, a directory, the account, or the supervisor not answering whether the service runs | As it was. | Never stopped. | Plain. |

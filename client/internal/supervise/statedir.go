@@ -328,11 +328,11 @@ func dropInsLeaveExecStart(root, unit string) (seen []string, err error) {
 				path := filepath.Join(dir, entry.Name())
 				// A link to nothing is one that cannot be read: systemd lists
 				// it among the unit's drop-ins all the same.
-				text, err := os.ReadFile(path)
+				text, err := readDropIn(path)
 				if err != nil {
 					return nil, fmt.Errorf("its drop-in %s cannot be read: %w", path, err)
 				}
-				if err := oneReading(string(text)); err != nil {
+				if err := oneReading(text); err != nil {
 					return nil, fmt.Errorf("its drop-in %s cannot be read as systemd reads it: %w", path, err)
 				}
 				// By systemd's reading of the file, which joins a line that
@@ -340,10 +340,10 @@ func dropInsLeaveExecStart(root, unit string) (seen []string, err error) {
 				// any one line of it as well: this reading is for commands
 				// that ask systemd what it runs besides, and it refuses more
 				// than systemd reads.
-				if readsAsExecStart(string(text)) {
+				if readsAsExecStart(text) {
 					return nil, fmt.Errorf("its drop-in %s sets ExecStart", path)
 				}
-				for _, line := range strings.Split(string(text), "\n") {
+				for _, line := range strings.Split(text, "\n") {
 					if setsExecStart(line) {
 						return nil, fmt.Errorf("its drop-in %s sets ExecStart", path)
 					}

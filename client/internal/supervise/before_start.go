@@ -41,8 +41,9 @@ type change struct {
 	// directory itself, is given to its account.
 	gives bool
 	// unit says that nothing of that is, and that the unit that is installed
-	// runs the daemon as the other account all the same: an install before this
-	// one gave the directory, and did not come to writing the unit.
+	// runs the daemon as the other account all the same, or the one systemd has
+	// loaded does, or the daemon that runs is that account's: an install before this
+	// one gave the directory, and did not come to its end.
 	unit bool
 }
 
@@ -65,8 +66,10 @@ func accountNamed(name string) string {
 //
 // Whose the files are decides, and the unit is asked where they say nothing of
 // it: where they are all the account's by now. The look (directories) has
-// passed, so what is not root's is the service user's.
-func (o Options) change(ctx context.Context, p platform, unit string) (change, error) {
+// passed, so what is not root's is the service user's. loaded is the account systemd has
+// loaded the unit for, and "" where that is not known: a unit that was written and not
+// loaded since says nothing of a daemon that ran before.
+func (o Options) change(ctx context.Context, p platform, unit, loaded string) (change, error) {
 	c, other := change{to: rootsName}, ""
 	if p.needsServiceUser {
 		other = o.daemonsAccount(ctx).name
@@ -96,7 +99,7 @@ func (o Options) change(ctx context.Context, p platform, unit string) (change, e
 	switch {
 	case lived && others:
 		c.from = other
-	case unit != "" && other != "" && runsAs(unit) == other:
+	case unit != "" && other != "" && (runsAs(unit) == other || loaded == other):
 		c.from, c.unit = other, !c.gives
 	case lived || unit != "":
 		c.from = c.to

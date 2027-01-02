@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -13,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -180,6 +180,48 @@ func TestThePlanIsWhatTheInstallDoes(t *testing.T) {
 			m.opts.Show = saysRunning(active, pid, &asked)
 		}
 	}
+	// loads has systemd say what it has loaded of the unit that is installed.
+	loads := func(user, stale string) func(*testing.T, *changing) {
+		return func(t *testing.T, m *changing) { loading(&m.opts, user, stale) }
+	}
+	// runs has the daemon be started with another command, where there is one, and as uid.
+	runs := func(uid int, argv ...string) func(*testing.T, *changing) {
+		return func(t *testing.T, m *changing) {
+			if argv != nil {
+				if argv[0] == "ITS OWN" {
+					argv = append([]string{m.opts.BinaryPath}, argv[1:]...)
+				}
+				m.opts.Process = startedWith(argv...)
+			}
+			m.opts.look = m.opts.looks()
+			m.opts.look.runsAs = func(pid int) (int, error) {
+				if pid != daemonPID {
+					t.Errorf("the account of process %d was asked for", pid)
+				}
+				return uid, nil
+			}
+		}
+	}
+	dropIn := func(text string) func(*testing.T, *changing) {
+		return func(t *testing.T, m *changing) {
+			at := file{at: "/etc/systemd/system/6net-connector.service.d/override.conf", text: text}.put(t, m.opts.Root)
+			listing(&m.opts, func() (string, error) { return "DropInPaths=" + at + "\n", nil })
+		}
+	}
+	// notRead is a drop-in that systemd does not list, and does not report either.
+	notRead := func(f file) func(*testing.T, *changing) {
+		return func(t *testing.T, m *changing) { f.put(t, m.opts.Root); loading(&m.opts, "", "no") }
+	}
+	queue := func(t *testing.T, m *changing) {
+		rest := m.opts.Show
+		m.opts.Show = func(unit string, properties []string) (string, error) {
+			answer, err := rest(unit, properties)
+			if slices.Equal(properties, runningProperties) {
+				answer += "Job=1234\n"
+			}
+			return answer, err
+		}
+	}
 	both := func(first, second func(*testing.T, *changing)) func(*testing.T, *changing) {
 		return func(t *testing.T, m *changing) { first(t, m); second(t, m) }
 	}
@@ -252,26 +294,86 @@ func TestThePlanIsWhatTheInstallDoes(t *testing.T) {
 		"one that has run out, which may be unenrolled": {first("linux", true, rootsAlready, func(t *testing.T, opts *Options) {
 			save(t, opts.StateDir, expiredEnrollment())
 		}), leaves(ServiceDown)},
-		"a first install on macOS, unenrolled":          {first("darwin", true, rootsAlready), leaves(ServiceDown)},
-		"to root":                                       {of(changes, nil), stops(ServiceUp, ReasonAccount, ReasonUnit)},
-		"to the service user":                           {of(changesBack, nil), stops(ServiceUp, ReasonAccount, ReasonUnit)},
-		"to root, given already":                        {of(changes, allGiven), stops(ServiceUp, ReasonAccount, ReasonUnit)},
-		"to root, with an enrollment":                   {of(changes, staged), stops(ServiceUp, ReasonEnrollment, ReasonAccount, ReasonUnit)},
-		"to the service user, with an enrollment":       {of(changesBack, staged), stops(ServiceUp, ReasonEnrollment, ReasonAccount, ReasonUnit)},
-		"to root, by root's unit":                       {of(changes, ownUnit), stops(ServiceUp, ReasonAccount)},
-		"to the service user, by that unit":             {of(changesBack, ownUnit), stops(ServiceUp, ReasonAccount)},
-		"to root, with the service down":                {of(changes, systemd("inactive", "0")), stops(ServiceDown, ReasonAccount, ReasonUnit)},
-		"to root, with the service failed":              {of(changes, systemd("failed", "0")), stops(ServiceDown, ReasonAccount, ReasonUnit)},
-		"to root, between two starts":                   {of(changes, systemd("activating", "0")), stops(ServiceUp, ReasonAccount, ReasonUnit)},
-		"root's, the same":                              {of(changes, nothing), leaves(ServiceUp)},
-		"the service user's, the same":                  {of(changesBack, nothing), leaves(ServiceUp)},
-		"root's, the same, and down":                    {of(changes, both(nothing, systemd("inactive", "0"))), leaves(ServiceDown)},
-		"root's, the same, and systemd does not say":    {of(changes, both(nothing, silent)), leaves(ServiceUnknown)},
-		"root's, the same, with an enrollment":          {of(changes, both(nothing, staged)), stops(ServiceUp, ReasonEnrollment)},
-		"the service user's, with an enrollment":        {of(changesBack, both(nothing, staged)), stops(ServiceUp, ReasonEnrollment)},
-		"root's again, by another unit":                 {func(t *testing.T) *starts { return again(t, "linux", true, false) }, restarts(ServiceUp, ReasonUnit)},
-		"the service user's again, by another unit":     {func(t *testing.T) *starts { return again(t, "linux", false, false) }, restarts(ServiceUp, ReasonUnit)},
-		"root's again, unenrolled":                      {func(t *testing.T) *starts { s := again(t, "linux", true, false); unenrolled(t, &s.opts); return s }, restarts(ServiceUp, ReasonUnit)},
+		"a first install on macOS, unenrolled":       {first("darwin", true, rootsAlready), leaves(ServiceDown)},
+		"to root":                                    {of(changes, nil), stops(ServiceUp, ReasonAccount, ReasonUnit)},
+		"to the service user":                        {of(changesBack, nil), stops(ServiceUp, ReasonAccount, ReasonUnit)},
+		"to root, given already":                     {of(changes, allGiven), stops(ServiceUp, ReasonAccount, ReasonUnit)},
+		"to root, with an enrollment":                {of(changes, staged), stops(ServiceUp, ReasonEnrollment, ReasonAccount, ReasonUnit)},
+		"to the service user, with an enrollment":    {of(changesBack, staged), stops(ServiceUp, ReasonEnrollment, ReasonAccount, ReasonUnit)},
+		"to root, by root's unit":                    {of(changes, ownUnit), stops(ServiceUp, ReasonAccount)},
+		"to the service user, by that unit":          {of(changesBack, ownUnit), stops(ServiceUp, ReasonAccount)},
+		"to root, with the service down":             {of(changes, systemd("inactive", "0")), stops(ServiceDown, ReasonAccount, ReasonUnit)},
+		"to root, with the service failed":           {of(changes, systemd("failed", "0")), stops(ServiceDown, ReasonAccount, ReasonUnit)},
+		"to root, between two starts":                {of(changes, systemd("activating", "0")), stops(ServiceUp, ReasonAccount, ReasonUnit)},
+		"root's, the same":                           {of(changes, nothing), leaves(ServiceUp)},
+		"the service user's, the same":               {of(changesBack, nothing), leaves(ServiceUp)},
+		"root's, the same, and down":                 {of(changes, both(nothing, systemd("inactive", "0"))), leaves(ServiceDown)},
+		"root's, the same, and systemd does not say": {of(changes, both(nothing, silent)), leaves(ServiceUnknown)},
+		"root's, the same, with an enrollment":       {of(changes, both(nothing, staged)), stops(ServiceUp, ReasonEnrollment)},
+		"the service user's, with an enrollment":     {of(changesBack, both(nothing, staged)), stops(ServiceUp, ReasonEnrollment)},
+		"root's again, by another unit":              {func(t *testing.T) *starts { return again(t, "linux", true, false) }, restarts(ServiceUp, ReasonUnit)},
+		"the service user's again, by another unit":  {func(t *testing.T) *starts { return again(t, "linux", false, false) }, restarts(ServiceUp, ReasonUnit)},
+		"root's again, unenrolled":                   {func(t *testing.T) *starts { s := again(t, "linux", true, false); unenrolled(t, &s.opts); return s }, restarts(ServiceUp, ReasonUnit)},
+		// What the unit's file does not say: what systemd has loaded, and what runs.
+		"root's, the same, as it is loaded and runs":                        {of(changes, both(nothing, both(loads("", "no"), runs(0)))), leaves(ServiceUp)},
+		"the service user's, the same, as it is loaded and runs":            {of(changesBack, both(nothing, both(loads("6net", "no"), runs(serviceUID)))), leaves(ServiceUp)},
+		"the service user's, loaded by its number":                          {of(changesBack, both(nothing, loads(fmt.Sprint(serviceUID), "no"))), leaves(ServiceUp)},
+		"root's, loaded by its name":                                        {of(changes, both(nothing, loads("root", "no"))), leaves(ServiceUp)},
+		"root's, loaded by its number":                                      {of(changes, both(nothing, loads("0", "no"))), leaves(ServiceUp)},
+		"root's, the same, and not loaded since":                            {of(changes, both(nothing, loads("", "yes"))), restarts(ServiceUp, ReasonNotLoaded)},
+		"the service user's, the same, and not loaded since":                {of(changesBack, both(nothing, loads("6net", "yes"))), restarts(ServiceUp, ReasonNotLoaded)},
+		"root's, not loaded since, and down":                                {of(changes, both(nothing, both(systemd("inactive", "0"), loads("", "yes")))), restarts(ServiceDown, ReasonNotLoaded)},
+		"root's, and a drop-in that systemd always has as changed":          {of(changes, both(nothing, both(loads("", "yes"), dropIn("[Service]\nNice=5\n[Unit\n")))), leaves(ServiceUp)},
+		"to root, given and written, and not loaded since":                  {of(changes, both(nothing, loads("6net", "yes"))), stops(ServiceUp, ReasonAccount, ReasonNotLoaded)},
+		"to the service user, given and written, and not loaded since":      {of(changesBack, both(nothing, loads("", "yes"))), stops(ServiceUp, ReasonAccount, ReasonNotLoaded)},
+		"to root, given and written, and loaded as the other's":             {of(changes, both(nothing, loads("6net", "no"))), stops(ServiceUp, ReasonAccount)},
+		"to the service user, given and written, and loaded as the other's": {of(changesBack, both(nothing, loads("root", "no"))), stops(ServiceUp, ReasonAccount)},
+		"to root, given and written, not loaded since, and down":            {of(changes, both(nothing, both(systemd("inactive", "0"), loads("6net", "yes")))), stops(ServiceDown, ReasonAccount, ReasonNotLoaded)},
+		"root's, and the service user's runs":                               {of(changes, both(nothing, runs(serviceUID))), stops(ServiceUp, ReasonAccount)},
+		"the service user's, and root's runs":                               {of(changesBack, both(nothing, runs(0))), stops(ServiceUp, ReasonAccount)},
+		"root's by another unit, and the service user's runs":               {of(changes, both(both(nothing, runs(serviceUID)), func(t *testing.T, m *changing) { must(t, os.WriteFile(m.unit, []byte(read(t, m.unit)+"\n"), 0o644)) })), stops(ServiceUp, ReasonAccount, ReasonUnit)},
+		"root's, and a third account's runs":                                {of(changes, both(nothing, runs(4711))), restarts(ServiceUp, ReasonDaemon)},
+		"root's, a third account's runs, and not loaded since":              {of(changes, both(nothing, both(loads("", "yes"), runs(4711)))), restarts(ServiceUp, ReasonNotLoaded, ReasonDaemon)},
+		"root's by another unit, and not loaded since":                      {of(changes, both(both(nothing, loads("", "yes")), func(t *testing.T, m *changing) { must(t, os.WriteFile(m.unit, []byte(read(t, m.unit)+"\n"), 0o644)) })), restarts(ServiceUp, ReasonUnit, ReasonNotLoaded)},
+		"root's, and another program runs":                                  {of(changes, both(nothing, runs(0, "/opt/other", "serve"))), leaves(ServiceUp)},
+		"root's, and a drop-in with a date to come": {of(changes, both(nothing, both(loads("", "yes"), func(t *testing.T, m *changing) {
+			at := file{at: "/etc/systemd/system/6net-connector.service.d/override.conf", text: "[Service]\nNice=5\n"}.put(t, m.opts.Root)
+			must(t, os.Chtimes(at, time.Time{}, time.Now().Add(time.Hour)))
+			listing(&m.opts, func() (string, error) { return "DropInPaths=" + at + "\n", nil })
+		}))), leaves(ServiceUp)},
+		"root's, and a drop-in that leads nowhere": {of(changes, both(nothing, both(loads("", "yes"), func(t *testing.T, m *changing) {
+			file{at: "/etc/systemd/system/service.d/override.conf", link: "/nonexistent/sixnet-test"}.put(t, m.opts.Root)
+		}))), leaves(ServiceUp)},
+		"root's, and a drop-in by another name with a heading that does not end": {of(changes, both(nothing, both(loads("", "yes"), func(t *testing.T, m *changing) {
+			at := file{at: "/etc/systemd/system/another-name.service.d/a.conf", text: "[Service]\nNice=5\n[Unit\n"}.put(t, m.opts.Root)
+			listing(&m.opts, func() (string, error) { return "DropInPaths=" + at + "\n", nil })
+		}))), leaves(ServiceUp)},
+		"root's, and a drop-in that systemd has not read":              {of(changes, both(nothing, notRead(file{at: "/etc/systemd/system/6net-connector.service.d/a.conf", text: "[Service]\nNice=5\n"}))), restarts(ServiceUp, ReasonNotLoaded)},
+		"root's, and one for this boot that systemd has not read":      {of(changes, both(nothing, notRead(file{at: "/run/systemd/system/6net-connector.service.d/a.conf", text: "[Service]\nNice=5\n"}))), restarts(ServiceUp, ReasonNotLoaded)},
+		"root's, and an empty one that systemd does not list":          {of(changes, both(nothing, notRead(file{at: "/etc/systemd/system/6net-connector.service.d/a.conf"}))), leaves(ServiceUp)},
+		"root's, and a masked one that systemd does not list":          {of(changes, both(nothing, notRead(file{at: "/etc/systemd/system/6net-connector.service.d/a.conf", link: "/dev/null"}))), leaves(ServiceUp)},
+		"root's, and one for every service that systemd does not list": {of(changes, both(nothing, notRead(file{at: "/etc/systemd/system/service.d/a.conf", text: "[Service]\nNice=5\n"}))), leaves(ServiceUp)},
+		"root's, and one for a part of its name that it does not list": {of(changes, both(nothing, notRead(file{at: "/etc/systemd/system/6net-.service.d/a.conf", text: "[Service]\nNice=5\n"}))), leaves(ServiceUp)},
+		"root's, and one of a package's that it does not list":         {of(changes, both(nothing, notRead(file{at: "/usr/lib/systemd/system/6net-connector.service.d/a.conf", text: "[Service]\nNice=5\n"}))), leaves(ServiceUp)},
+		"root's, and one whose name not every systemd writes":          {of(changes, both(nothing, notRead(file{at: "/etc/systemd/system/6net-connector.service.d/a b.conf", text: "[Service]\nNice=5\n"}))), leaves(ServiceUp)},
+		"root's, and a drop-in that was loaded and is gone": {of(changes, both(nothing, both(loads("", "yes"), func(t *testing.T, m *changing) {
+			at := filepath.Join(m.opts.Root, "/etc/systemd/system/6net-connector.service.d/gone.conf")
+			listing(&m.opts, func() (string, error) { return "DropInPaths=" + at + "\n", nil })
+		}))), restarts(ServiceUp, ReasonNotLoaded)},
+		"root's, and a directory with a drop-in's name": {of(changes, both(nothing, both(loads("", "yes"), func(t *testing.T, m *changing) {
+			file{at: "/etc/systemd/system/6net-connector.service.d/a.conf", dir: true}.put(t, m.opts.Root)
+		}))), leaves(ServiceUp)},
+		"root's by another unit, and the command of that one runs": {of(changes, both(both(nothing, runs(0, "ITS OWN", "serve")), func(t *testing.T, m *changing) { must(t, os.WriteFile(m.unit, []byte(read(t, m.unit)+"\n"), 0o644)) })), restarts(ServiceUp, ReasonUnit)},
+		"root's, and another command runs":                         {of(changes, both(nothing, runs(0, "ITS OWN", "serve"))), restarts(ServiceUp, ReasonDaemon)},
+		"root's, and a drop-in's command runs":                     {of(changes, both(nothing, both(runs(0, "ITS OWN", "serve"), dropIn("[Service]\nExecStart=\nExecStart=/usr/local/bin/6net serve\n")))), leaves(ServiceUp)},
+		"root's, and a drop-in that sets something else":           {of(changes, both(nothing, both(runs(0, "ITS OWN", "serve"), dropIn("[Service]\nNice=5\n")))), restarts(ServiceUp, ReasonDaemon)},
+		"root's, and what the program, a script, became": {of(changes, both(nothing, both(runs(0, "/bin/sh", "/usr/local/bin/6net"), func(t *testing.T, m *changing) {
+			at := filepath.Join(m.opts.Root, m.opts.BinaryPath)
+			must(t, os.MkdirAll(filepath.Dir(at), 0o755))
+			must(t, os.WriteFile(at, []byte("#!/bin/sh\n"), 0o755))
+		}))), leaves(ServiceUp)},
+		"to root, with the service between its stop and its start": {of(changes, both(systemd("inactive", "0"), queue)), stops(ServiceUp, ReasonAccount, ReasonUnit)},
+		"root's, the same, failed, and to be started":              {of(changes, both(nothing, both(systemd("failed", "0"), queue))), leaves(ServiceUp)},
 		"macOS, the same":                               {mac(launchdRunning), leaves(ServiceUp)},
 		"macOS, the same, between two starts":           {mac(launchdWaiting), leaves(ServiceUp)},
 		"macOS, the same, and launchd does not hold it": {mac(""), leaves(ServiceDown)},
@@ -304,11 +406,18 @@ func TestThePlanIsWhatTheInstallDoes(t *testing.T) {
 				t.Errorf("it says that it interrupts the service: %t, want %t", plan.Interrupts(), want)
 			}
 			ran := len(s.runner.argv())
-			s.opts.Out = io.Discard
+			var said strings.Builder
+			s.opts.Out = &said
 			if err := Install(t.Context(), s.opts, s.runner); err != nil {
 				t.Fatalf("Install: %v", err)
 			}
 			s.did(t, plan, ran)
+			forTheUnit := plan.Way == InstallRestarts && slices.ContainsFunc(plan.Reasons, func(why InstallReason) bool {
+				return why == ReasonUnit || why == ReasonNotLoaded || why == ReasonDaemon
+			})
+			if got := strings.Contains(said.String(), "so it runs as the unit just written says"); got != forTheUnit {
+				t.Errorf("it says that it restarted the service for its unit: %t, want %t:\n%s", got, forTheUnit, said.String())
+			}
 		})
 	}
 }
@@ -498,6 +607,52 @@ func TestACancelledQuestionHasNoPlan(t *testing.T) {
 		cancel()
 		if plan, err := PlanInstall(ctx, s.opts, s.runner); !errors.Is(err, context.Canceled) || !samePlan(plan, InstallPlan{}) {
 			t.Errorf("%s: PlanInstall = %+v, %v, want none and %v", goos, plan, err, context.Canceled)
+		}
+	}
+}
+
+// Every reason there is to restart or to stop a service that is up, or may be, interrupts
+// it, one that is not known here among them.
+func TestEveryReasonInterruptsAServiceThatIsUp(t *testing.T) {
+	for _, reason := range append(slices.Collect(maps.Keys(reasonsWords)), "one of a later release") {
+		for _, way := range []InstallWay{InstallRestarts, InstallStops} {
+			for now, want := range map[ServiceNow]bool{ServiceUp: true, ServiceUnknown: true, ServiceDown: false} {
+				if got := (InstallPlan{way, now, []InstallReason{reason}}).Interrupts(); got != want {
+					t.Errorf("%s for %q, and the service is %s: Interrupts is %t", way, reason, now, got)
+				}
+			}
+		}
+	}
+}
+
+// The plan as a sentence has the way, and each reason's own words, and is fit for a
+// terminal whatever is in it.
+func TestThePlanInWords(t *testing.T) {
+	plan := func(way InstallWay, now ServiceNow, why ...InstallReason) InstallPlan {
+		return InstallPlan{way, now, why}
+	}
+	for _, c := range []struct {
+		plan InstallPlan
+		want string
+	}{
+		{plan(InstallLeaves, ServiceUp), "the service will be left as it is"},
+		{plan(InstallLeaves, ServiceUnknown), "the service will be left as it is"},
+		{plan(InstallLeaves, ServiceDown), "the service is down, and will be started"},
+		{plan(InstallStops, ServiceUp, ReasonEnrollment), "the service will be stopped, and started again: there is an enrollment for its daemon"},
+		{plan(InstallStops, ServiceUp, ReasonAccount), "the service will be stopped, and started again: its daemon or its state directory changes accounts"},
+		{plan(InstallStops, ServiceDown, ReasonAccount, ReasonUnit), "the service is down, and will be started: its daemon or its state directory changes accounts; its file changes"},
+		{plan(InstallRestarts, ServiceUp, ReasonUnit), "the service will be restarted: its file changes"},
+		{plan(InstallRestarts, ServiceUnknown, ReasonNotLoaded), "the service will be restarted: its file or a drop-in has changed since systemd loaded it, and which of them is not known"},
+		{plan(InstallRestarts, ServiceUp, ReasonDaemon), "the service will be restarted: its daemon was started with another command, or as another account, than its file says"},
+		{plan(InstallRestarts, ServiceUp, ReasonBinary), "the service will be restarted: its program changes"},
+		{plan(InstallRestarts, ServiceUp, ReasonUnspawned), "the service will be restarted: launchd has given up starting it"},
+		{plan(InstallRestarts, ServiceUp), "the service will be restarted"},
+		{plan(InstallRestarts, ServiceUp, "a\x1b[2Jb"), "the service will be restarted: a\uFFFD[2Jb"},
+		{plan("another way", ServiceUp, ReasonUnit), "it is not known what will be done to the service"},
+		{InstallPlan{}, "it is not known what will be done to the service"},
+	} {
+		if got := c.plan.String(); got != c.want {
+			t.Errorf("%#v is %q, want %q", c.plan, got, c.want)
 		}
 	}
 }

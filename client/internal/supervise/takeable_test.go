@@ -81,39 +81,45 @@ func TestCheckTakeableGoesByWhoseTheLockIs(t *testing.T) {
 	ended := state.LockHolder{PID: 999, UID: -1, Directory: true, Ended: true}
 	shared := on(otherPID)
 	shared.Shared = true
+	waits := func(pid int) state.LockHolder { h := file(pid); h.Waits = true; return h }
 	for name, c := range map[string]struct {
 		main    int
 		holders []state.LockHolder
 		want    error
 		says    []string
 	}{
-		"nobody":                                    {main: daemonPID},
-		"nobody, and no daemon":                     {},
-		"the daemon":                                {main: daemonPID, holders: []state.LockHolder{on(daemonPID)}},
-		"the daemon, the file alone":                {main: daemonPID, holders: []state.LockHolder{file(daemonPID)}},
-		"a child of the daemon":                     {main: daemonPID, holders: []state.LockHolder{on(childPID)}},
-		"a child that left the group":               {main: daemonPID, holders: []state.LockHolder{on(strayPID)}},
-		"a process in the group":                    {main: daemonPID, holders: []state.LockHolder{on(groupPID)}},
-		"a process in the group, between starts":    {holders: []state.LockHolder{on(groupPID)}},
-		"another":                                   {daemonPID, []state.LockHolder{on(otherPID)}, state.ErrBusy, []string{"process 777"}},
-		"another, the file alone":                   {daemonPID, []state.LockHolder{file(otherPID)}, state.ErrBusy, []string{"process 777"}},
-		"another, a shared lock":                    {daemonPID, []state.LockHolder{shared}, state.ErrBusy, []string{"process 777"}},
-		"another service":                           {daemonPID, []state.LockHolder{on(anotherPID)}, state.ErrBusy, []string{"process 778"}},
-		"two others":                                {daemonPID, []state.LockHolder{on(otherPID), on(anotherPID)}, state.ErrBusy, []string{"process 777", "process 778"}},
-		"the daemon has the file, and another":      {daemonPID, []state.LockHolder{file(daemonPID), on(otherPID)}, state.ErrBusy, []string{"process 777"}},
-		"another, and no daemon":                    {0, []state.LockHolder{on(otherPID)}, state.ErrBusy, []string{"process 777"}},
-		"this process":                              {daemonPID, []state.LockHolder{on(os.Getpid())}, state.ErrBusy, []string{fmt.Sprintf("process %d", os.Getpid()), "which is this one"}},
-		"this process, and no daemon":               {0, []state.LockHolder{on(os.Getpid())}, state.ErrBusy, []string{"which is this one"}},
-		"one that ended, and the daemon the file":   {daemonPID, []state.LockHolder{file(daemonPID), ended}, state.ErrBusy, []string{"process 999, which has ended since,"}},
-		"one that ended, and no daemon":             {0, []state.LockHolder{ended}, state.ErrBusy, []string{"process 999"}},
-		"one that ended":                            {daemonPID, []state.LockHolder{ended}, ErrTakeableUnknown, []string{"process 999", "may be the installed service's"}},
-		"one that ended, and the daemon as well":    {daemonPID, []state.LockHolder{on(daemonPID), ended}, ErrTakeableUnknown, []string{"process 999"}},
-		"one that cannot be read":                   {daemonPID, []state.LockHolder{on(998)}, ErrTakeableUnknown, []string{"process 998"}},
-		"one that cannot be read, and no daemon":    {0, []state.LockHolder{on(998)}, ErrTakeableUnknown, []string{"process 998"}},
-		"nobody named":                              {daemonPID, []state.LockHolder{{UID: -1, Directory: true}}, ErrTakeableUnknown, []string{"does not say whose"}},
-		"nobody named, and no daemon":               {0, []state.LockHolder{{UID: -1}}, ErrTakeableUnknown, []string{"does not say whose"}},
-		"the daemon, and nobody named":              {daemonPID, []state.LockHolder{on(daemonPID), {UID: -1}}, ErrTakeableUnknown, nil},
-		"another, one unread, and one with no name": {daemonPID, []state.LockHolder{on(998), {UID: -1}, on(otherPID)}, state.ErrBusy, []string{"process 777"}},
+		"nobody":                                     {main: daemonPID},
+		"nobody, and no daemon":                      {},
+		"the daemon":                                 {main: daemonPID, holders: []state.LockHolder{on(daemonPID)}},
+		"the daemon, the file alone":                 {main: daemonPID, holders: []state.LockHolder{file(daemonPID)}},
+		"a child of the daemon":                      {main: daemonPID, holders: []state.LockHolder{on(childPID)}},
+		"a child that left the group":                {daemonPID, []state.LockHolder{on(strayPID)}, ErrTakeableUnknown, []string{"process 4251", "it has left the service's control group"}},
+		"the daemon, and another that waits":         {daemonPID, []state.LockHolder{on(daemonPID), waits(otherPID)}, state.ErrBusy, []string{"process 777", "waiting for a lock on it"}},
+		"the daemon, and a process of it that waits": {main: daemonPID, holders: []state.LockHolder{on(daemonPID), waits(childPID)}},
+		"the daemon, and one that waits, unread":     {daemonPID, []state.LockHolder{on(daemonPID), waits(998)}, ErrTakeableUnknown, []string{"process 998", "waits for a lock on it"}},
+		"the daemon, and one not named that waits":   {daemonPID, []state.LockHolder{on(daemonPID), {UID: -1, Waits: true}}, ErrTakeableUnknown, []string{"does not say which"}},
+		"another, and one more that waits":           {daemonPID, []state.LockHolder{on(otherPID), waits(anotherPID)}, state.ErrBusy, []string{"process 777"}},
+		"a process in the group":                     {main: daemonPID, holders: []state.LockHolder{on(groupPID)}},
+		"a process in the group, between starts":     {holders: []state.LockHolder{on(groupPID)}},
+		"another":                                    {daemonPID, []state.LockHolder{on(otherPID)}, state.ErrBusy, []string{"process 777"}},
+		"another, the file alone":                    {daemonPID, []state.LockHolder{file(otherPID)}, state.ErrBusy, []string{"process 777"}},
+		"another, a shared lock":                     {daemonPID, []state.LockHolder{shared}, state.ErrBusy, []string{"process 777"}},
+		"another service":                            {daemonPID, []state.LockHolder{on(anotherPID)}, state.ErrBusy, []string{"process 778"}},
+		"two others":                                 {daemonPID, []state.LockHolder{on(otherPID), on(anotherPID)}, state.ErrBusy, []string{"process 777", "process 778"}},
+		"the daemon has the file, and another":       {daemonPID, []state.LockHolder{file(daemonPID), on(otherPID)}, state.ErrBusy, []string{"process 777"}},
+		"another, and no daemon":                     {0, []state.LockHolder{on(otherPID)}, state.ErrBusy, []string{"process 777"}},
+		"this process":                               {daemonPID, []state.LockHolder{on(os.Getpid())}, state.ErrBusy, []string{fmt.Sprintf("process %d", os.Getpid()), "which is this one"}},
+		"this process, and no daemon":                {0, []state.LockHolder{on(os.Getpid())}, state.ErrBusy, []string{"which is this one"}},
+		"one that ended, and the daemon the file":    {daemonPID, []state.LockHolder{file(daemonPID), ended}, state.ErrBusy, []string{"process 999, which has ended since,"}},
+		"one that ended, and no daemon":              {0, []state.LockHolder{ended}, state.ErrBusy, []string{"process 999"}},
+		"one that ended":                             {daemonPID, []state.LockHolder{ended}, ErrTakeableUnknown, []string{"process 999", "may be the installed service's"}},
+		"one that ended, and the daemon as well":     {daemonPID, []state.LockHolder{on(daemonPID), ended}, ErrTakeableUnknown, []string{"process 999"}},
+		"one that cannot be read":                    {daemonPID, []state.LockHolder{on(998)}, ErrTakeableUnknown, []string{"process 998"}},
+		"one that cannot be read, and no daemon":     {0, []state.LockHolder{on(998)}, ErrTakeableUnknown, []string{"process 998"}},
+		"nobody named":                               {daemonPID, []state.LockHolder{{UID: -1, Directory: true}}, ErrTakeableUnknown, []string{"does not say whose"}},
+		"nobody named, and no daemon":                {0, []state.LockHolder{{UID: -1}}, ErrTakeableUnknown, []string{"does not say whose"}},
+		"the daemon, and nobody named":               {daemonPID, []state.LockHolder{on(daemonPID), {UID: -1}}, ErrTakeableUnknown, nil},
+		"another, one unread, and one with no name":  {daemonPID, []state.LockHolder{on(998), {UID: -1}, on(otherPID)}, state.ErrBusy, []string{"process 777"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			takeableAs(t, CheckTakeable(t.Context(), takeableOptions(t, c.main, nil, c.holders...)), c.want, c.says...)

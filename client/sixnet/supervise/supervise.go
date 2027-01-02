@@ -172,7 +172,9 @@ var (
 	// would start what the drop-in says, whatever the unit says), or because
 	// one of the unit's own is a link that leads nowhere, a directory, or a
 	// file with a section heading that does not end (systemd would not enable
-	// the unit). The error names the drop-in.
+	// the unit). It is also any Install by root on Linux refused as early because a
+	// drop-in sets User to another account than the one the daemon is to run as, or
+	// cannot be read to see that it does not. The error names the drop-in.
 	ErrUnitDropIn = internal.ErrUnitDropIn
 	// ErrDaemonElsewhere is an Install with an enrollment to stage refused,
 	// before anything of the installation is written or stopped, because
@@ -231,12 +233,13 @@ type (
 	// unit's: systemd has it as that one's, whatever is at the service's path, or systemd
 	// does not say and there is a link to another unit there, which is a link to a file by
 	// another name in a directory systemd loads units from, or through a link by such a
-	// name there. Its text says which it found. It is returned last, when the rest was
-	// done: what was at the path is removed, and a systemd that runs has read its units
-	// again. Unit, which is never empty, names the other unit, which was neither stopped
-	// nor disabled. Where systemd's answer does not tell this service from another, Unit is
-	// the name it has, which may be that of this service's own file, kept elsewhere. It is
-	// no StopError, and a caller tells it with errors.As.
+	// name there. Its text says which it found, and calls Unit another service only where
+	// such a link leads to it. It is returned last, when the rest was done: what was at
+	// the path is removed, and a systemd that runs has read its units again. Unit, which
+	// is never empty, names the other unit, which was neither stopped nor disabled. Where
+	// systemd's answer does not tell this service from another, Unit is the name it has,
+	// which may be that of this service's own file, kept elsewhere. It is no StopError,
+	// and a caller tells it with errors.As.
 	//
 	// What it says of this service depends on Unconfirmed:
 	//
@@ -419,10 +422,13 @@ type (
 	//
 	// The plan beside an error is empty, and Interrupts is true of it: do not go by a
 	// plan that came with an error.
+	//
+	// String is the plan as a sentence for a person, and no text to go by.
 	InstallPlan = internal.InstallPlan
 	// InstallWay is what an Install does to the service.
 	InstallWay = internal.InstallWay
-	// InstallReason is a reason for an Install to restart or to stop the service.
+	// InstallReason is a reason for an Install to restart or to stop the service. A later
+	// release may add one: a caller goes by Way for a reason it does not know.
 	InstallReason = internal.InstallReason
 	// ServiceNow is whether the service is up.
 	ServiceNow = internal.ServiceNow
@@ -442,11 +448,20 @@ const (
 	// stops the service.
 	ReasonEnrollment = internal.ReasonEnrollment
 	// ReasonAccount is a state directory, or something in it, that has to become
-	// another account's, or a unit that runs the daemon as the other one. It stops the
-	// service.
+	// another account's, or a unit that runs the daemon as the other one: the file, what
+	// systemd has loaded of it, or what the daemon that runs was started by. It stops
+	// the service.
 	ReasonAccount = internal.ReasonAccount
 	// ReasonUnit is a unit whose text changes. By itself it restarts the service.
 	ReasonUnit = internal.ReasonUnit
+	// ReasonNotLoaded is, on Linux, a unit that has changed since systemd loaded it, or a
+	// drop-in of it that has. Which of them is not known. By itself it restarts the
+	// service.
+	ReasonNotLoaded = internal.ReasonNotLoaded
+	// ReasonDaemon is, on Linux, a daemon that was started with another command than the
+	// unit's, or as an account that is neither root nor the service user. By itself it
+	// restarts the service.
+	ReasonDaemon = internal.ReasonDaemon
 	// ReasonBinary is Options.PlaceBinary with other bytes than the file there has, or
 	// with no plain file there. By itself it restarts the service.
 	ReasonBinary = internal.ReasonBinary
@@ -481,9 +496,21 @@ const (
 //
 // Any other install stops nothing, and starts the service if it is not running.
 // It restarts one that is running where the text of its unit changed or
-// Options.PlaceBinary put in other bytes, and leaves it alone otherwise. A binary
-// that was replaced at the same path in another way is not noticed, and restarts
-// nothing.
+// Options.PlaceBinary put in other bytes, and leaves it alone otherwise. On Linux it
+// restarts one as well whose unit or drop-ins have changed since systemd loaded
+// them, and one whose daemon was started with another command than the unit's, or as a
+// third account: what an install that did not come to its end leaves, and a drop-in that
+// was edited and not loaded. A daemon that runs as the other account of the two is
+// stopped first. An install straight after has nothing to do. The command is compared with
+// the unit's file, and not where a drop-in sets ExecStart, nor where the process runs
+// another file than the one at the unit's path, which its program may have started in its
+// place. An account is counted only where systemd started the daemon as it. A systemd may
+// have every unit as changed once another one was enabled and not loaded: the service is
+// then restarted once, for nothing of its own.
+//
+// A binary that was replaced at the same path in another way is not noticed, and restarts
+// nothing. Nor is one that Options.PlaceBinary put there by an install that ended before
+// the restart: the daemon runs the one from before until the service is restarted.
 //
 // On Linux it looks for a short while after that who has the lock on the state
 // directory, and is done as soon as the daemon has it (KeptOutError). It waits the
@@ -525,19 +552,21 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 // What Install refuses before it has decided what to do, PlanInstall refuses with the
 // same error and an empty plan. Where the install would stop the service, and on Linux
 // the system's lock table shows that another program than the service has the state
-// directory, that is state.ErrBusy. A file that cannot be read is an error too, and one
-// in the state directory that another program has a lease on is not waited for. An error
-// means that there is no plan, and not that the service is left alone. Ask again before
-// the install.
+// directory, or that another waits for its lock, that is state.ErrBusy. A file that cannot
+// be read is an error too, and no file that another program has a lease on is waited for.
+// With an error the plan is the empty one, which says nothing of the service and must not
+// be read as InstallLeaves. Ask again before the install.
 //
 // A plan is as of the moment it is made, and Install decides again. Install may still
 // refuse after one, for what it finds only by doing it: whether a first install can link
 // a file in the directory the service's file goes in, whether the kernel takes the overlay
 // ingress filter, whether the state directory can be locked and is free, whether the
 // service's daemon has another one (ErrDaemonElsewhere), and whether the copy of the
-// binary is the program that runs. What a daemon was started with is not asked either.
-// The plan, like Install, goes by the unit's file: not by a User that a drop-in sets, and
-// not by a unit that was written and never loaded.
+// binary is the program that runs.
+//
+// On macOS the plan, like Install, goes by the service's file alone, and not by what the
+// daemon that runs was started with: after an install that ended between writing the file
+// and loading it, the next one finds nothing changed.
 func PlanInstall(ctx context.Context, opts Options, runner Runner) (InstallPlan, error) {
 	return internal.PlanInstall(ctx, opts, runner)
 }
@@ -555,16 +584,19 @@ func PlanInstall(ctx context.Context, opts Options, runner Runner) (InstallPlan,
 // names.
 //
 //   - nil: the table names nobody for the directory or for its lock file, or only
-//     processes of the service.
+//     processes of the service that end with it.
 //   - state.ErrBusy, with the exit code exitcodes.Temporary: it names a process that is
 //     none of the service's, which the error names too. A shared lock counts, and so does
 //     one that the calling process has itself, which is state.ErrHeldHere as well. Where
-//     the service has no process, or there is no service, every process is another.
+//     the service has no process, or there is no service, every process is another. One
+//     that only waits for a lock there counts too: it has the directory as soon as the
+//     service lets go.
 //   - ErrTakeableUnknown: a lock whose process the table does not name, a process that
-//     may be the service's, a table that cannot be read, or a systemd that does not
-//     answer while the table names somebody. macOS has no such table, so there this is
-//     the answer for every directory, and errors.ErrUnsupported as well: only taking the
-//     lock tells.
+//     may be the service's, one that the service's daemon started and that has left the
+//     service's control group, which stopping the service need not end, a table that
+//     cannot be read, or a systemd that does not answer while the table names somebody.
+//     macOS has no such table, so there this is the answer for every directory, and
+//     errors.ErrUnsupported as well: only taking the lock tells.
 //   - fs.ErrNotExist: there is no such directory. state.ErrLinkedDir: it is named by a
 //     symbolic link. Any other error is the system's, about the directory: an account that
 //     may not read it is told so (fs.ErrPermission). Root is answered whoever's it is.
@@ -574,9 +606,7 @@ func PlanInstall(ctx context.Context, opts Options, runner Runner) (InstallPlan,
 // another process namespace, one on another machine that shares the file system, any at
 // all on a file system that reports another device for a file than the one it is locked
 // by, such as btrfs, and, asked inside a container, a lock whose taker has ended and
-// handed on what it opened. Nor is one named that only waits for the lock, and it has it
-// as soon as the service lets go. A program that must be sure still has to take the
-// directory.
+// handed on what it opened. A program that must be sure still has to take the directory.
 func CheckTakeable(ctx context.Context, opts Options) error {
 	return internal.CheckTakeable(ctx, opts)
 }

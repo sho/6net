@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -22,8 +23,12 @@ func saysRunning(active string, pid string, asked *int) func(string, []string) (
 		if strings.Join(properties, ",") == "DropInPaths" {
 			return "DropInPaths=\n", nil
 		}
+		// Nor is what it has loaded of the unit, of which it says nothing.
+		if slices.Equal(properties, loadedProperties) {
+			return "LoadState=not-found\n", nil
+		}
 		*asked++
-		if strings.Join(properties, ",") != "ActiveState,MainPID" {
+		if !slices.Equal(properties, runningProperties) {
 			return "", errors.New("the test's systemd was asked something else: " + strings.Join(properties, ","))
 		}
 		return "ActiveState=" + active + "\nMainPID=" + pid + "\n", nil
@@ -119,8 +124,9 @@ func TestInstallRefusesAServiceThatRunsWithNoUnitFile(t *testing.T) {
 		})
 	}
 
-	// With a unit file there, what runs is the unit's: this question is not
-	// put, and the install goes on as it always has.
+	// With a unit file there, what runs is the unit's, and the install goes on. systemd
+	// is asked what runs for one thing alone, whether that was started before the unit was
+	// written (daemonBehind), and the install goes on where it does not answer that.
 	t.Run("a unit file is there", func(t *testing.T) {
 		opts := options(t, "linux")
 		seedEnrollment(t, opts.SourceStateDir)
@@ -132,8 +138,8 @@ func TestInstallRefusesAServiceThatRunsWithNoUnitFile(t *testing.T) {
 		if err := Install(context.Background(), opts, &fakeRunner{}); err != nil {
 			t.Fatalf("Install over its own unit, service running = %v", err)
 		}
-		if asked != 0 {
-			t.Errorf("systemd was asked %d times about a service that has its unit", asked)
+		if asked != 1 {
+			t.Errorf("systemd was asked %d times about a service that has its unit, want once", asked)
 		}
 	})
 

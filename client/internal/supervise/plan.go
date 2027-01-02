@@ -8,9 +8,11 @@ import (
 	"io"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/terminal"
 )
 
 // InstallPlan, and what it is made of, is what PlanInstall answers. See the public
@@ -37,6 +39,8 @@ const (
 	ReasonEnrollment InstallReason = "enrollment"
 	ReasonAccount    InstallReason = "account"
 	ReasonUnit       InstallReason = "unit"
+	ReasonNotLoaded  InstallReason = "not-loaded"
+	ReasonDaemon     InstallReason = "daemon"
 	ReasonBinary     InstallReason = "binary"
 	ReasonUnspawned  InstallReason = "unspawned"
 )
@@ -54,6 +58,50 @@ const (
 // be. It is true of the zero plan, which comes with every error.
 func (p InstallPlan) Interrupts() bool {
 	return p.Way != InstallLeaves && p.Service != ServiceDown
+}
+
+// reasonsWords is each reason as it follows a colon.
+var reasonsWords = map[InstallReason]string{
+	ReasonEnrollment: "there is an enrollment for its daemon",
+	ReasonAccount:    "its daemon or its state directory changes accounts",
+	ReasonUnit:       "its file changes",
+	ReasonNotLoaded:  "its file or a drop-in has changed since systemd loaded it, and which of them is not known",
+	ReasonDaemon:     "its daemon was started with another command, or as another account, than its file says",
+	ReasonBinary:     "its program changes",
+	ReasonUnspawned:  "launchd has given up starting it",
+}
+
+// String is the plan as a sentence for a person, with no full stop.
+func (p InstallPlan) String() string {
+	says := ""
+	switch p.Way {
+	case InstallLeaves:
+		if p.Service == ServiceDown {
+			return "the service is down, and will be started"
+		}
+		return "the service will be left as it is"
+	case InstallRestarts:
+		says = "the service will be restarted"
+	case InstallStops:
+		says = "the service will be stopped, and started again"
+	default:
+		return "it is not known what will be done to the service"
+	}
+	if p.Service == ServiceDown {
+		says = "the service is down, and will be started"
+	}
+	var why []string
+	for _, reason := range p.Reasons {
+		words, known := reasonsWords[reason]
+		if !known {
+			words = terminal.Text(string(reason))
+		}
+		why = append(why, words)
+	}
+	if len(why) == 0 {
+		return says
+	}
+	return says + ": " + strings.Join(why, "; ")
 }
 
 // ErrPlanNeedsRoot is a PlanInstall by another account than root.
@@ -114,6 +162,12 @@ func (o Options) planned(ctx context.Context, runner Runner) (InstallPlan, error
 	}
 	if d.changed {
 		plan.Reasons = append(plan.Reasons, ReasonUnit)
+	}
+	if d.notLoaded {
+		plan.Reasons = append(plan.Reasons, ReasonNotLoaded)
+	}
+	if d.otherwise {
+		plan.Reasons = append(plan.Reasons, ReasonDaemon)
 	}
 	if places {
 		plan.Reasons = append(plan.Reasons, ReasonBinary)

@@ -145,6 +145,8 @@ type rootsLook struct {
 	// locked stands in for the system's lock table (state.LockedBy, keptOut, and
 	// state.LocksOn, CheckTakeable).
 	locked func(dir string) ([]state.LockHolder, error)
+	// runsAs stands in for the account a process runs as (daemonsUID).
+	runsAs func(pid int) (uid int, err error)
 	// unread is the first thing that could not be looked at.
 	unread error
 }

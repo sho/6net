@@ -52,12 +52,14 @@ func LockTable(path string) (back func()) {
 }
 
 // flockHeld is one line of the system's lock table that says a lock (flock)
-// is held: by which process, and on which file, by its device and inode.
+// is held, or waited for: by which process, and on which file, by its device
+// and inode.
 type flockHeld struct {
 	pid          int
 	major, minor uint64
 	inode        uint64
 	shared       bool
+	waits        bool
 }
 
 // flocksHeld are the locks (flock) the system's lock table says are held, in
@@ -70,6 +72,12 @@ func flocksHeld() []flockHeld {
 // readFlocks is flocksHeld with the error of a table that was not read whole, and
 // with the locks of which it does not say who took them, as process 0.
 func readFlocks() ([]flockHeld, error) {
+	all, err := readWaiting()
+	return slices.DeleteFunc(all, func(l flockHeld) bool { return l.waits }), err
+}
+
+// readWaiting is readFlocks with the locks that are waited for, which nobody holds.
+func readWaiting() ([]flockHeld, error) {
 	f, err := os.Open(procLocks)
 	if err != nil {
 		return nil, err
@@ -86,12 +94,16 @@ func readFlocks() ([]flockHeld, error) {
 }
 
 // flockLine is a line of the system's lock table, where it says that a lock (flock) is
-// held.
+// held or waited for.
 func flockLine(text string) (flockHeld, bool) {
 	// 1: FLOCK  ADVISORY  WRITE 1234 fd:01:5678 0 EOF
 	// A line with `->` after the number is one that waits, not one that
 	// holds.
 	fields := strings.Fields(text)
+	waits := len(fields) > 1 && fields[1] == "->"
+	if waits {
+		fields = slices.Delete(fields, 1, 2)
+	}
 	if len(fields) < 6 || fields[1] != "FLOCK" {
 		return flockHeld{}, false
 	}
@@ -110,7 +122,7 @@ func flockLine(text string) (flockHeld, bool) {
 	if err != nil || n < 0 {
 		n = 0
 	}
-	return flockHeld{pid: n, major: major, minor: minor, inode: inode, shared: fields[3] == "READ"}, true
+	return flockHeld{pid: n, major: major, minor: minor, inode: inode, shared: fields[3] == "READ", waits: waits}, true
 }
 
 // locksOn is LocksOn on Linux.
@@ -130,7 +142,7 @@ func locksOn(dir string) ([]LockHolder, error) {
 	} else if err != nil {
 		return nil, fmt.Errorf("looking at %s in %s: %w", lockFile, dir, err)
 	}
-	lines, err := readFlocks()
+	lines, err := readWaiting()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrNoLockTable, err)
 	}
@@ -140,7 +152,7 @@ func locksOn(dir string) ([]LockHolder, error) {
 		if !onDir && !(hasFile && line.on(&file)) {
 			continue
 		}
-		if i := slices.IndexFunc(all, func(h LockHolder) bool { return h.PID == line.pid }); i >= 0 {
+		if i := slices.IndexFunc(all, func(h LockHolder) bool { return h.PID == line.pid && h.Waits == line.waits }); i >= 0 {
 			all[i].Directory = all[i].Directory || onDir
 			all[i].Shared = all[i].Shared && line.shared
 			continue
@@ -149,7 +161,7 @@ func locksOn(dir string) ([]LockHolder, error) {
 		if line.pid != 0 {
 			h = taker(line.pid)
 		}
-		h.Directory, h.Shared = onDir, line.shared
+		h.Directory, h.Shared, h.Waits = onDir, line.shared, line.waits
 		all = append(all, h)
 	}
 	return all, nil

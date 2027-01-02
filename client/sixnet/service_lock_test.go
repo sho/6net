@@ -21,7 +21,7 @@ func runningOn(t *testing.T, root, dir string) Service {
 	svc := serviceOn(dir).loaded(root)
 	loaded := svc.show
 	svc.show = func(unit string, properties []string) (string, error) {
-		if len(properties) == 2 && properties[0] == "ActiveState" {
+		if properties[0] == "ActiveState" {
 			return "MainPID=77\nActiveState=active\n", nil
 		}
 		return loaded(unit, properties)
