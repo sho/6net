@@ -1488,6 +1488,32 @@ defmodule SixnetWeb.GatewayMoveTest do
       assert gateway_of(third) == old
     end
 
+    test "says what it ended itself where another run revoked the node meanwhile",
+         %{old: old} = context do
+      {_new, [first | _] = networks} = begun!(context)
+      out_of(:all)
+      run_jobs()
+
+      # The whole of the other run, as this one comes to its second place.
+      other = fn %{query: query} ->
+        if Process.get(:other) == nil and query =~ "pg_try_advisory_xact_lock" and
+             not placed?(old, first),
+           do: Process.put(:other, finish(old))
+      end
+
+      mine = stepped(fn -> finish(old) end, other)
+      assert Process.get(:other) =~ "in 3 network(s), beside 1 where it had ended before, and rev"
+      assert mine =~ "ended the place of node #{old} (gateway) in 1 network(s). It was revoked"
+      refute mine =~ "Nothing was changed."
+
+      for network <- [Network.platform_id() | networks] do
+        place = Repo.get_by!(NodeGrant, node_id: old, organization_id: network)
+        ends = from(e in NodeGrantEvent, where: e.node_grant_id == ^place.id)
+        [ended] = Repo.all(where(ends, [e], e.kind == "deactivated"))
+        assert ended.payload["reason"] =~ "the node was revoked: "
+      end
+    end
+
     # The listener is a gateway's again inside the last step, before it asks.
     test "asks again under the revocation's locks", %{old: old, one: one} = context do
       {new, networks} = begun!(context)
@@ -1525,7 +1551,7 @@ defmodule SixnetWeb.GatewayMoveTest do
     end
 
     test "is asked about under the placement's lock, and then the ledgers' in their one order",
-         %{path: path, old: old} do
+         %{path: path, old: old, one: one, two: two} do
       joined!(path)
       begin()
       out_of(:all)
@@ -1540,9 +1566,16 @@ defmodule SixnetWeb.GatewayMoveTest do
       end)
 
       platform = Network.platform_id()
+      {places, last} = Enum.split_while(seen(), &(not match?([_class, ^platform], &1)))
+
+      # Each place's, after the questions asked before the first.
+      for network <- [one, two] do
+        from = Enum.drop_while(places, &(not match?([_class, ^network], &1)))
+        {locks, [:listeners | _rest]} = Enum.split_while(from, &(&1 != :listeners))
+        assert [[_class, ^network], ["node_grant_events:org:" <> ^network] | _ledgers] = locks
+      end
 
       # The last step's, after those of each place.
-      last = Enum.drop_while(seen(), &(not match?([_class, ^platform], &1)))
       {locks, [:listeners | _rest]} = Enum.split_while(last, &(&1 != :listeners))
       assert [[_class, ^platform], [first] | _ledgers] = locks
       assert first =~ "node_grant_events:org:"

@@ -255,6 +255,8 @@ defmodule Sixnet.Overlay.GatewayMove do
 
     * `{:ok, {:revoked, node, ended}}`, or `{:ok, {:already_revoked, node}}`
       with nothing written.
+    * `{:ok, {:already_revoked, node, ended}}`: something else, such as another
+      run, revoked it after this one had ended the places in `ended`.
     * `{:ok, {:would_revoke, node, ended}}` with `dry_run: true`, and nothing
       written.
     * `{:error, :not_found}`: there is no such node.
@@ -272,7 +274,7 @@ defmodule Sixnet.Overlay.GatewayMove do
   """
   @spec finish(Ecto.UUID.t(), dry_run: boolean()) ::
           {:ok,
-           {:revoked | :would_revoke, Node.t(), ended()}
+           {:revoked | :would_revoke | :already_revoked, Node.t(), ended()}
            | {:already_revoked, Node.t()}}
           | {:error,
              :not_found
@@ -305,9 +307,16 @@ defmodule Sixnet.Overlay.GatewayMove do
 
     with nil <- stopped,
          {:ok, {done, revoked}} <- revoke(node, @finished, &finishable/1) do
-      if done == :revoked,
-        do: {:ok, {:revoked, revoked, told.(Enum.sort_by(networks(last) ++ ended, & &1.id))}},
-        else: {:ok, {:already_revoked, revoked}}
+      cond do
+        done == :revoked ->
+          {:ok, {:revoked, revoked, told.(Enum.sort_by(networks(last) ++ ended, & &1.id))}}
+
+        ended == [] ->
+          {:ok, {:already_revoked, revoked}}
+
+        true ->
+          {:ok, {:already_revoked, revoked, told.(ended)}}
+      end
     else
       {:error, reason} when ended == [] -> {:error, reason}
       {:error, reason} -> {:error, {:part_way, reason, told.(ended)}}

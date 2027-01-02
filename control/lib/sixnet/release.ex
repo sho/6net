@@ -443,6 +443,12 @@ defmodule Sixnet.Release do
             "in #{places_ended(ended)}, and revoked it. The move is over."
         )
 
+      {:ok, {:already_revoked, node, ended}} ->
+        IO.puts(
+          "ended the place of node #{node.id} (#{node.name}) in #{places_ended(ended)}. " <>
+            "It was revoked meanwhile, and not by this run. The move is over."
+        )
+
       {:ok, {:already_revoked, node}} ->
         IO.puts("node #{node.id} (#{node.name}) is revoked already. Nothing was changed.")
 
