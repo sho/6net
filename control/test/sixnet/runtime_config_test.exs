@@ -225,6 +225,44 @@ defmodule Sixnet.RuntimeConfigTest do
     assert pool.() == 7
   end
 
+  # What the network's names are, given this environment.
+  defp network(env) do
+    names = ~w(OVERLAY_BASE_DOMAIN OVERLAY_PLATFORM_HOSTNAME OVERLAY_PUBLIC_RECORDS)
+    before = Map.new(names, &{&1, System.get_env(&1)})
+    on_exit(fn -> System.put_env(before) end)
+
+    System.put_env(Map.merge(Map.new(names, &{&1, nil}), env))
+
+    settings = Config.Reader.read!(@runtime, env: :test)[:sixnet][Sixnet.Overlay]
+    {settings[:overlay_base_domain], settings[:platform_hostname], settings[:public_records]}
+  end
+
+  test "white space around the network's names and records is no part of them" do
+    records = [{"a.example.test", "192.0.2.1"}, {"b.example.test", "2001:db8::1"}]
+
+    for {base, platform, public} <- [
+          {"example.test", "gw.example", "a.example.test=192.0.2.1,b.example.test=2001:db8::1"},
+          {" example.test\n", "\tgw.example\r\n",
+           " a.example.test = 192.0.2.1 ,\n b.example.test\t=\t2001:db8::1\n"}
+        ] do
+      assert network(%{
+               "OVERLAY_BASE_DOMAIN" => base,
+               "OVERLAY_PLATFORM_HOSTNAME" => platform,
+               "OVERLAY_PUBLIC_RECORDS" => public
+             }) == {"example.test", "gw.example", records}
+    end
+  end
+
+  test "the network's names have their defaults where they are unset or blank" do
+    defaults = {"overlay.internal", "sixnet.internal", []}
+    assert network(%{}) == defaults
+
+    for blank <- ["", " \n"] do
+      assert network(%{"OVERLAY_BASE_DOMAIN" => blank, "OVERLAY_PLATFORM_HOSTNAME" => blank}) ==
+               defaults
+    end
+  end
+
   test "BASE_URL may be http on this machine only" do
     for url <- ~w(https://control.example:8443 http://localhost:4000 http://127.0.0.1:4000
                   http://[::1]:4000 http://control.localhost) do

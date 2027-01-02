@@ -120,8 +120,8 @@ Settings for the pieces it talks to:
 | `OVERLAY_DERP_OPERATIONS_TOKEN` | Lets the service read the one relay's metrics: one token, taken as written. Only while one region is advertised |
 | `OVERLAY_DERP_OPERATIONS_TOKENS` | The same for several relays: `region=token;region=token`. Never set beside the one above. See [relay regions](#relay-regions) |
 | `OVERLAY_GATEWAY_LEASE_URL` | Where the service asks the gateway for a way onto the network |
-| `OVERLAY_BASE_DOMAIN`, `OVERLAY_PUBLIC_RECORDS` | The domain nodes resolve under, and public records mirrored inside it as `name=address,name=address`, each address IPv4 or IPv6 |
-| `OVERLAY_PLATFORM_HOSTNAME` | The name every node reaches this service by, through its gateway (`sixnet.internal`). It is in every node's World and in the gateway's certificate, so do not change it once nodes have joined. It must not be `OVERLAY_BASE_DOMAIN` or a name under it, by whole labels: [`bin/check_settings`](#running-a-release) refuses one that is |
+| `OVERLAY_BASE_DOMAIN`, `OVERLAY_PUBLIC_RECORDS` | The domain nodes resolve under, and public records mirrored inside it as `name=address,name=address`, each address IPv4 or IPv6. White space around a name or an address is no part of it |
+| `OVERLAY_PLATFORM_HOSTNAME` | The name every node reaches this service by, through its gateway (`sixnet.internal`). It is in every node's World and in the gateway's certificate, so do not change it once nodes have joined. It must not be `OVERLAY_BASE_DOMAIN` or a name under it, by whole labels: [`bin/check_settings`](#running-a-release) refuses one that is. White space around it is no part of it |
 | `OVERLAY_INGRESS_SECRET_PREVIOUS` | Accepted beside the current secret while it is rotated |
 | `COMPUTER_RUNNERS`, `COMPUTER_RUNNERS_RETIRED` | The runners computers are placed on |
 | `LOGIN_ORIGIN` | The origin named in every node's config, unless its tenant has one of its own: where its people sign in. It must be the origin a device was joined with. See [the origin a device holds](#the-origin-a-device-holds) |
@@ -682,6 +682,43 @@ ORDER BY slug;
 No rows is the answer to hope for. If it names a network, decide about it
 before the deploy: whoever owns the policy makes it smaller first, or knows
 that their next save will be refused until they do.
+
+### White space around the network's names, at the deploy that first has that rule
+
+White space around `OVERLAY_BASE_DOMAIN`, `OVERLAY_PLATFORM_HOSTNAME` and the
+names and addresses in `OVERLAY_PUBLIC_RECORDS` is no part of them. Where these
+settings have none, there is nothing to do here. Where one has:
+
+**1. Deploy**, with this release's `bin/check_settings` first, as
+[always](#running-a-release). There is no migration.
+
+**2. Render every node, once only this release runs:**
+
+    bin/sixnet eval 'Sixnet.Release.rerender()'
+
+A change of settings is no event, so a stored World keeps the names it was
+rendered with until its node is next rendered.
+
+There is nothing to do at the gateway. Its certificate carries the platform's
+name as above from the next time it asks for one, and that may be before or
+after the nodes are rendered. A node finds the gateway by the addresses in its
+World and checks the certificate against the address it dialled, and reads
+neither name to do it.
+
+Until a device's World is rendered again it goes on reaching the gateway and
+its peers by address, and its names are the ones that World holds:
+
+- the platform's name, the public records and the search domain without the
+  white space do not resolve on it;
+- its own name, in the client's `status`, is the one it had.
+
+A machine's name comes from that machine's own World. So another device
+resolves it without the white space once the machine has been rendered, which
+may be before or after the device itself is.
+
+In the API, `hostname` in `GET …/networks/:id/map` follows the rule from this
+release's first answer, and the names in `GET …/nodes/:node_id/world` from that
+node's next render.
 
 ### A machine's node is replaced when the new one joins, at the deploy that first has that rule
 
