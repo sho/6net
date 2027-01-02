@@ -122,11 +122,13 @@ func (o Options) planned(ctx context.Context, runner Runner) (InstallPlan, error
 		plan.Way = InstallRestarts
 		plan.Reasons = append(plan.Reasons, ReasonUnspawned)
 	}
-	if up, err := serviceUp(ctx, d.opts, runner, d.p, d.hadUnit); err == nil {
+	switch up, err := serviceUp(ctx, d.opts, runner, d.p, d.hadUnit); {
+	case err != nil:
+	case up:
+		plan.Service = ServiceUp
+	case len(d.p.loaded) == 0 || saysNotHeld(ctx, runner, d.p.loaded):
+		// A launchctl that failed for another reason says nothing of the label.
 		plan.Service = ServiceDown
-		if up {
-			plan.Service = ServiceUp
-		}
 	}
 	if ctx.Err() != nil {
 		// What was asked on it may not have been answered.

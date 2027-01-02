@@ -4058,10 +4058,11 @@ install leaves the service or the service is down, and so also where the service
 not known, and of the empty plan that comes with an error.
 
 With `AllowUnenrolled` and nothing to enroll from, the answer is a plan, as the
-install is not refused. What `Install` refuses before it changes anything,
+install is not refused. What `Install` refuses before it has decided what to do,
 `PlanInstall` refuses with the same error, `*supervise.UnconfirmedHeadError` and
-`supervise.ErrUnfitIdentity` among them. Where the install would stop the service, and on Linux the system's lock table shows that another program has
-the state directory, that is `state.ErrBusy`.
+`supervise.ErrUnfitIdentity` among them. Where the install would stop the service, and
+on Linux the system's lock table shows that another program has the state directory,
+that is `state.ErrBusy`.
 
 A plan is as of the moment it is made. `Install` decides again, and may still refuse:
 the package's documentation says for what.

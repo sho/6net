@@ -108,6 +108,23 @@ func TestThePlanOfAStoppedServiceBesideAnothersLock(t *testing.T) {
 	}
 }
 
+// So it is where no service is installed yet.
+func TestThePlanOfAFirstInstallBesideAnothersLock(t *testing.T) {
+	s := firstInstall(t, "linux", false).root()
+	// Trying the lock makes its file, and the directory is asked about after.
+	must(t, os.WriteFile(filepath.Join(s.opts.StateDir, state.LockFile), nil, 0o600))
+	belongs(0, filepath.Join(s.opts.StateDir, state.LockFile))
+	anothersLock(t, s.opts.StateDir)
+	_, err := s.asked(t)
+	installed := Install(t.Context(), s.opts, s.runner)
+	if !errors.Is(installed, state.ErrBusy) || !errors.Is(err, state.ErrBusy) {
+		t.Fatalf("Install = %v, and PlanInstall = %v, want both busy", installed, err)
+	}
+	if want := strings.ReplaceAll(installed.Error(), nothingInstalled, onlyAsked); err.Error() != want {
+		t.Errorf("PlanInstall = %v\nwant what Install answers, %v", err, want)
+	}
+}
+
 // A shared lock keeps no install from stopping the service, and so none from being told
 // that it would.
 func TestThePlanBesideASharedLock(t *testing.T) {

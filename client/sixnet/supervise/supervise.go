@@ -404,7 +404,8 @@ const (
 	// ServiceUp is a service that runs, or is on its way to it: between two starts, or
 	// held by launchd.
 	ServiceUp = internal.ServiceUp
-	// ServiceDown is a service that does not run, or is not installed.
+	// ServiceDown is a service that does not run, or is not installed. systemd says so
+	// too for a moment while the service is restarted.
 	ServiceDown = internal.ServiceDown
 	// ServiceUnknown is a service that systemd or launchd did not answer for.
 	ServiceUnknown = internal.ServiceUnknown
@@ -443,10 +444,10 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 //
 // It writes, makes, gives, stops and starts nothing, takes no lock, does not call
 // Options.BeforeStart, and says nothing on Options.Out. It may be asked beside a daemon
-// that runs. One thing it may do for a moment: where an interface daemon is to join for
-// the first time on a Linux system that has no rule for IPv6, it adds one and takes it
-// out again, as Install does, to find whether the system's IPv6 can be used.
-// Options.CheckIPv6 is asked in its place where it is set.
+// that runs. One thing it may do for a moment: where an interface daemon has no identity
+// yet, or Options.ReplaceIdentity is set, on a Linux system that has no rule for IPv6, it
+// adds one and takes it out again, as Install does, to find whether the system's IPv6 can
+// be used. Options.CheckIPv6 is asked in its place where it is set.
 //
 // Only root is answered (ErrPlanNeedsRoot).
 //
@@ -454,15 +455,17 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 // same error and an empty plan. Where the install would stop the service, and on Linux
 // the system's lock table shows that another program than the service has the state
 // directory, that is state.ErrBusy. A file that cannot be read is an error too, and one
-// that another program has a lease on is not waited for. An error means that there is no
-// plan, and not that the service is left alone. Ask again before the install.
+// in the state directory that another program has a lease on is not waited for. An error
+// means that there is no plan, and not that the service is left alone. Ask again before
+// the install.
 //
 // A plan is as of the moment it is made, and Install decides again. Install may still
 // refuse after one, for what it finds only by doing it: whether the kernel takes the
-// overlay ingress filter, whether the state directory can be locked and is free, and
-// whether the copy of the binary is the program that runs. What a daemon was started with
-// is not asked either. The plan, like Install, goes by the unit's file: not by a User that
-// a drop-in sets, and not by a unit that was written and never loaded.
+// overlay ingress filter, whether the state directory can be locked and is free, whether
+// the service's daemon has another one (ErrDaemonElsewhere), and whether the copy of the
+// binary is the program that runs. What a daemon was started with is not asked either.
+// The plan, like Install, goes by the unit's file: not by a User that a drop-in sets, and
+// not by a unit that was written and never loaded.
 func PlanInstall(ctx context.Context, opts Options, runner Runner) (InstallPlan, error) {
 	return internal.PlanInstall(ctx, opts, runner)
 }

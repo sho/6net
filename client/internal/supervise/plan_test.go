@@ -341,6 +341,18 @@ func TestThePlanWhereTheSupervisorDoesNotAnswer(t *testing.T) {
 	}
 }
 
+// A launchctl that fails is not launchd saying that it does not hold the label: an install
+// by another unit boots that label out all the same.
+func TestThePlanWhereLaunchctlFails(t *testing.T) {
+	s := again(t, "darwin", true, false).root()
+	s.opts.BinaryPath = rootsBinary(t)
+	s.runner.fail = map[string]error{"launchctl": errors.New("fork/exec /bin/launchctl: resource temporarily unavailable")}
+	plan, err := s.asked(t)
+	if want := (InstallPlan{InstallRestarts, ServiceUnknown, []InstallReason{ReasonUnit}}); err != nil || !samePlan(plan, want) || !plan.Interrupts() {
+		t.Errorf("PlanInstall = %+v, %v, want %+v, which interrupts", plan, err, want)
+	}
+}
+
 // Another account's install does something else than root's, so nobody else is told.
 func TestOnlyRootIsToldWhatAnInstallWouldDo(t *testing.T) {
 	m := changes(t)
