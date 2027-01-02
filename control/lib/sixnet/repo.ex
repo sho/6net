@@ -45,12 +45,21 @@ defmodule Sixnet.Repo do
   defp readable!(url) do
     readable? =
       try do
-        is_list(Ecto.Repo.Supervisor.parse_url(url))
+        url |> Ecto.Repo.Supervisor.parse_url() |> usable?()
       rescue
         _error -> false
       end
 
     if not readable?, do: reraise(RuntimeError, [message: @unreadable], [])
+  end
+
+  # Two that Ecto reads and that are printed later, with the password. An `ssl`
+  # that is neither true nor false stops each connection, and Oban's own says
+  # its settings as it ends. With a third slash the user, the password and the
+  # host are the name of a database, which the server says it does not have.
+  defp usable?(address) do
+    is_boolean(Keyword.get(address, :ssl, false)) and
+      (Keyword.has_key?(address, :hostname) or not ((address[:database] || "") =~ ~r/:.*@/s))
   end
 
   @doc """

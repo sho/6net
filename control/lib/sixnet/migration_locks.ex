@@ -29,7 +29,7 @@ defmodule Sixnet.MigrationLocks do
   @look """
   SELECT a.pid, a.usename, a.application_name, a.state,
          date_trunc('second', clock_timestamp() - a.xact_start) AS open_for,
-         count(*) AS tables, pg_blocking_pids(a.pid) AS waits_for
+         count(DISTINCT l.relation) AS tables, pg_blocking_pids(a.pid) AS waits_for
     FROM pg_locks l
     JOIN pg_class c ON c.oid = l.relation AND c.relkind = 'r'
                    AND c.relnamespace = 'public'::regnamespace
@@ -122,21 +122,42 @@ defmodule Sixnet.MigrationLocks do
     do: "Another run of the migrations held their lock for #{seconds()} seconds"
 
   defp what(repo, direction, :a_migration) do
-    {_status, version, name} = stopped_at(repo, direction)
-
-    "Migration #{version} (#{name}) waited #{seconds()} seconds for a lock that another " <>
+    "#{who(stopped_at(repo, direction))} waited #{seconds()} seconds for a lock that another " <>
       "transaction holds"
   end
 
+  defp who({_status, version, name}), do: "Migration #{version} (#{name})"
+  defp who(:none_left), do: "The check that follows the migrations"
+  defp who(:not_answered), do: "A migration"
+
   defp seconds, do: div(@limit_ms, 1000)
 
-  # Each is recorded as it is done, so the one it stopped at is the next.
-  defp stopped_at(repo, :up), do: repo |> Ecto.Migrator.migrations() |> Enum.find(&down?/1)
+  # Each is recorded as it is done, so the one it stopped at is the next. It is
+  # asked without the lock of the migrations, which another run may have taken
+  # by now, and a database that does not answer takes the name and not the
+  # status.
+  defp stopped_at(repo, direction) do
+    path = Ecto.Migrator.migrations_path(repo)
 
-  defp stopped_at(repo, :down),
-    do: repo |> Ecto.Migrator.migrations() |> Enum.reverse() |> Enum.find(&(not down?(&1)))
+    repo
+    |> Ecto.Migrator.migrations([path], migration_lock: false, skip_table_creation: true)
+    |> next(direction)
+  rescue
+    _error in [Postgrex.Error, DBConnection.ConnectionError] -> :not_answered
+  end
 
-  defp down?({status, _version, _name}), do: status == :down
+  defp next(migrations, :up),
+    do: Enum.find(migrations, :none_left, fn {status, _, _} -> status == :down end)
+
+  # One that a later version made is recorded and has no file here. Ecto passes
+  # over it, and so it is not the one.
+  defp next(migrations, :down) do
+    migrations
+    |> Enum.reverse()
+    |> Enum.find(:not_answered, fn {status, _version, name} ->
+      status == :up and name != "** FILE NOT FOUND **"
+    end)
+  end
 
   defp then_what(:up) do
     "What was done before stays done. Do not start the new version: run this again once " <>

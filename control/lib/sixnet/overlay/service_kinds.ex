@@ -311,6 +311,10 @@ defmodule Sixnet.Overlay.ServiceKinds do
         raise "this release does not serve this database: " <>
                 Enum.map_join(clashes, "; ", &describe/1)
 
+      # The migrations' own bound on a lock, which the command has a status for.
+      {:error, {_why, %Postgrex.Error{postgres: %{code: :lock_not_available}} = error}} ->
+        raise error
+
       {:error, {_why, error}} ->
         raise "the database could not be asked whether a tenant's kind of service bears a " <>
                 "name the control plane defines: " <> said(error)

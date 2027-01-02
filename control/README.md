@@ -93,8 +93,11 @@ Any other status ends the deploy there, with the running version left as it is.
 | Status | |
 |---|---|
 | 0 | Done. Start the new version |
-| 75 | A migration waited two seconds for a lock that another transaction holds, and gave up. Nothing is wrong: run `bin/migrate` again once that transaction is over |
+| 75 | A migration, or the check after the last of them, waited two seconds for a lock that another transaction holds, or another run of the migrations is going. It gave up. Nothing is wrong: run `bin/migrate` again once that transaction or that run is over |
 | any other | It failed, and it says why. Put that right first |
+
+A migration that the database ended for a deadlock (`deadlock_detected`) has
+another status than 75, and there is nothing to put right: run it again.
 
 Whatever the status, the migrations that were done stay done, and the next run
 goes on from there.
@@ -108,7 +111,7 @@ reads:
 
     SELECT a.pid, a.usename, a.application_name, a.state,
            date_trunc('second', clock_timestamp() - a.xact_start) AS open_for,
-           count(*) AS tables, pg_blocking_pids(a.pid) AS waits_for
+           count(DISTINCT l.relation) AS tables, pg_blocking_pids(a.pid) AS waits_for
       FROM pg_locks l
       JOIN pg_class c ON c.oid = l.relation AND c.relkind = 'r'
                      AND c.relnamespace = 'public'::regnamespace
@@ -124,6 +127,12 @@ the time to migrate. It shows no statement, since one can carry the values it
 writes. To a database role that may not see another role's sessions, `state`
 and `open_for` are empty, and the row is there all the same. One that begins
 after the look is met by the bound.
+
+`bin/migrate` and a rollback need a `DATABASE_URL` that goes to PostgreSQL
+itself. They ask for the bound as they connect (`lock_timeout`), and a pooler
+such as PgBouncer refuses a connection that does, with `unsupported startup
+parameter`. Do not have the pooler ignore it: the migrations would then wait
+with no bound.
 
 The bound is on waiting for a lock. An index that is built holds its table for
 as long as that takes.

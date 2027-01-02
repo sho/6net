@@ -293,6 +293,8 @@ defmodule Sixnet.StartSettingsTest do
         for url <- [
               "postgres//user:s3cret@db.example/name",
               "ecto://user:s3cret@db.example",
+              "ecto://user:s3cret@db.example/name?ssl=yes",
+              "ecto:///user:s3cret@db.example",
               "ecto://user:s3cret@db.example/name?pool_size=x"
             ] do
           put_database(url)
