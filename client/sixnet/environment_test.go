@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sho/6net/client/internal/sysenv"
 	"github.com/sho/6net/client/sixnet"
 	"github.com/sho/6net/client/sixnet/egress"
 )
@@ -31,7 +32,7 @@ func TestAProgramSettlesItsEnvironment(t *testing.T) {
 		t.Errorf("it names %q, want %q", dropped, want)
 	}
 	got := slices.Sorted(slices.Values(os.Environ()))
-	if want := []string{"ANOTHER_NET_DEBUG=1", "LC_ALL=C", "MINE=a=b", "OVERLAY_PROXY_PORT=4321", "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin", "TZ=UTC"}; !slices.Equal(got, want) {
+	if want := []string{"ANOTHER_NET_DEBUG=1", "LC_ALL=C", "MINE=a=b", "OVERLAY_PROXY_PORT=4321", "PATH=" + strings.Join(sysenv.Dirs, ":"), "TZ=UTC"}; !slices.Equal(got, want) {
 		t.Errorf("the environment is %q, want %q", got, want)
 	}
 	// What the library reads itself is there: the port of egress.RunProxy.

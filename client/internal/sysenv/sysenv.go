@@ -7,22 +7,31 @@ package sysenv
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 )
 
 // Dirs are the directories a supervisor's or the system's own command is
-// run from, in the order they are looked in. On Linux each is one only root can
-// put a program in, and on macOS the first four are, which is where the system's
-// own are there.
+// run from, in the order they are looked in. Each is one only root can put a
+// program in. On macOS they are four, which have all of the system's own.
 //
-// The last is where NixOS has them, which has no /usr/bin to speak of:
+// Elsewhere there is a fifth, where NixOS has them, which has no /usr/bin to
+// speak of:
 // /run/current-system is a link the system's activation makes, as root, in
 // /run, which is root's and which nobody else can write in, and it leads
 // into /nix/store, which is mounted read-only and written only by the Nix
 // daemon. On any other Linux there is no such path, and only root could
 // make one.
-var Dirs = []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin", "/run/current-system/sw/bin"}
+var Dirs = dirs(runtime.GOOS)
+
+func dirs(goos string) []string {
+	all := []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin"}
+	if goos != "darwin" {
+		all = append(all, "/run/current-system/sw/bin")
+	}
+	return all
+}
 
 // Env is the environment every such command is run with: a PATH of Dirs and
 // a fixed locale, and nothing else. systemctl and busctl take the bus they

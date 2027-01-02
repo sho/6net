@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -98,8 +99,23 @@ func TestElsewhereIsWhatIsInThePathBesidesTheSystemsDirectories(t *testing.T) {
 	}
 }
 
+// The system's own commands are in four directories on macOS. NixOS has them in
+// one more, which is no directory of the system's on a Mac.
+func TestTheSystemsDirectoriesAreTheSystemsOwn(t *testing.T) {
+	four := []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin"}
+	if got := dirs("darwin"); !slices.Equal(got, four) {
+		t.Errorf("on macOS: %q, want %q", got, four)
+	}
+	if got, want := dirs("linux"), append(four, "/run/current-system/sw/bin"); !slices.Equal(got, want) {
+		t.Errorf("on Linux: %q, want %q", got, want)
+	}
+	if !slices.Equal(Dirs, dirs(runtime.GOOS)) {
+		t.Errorf("Dirs = %q, which is not this system's", Dirs)
+	}
+}
+
 func TestEnvIsAPathOfTheSystemsDirectoriesAndALocale(t *testing.T) {
-	want := []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin", "LC_ALL=C"}
+	want := []string{"PATH=" + strings.Join(dirs(runtime.GOOS), ":"), "LC_ALL=C"}
 	if got := Env(); !slices.Equal(got, want) {
 		t.Fatalf("Env = %q, want %q", got, want)
 	}
