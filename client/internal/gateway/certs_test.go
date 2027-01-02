@@ -914,3 +914,48 @@ func TestOnlyKnownRefusalReasonsAreCarried(t *testing.T) {
 		})
 	}
 }
+
+// Only the one refusal says the app issues for none of the addresses it was
+// asked for: that status with that reason, wherever it stands in an error.
+func TestInvalidAddressIsOneRefusal(t *testing.T) {
+	refusal := &RefusedError{StatusCode: http.StatusUnprocessableEntity, Reason: "invalid_address"}
+	for _, err := range []error{refusal, fmt.Errorf("at boot: %w", refusal)} {
+		if !InvalidAddress(err) {
+			t.Errorf("%v is not read as it", err)
+		}
+	}
+	for _, err := range []error{
+		nil,
+		errors.New("invalid_address"),
+		&RefusedError{StatusCode: http.StatusUnprocessableEntity},
+		&RefusedError{StatusCode: http.StatusUnprocessableEntity, Reason: "no_addresses"},
+		&RefusedError{StatusCode: http.StatusBadRequest, Reason: "invalid_address"},
+	} {
+		if InvalidAddress(err) {
+			t.Errorf("%v is read as it", err)
+		}
+	}
+}
+
+// A leaf names, of the addresses it is asked about, those its certificate holds.
+func TestALeafNamesTheAddressesItHolds(t *testing.T) {
+	now := time.Now()
+	server, _ := endpoint(t, testSecret, func([]netip.Addr) issued {
+		return mint(t, "gentility-overlay.internal", testAddresses[:1], now, now.Add(time.Hour))
+	})
+	leaf, err := certs(t, server.URL, testSecret).Fetch(t.Context(), testAddresses)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := netip.MustParseAddr("fd06:6e7::ffff")
+	asked := []netip.Addr{other, testAddresses[0]}
+	if got := leaf.Named(asked); !slices.Equal(got, testAddresses[:1]) {
+		t.Errorf("names %v of %v, want %v", got, asked, testAddresses[:1])
+	}
+	if asked[0] != other || asked[1] != testAddresses[0] {
+		t.Errorf("the list it was asked about is %v now", asked)
+	}
+	if got := leaf.Named([]netip.Addr{other}); len(got) != 0 {
+		t.Errorf("names %v, want none", got)
+	}
+}

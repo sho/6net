@@ -3828,6 +3828,22 @@ boot the gateway restarts from it, and the three one-shot variables can be
 unset. A bind mount, or a volume created before this image existed, must be
 `chown 65534:65534` first.
 
+The gateway asks the control plane for its certificate before it serves, and
+names every overlay address it holds. Where the control plane answers that it
+knows none of them (`422 invalid_address`), the gateway reads its addresses
+again and asks again every five seconds, for as long as it takes. It logs the
+first refusal, a line every five minutes, and the certificate. Told to stop while
+it waits, it exits 75. Any other answer ends it with one of the exit codes below.
+Once it has a certificate, the gateway signs its own requests to the control
+plane with the lowest of its addresses that the certificate names.
+
+**Neither the inbound door (443 on the overlay) nor the lease port accepts a
+connection before the gateway holds its certificate**, however long it waits for
+one. A lease port that accepts says that the gateway has its certificate, not
+that it grants leases yet: until the gateway has applied its first config
+document it answers a lease request with a 503, and the request is to be tried
+again.
+
 Exit code 2 is fatal. It means a variable is missing or malformed, the
 control plane refused the boot-time certificate fetch with a 401 because the two
 do not hold the same `OVERLAY_INGRESS_SECRET`, or the volume is on a file

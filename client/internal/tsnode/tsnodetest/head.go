@@ -1,13 +1,16 @@
 package tsnodetest
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -205,6 +208,37 @@ func (h *Head) Address(t *testing.T) {
 		netmap, err := h.control.MapResponse(&tailcfg.MapRequest{NodeKey: node.Key})
 		if err != nil || netmap == nil {
 			t.Fatalf("the head has no netmap for its node: %v", err)
+		}
+		if !h.control.AddRawMapResponse(node.Key, netmap) {
+			t.Fatal("the node holds no poll for the head to answer")
+		}
+	}
+}
+
+// Give gives the head's first node these addresses in place of the ones it had,
+// and tells every other node the head holds that it has them. Each is told on
+// the poll it is holding.
+func (h *Head) Give(t *testing.T, addresses ...netip.Addr) {
+	t.Helper()
+	nodes := h.control.AllNodes()
+	if len(nodes) == 0 {
+		t.Fatal("the head has no node to give an address")
+	}
+	first := slices.MinFunc(nodes, func(a, b *tailcfg.Node) int { return cmp.Compare(a.ID, b.ID) }).ID
+	for _, node := range nodes {
+		netmap, err := h.control.MapResponse(&tailcfg.MapRequest{NodeKey: node.Key})
+		if err != nil || netmap == nil {
+			t.Fatalf("the head has no netmap for its node: %v", err)
+		}
+		for _, told := range append(netmap.Peers, netmap.Node) {
+			if told.ID != first {
+				continue
+			}
+			told.Addresses = nil
+			for _, address := range addresses {
+				told.Addresses = append(told.Addresses, netip.PrefixFrom(address, address.BitLen()))
+			}
+			told.AllowedIPs = told.Addresses
 		}
 		if !h.control.AddRawMapResponse(node.Key, netmap) {
 			t.Fatal("the node holds no poll for the head to answer")

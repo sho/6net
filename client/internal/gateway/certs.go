@@ -107,6 +107,13 @@ func (e *RefusedError) Error() string {
 	return fmt.Sprintf("gateway: the mothership refused to issue a certificate: %d %s", e.StatusCode, e.Reason)
 }
 
+// InvalidAddress says whether err is the app declining to issue for the
+// addresses it was asked for: 422 invalid_address, and nothing else.
+func InvalidAddress(err error) bool {
+	var refused *RefusedError
+	return errors.As(err, &refused) && refused.StatusCode == http.StatusUnprocessableEntity && refused.Reason == "invalid_address"
+}
+
 // Leaf is one issued certificate and the window it is good for.
 type Leaf struct {
 	Certificate tls.Certificate
@@ -141,12 +148,17 @@ func (l Leaf) renewAt() time.Time {
 // not worth a fetch: it is a SAN for a listener that no longer exists, and it
 // will go away at the next renewal anyway.
 func (l Leaf) covers(addresses []netip.Addr) bool {
+	return len(l.Named(addresses)) == len(addresses)
+}
+
+// Named is those of addresses that this leaf names, in their order.
+func (l Leaf) Named(addresses []netip.Addr) []netip.Addr {
 	if l.Certificate.Leaf == nil {
 		// readLeaf parses every certificate it installs, so this is
 		// unreachable. Answering "covered" is the safe unreachable branch: the
 		// alternative is a fetch every renewFloor, forever, over a question
 		// that cannot be asked.
-		return true
+		return addresses
 	}
 
 	named := make([]netip.Addr, 0, len(l.Certificate.Leaf.IPAddresses))
@@ -159,13 +171,9 @@ func (l Leaf) covers(addresses []netip.Addr) bool {
 		}
 	}
 
-	for _, address := range addresses {
-		if !slices.Contains(named, address.Unmap()) {
-			return false
-		}
-	}
-
-	return true
+	return slices.DeleteFunc(slices.Clone(addresses), func(address netip.Addr) bool {
+		return !slices.Contains(named, address.Unmap())
+	})
 }
 
 // Certs holds the gateway's current TLS leaf and knows how to get another.
@@ -298,9 +306,10 @@ func (c *Certs) Fetch(ctx context.Context, addresses []netip.Addr) (*Leaf, error
 // netmap flapping an address in and out costs a few requests and then one a
 // minute, rather than one per flap.
 //
-// It expects a leaf to have been fetched already: `connector gateway` fetches
-// once at boot and treats a refusal there as fatal, because a gateway with no
-// certificate serves nobody and saying so is more use than retrying quietly.
+// It expects a leaf to have been fetched already: 6net-gateway fetches one
+// before it serves, and ends on any refusal there but InvalidAddress, because a
+// gateway with no certificate serves nobody and saying so is more use than
+// retrying quietly.
 func (c *Certs) Run(ctx context.Context, addresses func(context.Context) ([]netip.Addr, error)) error {
 	var (
 		// Nothing is fetched before retry: it is set by a fetch that failed.
