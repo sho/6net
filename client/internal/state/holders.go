@@ -23,6 +23,9 @@ type LockHolder struct {
 	// Directory says that it is named for the directory itself, and not for the lock
 	// file alone. LockedBy alone answers it.
 	Directory bool
+	// Shared says that every lock it is named for is a shared one, which keeps out
+	// nobody that only asks (Unoccupied). LockedBy alone answers it.
+	Shared bool
 }
 
 // String is how a sentence names it.

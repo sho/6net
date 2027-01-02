@@ -48,6 +48,7 @@ type flockHeld struct {
 	pid          int
 	major, minor uint64
 	inode        uint64
+	shared       bool
 }
 
 // flocksHeld are the locks (flock) the system's lock table says are held, in
@@ -100,7 +101,7 @@ func flockLine(text string) (flockHeld, bool) {
 	if err != nil || n < 0 {
 		n = 0
 	}
-	return flockHeld{pid: n, major: major, minor: minor, inode: inode}, true
+	return flockHeld{pid: n, major: major, minor: minor, inode: inode, shared: fields[3] == "READ"}, true
 }
 
 // lockedBy is LockedBy on Linux.
@@ -132,10 +133,11 @@ func lockedBy(dir string) ([]LockHolder, error) {
 		}
 		if i := slices.IndexFunc(all, func(h LockHolder) bool { return h.PID == line.pid }); i >= 0 {
 			all[i].Directory = all[i].Directory || onDir
+			all[i].Shared = all[i].Shared && line.shared
 			continue
 		}
 		h := taker(line.pid)
-		h.Directory = onDir
+		h.Directory, h.Shared = onDir, line.shared
 		all = append(all, h)
 	}
 	return all, nil

@@ -205,3 +205,23 @@ func TestInstallMessagesUseProductName(t *testing.T) {
 		t.Fatalf("expected product-parameterized missing enrollment message, got: %v", err)
 	}
 }
+
+// The names are the ones an embedder switches on.
+func TestThePlanOfAnInstallIsToldToRootAlone(t *testing.T) {
+	r := &fakeRunner{}
+	opts := supervise.Options{GOOS: "linux", Root: t.TempDir(), StateDir: t.TempDir(), Euid: func() int { return 1000 }}
+	plan, err := supervise.PlanInstall(t.Context(), opts, r)
+	if !errors.Is(err, supervise.ErrPlanNeedsRoot) || plan.Way != "" || !plan.Interrupts() || len(r.ran) != 0 {
+		t.Errorf("PlanInstall = %+v, %v, after %q", plan, err, r.ran)
+	}
+	for got, want := range map[string]string{
+		string(supervise.InstallLeaves): "leaves", string(supervise.InstallRestarts): "restarts", string(supervise.InstallStops): "stops",
+		string(supervise.ReasonEnrollment): "enrollment", string(supervise.ReasonAccount): "account", string(supervise.ReasonUnit): "unit",
+		string(supervise.ReasonBinary): "binary", string(supervise.ReasonUnspawned): "unspawned",
+		string(supervise.ServiceUp): "up", string(supervise.ServiceDown): "down", string(supervise.ServiceUnknown): "unknown",
+	} {
+		if got != want {
+			t.Errorf("%q, want %q", got, want)
+		}
+	}
+}
