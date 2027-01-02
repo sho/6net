@@ -374,7 +374,9 @@ func (s *Store) AttachLeft() ([]string, error) {
 // TakeAttach is the daemon's: it takes the waiting handoff, if there is one,
 // and deletes it before returning what it held. A handoff is taken once.
 //
-// One that is not a private regular file of this account's is deleted unread.
+// One that is not a private regular file of this account's is deleted unread. What
+// cannot be deleted, as a directory with something in it, stays by the name it was
+// taken by, unread as well, and the error says so.
 func (s *Store) TakeAttach() (AttachRequest, bool, error) {
 	if err := s.writes("taking an enrolment left for the daemon"); err != nil {
 		return AttachRequest{}, false, err
@@ -393,7 +395,11 @@ func (s *Store) TakeAttach() (AttachRequest, bool, error) {
 		return AttachRequest{}, false, fmt.Errorf("inspecting the enrolment: %w", err)
 	}
 	if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&0o077 != 0 || int(stat.Uid) != os.Geteuid() {
-		return AttachRequest{}, false, errors.New("the enrolment left for the daemon was not a private file of this account's; it was deleted unread")
+		const not = "the enrolment left for the daemon was not a private file of this account's"
+		if err := os.Remove(taken); err != nil {
+			return AttachRequest{}, false, fmt.Errorf("%s; it was not read, and could not be deleted: %w", not, err)
+		}
+		return AttachRequest{}, false, errors.New(not + "; it was deleted unread")
 	}
 
 	var request AttachRequest

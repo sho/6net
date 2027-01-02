@@ -1552,7 +1552,8 @@ func TestDaemon_WhatItCannotTakeIsSaidOnce(t *testing.T) {
 	}
 }
 
-// A daemon that cannot tell whether a handoff waits does not say that none does.
+// A daemon that cannot tell whether a handoff waits does not say that none does, and
+// says why it cannot tell.
 func TestDaemon_WhatItCannotLookForIsNotGone(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads through a directory's mode")
@@ -1565,8 +1566,13 @@ func TestDaemon_WhatItCannotLookForIsNotGone(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Chmod(store.Dir, 0o700) })
-	if left := (Watcher{Store: store}).DiscardWaiting(); !slices.Equal(left, []string{"attach.json", ".attach.taken"}) {
+	var said strings.Builder
+	w := Watcher{Store: store, Log: func(format string, args ...any) { fmt.Fprintf(&said, format+"\n", args...) }}
+	if left := w.DiscardWaiting(); !slices.Equal(left, []string{"attach.json", ".attach.taken"}) {
 		t.Errorf("of a directory that cannot be listed it says that %v is there, want either name", left)
+	}
+	if !strings.Contains(said.String(), "attach: looking for an enrolment left for the daemon: ") {
+		t.Errorf("it said %q, want why it cannot tell", said.String())
 	}
 }
 
