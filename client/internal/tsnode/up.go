@@ -270,9 +270,12 @@ func forgetNetmap(dir string) error {
 // node before it has gone. Interface mode returns once what it did to the machine is
 // undone, however long that takes.
 //
-// A panic that passes through Up, as one of a function in opts, finds the engine
-// closed in the same way, and in interface mode what was done to the machine undone,
-// each waited for no longer than CloseLimit.
+// A panic that passes through Up, as one of a function in opts, reaches the caller as
+// it was. What there is of the engine is closed before that in the same way, and in
+// interface mode what was done to the machine is undone, each waited for no longer
+// than CloseLimit. A panic that comes while the engine is being made may leave
+// goroutines of it that nothing closes. And a panic does not say, as an error does
+// (AfterFailed), that an engine is still closing.
 func Up(ctx context.Context, opts Options) (*Node, error) {
 	quietLibrary()
 	node, err := up(ctx, opts)

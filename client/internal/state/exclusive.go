@@ -284,6 +284,9 @@ func Exclusive(dir string, fn func(*Store) error) error {
 // (tsnode.Node.AfterClose, and tsnode.AfterFailed for a join that failed). With nil
 // the directory is let go as fn returns. An fn that does not return, because it
 // panicked, has said it to the store as soon as it had the node (Store.LetGoAfter).
+// Until it has the node there is nothing to say it with: where the join itself is what
+// panics, the directory is let go as the panic passes, once the engine is down or the
+// join has waited for it as long as it does (tsnode.CloseLimit).
 //
 // Whoever wants the directory after fn has returned and before that finds it
 // held, and in this same program is told so (ErrHeldHere).

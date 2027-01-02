@@ -35,6 +35,17 @@ func giveUpOn(closeEngine func(), within time.Duration, say func(format string, 
 	return down
 }
 
+// CloseInPanic is Close for a caller that a panic is passing through. It waits no
+// longer than CloseLimit in interface mode as well: what panicked may hold a lock that
+// the closing needs.
+func (n *Node) CloseInPanic() {
+	if n.closeWithin > 0 {
+		n.Close()
+		return
+	}
+	giveUpOn(n.Close, CloseLimit, n.tell)
+}
+
 // stillClosing is the error of a join whose engine was not down when the join
 // ended. It reads, and is to errors.Is and errors.As, what the join ended with.
 type stillClosing struct {

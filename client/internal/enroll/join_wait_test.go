@@ -116,3 +116,36 @@ func TestAPanicThatPassesThroughAJoinFindsTheNodeClosed(t *testing.T) {
 	})
 	t.Fatalf("the join returned (%v)", err)
 }
+
+// It waits no longer than CloseLimit for that, also for a node with an interface,
+// whose Close waits for as long as it takes.
+func TestAPanicThatPassesThroughAJoinIsNotKeptByAnEngineThatDoesNotClose(t *testing.T) {
+	closing, ending := make(chan struct{}), make(chan struct{})
+	defer close(ending)
+	node := tsnode.SeamedPlaceless(tsnode.SeamedClosing(func() { close(closing); <-ending }, 0))
+	real := up
+	t.Cleanup(func() { up = real })
+	up = func(context.Context, tsnode.Options) (*tsnode.Node, error) { return node, nil }
+
+	through := make(chan any, 1)
+	go func() {
+		defer func() { through <- recover() }()
+		_, _, err := JoinOrWait(t.Context(), Env{StateDir: t.TempDir()}, nil, func(context.Context) bool {
+			panic("the caller's own")
+		})
+		t.Errorf("the join returned (%v)", err)
+	}()
+	select {
+	case got := <-through:
+		if got != "the caller's own" {
+			t.Errorf("what came through the join was %v, want the panic as it was", got)
+		}
+	case <-time.After(tsnode.CloseLimit + 20*time.Second):
+		t.Fatal("the panic never came through")
+	}
+	select {
+	case <-closing:
+	default:
+		t.Error("the node was not closed")
+	}
+}

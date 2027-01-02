@@ -228,8 +228,9 @@ func bring(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool
 // bringHeld is bring with the state directory held. A node it answers lets
 // the directory go when it is closed, after its engine is down (release). On
 // an error it is let go here, once the engine is down, whether or not the node
-// came up, and so it is where a panic passes, as one of logf, with the node closed
-// first.
+// came up, and so it is where a panic passes once the node has joined, as one of
+// logf, with the node closed first. A panic inside the join lets it go once the engine
+// is down or the join has waited for that as long as it does (tsnode.CloseLimit).
 func bringHeld(ctx context.Context, env enroll.Env, stored state.Node, enrolled bool, opts Options, logf func(string, ...any), readyTimeout time.Duration, release func()) (made *Node, _ JoinMetrics, reterr error) {
 	letGo := release
 	var tsNode *tsnode.Node
