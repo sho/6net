@@ -1628,8 +1628,8 @@ Nor is the service stopped where another program than the service is known to ha
 the state directory. Before `leave` removes the service, and before `logout` asks the
 account, each asks [who has the directory](#whether-another-program-has-the-state-directory).
 Where that is another program the command ends with 75 and names it: the service runs
-on, and nothing was withdrawn or removed, here or from the account. Stop that program
-and run the command again.
+on, and the command has withdrawn and removed nothing, here or from the account. Stop
+that program and run the command again.
 
 Where it is not known, the command goes on and finds out when it takes the directory,
 with the service gone by then. So it is on macOS, which has no table of locks to
@@ -4174,9 +4174,11 @@ lock while another program has it. So the answer goes by whom the table names.
 It takes no lock and changes nothing. The answer is a reading, and `nil` is no
 promise: a program may come for the directory right after, and the table does not show
 every holder. It leaves out one in another process namespace, one on another machine
-that shares the file system, and any at all on a file system that reports another
-device for a file than the one it is locked by, such as btrfs. A program that must be
-sure still has to take the directory.
+that shares the file system, any at all on a file system that reports another device
+for a file than the one it is locked by, such as btrfs, and, asked inside a container,
+a lock whose taker has ended and handed on what it opened. A program that only waits
+for the lock is not named either, and has it as soon as the service lets go. A program
+that must be sure still has to take the directory.
 
 ### An install that stages an enrollment
 

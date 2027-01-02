@@ -93,8 +93,10 @@ func aServiceRuns(t *testing.T) int {
 	mustDo(t, os.WriteFile(serviceProgram, text, 0o755))
 	var said bytes.Buffer
 	// With an interface, as root's daemon: its directory is then root's, and root's
-	// `leave` and `logout` are let into it.
-	install := supervise.Options{GOOS: "linux", StateDir: serviceDir, LogDir: serviceTop + "/log", BinaryPath: serviceProgram, Interface: true, Out: &said}
+	// `leave` and `logout` are let into it. The daemon brings up none, so the machine is
+	// not asked whether it can filter one.
+	install := supervise.Options{GOOS: "linux", StateDir: serviceDir, LogDir: serviceTop + "/log", BinaryPath: serviceProgram, Interface: true, Out: &said,
+		CheckIngress: func(string) error { return nil }}
 	if err := supervise.Install(t.Context(), install, supervise.Exec{Stderr: &said}); err != nil {
 		t.Fatalf("installing the service: %v\n%s", err, &said)
 	}

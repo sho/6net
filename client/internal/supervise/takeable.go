@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -56,6 +57,11 @@ func (o Options) takeable(ctx context.Context) error {
 		return fmt.Errorf("%w: %w", unknown("this system has no table of locks to read, and only taking the lock would tell"), errors.ErrUnsupported)
 	}
 	holders, err := o.locksOn(dir)
+	if slices.ContainsFunc(holders, func(h state.LockHolder) bool { return h.Ended }) {
+		// It may have ended since the table was read, and its lock gone with it. One that
+		// is named again handed on what it opened.
+		holders, err = o.locksOn(dir)
+	}
 	switch {
 	case errors.Is(err, state.ErrNoLockTable):
 		return unknown(err.Error())
@@ -140,6 +146,11 @@ func (o Options) ofTheService() func(state.LockHolder) (belonging, error) {
 			return mayBeTheServices, fmt.Errorf("systemd could not be asked for the service's process: %w", err)
 		case main == 0:
 			// The unit may have processes all the same, between two starts.
+			return o.ofService(unit, h)
+		}
+		if _, _, gone := o.kin(main); gone != nil && !h.Ended {
+			// The service's process ended after systemd named it, as one does that finds
+			// the directory taken.
 			return o.ofService(unit, h)
 		}
 		return o.belongs(unit, main, h.PID), errors.New("what it was started by, or its control group, cannot be read")

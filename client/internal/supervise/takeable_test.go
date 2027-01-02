@@ -175,6 +175,35 @@ func TestCheckTakeableSaysWhatItCouldNotAsk(t *testing.T) {
 	})
 }
 
+// A process that ended between the table and the look at it had the directory, and has it no
+// more.
+func TestCheckTakeableLooksAgainAtOneThatHasEnded(t *testing.T) {
+	for _, main := range []int{daemonPID, 0} {
+		opts, looks := takeableOptions(t, main, nil), 0
+		opts.look.locked = func(string) ([]state.LockHolder, error) {
+			if looks++; looks > 1 {
+				return nil, nil
+			}
+			return []state.LockHolder{{PID: 999, UID: -1, Directory: true, Ended: true}}, nil
+		}
+		takeableAs(t, CheckTakeable(t.Context(), opts), nil)
+	}
+}
+
+// The service's process ends after systemd named it, as one does that finds the directory
+// taken: who has it is another program all the same, or is in the service's group.
+func TestCheckTakeableOfAServiceWhoseProcessHasJustEnded(t *testing.T) {
+	const gone = 4299 // No process of takeableKin.
+	for holder, want := range map[state.LockHolder]error{
+		{PID: otherPID, Directory: true}:         state.ErrBusy,
+		{PID: groupPID, Directory: true}:         nil,
+		{PID: 998, Directory: true}:              ErrTakeableUnknown,
+		{PID: 999, Directory: true, Ended: true}: ErrTakeableUnknown,
+	} {
+		takeableAs(t, CheckTakeable(t.Context(), takeableOptions(t, gone, nil, holder)), want)
+	}
+}
+
 // Where systemd does not run the machine there is no service, and who is named is another.
 func TestCheckTakeableWithoutSystemd(t *testing.T) {
 	opts := takeableOptions(t, 0, nil, state.LockHolder{PID: groupPID})

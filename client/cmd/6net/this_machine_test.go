@@ -7,12 +7,14 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/sixnet"
 )
 
@@ -29,6 +31,10 @@ var (
 	realInstall = installService
 	realHost    = host
 )
+
+// daemonHolds is a file beside a state directory that has this program, as its daemon,
+// take the directory.
+const daemonHolds = "the-daemon-holds-it"
 
 // TestMain runs this package's tests on a machine that has no service
 // installed, whatever the machine they run on has.
@@ -50,10 +56,18 @@ func TestMain(m *testing.M) {
 	// This program as a daemon that systemd starts, for the tests that
 	// install a service on a machine that is nobody's: `<path> serve
 	// --state-dir <dir>`, as the unit says. It takes no lock, as a daemon
-	// by the ways a program runs a device took none at client/v0.3.3, and
-	// waits to be stopped. As `cleanup` it has nothing to clean.
+	// by the ways a program runs a device took none at client/v0.3.3, unless
+	// there is a file daemonHolds beside the directory, and waits to be
+	// stopped. As `cleanup` it has nothing to clean.
 	if len(os.Args) > 1 && (os.Args[1] == "serve" || os.Args[1] == "cleanup") {
 		if os.Args[1] == "serve" {
+			if at := slices.Index(os.Args, "--state-dir") + 1; at > 0 && at < len(os.Args) {
+				if _, err := os.Stat(filepath.Join(filepath.Dir(os.Args[at]), daemonHolds)); err == nil {
+					if _, err := state.Occupy(os.Args[at]); err != nil {
+						panic(err)
+					}
+				}
+			}
 			stop := make(chan os.Signal, 1)
 			signal.Notify(stop, syscall.SIGTERM)
 			select {

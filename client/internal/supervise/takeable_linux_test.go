@@ -75,6 +75,9 @@ func TestCheckTakeableOfALockThatIsNobodys(t *testing.T) {
 	takeableAs(t, CheckTakeable(t.Context(), opts), ErrTakeableUnknown, "cannot be read")
 	must(t, os.WriteFile(table, fmt.Appendf(nil, "1: FLOCK  ADVISORY  WRITE 0 %02x:%02x:%d 0 EOF\n", unix.Major(uint64(at.Dev)), unix.Minor(uint64(at.Dev)), at.Ino), 0o600))
 	takeableAs(t, CheckTakeable(t.Context(), opts), ErrTakeableUnknown, "does not say whose")
+	if opts.showsItHeld() {
+		t.Error("an install takes a lock that is nobody's for one that is held")
+	}
 }
 
 // Root asks about the service user's directory. That account has a daemon of the service
