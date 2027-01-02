@@ -2062,6 +2062,10 @@ directory for as long as the process runs.
 With an interface, `Run` takes the interface's lock before the directory's. Where a
 daemon has that one, this program's or another's, `Run` ends with
 `sixnet.ErrInterfaceBusy`, 75, and with neither of these.
+It lets the interface go as it ends where it was refused the directory. Where it had
+the directory it keeps the interface for its engine as it keeps the directory. A start
+with an interface that fails, and then panics as what it did is undone, keeps both
+until the process ends.
 
 Nothing tells an engine that will be down late from one that never will. One that
 never is keeps the directory until the process ends, and only a new process is
