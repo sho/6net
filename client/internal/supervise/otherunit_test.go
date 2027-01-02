@@ -287,8 +287,13 @@ func TestUninstallByWhatEachSystemdAnswers(t *testing.T) {
 		"kept elsewhere, read, and then that file gone": {then(keptAs("kept.service"), func(t *testing.T, _, aside string) {
 			must(t, os.Remove(filepath.Join(aside, "kept.service")))
 		}), [2]string{aside("kept.service"), own}, [2][]string{both, both}},
-		// 239 says of this one what it says of another unit that is gone, so its daemon is left.
+		// 239 says of these three what it says of another unit that is gone, so the daemon is left.
 		"kept elsewhere, read, and then a file": {file, [2]string{aside("kept.service"), own}, [2][]string{none, both}},
+		"kept elsewhere, read, and then by another name": {then(keptAs("kept.service"), func(t *testing.T, path, aside string) {
+			must(t, os.WriteFile(filepath.Join(aside, "again.service"), []byte("[Unit]\n"), 0o644))
+			replace(t, path, filepath.Join(aside, "again.service"))
+		}), [2]string{aside("kept.service"), own}, [2][]string{none, both}},
+		"kept elsewhere, read, and then a mask": {then(keptAs("kept.service"), linkTo(os.DevNull)), [2]string{aside("kept.service"), own}, [2][]string{none, both}},
 		"a link to nothing, read":               {linkTo("gone.service"), [2]string{"Id=" + ourName + "\nFragmentPath=\n", "Id=" + ourName + "\nFragmentPath=\n"}, [2][]string{both, both}},
 		"a mask, read":                          {linkTo(os.DevNull), [2]string{"Id=" + ourName + "\nFragmentPath=/dev/null\n", own}, [2][]string{both, both}},
 	} {

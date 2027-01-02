@@ -30,9 +30,9 @@ func TestRealSystemdUninstallOfEachKindOfPath(t *testing.T) {
 		// unit: the uninstall ends with an OtherUnitError. still: the daemon runs on.
 		unit, still bool
 		silent      bool
-		// either: systemd may have the name as the other unit's or as the service's, by its
-		// version, and the two above go by which.
-		either bool
+		// byID: systemd may have the name as the other unit's or as the service's, by its
+		// version, and the three above go by which it says before the uninstall.
+		byID bool
 		// gone: the other unit's file is, so that it cannot be enabled.
 		gone bool
 	}
@@ -78,7 +78,7 @@ func TestRealSystemdUninstallOfEachKindOfPath(t *testing.T) {
 			replace(t, path, otherName)
 			must(t, os.Remove(filepath.Join(filepath.Dir(path), otherName)))
 		}), unit: true, still: true, gone: true},
-		"a link to a file by an installed unit's name": {change: keep(otherName), reloaded: true, either: true},
+		"a link to a file by an installed unit's name": {change: keep(otherName), reloaded: true, byID: true},
 		"one that systemd has not read":                {change: keep(otherName), hooked: true},
 		"another unit, and no answer":                  {change: lead(otherName), reloaded: true, unit: true, still: true, silent: true},
 	} {
@@ -139,6 +139,18 @@ func TestRealSystemdUninstallOfEachKindOfPath(t *testing.T) {
 			if c.reloaded {
 				reload(t)
 			}
+			if c.byID {
+				out, err := exec.Command("systemctl", "show", "--property=Id", realUnit).Output()
+				must(t, err)
+				switch strings.TrimSpace(string(out)) {
+				case "Id=" + realUnit:
+					c.hooked = true
+				case "Id=" + otherName:
+					c.unit, c.still = true, true
+				default:
+					t.Fatalf("systemd has the service as %q", out)
+				}
+			}
 			if c.silent {
 				m.opts.Show = func(_ string, properties []string) (string, error) {
 					return strings.Join(properties, "=\n") + "=\n", nil
@@ -149,14 +161,10 @@ func TestRealSystemdUninstallOfEachKindOfPath(t *testing.T) {
 			t.Logf("%q: %v", runner.lines, err)
 
 			var other *OtherUnitError
-			if c.either {
-				c.unit = errors.As(err, &other)
-				c.hooked, c.still = !c.unit, c.unit && runs()
-			}
 			if c.unit {
 				if !errors.As(err, &other) || other.Unit != otherName || other.Unconfirmed != c.silent {
 					t.Errorf("Uninstall = %#v, want an OtherUnitError for %s, unconfirmed: %t", err, otherName, c.silent)
-				} else if c.still {
+				} else {
 					says(t, err, fmt.Sprint(pid), m.opts.StateDir)
 				}
 			} else if err != nil {
