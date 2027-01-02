@@ -282,13 +282,18 @@ func Exclusive(dir string, fn func(*Store) error) error {
 // still be running in the directory when fn returns. What fn answers beside its
 // error is given what lets the directory go, to call once the engine is down
 // (tsnode.Node.AfterClose, and tsnode.AfterFailed for a join that failed). With nil
-// the directory is let go as fn returns.
+// the directory is let go as fn returns. An fn that does not return, because it
+// panicked, has said it to the store as soon as it had the node (Store.LetGoAfter).
 //
 // Whoever wants the directory after fn has returned and before that finds it
 // held, and in this same program is told so (ErrHeldHere).
 func ExclusiveUntil(dir string, fn func(*Store) (after func(letGo func()), err error)) error {
 	return exclusiveUntil(dir, OpenFit, false, func(store *Store, _ *PassedOver) (func(func()), error) { return fn(store) })
 }
+
+// LetGoAfter says what the directory is let go with where the fn that ExclusiveUntil
+// gave the store to does not return. One that returns answers it.
+func (s *Store) LetGoAfter(after func(letGo func())) { s.after = after }
 
 // ExclusiveBeside is ExclusiveUntil for the daemon, which passes over a lock on
 // root's directory itself where the lock file decides and what has that lock is no
@@ -335,17 +340,23 @@ func exclusiveUntil(dir string, open func(string) (*os.File, error), beside bool
 		taken.release()
 		d.Close()
 	})
+	// The store is told what it holds, so that a lock asked of it (Lock)
+	// is the one it has and not a second try for the same file.
+	store := &Store{Dir: dir, held: d, taken: taken}
 	var after func(func())
+	returned := false
 	defer func() {
+		if !returned {
+			after = store.after
+		}
 		if after == nil {
 			letGo()
 			return
 		}
 		after(letGo)
 	}()
-	// The store is told what it holds, so that a lock asked of it (Lock)
-	// is the one it has and not a second try for the same file.
-	after, err = fn(&Store{Dir: dir, held: d, taken: taken}, taken.over)
+	after, err = fn(store, taken.over)
+	returned = true
 	return err
 }
 

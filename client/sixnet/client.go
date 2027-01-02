@@ -515,6 +515,7 @@ func (c Client) daemon(ctx context.Context, deps serve.Deps, said *bool) error {
 				after = func(letGo func()) { tsnode.AfterFailed(err, letGo) }
 			} else if session.Node != nil {
 				after = session.Node.AfterClose
+				store.LetGoAfter(after)
 			}
 			return session, err
 		}
