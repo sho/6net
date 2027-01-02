@@ -55,9 +55,11 @@ type answeringMachine struct {
 	refuses atomic.Bool
 	// revoked has it say that the device was revoked.
 	revoked atomic.Bool
-	// gone is a gateway whose every dial fails at once, for a daemon that has applied a
-	// document. Without it a dial to an address nobody has takes its whole time.
-	gone string
+	// gone are gateways whose every dial fails at once, for a daemon that has applied a
+	// document. Without it a dial to an address nobody has takes its whole time. With
+	// holds only the first dial of all does, and each one after it gets no answer.
+	gone  []string
+	holds bool
 
 	opened atomic.Int32
 	mu     sync.Mutex
@@ -179,11 +181,18 @@ func starting(t *testing.T, ctx context.Context, m *answeringMachine, with, at, 
 	deps.Join = func(context.Context, enroll.Env, func(context.Context) bool) (Session, error) {
 		return Session{Node: m.node, Addresses: m.own}, nil
 	}
-	if m.gone != "" {
+	if m.gone != nil {
+		var dials atomic.Int32
 		deps.Attend = func(ctx context.Context, opts Options, a Attendance) error {
 			return runDaemon(ctx, opts, a, deps.Log, func(gateway netip.AddrPort) dialFunc {
-				if gateway.Addr().String() == m.gone {
-					return func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("connection refused") }
+				if slices.Contains(m.gone, gateway.Addr().String()) {
+					return func(ctx context.Context, _, _ string) (net.Conn, error) {
+						if dials.Add(1) > 1 && m.holds {
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}
+						return nil, errors.New("connection refused")
+					}
 				}
 				return gatewayDial(m.node)(gateway)
 			}, reportTicks{})
@@ -464,7 +473,7 @@ func (m *answeringMachine) failover(t *testing.T, ctx context.Context, at, roots
 		t.Fatal(err)
 	}
 	g.publish(ep)
-	return g.failover(ctx, Attendance{Session: Session{Node: m.node}, Store: store, Identity: identity}, ready, revision, cause)
+	return g.failover(ctx, Attendance{Session: Session{Node: m.node}, Store: store, Identity: identity}, ready, revision, time.Now(), cause)
 }
 
 // Another gateway is looked for only where the network names the platform's, whether
@@ -514,7 +523,7 @@ func TestADaemonWhoseGatewayIsGoneGoesOnlyToTheOneTheNetworkNames(t *testing.T) 
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	m := answeringOne(t, ctx)
-	m.gone = nobodyAt
+	m.gone = []string{nobodyAt}
 	m.named(t, ctx, nobodyAt)
 	s := starting(t, ctx, m, identified, nobodyAt, m.gateway.CAPEM, 3)
 	for s.times("trying again") < 2 {
@@ -527,6 +536,46 @@ func TestADaemonWhoseGatewayIsGoneGoesOnlyToTheOneTheNetworkNames(t *testing.T) 
 	s.unchanged(t)
 	m.named(t, ctx, machineAt)
 	s.shows(t, ctx, "that it is live", live)
+}
+
+// A daemon whose gateway has failed it goes to another one as soon as the network first
+// names it, though the ask that is under way at its own would go on for half a minute and
+// the wait after that as long again. A map that names the same ones says nothing new.
+func TestADaemonAsksAtAGatewayAsSoonAsTheNetworkFirstNamesIt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	m := answeringOne(t, ctx)
+	// The lowest of the three, so the one that a failover goes to first otherwise.
+	const goneToo = "fd06:6e7:0:1::9"
+	m.gone, m.holds = []string{nobodyAt, goneToo}, true
+	m.named(t, ctx, nobodyAt)
+	s := starting(t, ctx, m, identified, nobodyAt, m.gateway.CAPEM, 3)
+	const first = "the network names 6net's gateway at "
+	said := func(what string) {
+		t.Helper()
+		for s.times(what) == 0 {
+			if ctx.Err() != nil {
+				t.Fatalf("the log never said %q", what)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	said("trying again")
+	m.named(t, ctx, goneToo, nobodyAt)
+	said(first + goneToo)
+	// The map is read more than once in this time, and names nothing new.
+	time.Sleep(6 * time.Second)
+	if n := s.times(first); n != 1 {
+		t.Errorf("the log said %d times that the network names a gateway now, want once", n)
+	}
+	m.silent(t)
+	m.named(t, ctx, goneToo, machineAt, nobodyAt)
+	began := time.Now()
+	s.shows(t, ctx, "that it is live", live)
+	if took := time.Since(began); took > 10*time.Second {
+		t.Errorf("the daemon was served %s after the network named a gateway that answers", took)
+	}
+	said(first + machineAt)
 }
 
 // unknownPeer is a gateway's refusal of a device that has no place behind it, as the
@@ -619,7 +668,7 @@ func TestAFailoverOfADeviceWithNoPlaceEndsWithTheFailureItBeganWith(t *testing.T
 	g.publish(ep)
 	began := errors.New("unreachable")
 	a := Attendance{Session: Session{Node: node}, Identity: state.Node{NodeID: "node-1", NodeCredential: "cred", LastRevision: state.NoRevision}}
-	if doc, err := g.failover(t.Context(), a, false, state.NoRevision, began); doc != nil || err != began {
+	if doc, err := g.failover(t.Context(), a, false, state.NoRevision, time.Now(), began); doc != nil || err != began {
 		t.Errorf("failover = %v, %v, want the failure it began with", doc, err)
 	}
 }

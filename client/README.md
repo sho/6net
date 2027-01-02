@@ -3808,8 +3808,9 @@ two organizations can get its config through the second. The port and the roots 
 the ones it has until a config names others.
 
 Where the network names no gateway, the device stays with the one it has. It tries
-that again, waiting longer each time up to a limit, and looks at the map each time it
-fails.
+that again, waiting longer each time up to a limit. Meanwhile it goes on looking at the
+map, which sends nothing, and asks at a gateway as soon as the map first names it. A
+gateway that it has asked already is asked again when its own is.
 
 ### When a device has no place in any organization
 

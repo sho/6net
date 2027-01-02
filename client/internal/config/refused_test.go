@@ -1,6 +1,8 @@
 package config
 
 import (
+	"context"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -12,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/sho/6net/client/internal/exitcodes"
 )
 
 // answering is a client whose gateway answers each ask with what it is given, and holds
@@ -81,6 +85,102 @@ func TestANodeIsRefusedFromTheRefusalUntilItIsServed(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The other gateways are asked at once where the node's own has failed it: in place of
+// the wait before the next ask, and in place of an ask that gets no answer.
+func TestTheOthersAreAskedInPlaceOfAWaitOrAnAsk(t *testing.T) {
+	c, give, asks := answering(t)
+	c.retry.base, c.MinPoll = time.Hour, time.Hour
+	failovers := make(chan error, 8)
+	c.Failover = func(_ context.Context, cause error) (*Document, error) {
+		failovers <- cause
+		return nil, cause
+	}
+	failedOver := func(what string) {
+		t.Helper()
+		select {
+		case cause := <-failovers:
+			if !UnknownPeer(cause) {
+				t.Fatalf("%s: the others were asked after %v, want the refusal", what, cause)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: the others were not asked", what)
+		}
+	}
+	give(http.StatusForbidden, "unknown_peer")
+	running(t, c)
+	next(t, asks, 5*time.Second, "the first ask")
+	failedOver("after the refusal")
+
+	waitFor(t, c.AskOthers, "the loop did not take it")
+	failedOver("in the wait")
+	none(t, asks, 50*time.Millisecond, "the node's own gateway was asked first")
+
+	// The next wait is an hour too. It ends for the others, and the ask after it is
+	// held by the gateway.
+	give(0, "")
+	c.mu.Lock()
+	c.early <- struct{}{}
+	c.mu.Unlock()
+	next(t, asks, 5*time.Second, "an ask that the gateway holds")
+	waitFor(t, c.AskOthers, "the loop did not take it")
+	failedOver("in an ask")
+}
+
+// Where the node's gateway has not failed it there is nothing to ask the others for.
+func TestTheOthersAreNotAskedOfANodeThatIsServed(t *testing.T) {
+	c, give, asks := answering(t)
+	c.retry.base, c.MinPoll = time.Millisecond, time.Millisecond
+	c.Failover = func(_ context.Context, cause error) (*Document, error) { return nil, cause }
+	if c.AskOthers() || !c.Failing().IsZero() {
+		t.Error("the others were to be asked before the node's gateway was")
+	}
+	give(http.StatusForbidden, "unknown_peer")
+	running(t, c)
+	waitFor(t, func() bool { return !c.Failing().IsZero() }, "the gateway did not fail")
+	began := c.Failing()
+	for len(asks) > 0 {
+		<-asks
+	}
+	next(t, asks, 5*time.Second, "another ask")
+	next(t, asks, 5*time.Second, "the ask after it, so that it has failed")
+	if got := c.Failing(); !got.Equal(began) {
+		t.Errorf("the gateway has failed the node since %v, and since %v an ask later", began, got)
+	}
+	give(http.StatusOK, "")
+	waitFor(t, c.Ready, "the node was not served")
+	give(0, "")
+	waitFor(t, func() bool { return c.Failing().IsZero() }, "a node that is served is still looking")
+	if c.AskOthers() {
+		t.Error("the others were to be asked of a node that is served")
+	}
+}
+
+// What a gateway has answered stands, though the others were to be asked meanwhile.
+func TestAnAnswerStandsWhenTheOthersAreToBeAsked(t *testing.T) {
+	revoked := exitcodes.Wrap(exitcodes.EnrollRefused, errors.New("revoked"))
+	for _, c := range []struct {
+		name string
+		doc  *Document
+		err  error
+	}{{name: "a document", doc: &Document{RendererVersion: RendererVersion, Revision: 7}}, {name: "the last word", err: revoked}} {
+		t.Run(c.name, func(t *testing.T) {
+			client, give, _ := answering(t)
+			give(http.StatusForbidden, "unknown_peer")
+			client.Failover = func(context.Context, error) (*Document, error) {
+				if !client.AskOthers() {
+					t.Error("the others were not to be asked")
+				}
+				return c.doc, c.err
+			}
+			applied := 0
+			_, err := client.once(t.Context(), func(*Document) error { applied++; return nil })
+			if !errors.Is(err, c.err) || (applied == 1) != (c.doc != nil) {
+				t.Errorf("the turn ended with %v and applied %d documents", err, applied)
+			}
+		})
 	}
 }
 

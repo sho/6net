@@ -141,7 +141,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 	}()
 	configs := config.New(base, a.Identity, a.Store, g)
 	configs.Failover = func(ctx context.Context, cause error) (*config.Document, error) {
-		return g.failover(ctx, a, configs.Ready(), configs.Revision(), cause)
+		return g.failover(ctx, a, configs.Ready(), configs.Revision(), configs.Failing(), cause)
 	}
 	configs.Log = func(format string, args ...any) { logf(format, args...) }
 	g.dropped = configs.Abandon
@@ -186,6 +186,9 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 		counted.After = func(time.Duration) <-chan time.Time { return ticks.traffic }
 	}
 	reporters.Go(func() { counted.Run(ctx) })
+
+	// Another gateway, when the network first names it while this one fails.
+	reporters.Go(func() { g.look(ctx, configs, a.Session.Node.NamedGateways, time.After, logf) })
 
 	// An enrolment the owner of the state directory left for this daemon, to
 	// give this device to a second tenant (internal/attach). The daemon
