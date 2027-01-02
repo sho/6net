@@ -18,7 +18,7 @@ import (
 
 // asked counts the questions this package's tests put to the machine they
 // run on about its installed service.
-var asked struct{ installed, supervises, uninstall, owner, cleanup atomic.Int64 }
+var asked struct{ installed, supervises, takeable, uninstall, owner, cleanup atomic.Int64 }
 
 // realMachine, realInstall and realHost are what TestMain put a machine of
 // nobody's in the place of. They are for a test on a machine that is thrown away,
@@ -71,6 +71,10 @@ func TestMain(m *testing.M) {
 		asked.supervises.Add(1)
 		return false, nil
 	}
+	thisMachine.takeable = func(context.Context, sixnet.Service) error {
+		asked.takeable.Add(1)
+		return errors.New("a test reached the machine's own lock table")
+	}
 	thisMachine.uninstall = func(context.Context, sixnet.Service) error {
 		asked.uninstall.Add(1)
 		return errors.New("a test reached the machine's own service to uninstall it")
@@ -106,7 +110,7 @@ func TestACommandAsksTheMachineInOnePlace(t *testing.T) {
 	if code := run(t.Context(), []string{"cleanup", "--interface", "--state-dir", t.TempDir()}, nil, &out, &out); code != 1 || asked.cleanup.Load() != cleanup+1 {
 		t.Errorf("cleanup = exit %d, and it was asked to clean up %d times: %s", code, asked.cleanup.Load()-cleanup, &out)
 	}
-	if deps := defaultAccountDeps(&out); deps.ServiceInstalled != nil || deps.ServiceSupervises != nil || deps.UninstallService != nil {
+	if deps := defaultAccountDeps(&out); deps.ServiceInstalled != nil || deps.ServiceSupervises != nil || deps.ServiceTakeable != nil || deps.UninstallService != nil {
 		t.Error("a person's command is handed a service, and does not ask thisMachine")
 	}
 }
