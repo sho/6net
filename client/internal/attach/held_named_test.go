@@ -54,7 +54,7 @@ func TestTheRefusalForAHeldDirectoryKeepsTheHolderTheTableNames(t *testing.T) {
 
 	for name, busy := range map[string]error{
 		"a directory whose lock file is held": exitcodes.Wrap(exitcodes.Temporary, state.ErrBusy),
-		"a holder the table does not name":    exitcodes.Wrap(exitcodes.Temporary, &state.HeldDirError{Dir: "/var/lib/6net"}),
+		"a holder the table does not name":    exitcodes.Wrap(exitcodes.Temporary, &state.HeldDirError{Dir: "/var/lib/6net", UID: -1}),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := noWatcher(busy); err != ErrNoWatcher {
