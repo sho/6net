@@ -158,6 +158,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 		HTTP:       g,
 		Status:     status(a, advertised, documents, logf),
 		Ready:      configs.Ready,
+		Refused:    configs.Refused,
 		Log:        func(format string, args ...any) { logf(format, args...) },
 		Beaten:     func(err error) { documents.beaten(err, time.Now()) },
 	}
@@ -166,7 +167,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 
 	// What this node's filter refused, and what it had no path for, once a
 	// minute (internal/refusal). Its own endpoint, not a heartbeat field.
-	refused := &refusal.Reporter{BaseURL: base, Credential: a.Identity.NodeCredential, HTTP: g, Log: logf}
+	refused := &refusal.Reporter{BaseURL: base, Credential: a.Identity.NodeCredential, HTTP: g, Log: logf, Refused: configs.Refused}
 	refused.Ticks, refused.Attempts = ticks.refusal, ticks.attempts
 	reporters.Go(func() { refused.Run(ctx) })
 
@@ -178,6 +179,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 		HTTP:       g,
 		Read:       a.Session.Node.PeerCounters,
 		Ready:      configs.Ready,
+		Refused:    configs.Refused,
 		Log:        logf,
 	}
 	if ticks.traffic != nil {

@@ -173,6 +173,10 @@ type Client struct {
 	asked     time.Time
 	give      context.CancelCauseFunc
 	abandoned time.Time
+
+	// refused is the gateway's refusal of this node for its place in an
+	// organization, until a gateway serves it.
+	refused error
 }
 
 // New builds a client for one node.
@@ -226,6 +230,31 @@ func (c *Client) Ready() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.ready
+}
+
+// Refused is the gateway's refusal of this node for its place in an organization
+// (unknown_peer, organization_closed, claim_expired), from the ask that got it until
+// a gateway serves the node. It is nil otherwise, and a failure that is no such
+// refusal does not change it.
+//
+// A refused node asks for its config and for nothing else: 6net refuses whatever
+// comes from its address alike, and the config is how it learns that it is served
+// again. So every report asks here before it sends.
+func (c *Client) Refused() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.refused
+}
+
+// noPlace says whether err is a gateway's refusal of this node for its place in one
+// organization.
+func noPlace(err error) bool { return UnknownPeer(err) || OrganizationClosed(err) || ClaimExpired(err) }
+
+// refuse notes a gateway's refusal of this node, and nil that one served it.
+func (c *Client) refuse(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.refused = err
 }
 
 // Revision is the config revision this node has applied, or state.NoRevision.
@@ -567,12 +596,19 @@ func (c *Client) once(ctx context.Context, apply func(*Document) error) (time.Du
 	}
 
 	var transport *url.Error
-	if c.Failover != nil && ctx.Err() == nil && (UnknownPeer(err) || OrganizationClosed(err) || ClaimExpired(err) || errors.As(err, &transport)) {
+	if noPlace(err) {
+		c.refuse(err)
+	}
+	if c.Failover != nil && ctx.Err() == nil && (noPlace(err) || errors.As(err, &transport)) {
 		doc, err = c.Failover(ctx, err)
 		if err == nil || errors.Is(err, ErrUnchanged) || errors.Is(err, ErrNotRendered) {
 			// Never refresh the previous organization's binding on a probe's 304.
 			c.full = true
 		}
+	}
+
+	if err == nil || errors.Is(err, ErrUnchanged) || errors.Is(err, ErrNotRendered) {
+		c.refuse(nil)
 	}
 
 	switch {

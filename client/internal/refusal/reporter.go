@@ -34,6 +34,9 @@ type Reporter struct {
 	BaseURL    string
 	Credential string
 	HTTP       overlayhttp.Client
+	// Refused is why 6net would take nothing from this node, or nil. Nothing is sent
+	// while it is not nil, and the counting goes on: config.Client.Refused.
+	Refused func() error
 
 	Attempts <-chan Attempt
 	Interval time.Duration
@@ -73,7 +76,9 @@ func (r *Reporter) Run(ctx context.Context) error {
 			pend.add(a, r.now())
 		case <-ticks:
 			r.forget(logged)
-			r.flush(ctx, pend)
+			if r.Refused == nil || r.Refused() == nil {
+				r.flush(ctx, pend)
+			}
 		}
 	}
 }

@@ -257,6 +257,7 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 		HTTP:       client,
 		Status:     heartbeat(node, say),
 		Ready:      configs.Ready,
+		Refused:    configs.Refused,
 		Log:        say,
 	}
 	wg.Go(func() { presence.Run(runCtx) })
@@ -267,6 +268,7 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 		HTTP:       client,
 		Read:       node.PeerCounters,
 		Ready:      configs.Ready,
+		Refused:    configs.Refused,
 		Log:        say,
 	}
 	wg.Go(func() { counted.Run(runCtx) })
@@ -486,6 +488,7 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 		HTTP:       client,
 		Status:     heartbeat(node, say),
 		Ready:      configs.Ready,
+		Refused:    configs.Refused,
 		Log:        say,
 	}
 	wg.Go(func() { presence.Run(runCtx) })
@@ -496,6 +499,7 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 		HTTP:       client,
 		Read:       node.PeerCounters,
 		Ready:      configs.Ready,
+		Refused:    configs.Refused,
 		Log:        say,
 	}
 	wg.Go(func() { counted.Run(runCtx) })

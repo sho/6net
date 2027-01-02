@@ -341,6 +341,7 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 		HTTP:       client,
 		Status:     heartbeat(node, say),
 		Ready:      configs.Ready,
+		Refused:    configs.Refused,
 		Log:        say,
 	}
 	go presence.Run(ctx)
@@ -354,6 +355,7 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 		Read:       node.PeerCounters,
 		After:      trafficAfter,
 		Ready:      configs.Ready,
+		Refused:    configs.Refused,
 		Log:        say,
 	}
 	go counted.Run(ctx)

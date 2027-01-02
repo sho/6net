@@ -379,6 +379,7 @@ func startNode(
 		HTTP:       client,
 		Status:     heartbeat(tsNode, logf),
 		Ready:      configs.Ready,
+		Refused:    configs.Refused,
 		Log:        logf,
 	}
 	go presence.Run(runCtx)

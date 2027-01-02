@@ -3132,7 +3132,9 @@ learns of a revocation in two ways, and either is enough: the config channel
 answers `401 node_revoked`, or the head answers a poll with `404 node not found`.
 An outage or a restart of the head or the gateway is neither, and is waited out.
 
-Nor is `403 unknown_peer` from the config channel. It says that 6net knows no place
+A device ends when the head, or control with `node_revoked`, says that it was
+revoked. A gateway's refusal alone does not end it. So `403 unknown_peer` from the
+config channel does not. It says that 6net knows no place
 at the address the device asked from, and it says the same of a device that was
 revoked as of one that was not: a place can have ended without the device being
 removed, and a control plane can have been brought back from an older copy. The
@@ -3143,9 +3145,11 @@ and the gateway's own node. The daemon asks
 [the other gateways the network names](#another-gateway) as well.
 
 What a refused device goes on asking for is its config, waiting longer each time up
-to a minute. One that was served since it started goes on sending its reports too.
-Each is answered with the same refusal, and the device is given nothing for it. A
-device that was revoked and cannot reach the head goes on like that until it can.
+to a minute. It asks for nothing else: it sends no report of itself, of its traffic or
+of what its rules refused, from the refusal until a gateway gives it its config again.
+What it counted meanwhile goes out then, as far as it is kept. Another failure, such as
+a gateway that cannot be reached, holds no report back. A device that was revoked and
+cannot be told so goes on asking until it can.
 The log says each refusal, and `6net status` says how long 6net has not been heard
 from where the daemon was served since it started.
 
@@ -3185,8 +3189,9 @@ leases", below).
   the control plane, or within a minute if that job was lost, and on the
   stack its connections were closed between 5.1 and 6 seconds after the
   claim's time; a path's expiry is recorded by a job that runs every minute.
-  A device that is removed stops within fifteen seconds, and its own
-  connections end with it. Other changes to a node's rules do not put a
+  A device that is removed stops within fifteen seconds where the head can tell
+  it ([above](#when-a-device-is-revoked)), and its own connections end with it.
+  Other changes to a node's rules do not put a
   close off, however many: with its rules changed every 10 to 300
   milliseconds, a node closed a connection between 4 and 5.2 seconds after
   the rule that admitted it went.

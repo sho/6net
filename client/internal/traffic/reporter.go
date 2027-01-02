@@ -55,6 +55,9 @@ type Reporter struct {
 	Read func(context.Context) ([]tsnode.PeerCounter, error)
 	// Ready gates sending, as it gates presence: config.Client.Ready.
 	Ready func() bool
+	// Refused is why 6net would take nothing from this node, or nil. Nothing is sent
+	// while it is not nil, and the sampling goes on: config.Client.Refused.
+	Refused func() error
 
 	// SampleTicks replaces the one-second ticker; After replaces time.After;
 	// Now replaces the clock. Tests drive all three by hand.
@@ -109,7 +112,7 @@ func (r *Reporter) Run(ctx context.Context) error {
 
 		case <-due:
 			due = nil
-			if r.Ready != nil && !r.Ready() {
+			if r.Ready != nil && !r.Ready() || r.Refused != nil && r.Refused() != nil {
 				due = r.after(readyPoll)
 				continue
 			}
