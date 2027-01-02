@@ -108,6 +108,25 @@ func TestAnInstallStopsNoDaemonBesideAnothersLock(t *testing.T) {
 	}
 }
 
+// A process that took the directory's lock and has ended may have been the service's
+// where the daemon is not seen to have the lock file alone. The install goes on then, and
+// asks the lock again with the service stopped.
+func TestAnEndedTakerMayBeTheServices(t *testing.T) {
+	m := changesBack(t)
+	m.opts.Holders = nil
+	m.opts.look.locked = func(string) ([]state.LockHolder, error) {
+		if wasRun(m.runner, m.c.stop) {
+			return nil, nil
+		}
+		return []state.LockHolder{{PID: daemonPID + 1, UID: -1, Directory: true, Ended: true}}, nil
+	}
+	m.opts.Kin = processes{daemonPID: {1, "/system.slice/" + keptOutUnit}}.kin
+	must(t, Install(t.Context(), m.opts, m.runner))
+	if !wasRun(m.runner, m.c.stop) {
+		t.Errorf("the service was not stopped: %q", m.runner.argv())
+	}
+}
+
 // Where the other has the directory by the time the service is stopped, nothing is given
 // either, and the service runs again as it did.
 func TestADirectoryIsNotGivenToTheServiceUserBesideAnothersLock(t *testing.T) {
