@@ -317,7 +317,9 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	// Not tailscaled's: only the overlay's own addresses, routes and resolver
 	// reach the machine, whatever the head names (overlayonly.go).
 	onInterface := &overlayRouter{Router: rtr, logf: logf, has: addressesOf(devName)}
-	rtr = onInterface
+	// Nor this: it keeps what the router refuses from the engine (keptrouter.go).
+	kept := &keptRouter{Router: onInterface}
+	rtr = kept
 	undo = append(undo, func() { rtr.Close() })
 
 	osDNS, err := dns.NewOSConfigurator(logf, sys.HealthTracker.Get(), bus, sys.PolicyClientOrDefault(), sys.ControlKnobs(), devName)
@@ -350,6 +352,12 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 		// router and dev, and the interface goes with dev.
 		return nil, fmt.Errorf("tsnode: the engine: %w", err)
 	}
+	// The engine owns the TUN, the router and the DNS configurator now, and
+	// its Close shuts them down: DNS down, router closed, TUN closed.
+	undo = append(undo[:engineAt], engine.Close)
+	if kept.refused != nil {
+		return nil, fmt.Errorf("tsnode: the engine: %w", kept.refused)
+	}
 	sys.Set(engine)
 	// Not tailscaled's: nothing but the overlay crosses the interface, in
 	// either direction (overlayonly.go). Before the backend starts, so before
@@ -357,9 +365,6 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	overlayOnly(sys.Tun.Get())
 	// The kernel routes; the netstack below routes nothing.
 	sys.NetstackRouter.Set(false)
-	// The engine owns the TUN, the router and the DNS configurator now, and
-	// its Close shuts them down: DNS down, router closed, TUN closed.
-	undo = append(undo[:engineAt], engine.Close)
 
 	// newNetstack: the service address's answerer, and nothing else. The
 	// local IPs are the kernel's, and there are no subnets.

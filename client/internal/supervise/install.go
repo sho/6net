@@ -356,8 +356,8 @@ func (o Options) found(place string) string {
 // overlay ingress filter cannot be installed, for a daemon that has yet to
 // join. That daemon would be refused its first join (tsnode.ErrNoIngressFilter)
 // and exit for good, in a log, after this command had said it was supervised.
-// So the install asks first, and refuses with nothing written and the
-// enrollment unspent. A daemon that already has its identity is not refused
+// So the install asks first, and refuses with nothing written and the head
+// not asked. A daemon that already has its identity is not refused
 // and neither is its install: both say the filter is missing.
 var ErrNoIngressFilter = errors.New("supervise: this system cannot keep overlay traffic to the overlay's own interface")
 
@@ -1186,7 +1186,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 					ErrNoIngressFilter, err, requireFilterFlag))
 			case identityErr != nil || opts.ReplaceIdentity:
 				return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
-					"%w: %v. Nothing was installed and the enrollment is unspent. "+
+					"%w: %v. Nothing was installed and the head was not asked. "+
 						"A node is not joined in interface mode while that check fails: mend what it names, "+
 						"or run the node in userspace mode, with `%s serve --userspace`, now and every time after",
 					ErrNoIngressFilter, err, name))

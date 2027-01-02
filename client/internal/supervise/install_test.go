@@ -2914,8 +2914,8 @@ func TestAUnitKnowsWhereTmpLeads(t *testing.T) {
 // Where the overlay ingress filter cannot be installed, an interface install
 // for a machine that has yet to join refuses before anything is written: the
 // daemon would be refused its first join and exit for good, after the install
-// had said it was supervised. The enrollment is left where it was, unspent,
-// and the refusal names the mode that works.
+// had said it was supervised. The enrollment is left as it was, and the
+// refusal names the mode that works.
 func TestInstallRefusesAnInterfaceDaemonThatWouldBeRefusedItsFirstJoin(t *testing.T) {
 	opts := options(t, "linux")
 	opts.Interface = true
@@ -2931,7 +2931,7 @@ func TestInstallRefusesAnInterfaceDaemonThatWouldBeRefusedItsFirstJoin(t *testin
 	if code, _ := exitcodes.Of(err); !errors.Is(err, ErrNoIngressFilter) || code != exitcodes.Usage {
 		t.Fatalf("Install = %v (exit %d), want ErrNoIngressFilter as a usage error", err, code)
 	}
-	for _, want := range []string{"invalid argument", "Nothing was installed", "unspent", "6net serve --userspace"} {
+	for _, want := range []string{"invalid argument", "Nothing was installed and the head was not asked", "6net serve --userspace"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal does not say %q: %v", want, err)
 		}
@@ -3233,7 +3233,7 @@ func TestInstallAllowedToStartWithoutTheFilter(t *testing.T) {
 	seedEnrollment(t, first.SourceStateDir)
 	first.CheckIngress = func(string) error { return errors.New("operation not permitted") }
 	err = Install(context.Background(), first, &fakeRunner{})
-	if code, _ := exitcodes.Of(err); !errors.Is(err, ErrNoIngressFilter) || code != exitcodes.Usage || !strings.Contains(err.Error(), "the enrollment is unspent") {
+	if code, _ := exitcodes.Of(err); !errors.Is(err, ErrNoIngressFilter) || code != exitcodes.Usage || !strings.Contains(err.Error(), "Nothing was installed and the head was not asked") {
 		t.Fatalf("a first join told to start without the filter: Install = %v (exit %d), want it refused all the same", err, code)
 	}
 
@@ -3351,7 +3351,7 @@ func TestInstallThatReplacesTheIdentityIsRefusedWithoutTheFilter(t *testing.T) {
 	opts.Interface, opts.ReplaceIdentity = true, true
 	opts.CheckIngress = func(string) error { return errors.New("operation not permitted") }
 	err := Install(context.Background(), opts, &fakeRunner{})
-	if code, _ := exitcodes.Of(err); !errors.Is(err, ErrNoIngressFilter) || code != exitcodes.Usage || !strings.Contains(err.Error(), "the enrollment is unspent") {
+	if code, _ := exitcodes.Of(err); !errors.Is(err, ErrNoIngressFilter) || code != exitcodes.Usage || !strings.Contains(err.Error(), "Nothing was installed and the head was not asked") {
 		t.Fatalf("Install = %v (exit %d), want it refused", err, code)
 	}
 	if kept, err := store.LoadNode(); err != nil || kept.NodeID != node.NodeID {
