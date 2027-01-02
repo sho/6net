@@ -675,13 +675,19 @@ func TestReleaseSaysWhatAnUninstallThatFailedHadDone(t *testing.T) {
 		if !uninstalled || !errors.Is(err, fails) {
 			t.Fatalf("another unit was at the service's name: uninstalled %t, %v", uninstalled, err)
 		}
-		for _, want := range []string{"another.service", "left as it was", "Nothing was withdrawn", "identity was kept", "run leave again"} {
+		for _, want := range []string{"another.service", "left as it was", "Nothing was withdrawn", "identity was kept, with its key", "still on 6net", "See that no daemon runs on the state directory"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("it does not say %q: %v", want, err)
 			}
 		}
 		if strings.Contains(err.Error(), "stopped and removed") {
 			t.Errorf("it says that the service was stopped: %v", err)
+		}
+		// What comes next is for the program that asked.
+		for _, command := range []string{" again", "run leave"} {
+			if strings.Contains(err.Error(), command) {
+				t.Errorf("it says %q: %v", command, err)
+			}
 		}
 	}
 

@@ -345,8 +345,8 @@ func Release(ctx context.Context, d *Departure, service Supervisor, out io.Write
 				// Another service's, and not this one's, was at the service's
 				// name: nothing says that the daemon is gone.
 				return true, fmt.Errorf("%w.\n"+
-					"Nothing was withdrawn. This machine's identity was kept, and it is still on 6net.\n"+
-					"See that no daemon runs on the state directory, then run leave again: it withdraws the machine and deletes its key", err)
+					"Nothing was withdrawn. This machine's identity was kept, with its key, and it is still on 6net.\n"+
+					"See that no daemon runs on the state directory: the machine cannot be withdrawn while one does", err)
 			}
 			return true, Unfinished(err)
 		}
