@@ -76,7 +76,7 @@ func TestTheHolderOfAHeldDirectoryIsNamedFromTheLockTable(t *testing.T) {
 			if c.says != "" && !strings.Contains(said, c.says) {
 				t.Errorf("the sentence does not say %q:\n%s", c.says, said)
 			}
-			if c.says == "" && (strings.Contains(said, "process") || strings.Contains(said, "lock table")) {
+			if c.says == "" && strings.Contains(said, "names process") {
 				t.Errorf("the sentence names a holder the table did not:\n%s", said)
 			}
 			if !strings.Contains(said, "is locked while its lock file") {

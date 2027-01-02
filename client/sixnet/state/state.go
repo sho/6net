@@ -79,9 +79,11 @@ type (
 	// exitcodes.Temporary like any held directory; its own text says which
 	// case this is, and names the process the system's lock table gives as
 	// the one that took the directory's lock, where it gives one (PID,
-	// Command; Linux). That process may have handed the directory on and
+	// Command, UID; Linux). That process may have handed the directory on and
 	// ended, so it is a place to look and not a holder. Command has the
-	// terminal's controls taken out of it.
+	// terminal's controls taken out of it. UID is -1 where it is not known. To
+	// root on Linux a holder that can be no 6net is passed over instead, where
+	// the lock file decides for the directory (the client's README).
 	HeldDirError = internal.HeldDirError
 	// LockFileError is a state directory whose lock file is not one 6net
 	// made: a link, something that is not a regular file, a file its group

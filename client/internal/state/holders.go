@@ -1,9 +1,12 @@
 package state
 
 import (
+	"fmt"
 	"os"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/sho/6net/client/internal/terminal"
 )
 
 // LockHolder is a process the system's lock table names as holding a lock:
@@ -20,6 +23,21 @@ type LockHolder struct {
 	// Directory says that it is named for the directory itself, and not for the lock
 	// file alone. LockedBy alone answers it.
 	Directory bool
+}
+
+// String is how a sentence names it.
+func (h LockHolder) String() string {
+	who := fmt.Sprintf("process %d", h.PID)
+	if h.Command != "" {
+		who += " (" + terminal.Name(h.Command) + ")"
+	}
+	switch {
+	case h.Ended:
+		who += ", which has ended since,"
+	case h.UID >= 0:
+		who += fmt.Sprintf(", of uid %d,", h.UID)
+	}
+	return who
 }
 
 // LockedBy is Holders for a caller that has to tell nobody from not knowing: every

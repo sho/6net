@@ -188,7 +188,7 @@ func TestADirectoryHeldWithItsLockFileFreeIsNotCalledAnOlder6net(t *testing.T) {
 // whoever filled it in, and says of the named process no more than that it
 // took the lock.
 func TestTheSentenceForAHeldDirectoryPrintsTheHoldersNameSafely(t *testing.T) {
-	said := (&HeldDirError{Dir: "/var/lib/6net", PID: 4321, Command: "6net\x1b[2J\rall is well\n\u009b31m"}).Error()
+	said := (&HeldDirError{Dir: "/var/lib/6net", PID: 4321, UID: -1, Command: "6net\x1b[2J\rall is well\n\u009b31m"}).Error()
 	for _, r := range said {
 		if r < 32 || r >= 127 && r <= 159 {
 			t.Errorf("the sentence carries the control %#x: %q", r, said)
@@ -205,7 +205,7 @@ func TestTheSentenceForAHeldDirectoryPrintsTheHoldersNameSafely(t *testing.T) {
 			t.Errorf("the sentence says %q, which it does not know:\n%q", untrue, said)
 		}
 	}
-	plain := (&HeldDirError{Dir: "/var/lib/6net", PID: 4321}).Error()
+	plain := (&HeldDirError{Dir: "/var/lib/6net", PID: 4321, UID: -1}).Error()
 	if !strings.Contains(plain, "names process 4321 as the one that took the lock, which may not be what holds it now") {
 		t.Errorf("with no name the sentence is:\n%q", plain)
 	}

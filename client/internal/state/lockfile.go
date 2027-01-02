@@ -9,7 +9,6 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/sho/6net/client/internal/exitcodes"
-	"github.com/sho/6net/client/internal/terminal"
 )
 
 // lockFile is the file in a state directory whose lock is the directory's.
@@ -22,10 +21,9 @@ import (
 // running. A file made owner-only is opened by its owner and by root and by
 // nobody else at any time in its life, so nobody else can hold its lock.
 //
-// Every program before this one locks the directory and knows no file. So
-// this one takes both, and needs both: the file first and then the directory
-// (take). A later release, when no program from before this one is still
-// run, takes the file alone, and the hole is closed then.
+// A 6net that knows no lock file locks the directory alone. So this one takes
+// both, the file first and then the directory (take), and needs both, but where
+// the file decides (decides, passOver).
 //
 // `leave`, `logout` and a discard keep the file: it holds nothing, and a
 // program that is holding its lock must go on holding the same file.
@@ -74,16 +72,22 @@ type HeldDirError struct {
 	// program's by now, so the name is a place to look and not a holder.
 	PID     int
 	Command string
+	// UID is the account that process was started by, and -1 where that is not
+	// known.
+	UID int
+
+	// decides says that the lock file decides for the directory (decides), and
+	// that the one who has the directory's lock is not passed over.
+	decides bool
 }
 
 func (e *HeldDirError) Error() string {
 	who := ""
 	switch {
-	case e.PID != 0 && e.Command != "":
-		// Taken out again here, for a name that was not read by holderOf.
-		who = fmt.Sprintf(" The system's lock table names process %d (%s) as the one that took the lock, which may not be what holds it now.", e.PID, terminal.Text(e.Command))
 	case e.PID != 0:
-		who = fmt.Sprintf(" The system's lock table names process %d as the one that took the lock, which may not be what holds it now.", e.PID)
+		who = fmt.Sprintf(" The system's lock table names %s as the one that took the lock, which may not be what holds it now.", LockHolder{PID: e.PID, UID: e.UID, Command: e.Command})
+	case e.decides:
+		who = " The system's lock table names no process for it, so whether it is an older 6net is not known."
 	}
 	return fmt.Sprintf("the state directory %s is locked while its lock file (%s) is free, and a current 6net holds that file first. "+
 		"What holds the directory is a 6net from before the lock was a file, a current 6net whose lock file was removed while it ran, or another program that has the directory open and has locked it.%s Stop whatever holds the directory, and run this again",
@@ -99,6 +103,8 @@ func (e *HeldDirError) Is(target error) bool { return target == ErrBusy }
 type held struct {
 	dir  *os.File
 	file *os.File
+	// over is the directory's own lock, where that was passed over.
+	over *PassedOver
 }
 
 // release lets the lock go, in the reverse of the order it was taken in: the
@@ -109,6 +115,10 @@ type held struct {
 func (h *held) release() {
 	if h == nil {
 		return
+	}
+	if h.over != nil {
+		h.over.end()
+		h.over = nil
 	}
 	if h.dir != nil {
 		for flock(int(h.dir.Fd()), unix.LOCK_UN) == unix.EINTR {
@@ -148,11 +158,17 @@ func (h *held) release() {
 // not write in), it asks the directory alone, since nothing that could make
 // the file there has made it.
 //
-// A directory held while the file is free is a HeldDirError. A file that is
-// not one this program made is a LockFileError.
+// A directory held while the file is free is a HeldDirError, but where the file
+// decides and what holds the directory is no 6net (passOver): there this program
+// has the file and tries on for the directory. A file this take has just made
+// decides nothing. Where it was removed from under a program that passed the
+// directory over, that program runs on, and nothing tells it from any other. So the
+// file is removed again there, and the next take finds none either.
+//
+// A file that is not one this program made is a LockFileError.
 func take(d *os.File, how int) (*held, error) {
 	for tries := 0; ; tries++ {
-		f, err := openLockFile(d, how == unix.LOCK_EX)
+		f, made, err := openLockFile(d, how == unix.LOCK_EX)
 		if err != nil {
 			if how == unix.LOCK_SH && cannotMake(err) {
 				// Nothing made, and nothing that can be made: the directory
@@ -179,15 +195,28 @@ func take(d *os.File, how int) (*held, error) {
 			}
 			return nil, fmt.Errorf("the state directory's lock file, %s, is being replaced as fast as it is opened", filepath.Join(d.Name(), lockFile))
 		}
-		if err := lock(d, how); err != nil {
-			f.Close()
-			if errors.Is(err, ErrBusy) {
-				pid, command := holderOf(d)
-				return nil, exitcodes.Wrap(exitcodes.Temporary, &HeldDirError{Dir: d.Name(), PID: pid, Command: command})
+		took := &held{dir: d, file: f}
+		err = lock(d, how)
+		switch {
+		case !errors.Is(err, ErrBusy):
+		case !decides(d, f):
+			who := holderOf(d)
+			err = exitcodes.Wrap(exitcodes.Temporary, &HeldDirError{Dir: d.Name(), PID: who.PID, UID: who.UID, Command: who.Command})
+		case made:
+			// While it is locked: whoever has opened it meanwhile finds that the
+			// name leads to it no more.
+			if sameFileAt(d, f) {
+				unix.Unlinkat(int(d.Fd()), lockFile, 0)
 			}
+			err = heldBy(d, holderOf(d))
+		default:
+			took.over, err = passOver(d, how)
+		}
+		if err != nil {
+			f.Close()
 			return nil, err
 		}
-		return &held{dir: d, file: f}, nil
+		return took, nil
 	}
 }
 
@@ -236,13 +265,13 @@ func (e *makeError) Is(target error) bool { return target == errCannotMake }
 // file. So is one that is there and that this program may not open at all.
 // Who may open the file is decided by its owner and mode, so how many names
 // it has is not asked. Nothing is changed in a file that was found: it is
-// not this program's to mend.
-func openLockFile(d *os.File, exclusive bool) (*os.File, error) {
+// not this program's to mend. made says that it made the file.
+func openLockFile(d *os.File, exclusive bool) (_ *os.File, made bool, _ error) {
 	dirfd := int(d.Fd())
 	path := filepath.Join(d.Name(), lockFile)
 	var dir unix.Stat_t
 	if err := unix.Fstat(dirfd, &dir); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	access := unix.O_RDONLY
 	if exclusive {
@@ -258,7 +287,7 @@ func openLockFile(d *os.File, exclusive bool) (*os.File, error) {
 			// it. It is read, as it was before it was opened for writing.
 			fd, err = openat(dirfd, lockFile, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK)
 		}
-		made := false
+		made = false
 		if err == unix.ENOENT {
 			fd, err = makeAt(dirfd, lockFile, access|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW)
 			if err == unix.EEXIST && tries < 3 {
@@ -266,7 +295,7 @@ func openLockFile(d *os.File, exclusive bool) (*os.File, error) {
 				continue
 			}
 			if err != nil {
-				return nil, &makeError{path: path, err: err}
+				return nil, false, &makeError{path: path, err: err}
 			}
 			made = true
 		}
@@ -292,23 +321,23 @@ func openLockFile(d *os.File, exclusive bool) (*os.File, error) {
 					}
 				}
 				if why != "" {
-					return nil, exitcodes.Wrap(exitcodes.Usage, &LockFileError{Path: path, Why: why})
+					return nil, false, exitcodes.Wrap(exitcodes.Usage, &LockFileError{Path: path, Why: why})
 				}
 			}
-			return nil, fmt.Errorf("opening the state directory's lock file, %s: %w", path, err)
+			return nil, false, fmt.Errorf("opening the state directory's lock file, %s: %w", path, err)
 		}
 		f := os.NewFile(uintptr(fd), d.Name())
 		if made {
 			if err := madeOurs(f, &dir); err != nil {
 				f.Close()
 				unix.Unlinkat(dirfd, lockFile, 0)
-				return nil, &makeError{path: path, err: err}
+				return nil, false, &makeError{path: path, err: err}
 			}
 		}
 		var st unix.Stat_t
 		if err := unix.Fstat(fd, &st); err != nil {
 			f.Close()
-			return nil, err
+			return nil, false, err
 		}
 		why := ""
 		switch {
@@ -321,9 +350,9 @@ func openLockFile(d *os.File, exclusive bool) (*os.File, error) {
 		}
 		if why != "" {
 			f.Close()
-			return nil, exitcodes.Wrap(exitcodes.Usage, &LockFileError{Path: path, Why: why})
+			return nil, false, exitcodes.Wrap(exitcodes.Usage, &LockFileError{Path: path, Why: why})
 		}
-		return f, nil
+		return f, made, nil
 	}
 }
 

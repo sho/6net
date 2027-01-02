@@ -2,9 +2,7 @@ package state
 
 import (
 	"bufio"
-	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -24,7 +22,7 @@ var (
 )
 
 // holderOf is the process the system's lock table says holds a lock (flock)
-// on the open directory d, and its name; 0 and "" when the table names none.
+// on the open directory d, and the zero one with no account when the table names none.
 //
 // It names none for a holder in another process namespace, which the table
 // leaves out for a reader outside it; for a lock held from another machine
@@ -37,11 +35,11 @@ var (
 // What is named is who the table says took the lock. A program that took it
 // and handed the open directory to another, and ended, is still the one
 // named. So the name is said as the table's, and nothing is done to it.
-func holderOf(d *os.File) (pid int, command string) {
+func holderOf(d *os.File) LockHolder {
 	if all := holdersOf(d); len(all) > 0 {
-		return all[0].PID, all[0].Command
+		return all[0]
 	}
-	return 0, ""
+	return LockHolder{UID: -1}
 }
 
 // flockHeld is one line of the system's lock table that says a lock (flock)
@@ -56,10 +54,11 @@ type flockHeld struct {
 // the table's order, and those that were read where it cannot be read to its end.
 func flocksHeld() []flockHeld {
 	all, _ := readFlocks()
-	return all
+	return slices.DeleteFunc(all, func(l flockHeld) bool { return l.pid == 0 })
 }
 
-// readFlocks is flocksHeld with the error of a table that was not read whole.
+// readFlocks is flocksHeld with the error of a table that was not read whole, and
+// with the locks of which it does not say who took them, as process 0.
 func readFlocks() ([]flockHeld, error) {
 	f, err := os.Open(procLocks)
 	if err != nil {
@@ -88,8 +87,8 @@ func readFlocks() ([]flockHeld, error) {
 			continue
 		}
 		n, err := strconv.Atoi(fields[4])
-		if err != nil || n <= 0 {
-			continue
+		if err != nil || n < 0 {
+			n = 0
 		}
 		all = append(all, flockHeld{pid: n, major: major, minor: minor, inode: inode})
 	}
@@ -120,7 +119,7 @@ func lockedBy(dir string) ([]LockHolder, error) {
 	var all []LockHolder
 	for _, line := range lines {
 		onDir := line.on(&d)
-		if !onDir && !(hasFile && line.on(&file)) {
+		if line.pid == 0 || !onDir && !(hasFile && line.on(&file)) {
 			continue
 		}
 		if i := slices.IndexFunc(all, func(h LockHolder) bool { return h.PID == line.pid }); i >= 0 {
@@ -139,7 +138,7 @@ func taker(pid int) LockHolder {
 	h := LockHolder{PID: pid, UID: -1}
 	of := filepath.Join(procDir, strconv.Itoa(pid))
 	status, err := os.ReadFile(filepath.Join(of, "status"))
-	h.Ended = errors.Is(err, fs.ErrNotExist)
+	h.Ended = gone(err)
 	for _, said := range strings.Split(string(status), "\n") {
 		// Uid: the real one, the effective, the saved and the file system's.
 		if fields := strings.Fields(said); len(fields) > 1 && fields[0] == "Uid:" {

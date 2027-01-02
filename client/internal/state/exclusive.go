@@ -383,16 +383,18 @@ func Occupy(dir string) (release func(), err error) {
 // ErrReplaced once the name leads anywhere else. It is of no use after the
 // release, which closes the directory.
 func OccupyNamed(dir string) (held *Store, release func(), err error) {
-	d, release, err := occupy(dir, unix.O_NOFOLLOW, nil)
+	taken, release, err := occupy(dir, unix.O_NOFOLLOW, nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	return Opened(d, dir), release, nil
+	store := Opened(taken.dir, dir)
+	store.taken = taken
+	return store, release, nil
 }
 
 // occupy is both. flags are O_NOFOLLOW, or none to follow a link. fit, where
 // there is one, refuses the open directory before its lock is taken.
-func occupy(dir string, flags int, fit func(*os.File) error) (held *os.File, release func(), err error) {
+func occupy(dir string, flags int, fit func(*os.File) error) (taken *held, release func(), err error) {
 	if dir == "" {
 		return nil, nil, errors.New("no state directory was given")
 	}
@@ -420,12 +422,12 @@ func occupy(dir string, flags int, fit func(*os.File) error) (held *os.File, rel
 		d.Close()
 		return nil, nil, err
 	}
-	taken, err := take(d, unix.LOCK_EX)
+	taken, err = take(d, unix.LOCK_EX)
 	if err != nil {
 		d.Close()
 		return nil, nil, which.holder(err)
 	}
-	return d, which.occupy(func() {
+	return taken, which.occupy(func() {
 		taken.release()
 		d.Close()
 	}), nil
