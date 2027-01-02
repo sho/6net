@@ -613,9 +613,7 @@ func TestAChangeThatIsRefusedStartsTheServiceByTheUnitItHad(t *testing.T) {
 			m.runner.letGo = func() { letGo(); belongs(person, filepath.Join(m.opts.StateDir, "node.json")) }
 		}},
 		"a lock file with a second name, as root takes it": {want: ErrUntrustedDirectory, how: func(t *testing.T, m *changing, _ func()) {
-			at := filepath.Join(m.opts.StateDir, ".watch.lock")
-			must(t, os.WriteFile(at, nil, 0o600))
-			belongs(m.from, at)
+			at := filepath.Join(m.opts.StateDir, state.LockFile)
 			m.opts.handing = func(context.Context, Runner, string, string) error {
 				must(t, os.Link(at, filepath.Join(filepath.Dir(m.opts.StateDir), "second")))
 				return nil
@@ -761,6 +759,19 @@ func TestAServiceIsNotStartedOnADirectoryThatCouldNotBeGivenBack(t *testing.T) {
 	m.runner.wants(t, m.c.stop)
 }
 
+// cannotBeRemoved makes path what only root removes, and answers what mends it.
+func cannotBeRemoved(t *testing.T, path string, uid uint32) (mend func()) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root removes whatever it likes")
+	}
+	must(t, os.MkdirAll(filepath.Join(path, "in it"), 0o700))
+	belongs(uid, filepath.Join(path, "in it"), path)
+	must(t, os.Chmod(path, 0))
+	t.Cleanup(func() { os.Chmod(path, 0o700) })
+	return func() { must(t, os.Chmod(path, 0o700)) }
+}
+
 // From where something in the directory is given on, a failure leaves the
 // service stopped and says to run install again, which goes on from there.
 func TestAChangeThatFailsPartWayIsFinishedByTheNextInstall(t *testing.T) {
@@ -778,12 +789,17 @@ func TestAChangeThatFailsPartWayIsFinishedByTheNextInstall(t *testing.T) {
 	}
 	for name, how := range map[string]func(*testing.T, *changing) (mend func()){
 		"something in it cannot be given": func(t *testing.T, m *changing) func() {
-			lock := filepath.Join(m.opts.StateDir, ".watch.lock")
-			must(t, os.WriteFile(lock, nil, 0o600))
-			belongs(m.from, lock)
+			some := filepath.Join(m.opts.StateDir, state.TSNetDir)
+			if m.opts.ReplaceIdentity { // The engine's directory is gone by then.
+				if some = filepath.Join(m.opts.StateDir, ".watch.lock"); m.to == 0 {
+					return cannotBeRemoved(t, some, m.from)
+				}
+				must(t, os.WriteFile(some, nil, 0o600))
+				belongs(m.from, some)
+			}
 			give := m.opts.look.give
 			m.opts.look.give = func(f *os.File, uid, gid int) error {
-				if f.Name() == lock {
+				if f.Name() == some {
 					return broken
 				}
 				return give(f, uid, gid)

@@ -50,7 +50,7 @@ func (l *leases) close() {
 func (o Options) unleased(ctx context.Context, dir *os.File, l *leases, late bool) error {
 	var names []string
 	for _, name := range state.Names() {
-		if treatments[name] != removed {
+		if does := treatments[name]; does != removed && does != unsaid {
 			names = append(names, name)
 		}
 	}

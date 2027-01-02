@@ -126,8 +126,11 @@ func TestRealSystemdInstallStopsTheDaemonBeforeItsDirectoryIsGiven(t *testing.T)
 						gave = true
 						must(t, os.Remove(witness))
 						if c.refused && (!c.staged || root) {
-							lock := filepath.Join(m.dir, ".watch.lock")
-							must(t, os.WriteFile(lock, nil, 0o600))
+							lock := filepath.Join(m.dir, lockFile)
+							if !root {
+								lock = filepath.Join(m.dir, ".watch.lock")
+								must(t, os.WriteFile(lock, nil, 0o600))
+							}
 							must(t, os.Link(lock, second))
 						}
 					case line == "systemctl daemon-reload" || line == m.c.start:

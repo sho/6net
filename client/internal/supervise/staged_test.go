@@ -246,11 +246,10 @@ func emptyLockFile(t *testing.T, dir, when string) {
 	}
 }
 
-// What an install leaves of the lock file. One that is refused before
-// anything is written has still asked whether the directory is free, and
-// that leaves the file in a directory that had none, a daemon from before
-// the file's included: it is the one thing such a refusal leaves, and it
-// holds nothing. One that discards an identity keeps it.
+// What an install leaves of the lock file. One that is refused because another
+// program holds the directory leaves no file where it found none: a file that a
+// take has made itself decides nothing for it. One that discards an identity
+// leaves one.
 func TestAnInstallLeavesTheLockFileAndNothingElse(t *testing.T) {
 	all := func(t *testing.T, dir string) string {
 		t.Helper()
@@ -285,10 +284,9 @@ func TestAnInstallLeavesTheLockFileAndNothingElse(t *testing.T) {
 			t.Fatalf("Install = %v, want busy", err)
 		}
 		says(t, err, "Nothing of the installation was written, and nothing was stopped")
-		if got, want := all(t, opts.StateDir), before+"\n"+filepath.Join(opts.StateDir, lockFile); got != want {
-			t.Errorf("after the refusal the directory holds:\n%s\nwant what it held and the lock file:\n%s", got, want)
+		if got := all(t, opts.StateDir); got != before {
+			t.Errorf("after the refusal the directory holds:\n%s\nwant what it held:\n%s", got, before)
 		}
-		emptyLockFile(t, opts.StateDir, "after the refusal")
 	})
 	t.Run("an identity discarded", func(t *testing.T) {
 		opts, runner, _ := replacing(t, "linux")

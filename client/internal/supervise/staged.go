@@ -759,7 +759,7 @@ func (r *stagedRun) take(occupied *state.Store) (err error) {
 	if !r.p.needsServiceUser || !r.opts.Interface {
 		return nil
 	}
-	if r.took, err = r.opts.take(r.ctx, r.runner, occupied.Directory()); err != nil {
+	if r.took, err = r.opts.take(r.ctx, r.runner, occupied.Directory(), occupied.LockAnew); err != nil {
 		r.free()
 		return r.unchanged(err, "Run install again once that is put right.")
 	}

@@ -86,6 +86,7 @@ func TestAnInstallWhoseDaemonIsKeptOutSaysSo(t *testing.T) {
 	always := func(all ...state.LockHolder) func(int) ([]state.LockHolder, error) {
 		return func(int) ([]state.LockHolder, error) { return all, nil }
 	}
+	var begun time.Time
 	held := func(pid int) []KeptOutHolder { return []KeptOutHolder{{PID: pid, UID: 998, Command: "other"}} }
 	for name, c := range map[string]struct {
 		look  func(n int) ([]state.LockHolder, error)
@@ -93,13 +94,28 @@ func TestAnInstallWhoseDaemonIsKeptOutSaysSo(t *testing.T) {
 		note  string
 		looks int // how many there are, where the first answer ends them
 	}{
-		"another process":                        {look: always(on(20)), want: held(20)},
-		"another service":                        {look: always(on(21)), want: held(21)},
-		"a person's service of the name":         {look: always(on(22)), want: held(22)},
-		"a container's":                          {look: always(on(23)), want: held(23)},
-		"a container's, in a scope":              {look: always(on(24)), want: held(24)},
-		"another, with the lock file alone":      {look: always(file(20)), want: held(20)},
-		"another, and the daemon has the file":   {look: always(file(10), on(20)), want: held(20)},
+		"another process":                      {look: always(on(20)), want: held(20)},
+		"another service":                      {look: always(on(21)), want: held(21)},
+		"a person's service of the name":       {look: always(on(22)), want: held(22)},
+		"a container's":                        {look: always(on(23)), want: held(23)},
+		"a container's, in a scope":            {look: always(on(24)), want: held(24)},
+		"another, with the lock file alone":    {look: always(file(20)), want: held(20)},
+		"another, and the daemon has the file": {look: always(file(10), on(20))},
+		"another, and the daemon comes for the file": {want: held(20), look: func(n int) ([]state.LockHolder, error) {
+			return []state.LockHolder{on(20), file(10)}[:1+n%2], nil
+		}},
+		"another, and each daemon has the file once": {want: held(20), look: func(n int) ([]state.LockHolder, error) {
+			return []state.LockHolder{on(20), file(10 + n%3)}, nil
+		}},
+		"another, and the daemon had the file before the last part": {want: held(20), look: func(n int) ([]state.LockHolder, error) {
+			if n == 0 {
+				begun = time.Now()
+			}
+			if time.Since(begun) < startWait-startLast-5*time.Millisecond {
+				return []state.LockHolder{on(20), file(10)}, nil
+			}
+			return []state.LockHolder{on(20)}, nil
+		}},
 		"two that share it":                      {look: always(on(20), on(21)), want: append(held(20), held(21)...)},
 		"one that has ended":                     {look: always(ended), want: []KeptOutHolder{{PID: 40, Ended: true, UID: -1}}},
 		"one with a name a terminal acts on":     {look: always(colored), want: []KeptOutHolder{{PID: 20, UID: 998, Command: "a\uFFFD[2Jb"}}},

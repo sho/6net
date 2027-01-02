@@ -275,6 +275,9 @@ func TestRootGivesTheDirectoryAtAnInstall(t *testing.T) {
 			m := rootsChange(t, changes)
 			lock := m.watched(t)
 			if refused {
+				if m.to == 0 {
+					lock = filepath.Join(m.opts.StateDir, lockFile)
+				}
 				m.opts.handing = func(context.Context, Runner, string, string) error {
 					return os.Link(lock, filepath.Join(filepath.Dir(m.opts.StateDir), "second"))
 				}

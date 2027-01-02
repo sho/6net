@@ -1719,8 +1719,8 @@ anything, and again as it gives the directory.
   that root alone can change. The files `6net` keeps its state in and everything
   under `tailscale` belong to root or to the service user.
 - One of those files that has another name as well is refused where it would be
-  given to the other account: any of them that goes to the service user, and a
-  lock file that comes to root.
+  given to the other account: any of them that goes to the service user, and
+  `.lock` in a directory that comes to root.
 - A symbolic link on the way is followed when root owns it, and has to lead to a
   directory that is there. The state directory itself may not be a link.
 
@@ -1877,7 +1877,8 @@ it in new files of root's. What it does not know is not carried over.
 | `mode.json` | Records that the node ran in userspace mode until now. A record that is root's own, in a directory that is root's, is kept |
 | `status.json` | Keeps the address a release is told of, and nothing of how the daemon was. `6net status` says that the daemon has not written a status yet until root's has |
 | `tailscale/` | Keeps the keys the device joined with, and the settings the daemon starts with |
-| `.lock`, `.attach.lock`, `.watch.lock` | Gives them to root |
+| `.lock` | Makes a new one before it writes anything else there, and holds it until it starts the service ([why](#where-the-lock-file-decides)) |
+| `.attach.lock`, `.watch.lock` | Removes them, and does not name them. What needs one makes its own |
 | `accounts/` | Removes it: the login was the service user's. Log in again as root |
 | Everything else of the client's | Removes it. The install names what it dropped |
 
@@ -2011,8 +2012,11 @@ so, and the exit code is 0. The table does not name everyone: not a process
 outside the container the install runs in, not, in a container, one that has
 ended, and nobody at all on a file system that reports another device for a file
 than the one it is locked by, such as btrfs. An install ends with 0 there too, and
-says nothing of it. The install ends as soon as the daemon has its directory, and waits the whole
-of that while for a daemon that does not come up. It takes no lock itself. macOS
+says nothing of it. The install ends as soon as the daemon has both locks of its
+directory, and waits the whole of that while for a daemon that does not come up. A
+daemon that holds the lock file alone runs too ([below](#where-the-lock-file-decides)):
+the install waits the whole of that while, and ends with 0 where the same process had
+the file all through the last part of it. It takes no lock itself. macOS
 has no such table, and an install there does not look.
 
 A program that embeds the client gets a `supervise.KeptOutError` from
@@ -2050,37 +2054,31 @@ it is not there, and hold it. The lock is on the directory itself and on a
 file in it, whatever name led to it, so a `6net` command that names the same
 directory another way finds it in use.
 
-The lock is two `flock`s, and a program needs both: one on `.lock`, an empty
-file in the state directory, and one on the directory. The file is taken
-first and let go last, and nothing waits for either. It used to be the
-directory alone. A lock on a directory needs the directory only open, so
-anybody who could ever open a state directory, before it was closed to them
-or because it never was, could hold its lock for as long as they kept it
-open, and a daemon then ended busy on a directory nothing was running.
-`.lock` is made with mode 0600 through the open directory, so nobody but its
-owner and root can open it at any time in its life, and nobody else can hold
-it.
+The lock is two `flock`s: one on `.lock`, an empty file in the state
+directory, and one on the directory. A program needs both, but for the one
+case [below](#where-the-lock-file-decides). The file is taken first and let
+go last, and nothing waits for either. A lock on a directory needs the
+directory only open. `.lock` is made with mode 0600 through the open
+directory, so nobody but its owner and root can open it at any time in its
+life, and nobody else can hold it.
 
-Every version before this one locks the directory and knows no file, which
-is why this one still takes the directory:
+Every release up to client/v0.3.3 locks the directory and knows no file,
+which is why this version still takes the directory:
 
 | Holds the directory | Arrives | What happens |
 | --- | --- | --- |
 | A daemon from before the file | A program of this version | It takes the file and is refused the directory: busy, 75. |
 | A program of this version | A command from before the file | Refused the directory, which this version holds too: busy. |
 | A program of this version | Another of this version | Refused at the file: busy, 75. It never comes to the directory, so neither is left holding one lock while the other holds the other. |
-| Another account, holding the directory open with a lock | A program of this version | Refused the directory: busy, 75, as before this version. |
+| Another account, holding the directory open with a lock | A program of this version | Refused the directory: busy, 75. Where the lock file decides it is passed over, and the program runs. |
 
-So the hole is not closed yet, and nothing is worse: a later release takes
-the file alone, once no daemon from before this one is still run, and it is
-closed then. What changes now is what is said. A directory that is held
-while its file is free is held by something that did not take the file that
-is there, since a current 6net takes the file first. The error is a
-`*state.HeldDirError` (`errors.As`), which is `state.ErrBusy` to `errors.Is`
-and exit 75 like any held directory, and reads:
+A directory that is held while its file is free is held by something that did
+not take the file that is there, since a current 6net takes the file first.
+The error is a `*state.HeldDirError` (`errors.As`), which is `state.ErrBusy`
+to `errors.Is` and exit 75 like any held directory, and reads:
 
 ```
-the state directory /var/lib/6net is locked while its lock file (.lock) is free, and a current 6net holds that file first. What holds the directory is a 6net from before the lock was a file, a current 6net whose lock file was removed while it ran, or another program that has the directory open and has locked it. The system's lock table names process 4321 (6net) as the one that took the lock, which may not be what holds it now. Stop whatever holds the directory, and run this again
+the state directory /var/lib/6net is locked while its lock file (.lock) is free, and a current 6net holds that file first. What holds the directory is a 6net from before the lock was a file, a current 6net whose lock file was removed while it ran, or another program that has the directory open and has locked it. The system's lock table names process 4321 (6net), of uid 0, as the one that took the lock, which may not be what holds it now. Stop whatever holds the directory, and run this again
 ```
 
 It does not say which of the three the holder is, because it is not known.
@@ -2094,6 +2092,50 @@ the open directory to another and ended, and its number may be another
 program's by now, so it is where to look and not a finding. Its name is the
 process's own word for itself, and is printed with the terminal's controls
 taken out.
+
+#### Where the lock file decides
+
+On Linux the lock file decides for a program that runs as root, in a directory
+that is root's and that nobody else may write in, where it finds a `.lock` that
+is root's and that nobody else may open. Once the program holds that file and is
+refused the directory's own lock, it reads from the system's lock table and from
+`/proc` what has that lock. Where no process named there can be a 6net that runs
+the device, the program passes the lock over and runs:
+
+| A process that is named | The program |
+| --- | --- |
+| One of its uids (the real, the effective, the saved, the file system's) is not root's | passes it over |
+| It has ended | passes it over |
+| All four are root's, and it does not have the directory open | passes it over |
+| All four are root's, and it has the directory open | is busy, 75: it may be a 6net from before the lock was a file |
+| One of them is the number that stands for an account this user namespace does not have, and the others are that or root's | is busy, 75 |
+| Its uids, or its open files, cannot be read | is busy, 75 |
+| None is named, or the table cannot be read to its end | is busy, 75 |
+
+Every process that is named has to be passed over, and it is read twice with a
+try for the lock in between. Where nothing is refused, and everywhere else,
+nobody is passed over and nothing of this is read.
+
+A program that passed the lock over tries for it again every second, and keeps
+it once it has it. `6net serve` writes a line as it starts beside another's lock:
+
+```
+process 4321 (name), of uid 998, has a lock on the state directory. This daemon holds the directory's lock file, which decides, and runs.
+```
+
+and one more when it has the lock itself. Where it finds then that what has the
+lock may be a 6net from before the lock was a file, it ends with exit 75 and the
+error above, and the supervisor starts it again. The other programs, and one
+that embeds the client, go on trying.
+
+Two programs of this version never run on one directory: both need `.lock`. So a
+`.lock` that a program has just made itself decides nothing for it. Where the
+directory is held then, the program is busy and removes the file again.
+
+`6net install` for a daemon that runs as root makes `.lock` a new file, so that
+no handle from before is on the one that decides. It does so only where it holds
+the directory with the service stopped. An install that stops nothing leaves the
+file as it is.
 
 `.lock` is made by whichever program first takes or asks the lock, and is
 given to the directory's owner when root makes it in another account's
@@ -2198,9 +2240,10 @@ What the lock does not see:
 - A directory that is deleted and made again under the same name while a
   program runs on it. The lock is on the directory that was opened, and the
   new one is another directory, which nothing holds.
-- Another account that holds the directory itself open and locked, until
-  the release that takes the file alone: it is seen, and it is busy. What
-  that account cannot do is hold `.lock`.
+- Another account that holds the directory itself open and locked is seen, and
+  the directory is busy, but [where the lock file
+  decides](#where-the-lock-file-decides). What that account cannot do is hold
+  `.lock`.
 
 A command that finds the directory held by a daemon leaves its enrollment
 for the daemon ([below](#one-device-more-than-one-organization)). The daemon
@@ -4485,7 +4528,8 @@ refused as that. One that is itself a link is refused before it is read.
 
 The questions an install puts to the state directory's lock leave an empty
 lock file (`.lock`) in a directory that had none, as every program that
-takes or asks the lock does. So an install that is refused at the lock says
+takes or asks the lock does, but where the directory [is
+held](#where-the-lock-file-decides). So an install that is refused at the lock says
 that nothing of the installation was written and that nothing was stopped,
 and that the lock file is the one thing it may have left.
 
