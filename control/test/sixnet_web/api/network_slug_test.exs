@@ -256,6 +256,117 @@ defmodule SixnetWeb.Api.NetworkSlugTest do
     end
   end
 
+  describe "a stored slug that is not one DNS label" do
+    defp not_labels do
+      one = "net-#{System.unique_integer([:positive])}"
+      ["", ".", "#{one}.b", ".#{one}", "#{one}.", String.pad_trailing(one, 64, "a")]
+    end
+
+    # 63 bytes and 64 in fewer characters, and what a new slug may not have and
+    # a label may.
+    defp labels do
+      one = "net-#{System.unique_integer([:positive])}"
+
+      [
+        one,
+        String.upcase(one),
+        "#{one}-",
+        "#{one} b",
+        "#{one}_b",
+        String.pad_trailing(one, 63, "a"),
+        String.pad_trailing(one <> "b", 61, "a") <> "é"
+      ]
+    end
+
+    defp of_64_bytes_in_63, do: String.pad_trailing("b", 62, "a") <> "é"
+
+    test "is told by the rule and by its statement alike" do
+      credential = tenant!()
+
+      for {slugs, one?} <- [{[of_64_bytes_in_63() | not_labels()], false}, {labels(), true}],
+          slug <- slugs do
+        {id, slug} = store_slug!(credential, slug)
+        assert Network.one_label?(slug) == one?, inspect(slug)
+
+        assert Repo.exists?(from(n in Network.slug_not_one_label(), where: n.id == ^id)) ==
+                 not one?,
+               inspect(slug)
+      end
+    end
+
+    test "is none that a new network may have" do
+      credential = tenant!()
+
+      for slug <- not_labels(),
+          do: put(credential, UUIDv7.generate(), 422, %{name: "Network", slug: slug})
+    end
+
+    test "is said by the network's health, and by no other network's" do
+      Req.Test.stub(Sixnet.Overlay.Head.Client, &Req.Test.json(&1, %{"status" => "ok"}))
+      credential = tenant!()
+      {id, _slug} = store_slug!(credential, "a.#{System.unique_integer([:positive])}")
+      health = &call!(credential, :get, "/networks/#{&1}/health", 200)["slug"]
+
+      assert health.(id) == %{"status" => "not_one_label"}
+      assert health.(network!(credential)) == %{"status" => "ok"}
+    end
+
+    test "leaves the network read, renamed, closed and reopened as any other" do
+      credential = tenant!()
+      {id, slug} = store_slug!(credential, "a.#{System.unique_integer([:positive])}")
+
+      assert %{"slug" => ^slug} = call!(credential, :get, "/networks/#{id}", 200)
+
+      assert %{"slug" => ^slug, "name" => "Renamed"} =
+               put(credential, id, 200, %{name: "Renamed", slug: slug})
+
+      assert %{"closed_at" => at} = call!(credential, :put, "/networks/#{id}/closure", 200)
+      assert at
+      assert %{"closed_at" => nil} = call!(credential, :delete, "/networks/#{id}/closure", 200)
+      assert Repo.get!(Network, id).slug == slug
+    end
+
+    test "is listed by the report, by the network's id alone, and nothing is written" do
+      credential = tenant!()
+      network!(credential)
+      report = fn -> capture_io(fn -> Release.slugs_not_one_label_report() end) end
+      said = "have a slug that is not one DNS label\n"
+      assert report.() == "0 networks of 0 tenants " <> said
+
+      held = for _ <- 1..2, do: store_slug!(credential, "a.#{System.unique_integer([:positive])}")
+      [first, second] = held |> Enum.map(&elem(&1, 0)) |> Enum.sort()
+      call!(credential, :put, "/networks/#{second}/closure", 200)
+      written = fn -> {Repo.all(from(n in Network, order_by: n.id)), jobs()} end
+      before = written.()
+
+      assert report.() ==
+               """
+               tenant #{tenant_of(first)}: 2 networks
+                 network #{first}
+                 network #{second}, closed
+               2 networks of 1 tenants #{said}\
+               """
+
+      assert written.() == before
+    end
+
+    test "is listed by the README's statement as by the report" do
+      credential = tenant!()
+      for slug <- not_labels() ++ labels(), do: store_slug!(credential, slug)
+      readme = File.read!(Path.expand("../../../README.md", __DIR__))
+      [statement] = Regex.run(~r/SELECT id, closed_at IS NOT NULL AS closed[^;]+;/, readme)
+
+      listed = for [id, false] <- Repo.query!(statement).rows, do: Ecto.UUID.load!(id)
+
+      assert Enum.sort(listed) ==
+               Enum.map(Network.with_slugs_not_one_label(), & &1.id) |> Enum.sort()
+
+      assert length(listed) == length(not_labels())
+    end
+  end
+
+  defp jobs, do: Repo.aggregate(Oban.Job, :count)
+
   # The hyphen at `from` moved to `to`, the length kept.
   defp shift_hyphen(text, from, to) do
     letters = text |> String.graphemes() |> List.delete_at(from)

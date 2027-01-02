@@ -4,8 +4,9 @@ defmodule Sixnet.Overlay.Health do
 
   `report/1` answers head reachability, fan-out lag, nodes below the capability
   floor, config revisions a node has not come back for, recent enrollment
-  refusals, a count of registered enrollments stalled short of exchange, and
-  whether the network has its gateway.
+  refusals, a count of registered enrollments stalled short of exchange,
+  whether the network has its gateway, and whether its slug is one DNS label.
+  The last is read off the network it is given.
   Every read but one is a projection; the single live call is
   `Sixnet.Overlay.Head.Client.ping/0` (a 2 s probe through the one net door),
   whose timeout answers `reachable: false` with the elapsed time rather than
@@ -60,8 +61,12 @@ defmodule Sixnet.Overlay.Health do
   @stalled_after_seconds 3_600
 
   @doc "The overlay health signals for one organization."
-  @spec report(Network.ref()) :: map()
-  def report(%{id: _} = org) do
+  @spec report(%{
+          required(:id) => Ecto.UUID.t(),
+          required(:slug) => String.t(),
+          optional(atom()) => term()
+        }) :: map()
+  def report(%{id: _, slug: slug} = org) do
     %{
       head: head_report(),
       fan_out: fan_out_report(),
@@ -69,7 +74,8 @@ defmodule Sixnet.Overlay.Health do
       stale_config_revisions: stale_config_revisions(org),
       enrollment_refusals_24h: enrollment_refusals(org),
       stalled_enrollments: stalled_enrollments(org),
-      gateway: %{status: gateway_status(org)}
+      gateway: %{status: gateway_status(org)},
+      slug: %{status: if(Network.one_label?(slug), do: :ok, else: :not_one_label)}
     }
   end
 

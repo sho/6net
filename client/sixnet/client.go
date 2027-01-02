@@ -71,6 +71,12 @@ const (
 	// and its state stays StateEnrolled.
 	StateNoPlace StatusState = status.NoPlace
 
+	// StateGatewayUnconfirmed is the state of a machine on which a program has
+	// joined the network, is running, and has sent nothing to 6net yet: it waits
+	// for the network to name the gateway, or, with Status.GatewayReason, the
+	// gateway cannot be used. A machine that has no identity yet can have it.
+	StateGatewayUnconfirmed StatusState = status.GatewayUnconfirmed
+
 	// StateRevoked is the state of a device whose daemon learned that it was
 	// revoked and stopped. Its state directory is left as it was.
 	StateRevoked StatusState = status.Revoked
@@ -82,6 +88,11 @@ const (
 
 	// StatusRevoked is StateRevoked.
 	StatusRevoked = StateRevoked
+
+	// GatewayUntrustedCertificate is the Status.GatewayReason of a gateway whose
+	// certificate the roots this machine was given do not vouch for. It does not
+	// end by itself, and this machine has to be enrolled again.
+	GatewayUntrustedCertificate = state.GatewayUntrustedCertificate
 )
 
 func DefaultProduct() ProductConfig { return product.Default() }

@@ -87,6 +87,10 @@ type Options struct {
 	Wait time.Duration
 	// Log is where the session narrates itself. Nil is silence.
 	Log func(format string, args ...any)
+	// Say is told that this waits for the network to name its gateway, which a
+	// node that has applied no config document does where no daemon runs, and
+	// which ends with the enrolment or with the context. Nil is Log.
+	Say func(format string, args ...any)
 }
 
 // Description is what the control plane says an enrolment is for: everything
@@ -168,7 +172,7 @@ func Default(logf func(string, ...any)) Deps {
 			if err != nil {
 				return Session{}, err
 			}
-			base, client, err := enroll.Mothership(env, identity, node, addresses)
+			base, client, err := enroll.Mothership(ctx, &env, identity, node, addresses)
 			if err != nil {
 				node.Close()
 				return Session{}, node.WhileClosing(err)
@@ -372,6 +376,14 @@ func inline(ctx context.Context, store *state.Store, opts Options, deps Deps) (_
 	if deps.Session == nil {
 		return Result{}, nil, errors.New("attach: no way to bring the node up")
 	}
+	// A node that has applied no config document waits for the network to name
+	// its gateway, and no longer than the enrolment lasts.
+	say := opts.Say
+	if say == nil {
+		say = opts.Log
+	}
+	expires, _ := time.Parse(time.RFC3339, opts.Enrollment.ExpiresAt)
+	ctx = enroll.WithGatewayWait(ctx, enroll.GatewayWait{Say: say, ExpiresAt: expires})
 	session, err := deps.Session(ctx, env, identity)
 	if err != nil {
 		return Result{}, func(letGo func()) { tsnode.AfterFailed(err, letGo) },

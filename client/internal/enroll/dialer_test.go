@@ -97,7 +97,9 @@ func TestTheDialerExemptsTheGatewayItWasMadeForAndNothingElse(t *testing.T) {
 func TestMothershipsHopExemptsTheGatewayOfItsEnvironment(t *testing.T) {
 	const gateway, peer = "[fd06:6e7:0:1:1::1]:443", "[fd06:6e7:0:1:1::3]:443"
 	node, _ := reached(t)
-	_, hop, err := Mothership(Env{GatewayAddr: netip.MustParseAddrPort(gateway), GatewayInsecure: true}, state.Node{}, node, nil)
+	at := netip.MustParseAddrPort(gateway)
+	node = tsnode.SeamedNaming(node, []netip.Addr{at.Addr().Next()}, func() []netip.Addr { return []netip.Addr{at.Addr()} })
+	_, hop, err := Mothership(t.Context(), &Env{GatewayAddr: at, GatewayInsecure: true}, state.Node{}, node, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

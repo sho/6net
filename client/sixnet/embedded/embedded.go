@@ -95,8 +95,9 @@ type Options struct {
 	Hostname string
 	// Product supplies optional product configuration. Zero uses 6net defaults.
 	Product product.ProductConfig
-	// ReadyTimeout bounds waiting for the first config document. Zero uses
-	// DefaultReadyTimeout.
+	// ReadyTimeout bounds waiting for the first config document, and before
+	// that, on a node that has applied none yet, waiting for the network to
+	// name its gateway: each by itself. Zero uses DefaultReadyTimeout.
 	ReadyTimeout time.Duration
 	// Log receives lifecycle and overlay log lines. Nil is silence.
 	Log func(format string, args ...any)
@@ -258,8 +259,13 @@ func bringHeld(ctx context.Context, env enroll.Env, stored state.Node, enrolled 
 	netmap := time.Since(t0)
 	logf("embedded: netmap in %s, %d address(es)", netmap.Round(time.Millisecond), len(addresses))
 
-	base, client, err := enroll.Mothership(env, stored, tsNode, addresses)
+	confirming, stop := context.WithTimeout(enroll.WithGatewayWait(ctx, enroll.GatewayWait{Say: logf}), readyTimeout)
+	base, client, err := enroll.Mothership(confirming, &env, stored, tsNode, addresses)
+	stop()
 	if err != nil {
+		if errors.Is(err, tsnode.ErrNodeRevoked) {
+			markRevoked(store, logf)
+		}
 		tsNode.Close()
 		return nil, JoinMetrics{}, fmt.Errorf("mothership hop: %w", err)
 	}

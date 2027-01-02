@@ -718,6 +718,38 @@ defmodule Sixnet.Import.GentilityTest do
       assert counts() == before
     end
 
+    test "an organization whose slug is not one DNS label, by its id", ctx do
+      before = counts()
+      said = &"organization #{&1} has a slug that is not one DNS label"
+
+      for slug <- ["first.second", "", String.duplicate("a", 64)],
+          id <- [ctx.there.one, @platform] do
+        %{rows: [[held]]} =
+          GentilitySource.query!("SELECT slug FROM organizations WHERE id = $1", [
+            Ecto.UUID.dump!(id)
+          ])
+
+        rename =
+          &GentilitySource.query!("UPDATE organizations SET slug = $1 WHERE id = $2", [
+            &1,
+            Ecto.UUID.dump!(id)
+          ])
+
+        rename.(slug)
+
+        for opts <- [[dry_run: true], []] do
+          assert {:error, [problem]} = Gentility.run(ctx.tenant.id, opts)
+          assert problem =~ said.(id)
+          refute problem =~ "first"
+        end
+
+        rename.(held)
+      end
+
+      assert counts() == before
+      assert import!(ctx.tenant, dry_run: true)
+    end
+
     # The words a service's kind may be are the nine there have always been,
     # written out here so that what the import takes is not whatever the
     # schema's field happens to load. The source holds some of them, and

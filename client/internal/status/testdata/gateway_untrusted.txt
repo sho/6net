@@ -1,0 +1,7 @@
+6net 0.1.0 (node_capver 1)
+state      gateway not confirmed, as of 12s ago
+node       node-1  (relay-1)
+head       https://head.example
+
+the gateway's certificate is not one this machine was told to trust: enroll this machine again.
+Nothing was sent to the gateway. This does not end by itself.

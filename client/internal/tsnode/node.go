@@ -15,6 +15,7 @@ import (
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/netcheck"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 	"tailscale.com/types/key"
 	"tailscale.com/types/netmap"
@@ -854,7 +855,38 @@ func (n *Node) AfterClose(f func()) {
 
 // GatewayCandidates discovers gateways and refreshes missing dial sources
 // from the same live map. DNS supplies addresses only, never trust material.
+//
+// Every record of the map in an organization this node is in is one, whatever
+// it is named. What a node that has not applied a config document yet may speak
+// to is NamedGateways.
 func (n *Node) GatewayCandidates(ctx context.Context) ([]netip.Addr, error) {
+	candidates, err := n.gateways(ctx, func(nm *netmap.NetworkMap) []tailcfg.DNSRecord { return nm.DNS.ExtraRecords })
+	if errors.Is(err, ErrNoAddress) {
+		return nil, nil
+	}
+	return candidates, err
+}
+
+// NamedGateways is the addresses at which this node's network map names 6net's
+// own gateway (platformRecords), in the organizations this node is in, lowest
+// first. It is empty where the map names none, and ErrNoAddress where the map
+// gives this node no overlay address, and so no organization.
+//
+// Which organizations those are is told by this node's own addresses in the same
+// map: the prefix of each is one organization's (OrgPrefix). So it is known
+// before any config document is.
+func (n *Node) NamedGateways(ctx context.Context) ([]netip.Addr, error) {
+	return n.gateways(ctx, func(nm *netmap.NetworkMap) []tailcfg.DNSRecord {
+		return platformRecords(nm.DNS.Domains, nm.DNS.ExtraRecords)
+	})
+}
+
+// gateways is the addresses in the records that from takes out of this node's
+// network map, in the organizations this node is in, lowest first.
+func (n *Node) gateways(ctx context.Context, from func(*netmap.NetworkMap) []tailcfg.DNSRecord) ([]netip.Addr, error) {
+	if n == nil || n.peerMap == nil {
+		return nil, errors.New("tsnode: a node with no network map")
+	}
 	nm, err := n.peerMap(ctx)
 	if err != nil {
 		return nil, err
@@ -871,8 +903,11 @@ func (n *Node) GatewayCandidates(ctx context.Context) ([]netip.Addr, error) {
 			seen[addr] = true
 		}
 	}
+	if len(sources) == 0 {
+		return nil, ErrNoAddress
+	}
 	var candidates []netip.Addr
-	for _, record := range nm.DNS.ExtraRecords {
+	for _, record := range from(nm) {
 		// Head emits untyped DNS records (name + IPv6 address, no type).
 		if record.Type != "" && record.Type != "AAAA" {
 			continue
