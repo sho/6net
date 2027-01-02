@@ -250,10 +250,10 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 		return complain(err)
 	}
 
-	// The address this gateway names itself by, and — since it is its own
-	// gateway — the one it writes down as the gateway it reaches the control
-	// plane through. Every address it holds resolves to this same node, and
-	// the lowest is stable across restarts.
+	// The address this gateway names itself by until it has a certificate, and
+	// — since it is its own gateway — the one it writes down as the gateway it
+	// reaches the control plane through. Every address it holds resolves to this
+	// same node, and the lowest is stable across restarts.
 	self, err := enroll.SelfPeer(addresses)
 	if err != nil {
 		return refuse(err)
@@ -270,11 +270,15 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 
 	certs := gateway.NewCerts(cfg.Upstream, cfg.Secret, nil, say)
 
-	leaf, err := certs.Fetch(ctx, addresses)
+	_, named, err := firstCertificate(ctx, certs, addresses, node.Addresses, say)
 	if err != nil {
 		return refuse(firstCertFailure(err))
 	}
-	say("certificate issued, good until %s", leaf.NotAfter.Format("2006-01-02"))
+	// Everything below names this gateway by an address its certificate names.
+	if named != self {
+		say("this gateway names itself %s", named)
+		client = gateway.SelfClient(cfg.Secret, named)
+	}
 
 	go func() {
 		if err := certs.Run(ctx, node.Addresses); err != nil && ctx.Err() == nil {
@@ -347,6 +351,7 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 		Credential: stored.NodeCredential,
 		HTTP:       client,
 		Read:       node.PeerCounters,
+		After:      trafficAfter,
 		Ready:      configs.Ready,
 		Log:        say,
 	}
@@ -426,13 +431,89 @@ func gatewayIdentity(ctx context.Context, cfg gateway.Config, store *state.Store
 	return enroll.Exchange(ctx, client, cfg.Upstream.String(), cfg.Join, store)
 }
 
+// certAgain is the wait between two requests for the first certificate, and
+// certStill how often a gateway that goes on asking says so.
+var (
+	certAgain = 5 * time.Second
+	certStill = gateway.SayEvery
+)
+
+// trafficAfter stands in for the wait between two traffic reports in the tests.
+var trafficAfter func(time.Duration) <-chan time.Time
+
+// firstCertificate asks for the gateway's first certificate, and answers it
+// with the address the gateway names itself by from then on: the lowest of the
+// addresses asked for that the certificate names (enroll.SelfPeer).
+//
+// Where the control plane declines the addresses (gateway.InvalidAddress), they
+// are read again and asked for again, for as long as it takes. A certificate
+// that names none of them leaves the gateway no address to name itself by, and
+// is taken the same way. Any other failure is the answer, at once. ctx ends the
+// wait.
+func firstCertificate(
+	ctx context.Context,
+	certs *gateway.Certs,
+	addresses []netip.Addr,
+	held func(context.Context) ([]netip.Addr, error),
+	say func(string, ...any),
+) (*gateway.Leaf, netip.Addr, error) {
+	began := time.Now()
+	var said time.Time
+
+	for {
+		// There is nothing to ask for while the node holds no address, or
+		// while its addresses cannot be read.
+		why := errors.New("this node holds no overlay address")
+		if len(addresses) > 0 {
+			leaf, err := certs.Fetch(ctx, addresses)
+			switch {
+			case err == nil:
+				if self, err := enroll.SelfPeer(leaf.Named(addresses)); err == nil {
+					say("certificate issued, good until %s", leaf.NotAfter.Format("2006-01-02"))
+					certs.SayUnnamed(leaf, addresses)
+					return leaf, self, nil
+				}
+				why = errors.New("the certificate names none of this node's addresses")
+			case !gateway.InvalidAddress(err):
+				return nil, netip.Addr{}, err
+			default:
+				why = err
+			}
+		}
+
+		for {
+			switch {
+			case said.IsZero():
+				say("no certificate for this gateway's addresses yet: %v; asking again every %s, and listening on nothing until there is one", why, certAgain)
+				said = time.Now()
+			case time.Since(said) >= certStill:
+				say("still no certificate after %s: %v", time.Since(began).Round(time.Second), why)
+				said = time.Now()
+			}
+
+			select {
+			case <-ctx.Done():
+				return nil, netip.Addr{}, fmt.Errorf("waiting for a certificate: %w", ctx.Err())
+			case <-time.After(certAgain):
+			}
+
+			var err error
+			if addresses, err = held(ctx); err == nil {
+				break
+			}
+			why = fmt.Errorf("reading this node's addresses: %w", err)
+		}
+	}
+}
+
 // firstCertFailure names the one refusal at boot that is nobody's to retry.
 //
 // A 401 from the cert endpoint means the control plane and this container do
 // not hold the same OVERLAY_INGRESS_SECRET, and that is not a state that
 // improves by starting again: the same mismatch would refuse every peer header
-// too. Everything else — the control plane not up yet, a 422 about the
-// addresses — is retryable, and a supervisor restarting into it is the retry.
+// too. Everything else that ends the first request (firstCertificate), such as
+// the control plane not being up yet, is retryable, and a supervisor restarting
+// into it is the retry.
 func firstCertFailure(err error) error {
 	var refused *gateway.RefusedError
 	if errors.As(err, &refused) && refused.StatusCode == http.StatusUnauthorized {
