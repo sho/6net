@@ -8,9 +8,7 @@ defmodule Sixnet.Application do
   @impl true
   def start(_type, _args) do
     :ok = SixnetWeb.Plugs.OverlayHeadRateLimit.prepare()
-    :ok = Sixnet.Overlay.ComputerRunners.load!()
-    :ok = Sixnet.Overlay.DerpRegions.load!()
-    :ok = Sixnet.Overlay.DerpMetricsWorker.load!()
+    :ok = Sixnet.StartSettings.load!()
 
     opts = [strategy: :one_for_one, name: Sixnet.Supervisor]
     Supervisor.start_link(children(), opts)

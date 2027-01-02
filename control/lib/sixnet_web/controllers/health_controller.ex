@@ -2,18 +2,31 @@ defmodule SixnetWeb.HealthController do
   @moduledoc """
   `GET /healthz`: whether this instance can serve.
 
-  200 when the database answers a query, 503 when it does not. It says
-  nothing else, because the caller is a load balancer and anyone may ask.
+  200 when the database answers a query, 503 when it does not.
+
+  `settings` is `"ok"`, or `"refused"` where the service runs on settings
+  `Sixnet.Release.check_settings/0` refuses, for a monitor to alarm on. It does
+  not change the status, and which setting is in the log: anyone may ask here.
+  Its values may grow, so a reader takes any but `"ok"` as not ok.
   """
 
   use SixnetWeb, :controller
 
+  alias Sixnet.Overlay.PlatformName
+
   def show(conn, _params) do
     case Ecto.Adapters.SQL.query(Sixnet.Repo, "SELECT 1", [], timeout: 2_000) do
-      {:ok, _result} -> json(conn, %{status: "ok"})
-      {:error, _reason} -> conn |> put_status(503) |> json(%{status: "unavailable"})
+      {:ok, _result} -> answer(conn, 200, "ok")
+      {:error, _reason} -> answer(conn, 503, "unavailable")
     end
   rescue
-    DBConnection.ConnectionError -> conn |> put_status(503) |> json(%{status: "unavailable"})
+    DBConnection.ConnectionError -> answer(conn, 503, "unavailable")
   end
+
+  defp answer(conn, code, status),
+    do: conn |> put_status(code) |> json(%{status: status, settings: settings()})
+
+  # The other settings that are refused stop a start, so a service that answers
+  # has none of them.
+  defp settings, do: if(PlatformName.refusal(), do: "refused", else: "ok")
 end

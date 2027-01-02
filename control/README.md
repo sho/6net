@@ -24,6 +24,30 @@ Needs Elixir 1.20, Erlang/OTP 29 and PostgreSQL 18.
 The image runs `bin/server`. Run `bin/migrate` once before each new version
 starts; it is safe to run again.
 
+Every deploy needs one step before that, and before the running version is
+stopped: run the new version's `bin/check_settings` with the environment the
+new one will be started with, and go on only if it exits 0.
+
+    docker run --rm --env-file control.env sixnet-control bin/check_settings
+
+It prints `the settings pass`, or names each setting it refuses and exits
+non-zero. It opens no listener, runs no job, does not connect to the database
+and migrates nothing, so the running version is left as it is: where it
+refuses, put the settings right before going on.
+
+It reads settings alone, so there are three things it cannot say: whether the
+migrations will go through, whether a tenant's kind of service bears one of
+this release's names, and whether the ports are free.
+
+It refuses what a start refuses, and one thing more: an
+`OVERLAY_PLATFORM_HOSTNAME` that is `OVERLAY_BASE_DOMAIN` or a name under it.
+Given those, `bin/migrate` and the service run, each logs one error naming
+both, and `GET /healthz` answers `"settings": "refused"` beside its `status`
+where it otherwise answers `"settings": "ok"`. The values may grow: alarm on
+any but `ok`. The field is for a monitor and gates no release: the status is
+200 with either value, so a check that goes by the status passes. Only
+`bin/check_settings` stops a deploy.
+
 ### Moving a deployment to a `/80` per organization
 
 Migration `20261222000100` turns each organization's `/64` into the first
@@ -87,7 +111,7 @@ Settings for the pieces it talks to:
 | `OVERLAY_DERP_OPERATIONS_TOKENS` | The same for several relays: `region=token;region=token`. Never set beside the one above. See [relay regions](#relay-regions) |
 | `OVERLAY_GATEWAY_LEASE_URL` | Where the service asks the gateway for a way onto the network |
 | `OVERLAY_BASE_DOMAIN`, `OVERLAY_PUBLIC_RECORDS` | The domain nodes resolve under, and public records mirrored inside it as `name=address,name=address`, each address IPv4 or IPv6 |
-| `OVERLAY_PLATFORM_HOSTNAME` | The name every node reaches this service by, through its gateway (`sixnet.internal`). It is in every node's World and in the gateway's certificate, so do not change it once nodes have joined |
+| `OVERLAY_PLATFORM_HOSTNAME` | The name every node reaches this service by, through its gateway (`sixnet.internal`). It is in every node's World and in the gateway's certificate, so do not change it once nodes have joined. It must not be `OVERLAY_BASE_DOMAIN` or a name under it, by whole labels: [`bin/check_settings`](#running-a-release) refuses one that is |
 | `OVERLAY_INGRESS_SECRET_PREVIOUS` | Accepted beside the current secret while it is rotated |
 | `COMPUTER_RUNNERS`, `COMPUTER_RUNNERS_RETIRED` | The runners computers are placed on |
 | `LOGIN_ORIGIN` | The origin named in every node's config, unless its tenant has one of its own: where its people sign in. It must be the origin a device was joined with. See [the origin a device holds](#the-origin-a-device-holds) |
