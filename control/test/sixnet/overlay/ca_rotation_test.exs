@@ -287,8 +287,9 @@ defmodule Sixnet.Overlay.CARotationTest do
   end
 
   # A listener holding `leaf` and its key, and a client that trusts `trust_pem`
-  # and nothing else and checks the name it dialled — the way a node verifies
-  # the gateway. `:ok` when the handshake completes and bytes cross it.
+  # and nothing else and checks the gateway's address, which a node dials — the
+  # way a node verifies the gateway. `:ok` when the handshake completes and bytes
+  # cross it.
   defp handshake(leaf, trust_pem) do
     [key_entry] = :public_key.pem_decode(leaf.private_key_pem)
     key = :public_key.pem_entry_decode(key_entry)
@@ -321,10 +322,7 @@ defmodule Sixnet.Overlay.CARotationTest do
                active: false,
                verify: :verify_peer,
                cacerts: ders(trust_pem),
-               server_name_indication: String.to_charlist(@hostname),
-               customize_hostname_check: [
-                 match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
-               ]
+               server_name_indication: String.to_charlist(@address)
              ],
              5_000
            ) do
