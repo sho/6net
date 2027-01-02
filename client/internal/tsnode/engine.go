@@ -348,8 +348,9 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 		OnNoPeer: onNoPeer,
 	})
 	if err != nil {
-		// A failed engine closes nothing that it was given. The undo closes the
-		// router and dev, and the interface goes with dev.
+		// A failed engine closes nothing: not what it was given, and not what it
+		// has opened itself, which is left running. The undo closes the router and
+		// dev, and the interface goes with dev.
 		return nil, fmt.Errorf("tsnode: the engine: %w", err)
 	}
 	// The engine owns the TUN, the router and the DNS configurator now, and
