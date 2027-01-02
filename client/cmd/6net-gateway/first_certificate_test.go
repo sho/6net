@@ -22,6 +22,7 @@ import (
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/gateway"
+	"github.com/sho/6net/client/internal/report"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
@@ -202,6 +203,19 @@ func TestAGatewayThatWaitsForItsCertificateSaysSoNowAndThen(t *testing.T) {
 	}
 }
 
+// It waits before each request after the first, for as long as the README says.
+func TestAGatewayWaitsBeforeItAsksAgain(t *testing.T) {
+	if certAgain != 5*time.Second || certStill != 5*time.Minute {
+		t.Errorf("asks every %s and says so every %s", certAgain, certStill)
+	}
+	waits(t, 50*time.Millisecond, time.Hour)
+	began := time.Now()
+	_, _, err := first(t, t.Context(), answering(t, unknown, unknown, issues()), []netip.Addr{low}, errors.New("not now"), []netip.Addr{low})
+	if took := time.Since(began); err != nil || took < 3*certAgain {
+		t.Errorf("took %s over three waits of %s: %v", took, certAgain, err)
+	}
+}
+
 // Any other answer, and none, is the end of it at once: at the first request and
 // in the wait.
 func TestAnyOtherAnswerEndsTheWaitForACertificate(t *testing.T) {
@@ -272,7 +286,7 @@ func TestAGatewayStartsBeforeItsAddressIsKnown(t *testing.T) {
 				defer mu.Unlock()
 				answer = to
 			}
-			asked, document := make(chan []netip.Addr, 1024), make(chan string, 1)
+			asked, document, beat := make(chan []netip.Addr, 1024), make(chan string, 1), make(chan string, 1)
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case gateway.CertPath:
@@ -295,7 +309,20 @@ func TestAGatewayStartsBeforeItsAddressIsKnown(t *testing.T) {
 					case document <- r.Header.Get(gateway.PeerHeader):
 					default:
 					}
-					<-r.Context().Done()
+					if r.URL.Query().Has("since") {
+						<-r.Context().Done()
+						return
+					}
+					json.NewEncoder(w).Encode(config.Document{
+						RendererVersion: config.RendererVersion, Revision: 1, NodeID: "gateway",
+						Grants: []tsnode.ConfigGrant{{Org: "acme", Address: r.Header.Get(gateway.PeerHeader)}},
+					})
+				case report.Path:
+					select {
+					case beat <- r.Header.Get(gateway.PeerHeader):
+					default:
+					}
+					w.WriteHeader(http.StatusNoContent)
 				default:
 					w.WriteHeader(http.StatusNoContent)
 				}
@@ -390,13 +417,15 @@ func TestAGatewayStartsBeforeItsAddressIsKnown(t *testing.T) {
 				asks(low, middle, high)
 
 				change(issues(middle, high))
-				select {
-				case by := <-document:
-					if by != middle.String() {
-						t.Errorf("asks for its document as %s, want %s", by, middle)
+				for what, requests := range map[string]chan string{"asks for its document": document, "beats": beat} {
+					select {
+					case by := <-requests:
+						if by != middle.String() {
+							t.Errorf("%s as %s, want %s", what, by, middle)
+						}
+					case code := <-done:
+						t.Fatalf("exit %d:\n%s%s", code, stdout.String(), stderr.String())
 					}
-				case code := <-done:
-					t.Fatalf("exit %d:\n%s%s", code, stdout.String(), stderr.String())
 				}
 				for door, dial := range doorsAt(low, middle, high) {
 					conn, err := dial()
