@@ -2198,6 +2198,9 @@ func (o Options) asksForDaemon(hadUnit bool) bool {
 //     to be no process of the service, the directory is another program's:
 //     refused as busy, where the install used to stop the daemon and find
 //     the directory held after.
+//   - The same, where root's daemon runs beside a lock on the directory itself
+//     (state.PassedOver). An install passes no lock over, so it is refused as
+//     busy where no process of the service has that lock (onTheDirectory).
 //   - The service has no daemon: free goes on, and held is another
 //     program's, as before.
 //
@@ -2243,8 +2246,12 @@ func (o Options) daemonHasIt(p platform, free bool) error {
 			"%s. Restart the service (`systemctl restart %s`), so that it runs where its unit says, or stop it, and run the install again",
 			unit, pid, ErrDaemonElsewhere, o.StateDir, elsewhere.PID, o.named(elsewhere), nothingInstalled, service)
 	}
+	holders := o.onTheDirectory()
+	if len(holders) == 0 {
+		holders = o.holders(o.StateDir)
+	}
 	var others []string
-	for _, holder := range o.holders(o.StateDir) {
+	for _, holder := range holders {
 		if o.belongs(unit, pid, holder.PID) != notTheServices {
 			// The service's own, or not known not to be: the install goes
 			// on, and asks the lock again once the service is stopped.
@@ -2271,6 +2278,25 @@ func (o Options) daemonHasIt(p platform, free bool) error {
 			o.named(elsewhere), elsewhere.PID, service)
 	}
 	return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. %s", o.StateDir, state.ErrBusy, said))
+}
+
+// onTheDirectory are the processes the system's lock table names for the lock on the
+// state directory itself, and not for its lock file alone.
+func (o Options) onTheDirectory() (on []state.LockHolder) {
+	if o.Holders != nil {
+		return nil // What stands in for the table does not tell the two apart.
+	}
+	locked := o.looks().locked
+	if locked == nil {
+		locked = state.LockedBy
+	}
+	holders, _ := locked(o.StateDir)
+	for _, h := range holders {
+		if h.Directory {
+			on = append(on, h)
+		}
+	}
+	return on
 }
 
 // holders are the processes the system's lock table names as holding the

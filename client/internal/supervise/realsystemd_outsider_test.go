@@ -3,6 +3,7 @@
 package supervise
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/state/statetest"
 )
@@ -163,4 +165,64 @@ func TestRealSystemdRootsDaemonStartsBesideALockFromBefore(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Root's daemon runs beside another's lock on the directory. An install that would stop
+// it is refused and stops nothing, and one that leaves it running passes.
+func TestRealSystemdAnInstallStopsNoDaemonBesideAnothersLock(t *testing.T) {
+	// On /run, where the lock table says which file a lock is on.
+	m := machineAt(t, "/run/sixnet-test-outsider")
+	must(t, os.WriteFile(filepath.Join(m.dir, "tailscale/tailscaled.state"), engineState(t), 0o600))
+	must(t, os.WriteFile(filepath.Join(filepath.Dir(standInRecord), "current"), nil, 0o644))
+	if exec.Command("getent", "passwd", "6net").Run() != nil {
+		t.Cleanup(func() {
+			exec.Command("userdel", "6net").Run()
+			exec.Command("groupdel", "6net").Run()
+		})
+	}
+	m.opts.LookupEnv, m.opts.ReplaceIdentity = environment(nil), false
+	m.opts.ExpectHeadURL, m.opts.CheckIngress = m.node.HeadURL, func(string) error { return nil }
+	if err := m.install(t, &between{}); err != nil {
+		t.Fatalf("the install that came first: %v", err)
+	}
+	m.record(t, 1)
+	dir, err := os.Open(m.dir)
+	must(t, err)
+	other := statetest.Start(t, statetest.Other{UID: 52311, Files: []*os.File{dir}, By: statetest.Waits})
+	dir.Close()
+	time.Sleep(200 * time.Millisecond) // It waits for the lock by now, so it is the next to have it.
+	if out, err := exec.Command("systemctl", "restart", realUnit).CombinedOutput(); err != nil {
+		t.Fatalf("systemctl restart: %v: %s", err, out)
+	}
+	other.Has(t, 0)
+	record := strings.Join(m.record(t, 3), "\n")
+	runs := mainPID(t)
+	stays := func(when string) {
+		t.Helper()
+		if got := strings.Join(m.record(t, 3), "\n"); got != record || !strings.HasPrefix(got[strings.LastIndex(got, "\n")+1:], "start") {
+			t.Errorf("%s: the daemon's record is\n%s\nand was\n%s", when, got, record)
+		}
+		if got := is(t, "active"); got != "active" || mainPID(t) != runs {
+			t.Errorf("%s: the service is %s, process %s, and was process %s", when, got, mainPID(t), runs)
+		}
+	}
+	stays("beside the lock")
+
+	back := *m
+	back.opts.Interface = false
+	before := everything(t, m.dir)
+	err = back.install(t, &between{})
+	if code, _ := exitcodes.Of(err); !errors.Is(err, state.ErrBusy) || code != exitcodes.Temporary {
+		t.Fatalf("an install for the service user = %v (%d), want it busy and %d", err, code, exitcodes.Temporary)
+	}
+	says(t, err, "process "+strconv.Itoa(other.PID))
+	if everything(t, m.dir) != before {
+		t.Error("the state directory changed")
+	}
+	stays("after an install for the service user")
+
+	if err := m.install(t, &between{}); err != nil {
+		t.Errorf("an install for root: %v", err)
+	}
+	stays("after an install for root")
 }
