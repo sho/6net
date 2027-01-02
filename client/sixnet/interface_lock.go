@@ -73,7 +73,12 @@ func holdInterface(path string) (release func(), err error) {
 		err := interfaceFlock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB)
 		switch {
 		case err == nil:
-			return func() { lock.Close() }, nil
+			return func() {
+				// Closing it is not enough: a command that is being started has it
+				// open until it runs.
+				interfaceFlock(int(lock.Fd()), unix.LOCK_UN)
+				lock.Close()
+			}, nil
 		case err == unix.EINTR:
 			continue
 		}

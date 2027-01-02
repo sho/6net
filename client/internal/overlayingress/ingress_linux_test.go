@@ -878,6 +878,41 @@ func TestWithoutTheLockNothingIsInstalledCheckedOrRemoved(t *testing.T) {
 	}
 }
 
+// The filter's lock is free once it is let go, also while this program starts a command,
+// which has the lock's file open until it runs: where the filter is released, and where a
+// leftover could not be removed.
+func TestTheFiltersLockLetGoIsFreeWhileACommandIsStarted(t *testing.T) {
+	wasDirs, wasHold, wasRemove := lockDirs, holdLock, removeTable
+	t.Cleanup(func() { lockDirs, holdLock, removeTable = wasDirs, wasHold, wasRemove })
+	lockDirs = []string{t.TempDir()}
+	holdLock = func(tun string) (*os.File, error) {
+		lock, err := hold(tun)
+		if err != nil {
+			return nil, err
+		}
+		again, err := unix.Dup(int(lock.Fd()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { unix.Close(again) })
+		return lock, nil
+	}
+	refuses := errors.New("not removed")
+	for range 2 {
+		for _, leftover := range []error{refuses, nil} {
+			removeTable = func(*kept, string) error { return leftover }
+			k := &kept{barred: errNotAsked}
+			if err := k.reach("oitest0"); err != leftover {
+				t.Fatalf("reach = %v, want %v", err, leftover)
+			}
+			if (k.lock == nil) != (leftover != nil) || (k.barred == nil) != (leftover == nil) {
+				t.Fatalf("with the leftover %v the lock is %v, and barred %v", leftover, k.lock, k.barred)
+			}
+			k.release()
+		}
+	}
+}
+
 // The owner chain's one rule, with its comment, is the mark; anything else in
 // its place is not.
 func TestTheMarkIsOneRuleWithOurComment(t *testing.T) {

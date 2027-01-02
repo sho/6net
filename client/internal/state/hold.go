@@ -223,7 +223,8 @@ func (s *Store) Lock() error {
 
 // Free reports whether nothing holds the lock on the directory a held store
 // is on, and keeps nothing: the lock is tried, shared, and let go at once.
-// A directory with no lock file yet is left with one (take).
+// A directory with no lock file yet is left with one (take), but for one that
+// this same program has exclusively: that is held, and no lock is tried.
 // A program that is running the device there holds it for as long as it
 // runs, so a directory that is free is one no such program is on, whatever
 // else says one is. It is for a command that is about to stop a service on

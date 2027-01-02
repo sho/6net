@@ -10,11 +10,13 @@ import (
 
 // hereHeld is what this program holds of one directory. Its mutex is had for as long as
 // a lock of that directory is taken or let go (take, held.release), so that locks is
-// never other than what the system has: a refusal is this program's own doing where
-// locks is not 0, and another's where it is.
+// what this program has at every other moment: a refusal is its own doing where locks is
+// not 0, and another's where it is. The system may have less than that (refusal).
 type hereHeld struct {
 	sync.Mutex
 	locks int
+	// alone counts those of them that are exclusive.
+	alone int
 }
 
 // hereDirs are the directories this program has asked for, as the system knows them, by
@@ -29,6 +31,17 @@ func hereOf(d *os.File) (*hereHeld, error) {
 	}
 	here, _ := hereDirs.LoadOrStore([2]uint64{uint64(st.Dev), uint64(st.Ino)}, new(hereHeld))
 	return here.(*hereHeld), nil
+}
+
+// refusal is what the open directory d is refused with where this program has it
+// exclusively, and nil where it does not. What the system has is not asked: a lock file
+// that was removed, or a lock on the directory that was passed over, leaves this program
+// with a hold that the system refuses nobody for. The mutex is the caller's.
+func (h *hereHeld) refusal(d *os.File) error {
+	if h.alone == 0 {
+		return nil
+	}
+	return h.holder(inUse(d))
 }
 
 // holder is err, a lock that was not to be had, with who holds it where that is this
