@@ -58,16 +58,15 @@ defmodule SixnetWeb.OverlayInternalRouter do
   # name, one for each network the gateway is in. What bounds it is the
   # certificate: a node reads one of at most 256 KB from the gateway (Go's
   # `crypto/tls`, `maxHandshakeCertificateMsg`), and each address is 18 bytes
-  # of that. 512 KB holds as many addresses as such a certificate does, each
-  # written the longest way one can be, and a longer list would be for a
-  # certificate no node could read. The parser runs after the bearer rather than
-  # before it: an unauthenticated caller does not get to make this listener
-  # buffer.
+  # of that. 1 MiB holds as many addresses as such a certificate does with each
+  # written in full: eight groups of four digits, its quotes and its comma, 42
+  # bytes. The parser runs after the bearer rather than before it: an
+  # unauthenticated caller does not get to make this listener buffer.
   plug Plug.Parsers,
     parsers: [:json],
     pass: ["application/json"],
     json_decoder: Jason,
-    length: 524_288
+    length: 1_048_576
 
   plug :match
   plug :dispatch

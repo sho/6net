@@ -242,8 +242,8 @@ defmodule SixnetWeb.OverlayInternalRouterTest do
     end
 
     test "a longer body than any such list is refused, and nothing is issued" do
-      addresses = longest(div(524_288, byte_size(hd(longest(1))) + 3) + 1)
-      assert byte_size(Jason.encode!(%{addresses: addresses})) > 524_288
+      addresses = longest(div(1_048_576, byte_size(hd(longest(1))) + 3) + 1)
+      assert byte_size(Jason.encode!(%{addresses: addresses})) > 1_048_576
 
       assert_raise Plug.Parsers.RequestTooLargeError, fn ->
         request(body: %{addresses: addresses})
@@ -263,9 +263,9 @@ defmodule SixnetWeb.OverlayInternalRouterTest do
     end
   end
 
-  # Addresses written the longest way an overlay address can be.
+  # Addresses written in full: eight groups of four digits.
   defp longest(count) do
-    for host <- 1..count, do: "fd06:6e7:0:ffff:ffff:0:ffff:" <> hextet(0x1000 + host)
+    for host <- 1..count, do: "fd06:06e7:0000:ffff:ffff:0000:ffff:" <> hextet(0x1000 + host)
   end
 
   defp hextet(number), do: number |> Integer.to_string(16) |> String.downcase()
