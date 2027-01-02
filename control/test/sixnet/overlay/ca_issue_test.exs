@@ -6,11 +6,12 @@ defmodule Sixnet.Overlay.CAIssueTest do
   to **chain**, because a node that cannot build a path from the root in its
   config document to the certificate the gateway presents will refuse the
   connection and have no way to say why. And it has to be **narrow** — a server
-  certificate for one name, not a CA, not a client credential — because the
-  root that signs it is trusted absolutely by every node in the fleet.
+  certificate for the gateway's addresses and the platform's name, not a CA,
+  not a client credential — because the root that signs it is trusted
+  absolutely by every node in the fleet.
 
-  The last test is the honest one: a real TLS handshake against a real socket,
-  verifying the way a node does.
+  The last two are the honest ones: a real TLS handshake against a real socket,
+  verifying the way a node does, by the address it dials.
   """
 
   use Sixnet.DataCase, async: true
@@ -215,49 +216,64 @@ defmodule Sixnet.Overlay.CAIssueTest do
     end
 
     test "a leaf and its key really terminate TLS for a client that trusts only the root" do
-      leaf = issue()
+      leaf = issue(addresses: [@address, @second_address])
 
-      {:ok, listener} =
-        :ssl.listen(0,
+      for address <- [@address, @second_address] do
+        assert handshake(leaf, address) == {:ok, "over the overlay"}
+      end
+    end
+
+    test "a client that dialled an address the leaf does not name refuses it" do
+      assert {:error, {:tls_alert, {:bad_certificate, said}}} =
+               handshake(issue(addresses: [@address]), @second_address)
+
+      assert to_string(said) =~ "hostname_check_failed"
+    end
+  end
+
+  # What a client reads over a real socket from a server with this leaf, having
+  # dialled `address`. It verifies the way a node verifies: this root and no
+  # other, and the address it dialled.
+  defp handshake(leaf, address) do
+    {:ok, listener} =
+      :ssl.listen(0,
+        binary: true,
+        active: false,
+        reuseaddr: true,
+        cert: der(leaf),
+        key: {:ECPrivateKey, :public_key.der_encode(:ECPrivateKey, private_key(leaf))}
+      )
+
+    {:ok, {_address, port}} = :ssl.sockname(listener)
+
+    server =
+      Task.async(fn ->
+        with {:ok, socket} <- :ssl.transport_accept(listener, 5_000),
+             {:ok, handshaken} <- :ssl.handshake(socket, 5_000) do
+          :ssl.send(handshaken, "over the overlay")
+        end
+      end)
+
+    # An address given here is verified as one, against the `iPAddress` SANs.
+    connected =
+      :ssl.connect(
+        ~c"127.0.0.1",
+        port,
+        [
           binary: true,
           active: false,
-          reuseaddr: true,
-          cert: der(leaf),
-          key: {:ECPrivateKey, :public_key.der_encode(:ECPrivateKey, private_key(leaf))}
-        )
+          verify: :verify_peer,
+          cacerts: [der(leaf.ca_pem)],
+          server_name_indication: String.to_charlist(address)
+        ],
+        5_000
+      )
 
-      on_exit(fn -> :ssl.close(listener) end)
-      {:ok, {_address, port}} = :ssl.sockname(listener)
+    received = with {:ok, client} <- connected, do: :ssl.recv(client, 0, 5_000)
 
-      server =
-        Task.async(fn ->
-          {:ok, socket} = :ssl.transport_accept(listener)
-          {:ok, handshaken} = :ssl.handshake(socket, 5_000)
-          :ssl.send(handshaken, "over the overlay")
-        end)
-
-      # Verified exactly the way a node verifies: this root and no other, and
-      # the hostname it was told to dial.
-      assert {:ok, client} =
-               :ssl.connect(
-                 ~c"127.0.0.1",
-                 port,
-                 [
-                   binary: true,
-                   active: false,
-                   verify: :verify_peer,
-                   cacerts: [der(leaf.ca_pem)],
-                   server_name_indication: String.to_charlist(@hostname),
-                   customize_hostname_check: [
-                     match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
-                   ]
-                 ],
-                 5_000
-               )
-
-      assert {:ok, "over the overlay"} = :ssl.recv(client, 0, 5_000)
-      assert :ok = Task.await(server)
-    end
+    Task.await(server)
+    :ssl.close(listener)
+    received
   end
 
   defp der(%{certificate_pem: certificate_pem}), do: der(certificate_pem)

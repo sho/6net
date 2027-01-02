@@ -39,11 +39,18 @@ It reads settings alone, so there are three things it cannot say: whether the
 migrations will go through, whether a tenant's kind of service bears one of
 this release's names, and whether the ports are free.
 
-Nor does it try the values of `DATABASE_URL`, `POOL_SIZE`, `PORT`,
-`OVERLAY_PORT`, `OVERLAY_NUM_ACCEPTORS` and `OVERLAY_NUM_CONNECTIONS`, or the
-length of `SIXNET_ENCRYPTION_KEY`, which must be 32 bytes before base64.
+Nor does it try the length of `SIXNET_ENCRYPTION_KEY`, which must be 32 bytes
+before base64, or the parameters after the `?` of `DATABASE_URL`, `pool_size`
+apart: one the database driver does not take can stop a start that this passed.
 
-It refuses the rest of what a start refuses, and one thing more: an
+It refuses the rest of what a start refuses, and is stricter than a start in
+three places. It refuses an empty `DATABASE_URL`, a `PORT` or `OVERLAY_PORT` of
+0, and an `OVERLAY_NUM_CONNECTIONS` of 0. A start takes each of them, and none
+is a service to deploy. It asks `OVERLAY_PORT`, `OVERLAY_NUM_ACCEPTORS` and
+`OVERLAY_NUM_CONNECTIONS` only where `OVERLAY_ENABLED` is on. Where it refuses
+`DATABASE_URL` it does not print it, because the password is in it.
+
+It refuses one thing more that a start goes on with: an
 `OVERLAY_PLATFORM_HOSTNAME` that is `OVERLAY_BASE_DOMAIN` or a name under it.
 Given those, `bin/migrate` and the service run, each logs one error naming
 both, and `GET /healthz` answers `"settings": "refused"` beside its `status`
@@ -114,8 +121,8 @@ Settings for the pieces it talks to:
 | `OVERLAY_DERP_OPERATIONS_TOKEN` | Lets the service read the one relay's metrics: one token, taken as written. Only while one region is advertised |
 | `OVERLAY_DERP_OPERATIONS_TOKENS` | The same for several relays: `region=token;region=token`. Never set beside the one above. See [relay regions](#relay-regions) |
 | `OVERLAY_GATEWAY_LEASE_URL` | Where the service asks the gateway for a way onto the network |
-| `OVERLAY_BASE_DOMAIN`, `OVERLAY_PUBLIC_RECORDS` | The domain nodes resolve under, and public records mirrored inside it as `name=address,name=address`, each address IPv4 or IPv6 |
-| `OVERLAY_PLATFORM_HOSTNAME` | The name every node reaches this service by, through its gateway (`sixnet.internal`). It is in every node's World and in the gateway's certificate, so do not change it once nodes have joined. It must not be `OVERLAY_BASE_DOMAIN` or a name under it, by whole labels: [`bin/check_settings`](#running-a-release) refuses one that is |
+| `OVERLAY_BASE_DOMAIN`, `OVERLAY_PUBLIC_RECORDS` | The domain nodes resolve under, and public records mirrored inside it as `name=address,name=address`, each address IPv4 or IPv6. White space around a name or an address is no part of it |
+| `OVERLAY_PLATFORM_HOSTNAME` | The platform's name (`sixnet.internal`): a DNS record in every node's World, with the gateway's address, and a name in the gateway's certificate. A node dials its gateway's address, and verifies that and not the name. Do not change it once nodes have joined. It must not be `OVERLAY_BASE_DOMAIN` or a name under it, by whole labels: [`bin/check_settings`](#running-a-release) refuses one that is. White space around it is no part of it |
 | `OVERLAY_INGRESS_SECRET_PREVIOUS` | Accepted beside the current secret while it is rotated |
 | `COMPUTER_RUNNERS`, `COMPUTER_RUNNERS_RETIRED` | The runners computers are placed on |
 | `LOGIN_ORIGIN` | The origin named in every node's config, unless its tenant has one of its own: where its people sign in. It must be the origin a device was joined with. See [the origin a device holds](#the-origin-a-device-holds) |
@@ -676,6 +683,48 @@ ORDER BY slug;
 No rows is the answer to hope for. If it names a network, decide about it
 before the deploy: whoever owns the policy makes it smaller first, or knows
 that their next save will be refused until they do.
+
+### White space around the network's names, at the deploy that first has that rule
+
+White space around `OVERLAY_BASE_DOMAIN`, `OVERLAY_PLATFORM_HOSTNAME` and the
+names and addresses in `OVERLAY_PUBLIC_RECORDS` is no part of them. Where these
+settings have none, there is nothing to do here. Where one has:
+
+**1. Deploy**, with this release's `bin/check_settings` first, as
+[always](#running-a-release). There is no migration.
+
+**2. Render every node, once only this release runs:**
+
+    bin/sixnet eval 'Sixnet.Release.rerender()'
+
+A change of settings is no event, so a stored World keeps the names it was
+rendered with until its node is next rendered.
+
+Where the white space was beside the `=` of a pair in `OVERLAY_PUBLIC_RECORDS`,
+the release before this one refused the record at each render, so no World was
+written while it was set that way. This step then brings nodes every change
+held back since, and not the names alone.
+
+There is nothing to do at the gateway. Its certificate carries the platform's
+name as above from the next time it asks for one, and that may be before or
+after the nodes are rendered. A node finds the gateway by the addresses in its
+World and checks the certificate against the address it dialled, and reads
+neither name to do it.
+
+Until a device's World is rendered again it goes on reaching the gateway and
+its peers by address, and its names are the ones that World holds:
+
+- the platform's name, the public records and the search domain without the
+  white space do not resolve on it;
+- its own name, in the client's `status`, is the one it had.
+
+A machine's name comes from that machine's own World. So another device
+resolves it without the white space once the machine has been rendered, which
+may be before or after the device itself is.
+
+In the API, `hostname` in `GET …/networks/:id/map` follows the rule from this
+release's first answer, and the names in `GET …/nodes/:node_id/world` from that
+node's next render.
 
 ### A machine's node is replaced when the new one joins, at the deploy that first has that rule
 
@@ -1320,14 +1369,18 @@ never counted. What each needs before issuance moves:
    `6net serve` with its system interface (the default), and there:
 
        gateway=$(sudo jq -r '"[\(.gateway_addr)]:\(.gateway_port)"' /var/lib/6net/node.json)
+       address=$(sudo jq -r .gateway_addr /var/lib/6net/node.json)
        openssl s_client -connect "$gateway" -CAfile new-root.pem \
-         -verify_hostname sixnet.internal -verify_return_error </dev/null
+         -verify_hostname sixnet.internal -verify_ip "$address" \
+         -verify_return_error </dev/null
 
    It must end with `Verify return code: 0 (ok)`. A gateway still presenting
    a certificate the old root signed fails here with a verify error, and the
-   command exits non-zero: restart that gateway and look again. Use your
-   `OVERLAY_PLATFORM_HOSTNAME` if it is not `sixnet.internal`. If more than
-   one gateway process is running, restart and check each, from a device that
+   command exits non-zero: restart that gateway and look again. `-verify_ip` is
+   the check a device makes, of the address it dials: `IP address mismatch` is
+   a certificate that does not name that address. Use your
+   `OVERLAY_PLATFORM_HOSTNAME` if it is not `sixnet.internal`. If more than one
+   gateway process is running, restart and check each, from a device that
    reaches it.
 
    **Do not retire before every gateway passes.** `ca_status` showing that the

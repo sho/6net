@@ -914,3 +914,136 @@ func TestOnlyKnownRefusalReasonsAreCarried(t *testing.T) {
 		})
 	}
 }
+
+// Only the one refusal says the app issues for none of the addresses it was
+// asked for: that status with that reason, wherever it stands in an error.
+func TestInvalidAddressIsOneRefusal(t *testing.T) {
+	refusal := &RefusedError{StatusCode: http.StatusUnprocessableEntity, Reason: "invalid_address"}
+	for _, err := range []error{refusal, fmt.Errorf("at boot: %w", refusal)} {
+		if !InvalidAddress(err) {
+			t.Errorf("%v is not read as it", err)
+		}
+	}
+	for _, err := range []error{
+		nil,
+		errors.New("invalid_address"),
+		&RefusedError{StatusCode: http.StatusUnprocessableEntity},
+		&RefusedError{StatusCode: http.StatusUnprocessableEntity, Reason: "no_addresses"},
+		&RefusedError{StatusCode: http.StatusBadRequest, Reason: "invalid_address"},
+	} {
+		if InvalidAddress(err) {
+			t.Errorf("%v is read as it", err)
+		}
+	}
+}
+
+// A leaf names, of the addresses it is asked about, those its certificate holds.
+func TestALeafNamesTheAddressesItHolds(t *testing.T) {
+	now := time.Now()
+	server, _ := endpoint(t, testSecret, func([]netip.Addr) issued {
+		return mint(t, "gentility-overlay.internal", testAddresses[:1], now, now.Add(time.Hour))
+	})
+	leaf, err := certs(t, server.URL, testSecret).Fetch(t.Context(), testAddresses)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := netip.MustParseAddr("fd06:6e7::ffff")
+	asked := []netip.Addr{other, testAddresses[0]}
+	if got := leaf.Named(asked); !slices.Equal(got, testAddresses[:1]) {
+		t.Errorf("names %v of %v, want %v", got, asked, testAddresses[:1])
+	}
+	if asked[0] != other || asked[1] != testAddresses[0] {
+		t.Errorf("the list it was asked about is %v now", asked)
+	}
+	if got := leaf.Named([]netip.Addr{other}); len(got) != 0 {
+		t.Errorf("names %v, want none", got)
+	}
+}
+
+// What a certificate does not name is said when it changes, and now and then while it
+// does not.
+func TestTheSameUnnamedAddressesAreSaidNowAndThen(t *testing.T) {
+	one, other := testAddresses[0], testAddresses[1]
+	naming := func(named ...netip.Addr) *Leaf {
+		leaf := &Leaf{Certificate: tls.Certificate{Leaf: &x509.Certificate{}}}
+		for _, address := range named {
+			leaf.Certificate.Leaf.IPAddresses = append(leaf.Certificate.Leaf.IPAddresses, address.AsSlice())
+		}
+		return leaf
+	}
+	now, lines := time.Now(), 0
+	client := NewCerts(nil, nil, nil, func(string, ...any) { lines++ })
+	client.Now = func() time.Time { return now }
+	for i, step := range []struct {
+		after time.Duration
+		leaf  *Leaf
+		asked []netip.Addr
+		says  int
+	}{
+		{0, naming(one), testAddresses, 1},
+		{time.Minute, naming(one), testAddresses, 0},
+		{SayEvery - time.Minute, naming(one), testAddresses, 1}, // SayEvery after the last line
+		{SayEvery - 1, naming(one), testAddresses, 0},
+		{0, naming(other), testAddresses, 1},       // another one in its place
+		{0, naming(), testAddresses, 1},            // both
+		{0, naming(), []netip.Addr{other, one}, 0}, // the same two
+		{0, naming(one, other), testAddresses, 0},  // none is left out
+		{0, naming(one, other), testAddresses, 0},
+		{0, naming(), testAddresses, 1}, // and two again
+	} {
+		now, lines = now.Add(step.after), 0
+		if client.SayUnnamed(step.leaf, step.asked); lines != step.says {
+			t.Errorf("step %d: said %d times, want %d", i, lines, step.says)
+		}
+	}
+}
+
+// A renewal says what its certificate leaves out, in one line, and says nothing of one
+// that names every address.
+func TestARenewalSaysWhatItsCertificateDoesNotName(t *testing.T) {
+	for what, c := range map[string]struct {
+		names int
+		want  string
+	}{
+		"all":  {len(testAddresses), ""},
+		"some": {1, testAddresses[1].String()},
+		"none": {0, testAddresses[0].String() + " " + testAddresses[1].String()},
+	} {
+		t.Run(what, func(t *testing.T) {
+			server, _ := endpoint(t, testSecret, func(asked []netip.Addr) issued {
+				// Due for renewal as it is issued.
+				return mint(t, "gentility-overlay.internal", asked[:c.names], time.Now().Add(-time.Hour), time.Now().Add(time.Minute))
+			})
+			client := certs(t, server.URL, testSecret)
+			client.CheckEvery, client.RenewFloor, client.RenewRetry = time.Millisecond, time.Millisecond, time.Millisecond
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			// The loop alone says anything, in its own goroutine, which is this one.
+			var lines []string
+			fetched := 0
+			client.Log = func(format string, args ...any) {
+				if strings.Contains(format, "certificate issued") {
+					if fetched++; fetched == 4 {
+						cancel()
+						return
+					}
+				}
+				lines = append(lines, fmt.Sprintf(format, args...))
+			}
+			client.Run(ctx, func(context.Context) ([]netip.Addr, error) { return testAddresses, nil })
+			said := 0
+			for _, line := range lines {
+				if strings.Contains(line, "the certificate does not name") && strings.Contains(line, "which it was asked for") {
+					said++
+					if !strings.Contains(line, "does not name "+c.want+", which") {
+						t.Errorf("said %q, want %q", line, c.want)
+					}
+				}
+			}
+			// Once, however many certificates leave them out.
+			if c.want == "" && said != 0 || c.want != "" && said != 1 || fetched < 4 {
+				t.Errorf("said %d times in %d fetches: %q", said, fetched, lines)
+			}
+		})
+	}
+}

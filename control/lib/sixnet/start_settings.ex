@@ -15,11 +15,15 @@ defmodule Sixnet.StartSettings do
   listener's address by `Sixnet.Overlay.Listener`. `refusals/0` asks them too,
   by the same code.
 
+  `refusals/0` also asks what a library would refuse as it starts: the database
+  address and its pool, and the two listeners' ports and limits. There it is
+  stricter than a start, which takes an empty `DATABASE_URL`, port 0 and a
+  limit of no connections. No deployment is served by any of them.
+
   What is not here needs more than settings: whether a tenant's kind of service
   bears one of this release's names is asked of the database
   (`Sixnet.Overlay.ServiceKinds.NameCheck`), and whether a port is free of the
-  machine. Nor is what a library alone refuses as it starts: a database address
-  with no host, a port past the last one, a pool of none.
+  machine. Nor is the encryption key's length.
   """
 
   alias Sixnet.Overlay.ComputerRunners
@@ -27,6 +31,8 @@ defmodule Sixnet.StartSettings do
   alias Sixnet.Overlay.DerpRegions
   alias Sixnet.Overlay.Listener
   alias Sixnet.Overlay.PlatformName
+
+  @pool_size "POOL_SIZE, or a pool_size in DATABASE_URL,"
 
   @checks [ComputerRunners, DerpRegions, DerpMetricsWorker]
 
@@ -41,7 +47,15 @@ defmodule Sixnet.StartSettings do
   @spec refusals() :: [String.t()]
   def refusals do
     asked = Enum.map(@checks, &Function.capture(&1, :load!, 0))
-    stopping = Enum.flat_map(asked ++ [&encryption_key!/0, &node_listener!/0], &refusal/1)
+
+    own = [
+      &encryption_key!/0,
+      &database_address!/0,
+      &database_pool!/0,
+      &main_port!/0
+    ]
+
+    stopping = Enum.flat_map(asked ++ own ++ node_listener(), &refusal/1)
 
     Enum.uniq(stopping ++ List.wrap(PlatformName.refusal()))
   end
@@ -60,8 +74,49 @@ defmodule Sixnet.StartSettings do
     ArgumentError -> reraise "SIXNET_ENCRYPTION_KEY is not base64", __STACKTRACE__
   end
 
-  defp node_listener! do
-    settings = Application.get_env(:sixnet, :overlay, [])
-    if settings[:enabled], do: Listener.bind_ip(settings)
+  # Said without Ecto's words, which quote the address and its password.
+  defp database_address! do
+    unless database()[:database] do
+      raise "DATABASE_URL is not an address such as ecto://USER:PASS@HOST/DATABASE"
+    end
   end
+
+  # The address may carry a `pool_size` of its own, which wins. An address that
+  # cannot be read has been refused already.
+  defp database_pool! do
+    if config = database(), do: at_least_one!(@pool_size, config[:pool_size])
+  end
+
+  # The settings the repository would start with. Reading them starts nothing.
+  defp database do
+    Sixnet.Repo.config()
+  rescue
+    _error -> nil
+  end
+
+  defp main_port! do
+    port!("PORT", Application.get_env(:sixnet, SixnetWeb.Endpoint)[:http][:port])
+  end
+
+  # Nothing where the listener is off: its settings are then not used.
+  defp node_listener do
+    settings = Application.get_env(:sixnet, :overlay, [])
+
+    if settings[:enabled] do
+      [
+        fn -> Listener.bind_ip(settings) end,
+        fn -> port!("OVERLAY_PORT", settings[:port]) end,
+        fn -> at_least_one!("OVERLAY_NUM_ACCEPTORS", settings[:num_acceptors]) end,
+        fn -> at_least_one!("OVERLAY_NUM_CONNECTIONS", settings[:num_connections]) end
+      ]
+    else
+      []
+    end
+  end
+
+  defp port!(_name, port) when port in 1..65_535, do: :ok
+  defp port!(name, port), do: raise("#{name} must be from 1 to 65535, not #{inspect(port)}")
+
+  defp at_least_one!(_name, count) when is_integer(count) and count >= 1, do: :ok
+  defp at_least_one!(name, count), do: raise("#{name} must be 1 or more, not #{inspect(count)}")
 end

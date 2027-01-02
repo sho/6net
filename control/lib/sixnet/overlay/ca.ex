@@ -3,8 +3,9 @@ defmodule Sixnet.Overlay.CA do
   Sixnet's internal certificate authority for the overlay.
 
   Phase 1's gateway terminates TLS itself (master §0) rather than proxying to a
-  public certificate, so it needs a certificate for the platform's overlay
-  hostname. Nodes trust the roots this module says are live and nothing else:
+  public certificate, so it needs a certificate for its overlay addresses,
+  which are what nodes dial and verify. The platform's name is in it too. Nodes
+  trust the roots this module says are live and nothing else:
   they reach a node as `gateway.ca_pem` in its config document (master §2.5),
   and `client/internal/state`'s `RecordGateway` is what writes them down on the
   node. Nothing public ever chains to one, and nothing here is a substitute for
@@ -523,11 +524,10 @@ defmodule Sixnet.Overlay.CA do
   @doc """
   A ninety-day server certificate for the gateway, signed by the issuing root.
 
-  `hostname` is the name nodes dial the mothership by and the one they verify —
-  the `dNSName` SAN. `addresses` are the gateway's overlay addresses, one per
-  organization it holds a grant in, and become `iPAddress` SANs: nothing
-  verifies against those in the ordinary path, but an operator connecting to a
-  literal address should not be told the certificate is wrong.
+  `addresses` are the gateway's overlay addresses, one per organization it
+  holds a grant in, and become `iPAddress` SANs: a node dials its gateway at
+  one of them, and verifies that one. `hostname` is the platform's name, and
+  becomes the `dNSName` SAN.
 
   A **fresh key every time**, returned to the caller and stored nowhere.
   Renewal is therefore just another call: the gateway asks again at two thirds

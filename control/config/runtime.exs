@@ -28,6 +28,14 @@ bool = fn name, default ->
   end
 end
 
+# For a setting that is trimmed. One that is blank counts as unset.
+trimmed = fn name ->
+  case name |> text.("") |> String.trim() do
+    "" -> nil
+    value -> value
+  end
+end
+
 if bool.("PHX_SERVER", false) do
   config :sixnet, SixnetWeb.Endpoint, server: true
 end
@@ -35,18 +43,21 @@ end
 config :sixnet, SixnetWeb.Endpoint, http: [port: int.("PORT", 4000)]
 
 # The network's own names: the base domain nodes resolve under, and public
-# records mirrored inside it as `name=address,name=address`.
+# records mirrored inside it as `name=address,name=address`. White space around
+# a name or an address is none of it: these go to nodes and into a certificate
+# as they are set here.
 config :sixnet, Sixnet.Overlay,
-  overlay_base_domain: text.("OVERLAY_BASE_DOMAIN", "overlay.internal"),
-  # The one name every node reaches this service by through its gateway. It is
-  # in every World and in the gateway's certificate.
-  platform_hostname: text.("OVERLAY_PLATFORM_HOSTNAME", "sixnet.internal"),
+  overlay_base_domain: trimmed.("OVERLAY_BASE_DOMAIN") || "overlay.internal",
+  # The platform's one name: a DNS record in every World, with the gateway's
+  # address, and a name in the gateway's certificate. A node dials the address,
+  # and verifies that.
+  platform_hostname: trimmed.("OVERLAY_PLATFORM_HOSTNAME") || "sixnet.internal",
   public_records:
     "OVERLAY_PUBLIC_RECORDS"
     |> text.("")
     |> String.split(",", trim: true)
     |> Enum.map(fn pair ->
-      [name, address] = pair |> String.trim() |> String.split("=")
+      [name, address] = pair |> String.split("=") |> Enum.map(&String.trim/1)
       {name, address}
     end),
   reconcile_slack_seconds: int.("OVERLAY_RECONCILE_SLACK_SECONDS", 300),
@@ -192,14 +203,6 @@ end
 # Where a node is sent to sign in, written into its config.
 if login_origin = text.("LOGIN_ORIGIN", nil) do
   config :sixnet, :login_origin, login_origin
-end
-
-# These three are trimmed, and one that is blank counts as unset.
-trimmed = fn name ->
-  case name |> text.("") |> String.trim() do
-    "" -> nil
-    value -> value
-  end
 end
 
 # Where this service is served. It goes into every node's config, so one that

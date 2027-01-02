@@ -30,6 +30,22 @@ defmodule Sixnet.StartSettingsTest do
     put_setting(Sixnet.Overlay, Keyword.merge(before, settings))
   end
 
+  # The node listener is off in test, and its settings are then not asked.
+  defp put_listener(settings) do
+    on = [enabled: true, ip: "127.0.0.1", port: 24_081, num_acceptors: 1, num_connections: 1]
+    put_setting(:overlay, Keyword.merge(on, settings))
+  end
+
+  # The repository's settings as config/runtime.exs puts them in a release.
+  defp put_database(url, pool_size \\ 1) do
+    put_setting(Sixnet.Repo, url: url, pool_size: pool_size)
+  end
+
+  defp put_port(port) do
+    endpoint = Application.fetch_env!(:sixnet, SixnetWeb.Endpoint)
+    put_setting(SixnetWeb.Endpoint, Keyword.put(endpoint, :http, port: port))
+  end
+
   defp times(log, line), do: length(String.split(log, line)) - 1
 
   describe "the settings as they come" do
@@ -101,7 +117,7 @@ defmodule Sixnet.StartSettingsTest do
 
   test "the command names every setting that is refused" do
     put_overlay(@under)
-    put_setting(:overlay, enabled: true, ip: "nowhere")
+    put_listener(ip: "nowhere")
     put_setting(Sixnet.Vault, key: "not base64!")
 
     error = assert_raise RuntimeError, fn -> Release.check_settings() end
@@ -110,6 +126,94 @@ defmodule Sixnet.StartSettingsTest do
     assert error.message =~ ~s|overlay bind ip is not an address: "nowhere"|
     assert error.message =~ "SIXNET_ENCRYPTION_KEY is not base64"
     refute error.message =~ "not base64!"
+  end
+
+  @pool_refusal "POOL_SIZE, or a pool_size in DATABASE_URL, must be 1 or more, not "
+  @database_refusal "DATABASE_URL is not an address such as ecto://USER:PASS@HOST/DATABASE"
+
+  describe "what the command asks for a library" do
+    test "a database address is taken that names a host and a database" do
+      for url <- ["ecto://user:pass@db.example/name", "ecto://db.example/name?ssl=true"] do
+        put_database(url)
+        assert StartSettings.refusals() == []
+      end
+    end
+
+    test "any other is refused, and neither it nor its password is said" do
+      for url <- [
+            "",
+            " ",
+            "postgres",
+            "ecto://user:s3cret@db.example",
+            "ecto://user:s3cret@db.example/",
+            "ecto://user:s3cret@db.example/a/b",
+            "ecto://user:s3cret@/name/",
+            "ecto://user:s3cret@db.example/name?pool_size=x"
+          ] do
+        put_database(url)
+        error = assert_raise RuntimeError, fn -> Release.check_settings() end
+        assert error.message == "these settings are refused:\n  - " <> @database_refusal
+      end
+    end
+
+    test "the pool has a connection, whichever setting says how many" do
+      for size <- [0, -1] do
+        put_database("ecto://db.example/name", size)
+        assert StartSettings.refusals() == [@pool_refusal <> "#{size}"]
+      end
+
+      put_database("ecto://db.example/name?pool_size=0", 5)
+      assert StartSettings.refusals() == [@pool_refusal <> "0"]
+    end
+
+    test "a port is one a client can dial" do
+      for port <- [1, 65_535] do
+        put_port(port)
+        put_listener(port: port)
+        assert StartSettings.refusals() == []
+      end
+
+      for port <- [-1, 0, 65_536] do
+        put_port(port)
+        put_listener(port: port)
+
+        assert StartSettings.refusals() == [
+                 "PORT must be from 1 to 65535, not #{port}",
+                 "OVERLAY_PORT must be from 1 to 65535, not #{port}"
+               ]
+      end
+    end
+
+    test "the node listener accepts and holds a connection" do
+      for count <- [0, -1] do
+        put_listener(num_acceptors: count, num_connections: count)
+
+        assert StartSettings.refusals() == [
+                 "OVERLAY_NUM_ACCEPTORS must be 1 or more, not #{count}",
+                 "OVERLAY_NUM_CONNECTIONS must be 1 or more, not #{count}"
+               ]
+      end
+    end
+
+    test "the node listener's settings are not asked where it is off" do
+      put_listener(
+        enabled: false,
+        ip: "nowhere",
+        port: 0,
+        num_acceptors: 0,
+        num_connections: 0
+      )
+
+      assert StartSettings.refusals() == []
+    end
+
+    test "a start asks none of them" do
+      put_database("")
+      put_port(0)
+      put_listener(port: 0, num_connections: 0)
+
+      assert capture_log(fn -> assert StartSettings.load!() == :ok end) == ""
+    end
   end
 
   test "the command asks no repository and starts nothing" do

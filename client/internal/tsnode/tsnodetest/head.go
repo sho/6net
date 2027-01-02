@@ -1,13 +1,17 @@
 package tsnodetest
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,6 +26,7 @@ import (
 	"tailscale.com/net/netns"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tsnet"
 	"tailscale.com/tstest/integration/testcontrol"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
@@ -212,6 +217,37 @@ func (h *Head) Address(t *testing.T) {
 	}
 }
 
+// Give gives the head's first node these addresses in place of the ones it had,
+// and tells every other node the head holds that it has them. Each is told on
+// the poll it is holding.
+func (h *Head) Give(t *testing.T, addresses ...netip.Addr) {
+	t.Helper()
+	nodes := h.control.AllNodes()
+	if len(nodes) == 0 {
+		t.Fatal("the head has no node to give an address")
+	}
+	first := slices.MinFunc(nodes, func(a, b *tailcfg.Node) int { return cmp.Compare(a.ID, b.ID) }).ID
+	for _, node := range nodes {
+		netmap, err := h.control.MapResponse(&tailcfg.MapRequest{NodeKey: node.Key})
+		if err != nil || netmap == nil {
+			t.Fatalf("the head has no netmap for its node: %v", err)
+		}
+		for _, told := range append(netmap.Peers, netmap.Node) {
+			if told.ID != first {
+				continue
+			}
+			told.Addresses = nil
+			for _, address := range addresses {
+				told.Addresses = append(told.Addresses, netip.PrefixFrom(address, address.BitLen()))
+			}
+			told.AllowedIPs = told.Addresses
+		}
+		if !h.control.AddRawMapResponse(node.Key, netmap) {
+			t.Fatal("the node holds no poll for the head to answer")
+		}
+	}
+}
+
 // TakeAddress is NoAddress for a node that is up already: the head sends it,
 // on the poll it is holding, a netmap with no address, as the real head does
 // when a node loses its last place.
@@ -305,6 +341,23 @@ func CachedNetmap(t *testing.T, dir string) bool {
 		}
 	}
 	return false
+}
+
+// Device joins another node to the head and answers what dials from it. It is the
+// library's own, held to no rule of this client's: what a dial meets is the far end.
+func (h *Head) Device(t *testing.T, ctx context.Context) func(ctx context.Context, to netip.AddrPort) (net.Conn, error) {
+	t.Helper()
+	device := &tsnet.Server{
+		Dir: t.TempDir(), Hostname: "another-device", ControlURL: h.URL,
+		AuthKey: "test", Logf: logger.Discard, UserLogf: logger.Discard,
+	}
+	t.Cleanup(func() { device.Close() })
+	if _, err := device.Up(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return func(ctx context.Context, to netip.AddrPort) (net.Conn, error) {
+		return device.Dial(ctx, "tcp", to.String())
+	}
 }
 
 // Up brings a node up against the head, through tsnode.Up as the connector
