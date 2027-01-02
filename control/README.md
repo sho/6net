@@ -40,7 +40,8 @@ migrations will go through, whether a tenant's kind of service bears one of
 this release's names, and whether the ports are free.
 
 Nor does it try the length of `SIXNET_ENCRYPTION_KEY`, which must be 32 bytes
-before base64.
+before base64, or the parameters after the `?` of `DATABASE_URL`, `pool_size`
+apart: one the database driver does not take can stop a start that this passed.
 
 It refuses the rest of what a start refuses, and is stricter than a start in
 three places. It refuses an empty `DATABASE_URL`, a `PORT` or `OVERLAY_PORT` of
@@ -698,6 +699,11 @@ settings have none, there is nothing to do here. Where one has:
 
 A change of settings is no event, so a stored World keeps the names it was
 rendered with until its node is next rendered.
+
+Where the white space was beside the `=` of a pair in `OVERLAY_PUBLIC_RECORDS`,
+the release before this one refused the record at each render, so no World was
+written while it was set that way. This step then brings nodes every change
+held back since, and not the names alone.
 
 There is nothing to do at the gateway. Its certificate carries the platform's
 name as above from the next time it asks for one, and that may be before or
