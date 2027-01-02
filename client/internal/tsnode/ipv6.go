@@ -15,7 +15,8 @@ var ErrNoIPv6 = errors.New("interface mode is refused")
 
 // CheckIPv6 says whether the overlay's addresses can be on an interface of this
 // system: nil where they can, and where the system is not asked, which is any but
-// Linux. It changes nothing.
+// Linux. It reads what the system says. Only where the system has no IPv6 routing rule
+// at all does it add one, which takes root, and take it out again.
 func CheckIPv6() error {
 	if err := checkIPv6(); err != nil {
 		return fmt.Errorf("this system's IPv6 cannot be used: %w", err)

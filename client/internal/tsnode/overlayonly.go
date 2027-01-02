@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"tailscale.com/net/dns"
@@ -66,8 +67,11 @@ type overlayRouter struct {
 // the overlay's addresses and routes out.
 //
 // The engine takes the kind from the environment, and only here, where the router
-// makes what it works with.
+// makes what it works with. Routers of one process come up one after the other, so
+// that each puts back what the process had.
 func (r *overlayRouter) Up() error {
+	comingUp.Lock()
+	defer comingUp.Unlock()
 	defer setFor("TS_DEBUG_FIREWALL_MODE", "nftables")()
 	err := r.Router.Up()
 	if err == nil {
@@ -75,6 +79,9 @@ func (r *overlayRouter) Up() error {
 	}
 	return err
 }
+
+// comingUp is held while a router comes up.
+var comingUp sync.Mutex
 
 // setFor sets a variable of this process's environment until what it answers is
 // called.

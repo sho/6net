@@ -456,6 +456,7 @@ func upInterface(ctx context.Context, opts Options) (_ *Node, reterr error) {
 	})
 	node.revoked = revoked.ch
 	node.ingress = ingress
+	node.lacks = onInterface.Lacks
 	return node, nil
 }
 

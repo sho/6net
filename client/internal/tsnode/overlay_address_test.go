@@ -1,6 +1,7 @@
 package tsnode
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/netip"
@@ -8,7 +9,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/wgengine/router"
 )
 
@@ -131,5 +134,82 @@ func TestAnInterfacesAddressesAreReadFromTheSystem(t *testing.T) {
 	}
 	if got, err := addressesOf("6net-none0")(); err == nil {
 		t.Errorf("an interface that is not there has %v", got)
+	}
+}
+
+// The system's IPv6 is the reason that is given where it cannot be used, before the
+// router's own, which is what comes of it. Where the interface cannot be read, what the
+// router answered is said beside that.
+func TestWhyTheAddressIsNotThere(t *testing.T) {
+	was := checkIPv6
+	t.Cleanup(func() { checkIPv6 = was })
+	off, refused, unread := errors.New("turned off by the test"), errors.New("the router refused"), errors.New("no such interface")
+	var has error
+	r := &overlayRouter{Router: answeringRouter{set: refused}, logf: t.Logf, has: func() ([]netip.Addr, error) { return nil, has }}
+	given := func() error {
+		r.Set(&router.Config{LocalAddrs: prefixes("fd06:6e7:0:1::a/128")})
+		return r.Lacks()
+	}
+	checkIPv6 = func() error { return off }
+	if err := given(); !errors.Is(err, off) || errors.Is(err, refused) {
+		t.Errorf("without IPv6 it lacks %v, want %v for the reason", err, off)
+	}
+	checkIPv6 = func() error { return nil }
+	if err := given(); !errors.Is(err, refused) {
+		t.Errorf("with IPv6 it lacks %v, want %v for the reason", err, refused)
+	}
+	has = unread
+	if err := given(); !errors.Is(err, ErrNoOverlayAddress) || !errors.Is(err, unread) || !errors.Is(err, refused) {
+		t.Errorf("unread it lacks %v, want %v and %v in it", err, unread, refused)
+	}
+}
+
+// A node that came up with no address and is given one has it once its interface has:
+// until then the address is no grant, and the start that waited for it ends.
+func TestAnAddressTheInterfaceDidNotTakeIsNotAdopted(t *testing.T) {
+	lacks := ErrNoOverlayAddress
+	n := &Node{iface: "6net0", lacks: func() error { return lacks }, status: func(context.Context) (*ipnstate.Status, error) {
+		return &ipnstate.Status{Self: &ipnstate.PeerStatus{TailscaleIPs: addrs("fd06:6e7:0:1::a")}}, nil
+	}}
+	if got, err := n.AdoptAddresses(t.Context()); !errors.Is(err, ErrNoOverlayAddress) || errors.Is(err, ErrNoAddress) || got != nil || len(n.grants) != 0 {
+		t.Errorf("AdoptAddresses = %v, %v, with the grants %v, want ErrNoOverlayAddress and none", got, err, n.grants)
+	}
+	lacks = nil
+	if got, err := n.AdoptAddresses(t.Context()); err != nil || len(got) != 1 || len(n.grants) != 1 {
+		t.Errorf("with the address there AdoptAddresses = %v, %v, with the grants %v", got, err, n.grants)
+	}
+}
+
+// heldRouter comes up when it is let.
+type heldRouter struct {
+	router.Router
+	in, let chan struct{}
+}
+
+func (r heldRouter) Up() error { close(r.in); <-r.let; return nil }
+
+// Two routers that come up at once leave the process's environment as it was.
+func TestTwoRoutersAtOnceLeaveTheEnvironmentAsItWas(t *testing.T) {
+	const name = "TS_DEBUG_FIREWALL_MODE"
+	t.Setenv(name, "")
+	os.Unsetenv(name)
+	var held [2]heldRouter
+	var up [2]chan error
+	for i := range held {
+		held[i], up[i] = heldRouter{in: make(chan struct{}), let: make(chan struct{})}, make(chan error, 1)
+		go func() { up[i] <- (&overlayRouter{Router: held[i], logf: t.Logf}).Up() }()
+		select {
+		case <-held[i].in:
+		case <-time.After(200 * time.Millisecond): // the second waits for the first
+		}
+	}
+	for i := range held {
+		close(held[i].let)
+		if err := <-up[i]; err != nil {
+			t.Error(err)
+		}
+	}
+	if got, had := os.LookupEnv(name); had {
+		t.Errorf("%s was not set and is %q", name, got)
 	}
 }
