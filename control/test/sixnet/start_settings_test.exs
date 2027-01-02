@@ -4,6 +4,7 @@ defmodule Sixnet.StartSettingsTest do
 
   import ExUnit.CaptureIO
   import ExUnit.CaptureLog
+  import SixnetWeb.ApiHelpers, only: [without_database: 1]
 
   alias Sixnet.Release
   alias Sixnet.StartSettings
@@ -71,6 +72,11 @@ defmodule Sixnet.StartSettingsTest do
     test "the health answer says so, and still answers 200", %{conn: conn} do
       assert conn |> get("/healthz") |> json_response(200) ==
                %{"status" => "ok", "settings" => "refused"}
+    end
+
+    test "the health answer says so on a 503 too", %{conn: conn} do
+      assert without_database(fn -> conn |> get("/healthz") |> json_response(503) end) ==
+               %{"status" => "unavailable", "settings" => "refused"}
     end
   end
 

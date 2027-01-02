@@ -3,14 +3,13 @@ defmodule Sixnet.Overlay.PlatformNameTest do
 
   alias Sixnet.Overlay.PlatformName
 
-  # The client keeps the same table for its side of the rule, by these names.
   for {name, platform, base, under?} <- [
         {"defaults", "sixnet.internal", "overlay.internal", false},
         {"equal", "example.test", "example.test", true},
         {"child", "gw.example.test", "example.test", true},
         {"grandchild", "a.gw.example.test", "example.test", true},
         {"suffix_not_label", "team-example.test", "example.test", false},
-        {"hyphen_before_base", "gentility-overlay.internal", "overlay.internal", false},
+        {"hyphen_before_base", "example-overlay.internal", "overlay.internal", false},
         {"parent", "example.test", "gw.example.test", false},
         {"sibling", "a.example.test", "b.example.test", false},
         {"name_upper", "GW.Example.Test", "example.test", true},
