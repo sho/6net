@@ -194,7 +194,9 @@ func TestRootStartsNoOtherUntilItsEngineIsDown(t *testing.T) {
 		deps.Join = func(context.Context, enroll.Env, func(context.Context) bool) (serve.Session, error) {
 			return serve.Session{Node: node, Close: node.Close}, nil
 		}
-		if err := c.run(t.Context(), deps); !errors.Is(err, state.ErrBusy) {
+		ctx, stop := context.WithTimeout(t.Context(), 20*time.Second)
+		defer stop()
+		if err := c.run(ctx, deps); !errors.Is(err, state.ErrBusy) {
 			t.Fatalf("the daemon ended with %v", err)
 		}
 		older.Kill()

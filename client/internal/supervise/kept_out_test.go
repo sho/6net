@@ -163,7 +163,10 @@ func TestAnInstallWhoseDaemonIsKeptOutSaysSo(t *testing.T) {
 					m.stages(t)
 				}
 				looks := table(m, c.look)
-				err := Install(t.Context(), m.opts, m.runner)
+				// A check that did not end by itself would end here, and say so.
+				ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+				defer stop()
+				err := Install(ctx, m.opts, m.runner)
 				var kept *KeptOutError
 				if errors.As(err, &kept) != (c.want != nil) || (err != nil) != (c.want != nil) {
 					t.Fatalf("Install = %v", err)

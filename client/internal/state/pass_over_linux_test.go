@@ -428,8 +428,13 @@ func TestTwoCurrentDaemonsNeverRunOnOneDirectory(t *testing.T) {
 		}
 	}
 	c.letsGo(t)
-	if err := <-h.over.Ended; err != nil {
-		t.Fatalf("Ended = %v, want the directory's lock", err)
+	select {
+	case err := <-h.over.Ended:
+		if err != nil {
+			t.Fatalf("Ended = %v, want the directory's lock", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the lock was not taken")
 	}
 	if _, err := c.taken(t); !errors.Is(err, ErrBusy) {
 		t.Fatalf("take beside a daemon that has both = %v, want busy", err)
@@ -509,7 +514,11 @@ func TestTheDirectoryIsLetGoAfterTheLastTry(t *testing.T) {
 	}
 	h, err := take(d, unix.LOCK_EX, true)
 	must(t, err)
-	<-trying
+	select {
+	case <-trying:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the lock was not tried for")
+	}
 	c.letsGo(t)
 	released := make(chan struct{})
 	go func() { h.release(); close(released) }()
@@ -827,7 +836,6 @@ func TestADaemonWhoseFileWasRemovedEnds(t *testing.T) {
 			if err != nil || h.over == nil {
 				t.Fatalf("take = %v: the test set up something else", err)
 			}
-			time.Sleep(passEvery / 10) // The first look is at once.
 			then(t, c, filepath.Join(c.dir, lockFile))
 			select {
 			case err := <-h.over.Ended:
