@@ -198,8 +198,10 @@ func TestAWaitEndsWhenWhatIsHandedOverRunsOut(t *testing.T) {
 		code     int
 	}{
 		{"an enrollment", state.Node{}, 7 * time.Minute, 0, none, 7 * time.Minute, exitcodes.MaterialExpired},
-		{"an enrollment that has run out", state.Node{}, -time.Minute, 0, none, 0, exitcodes.MaterialExpired},
+		{"an enrollment that is about to run out", state.Node{}, time.Second, 0, none, 5 * time.Second, exitcodes.MaterialExpired},
+		{"an enrollment that has run out", state.Node{}, -time.Minute, 0, none, 5 * time.Second, exitcodes.MaterialExpired},
 		{"an enrollment that has run out, and a gateway that is named", state.Node{}, -time.Minute, 0, name("fd06:6e7:0:1::b"), 0, 0},
+		{"an identity and an enrollment that has run out", unprovenNode, 0, -time.Minute, none, 5 * time.Second, exitcodes.MaterialExpired},
 		{"an identity, with the time left set", unprovenNode, -time.Minute, 0, none, time.Hour, 0},
 		{"an identity that presents an enrollment", unprovenNode, -time.Minute, 3 * time.Minute, none, 3 * time.Minute, exitcodes.MaterialExpired},
 		{"an identity and an enrollment that has run out, and a gateway that is named", unprovenNode, 0, -time.Minute, name("fd06:6e7:0:1::b"), 0, 0},
@@ -235,6 +237,57 @@ func TestAWaitEndsWhenWhatIsHandedOverRunsOut(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// A clock that is ahead does not end a wait as it begins: a gateway that is named
+// within its first seconds is used.
+func TestAGatewayThatIsNamedSoonIsUsedWhateverTheClockSays(t *testing.T) {
+	for _, after := range []time.Duration{time.Millisecond, 4 * time.Second} {
+		env, _ := given(t)
+		synctest.Test(t, func(t *testing.T) {
+			began := time.Now()
+			env.ExpiresAt = began.Add(-time.Hour)
+			got, err := confirm(t.Context(), env, state.Node{}, func(context.Context) ([]netip.Addr, error) {
+				if time.Since(began) < after {
+					return nil, nil
+				}
+				return []netip.Addr{env.GatewayAddr.Addr()}, nil
+			})
+			if err != nil || got != env.GatewayAddr {
+				t.Errorf("confirm = %v, %v with a gateway that is named after %s, want the address given", got, err, after)
+			}
+		})
+	}
+}
+
+// A device that the head removes while it waits stops waiting.
+func TestTheWaitEndsWhenTheHeadRemovesTheDevice(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	head := tsnodetest.NewHead(t)
+	node := head.Up(t, ctx, t.TempDir(), nil)
+	env, store := given(t)
+	env.GatewayInsecure = true
+	done := make(chan error, 1)
+	go func() {
+		_, err := ConfirmGateway(ctx, env, unprovenNode, node)
+		done <- err
+	}()
+	for {
+		if last, err := store.LoadStatus(); err == nil && last.State == state.StateGatewayUnconfirmed {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("ConfirmGateway = %v with no gateway named", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	head.Answer(tsnodetest.NodeNotFound)
+	err := <-done
+	if code, _ := exitcodes.Of(err); code != exitcodes.EnrollRefused || !errors.Is(err, tsnode.ErrNodeRevoked) || ctx.Err() != nil {
+		t.Errorf("ConfirmGateway = %v (exit code %d), want ErrNodeRevoked as %d", err, code, exitcodes.EnrollRefused)
 	}
 }
 

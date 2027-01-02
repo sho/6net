@@ -2,7 +2,9 @@ package embedded
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
+	"net/http/httptest"
 	"net/netip"
 	"testing"
 	"time"
@@ -74,5 +76,53 @@ func TestJoinAndRejoinSendNothingToAMachineTheNetworkDoesNotNameAsItsGateway(t *
 				t.Errorf("a status is left after the wait: %v", err)
 			}
 		})
+	}
+}
+
+// A device that is revoked while an application waits for its gateway is said to be, in
+// the directory's status too.
+func TestADeviceThatIsRevokedWhileItWaitsIsSaidToBe(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	head := tsnodetest.NewHead(t)
+	real := join
+	t.Cleanup(func() { join = real })
+	join = func(ctx context.Context, _ enroll.Env, _ func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+		node := head.Up(t, ctx, t.TempDir(), nil)
+		own, err := node.AdoptAddresses(ctx)
+		return node, own, err
+	}
+	shown := httptest.NewTLSServer(nil)
+	defer shown.Close()
+	store := &internal.Store{Dir: t.TempDir()}
+	if err := store.SaveNode(internal.Node{NodeID: "6f1c2d3e-4a5b-4c6d-8e7f-a1b2c3d4e5f6", NodeCredential: "secret", LastRevision: internal.NoRevision,
+		HeadURL: "https://head.example", Hostname: "device", GatewayAddr: "fd06:6e7:0:1::b", GatewayPort: 443,
+		CAPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: shown.Certificate().Raw}))}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		node, _, err := Rejoin(ctx, Options{StateDir: store.Dir, Hostname: "device", ReadyTimeout: time.Minute})
+		if node != nil {
+			node.Close()
+		}
+		done <- err
+	}()
+	for {
+		if last, err := store.LoadStatus(); err == nil && last.State == internal.StateGatewayUnconfirmed {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("Rejoin = %v with no gateway named", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	head.Answer(tsnodetest.NodeNotFound)
+	if err := <-done; !errors.Is(err, ErrNodeRevoked) {
+		t.Errorf("Rejoin = %v, want ErrNodeRevoked", err)
+	}
+	if last, err := store.LoadStatus(); err != nil || last.State != internal.StateRevoked {
+		t.Errorf("the status = %+v, %v, want %s", last, err, internal.StateRevoked)
 	}
 }

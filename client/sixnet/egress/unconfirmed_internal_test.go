@@ -67,7 +67,11 @@ func TestTheModesSendNothingToAMachineTheNetworkDoesNotNameAsItsGateway(t *testi
 						t.Fatal(err)
 					}
 				}
-				short, stop := context.WithTimeout(ctx, time.Second)
+				within := time.Second
+				if c.runsOut {
+					within = 7 * time.Second // A wait goes on for five at the least.
+				}
+				short, stop := context.WithTimeout(ctx, within)
 				defer stop()
 				err := run(short, env)
 				code, _ := exitcodes.Of(err)

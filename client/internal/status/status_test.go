@@ -63,6 +63,7 @@ func TestRenderGoldens(t *testing.T) {
 		{"gateway_untrusted", gatewayUntrusted()},
 		{"gateway_reason_unknown", gatewayReasonUnknown()},
 		{"state_unknown", stateUnknown()},
+		{"state_unknown_stale", asStale(stateUnknown())},
 	}
 
 	for _, c := range cases {

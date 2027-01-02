@@ -652,10 +652,15 @@ written no status it can read. Ask as root:
 		if snapshot.Partial || snapshot.NodeID != "" {
 			identity(&b, snapshot)
 		}
-		fmt.Fprint(&b, `
+		// One that is stale has asked whether the daemon is running.
+		if snapshot.Stale {
+			b.WriteString("\nthis connector does not know the state above, which a later one wrote.\n")
+		} else {
+			b.WriteString(`
 the daemon is running and this device is not usable yet. This connector does not
 know the state above, which a later one wrote.
 `)
+		}
 	}
 
 	return b.String()

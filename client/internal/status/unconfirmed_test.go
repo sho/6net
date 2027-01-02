@@ -48,6 +48,11 @@ func stateUnknown() Snapshot {
 	return s
 }
 
+func asStale(s Snapshot) Snapshot {
+	s.Stale = true
+	return s
+}
+
 var (
 	anIdentity    = state.Node{NodeID: "node-1", NodeCredential: "cred", Hostname: "relay-1", HeadURL: "https://head.example", LastRevision: state.NoRevision}
 	anEnrollment  = state.Enrollment{EnrollmentID: "enr-1", PreauthKey: "shhh", Nonce: "shhh", HeadURL: "https://head.example"}

@@ -3670,7 +3670,9 @@ gateway:
   device is in: it uses one of those, and one in the organization of the address
   it was given if there is one. It says so in the log. The port and the roots stay
   the ones it was given, and the certificate has to be one they vouch for.
-  `node.json` keeps the address it had until the first config.
+  `node.json` keeps the address it had until the first config, unless the gateway in
+  use fails the daemon before that and another that the network names answers it:
+  it then has that one's.
 - The network names none: it waits, looks at what the network says every few
   seconds, and goes on by itself. It never falls back on the address it was given.
 
@@ -3695,9 +3697,10 @@ given to a release skips the check.
 - The device is revoked, or an overlay ingress filter that it requires is lost.
 - What it was given to enroll with runs out, where the time is known. It then ends
   with exit code 4, and the machine has to be enrolled again. The map is looked at
-  before the time is, so a gateway that is named already is used whatever this
-  machine's clock says. A device that has its identity has nothing that runs out,
-  and a time that is still set for it means nothing.
+  before the time is, and a wait that begins with the time past goes on for five
+  seconds: a gateway that is named as it begins, or within those, is used whatever
+  this machine's clock says. A device that has its identity has nothing that runs
+  out, and a time that is still set for it means nothing.
 
 | Who waits | How it ends without a gateway |
 |---|---|

@@ -27,6 +27,11 @@ const (
 	firstLook = 250 * time.Millisecond
 	mostLook  = 5 * time.Second
 
+	// leastWait is how long a wait goes on at the least where the time by which it is
+	// to end is past as it begins, or nearly. This machine's clock may be ahead, and
+	// the gateway be named in the next map.
+	leastWait = 5 * time.Second
+
 	// markEvery is how often the mark of a wait is written again. It is less
 	// than the 30 seconds that a reader is promised (state.StateGatewayUnconfirmed),
 	// so that a write that is late is within them.
@@ -91,7 +96,8 @@ func GatewayWaitOf(ctx context.Context) GatewayWait {
 // with its cause; when the head removes the node; and, with
 // exitcodes.MaterialExpired, when what the caller has to hand over has run out:
 // Env.ExpiresAt for a node with no identity, and GatewayWait.ExpiresAt. The map is
-// looked at before the time is, so a gateway that is named already is used whatever
+// looked at before the time is, and the time ends no wait that has lasted less than
+// leastWait: a gateway that is named as this starts, or soon after, is used whatever
 // this machine's clock says. Neither time is asked about a node that has its
 // identity and presents only that.
 //
@@ -142,6 +148,10 @@ func confirm(
 	if expires.IsZero() && identity.NodeID == "" && identity.NodeCredential == "" {
 		expires = env.ExpiresAt
 	}
+	ends := expires
+	if least := time.Now().Add(leastWait); !expires.IsZero() && expires.Before(least) {
+		ends = least
+	}
 
 	var mark *UnconfirmedMark
 	defer func() {
@@ -162,7 +172,7 @@ func confirm(
 		}
 		left := look
 		if !expires.IsZero() {
-			if left = min(look, time.Until(expires)); left <= 0 {
+			if left = min(look, time.Until(ends)); left <= 0 {
 				return netip.AddrPort{}, exitcodes.Wrap(exitcodes.MaterialExpired, fmt.Errorf(
 					"%w; what this machine was given to enroll with expired at %s, so enroll again",
 					ErrGatewayUnconfirmed, expires.UTC().Format(time.RFC3339),
@@ -213,6 +223,10 @@ func unconfirmed(ctx context.Context) error {
 
 // UnconfirmedMark keeps the word that 6net's gateway is not confirmed in a state
 // directory's status, for as long as that is so.
+//
+// Each of its calls is done once the disk has answered, and so takes as long as the
+// disk does. End has to: what is written after it, by whoever has the directory next
+// to say something in, would be written over by a write of this one's that came late.
 type UnconfirmedMark struct {
 	store  *state.Store
 	aside  *state.SetAside

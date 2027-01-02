@@ -46,6 +46,8 @@ type answeringMachine struct {
 	name func(gateways ...string)
 	// gateway is this machine with the roots it is verified by.
 	gateway config.Gateway
+	// enrollments is what the daemon is given to say of them (Options.Enrollments).
+	enrollments *state.EnrollmentsStatus
 	// document is what it answers the first poll with.
 	document config.Document
 
@@ -165,7 +167,7 @@ func starting(t *testing.T, ctx context.Context, m *answeringMachine, with, at, 
 	}
 	run, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- Run(run, Options{StateDir: s.store.Dir}, deps) }()
+	go func() { done <- Run(run, Options{StateDir: s.store.Dir, Enrollments: m.enrollments}, deps) }()
 	var once sync.Once
 	var ended error
 	s.stop = func() error {
@@ -246,8 +248,12 @@ func TestADaemonSendsNothingToAMachineTheNetworkDoesNotNameAsItsGateway(t *testi
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			m := answeringOne(t, ctx)
+			m.enrollments = &state.EnrollmentsStatus{Reason: state.EnrollmentsLeftOver}
 			s := starting(t, ctx, m, with, machineAt, m.gateway.CAPEM, state.NoRevision)
 			s.shows(t, ctx, "that it waits", unconfirmedFor(""))
+			if last, err := s.store.LoadStatus(); err != nil || last.Enrollments == nil || *last.Enrollments != *m.enrollments {
+				t.Errorf("the status of the wait says %+v of enrollments, %v, want %+v", last.Enrollments, err, *m.enrollments)
+			}
 			// It looks more than once, and sends nothing for that.
 			time.Sleep(time.Second)
 			if err := s.stop(); err != nil {
@@ -326,6 +332,30 @@ func TestADaemonSaysThatTheGatewayIsNotOneItWasToldToTrust(t *testing.T) {
 	s.unchanged(t)
 	if _, err := s.store.LoadStatus(); !state.IsNoStatus(err) {
 		t.Errorf("the word is left after the daemon ended: %v", err)
+	}
+}
+
+// Once a document has been applied the roots are the ones it names, and a certificate
+// that those do not vouch for is no doubt about what the device was enrolled with.
+func TestTheWordOfAnUntrustedGatewayIsNotSaidAfterTheFirstDocument(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	m := answeringOne(t, ctx)
+	m.name(machineAt)
+	others, _ := testGateway(t, machineAt, 443, nil)
+	m.document.Gateway.CAPEM = others.CAPEM
+	s := starting(t, ctx, m, identified, machineAt, m.gateway.CAPEM, state.NoRevision)
+	s.shows(t, ctx, "that it is live", live)
+	// Every status from here on is one of a device that is live: one that is not is
+	// written over by the next heartbeat.
+	for s.times("signed by unknown authority") < 3 {
+		if last, err := s.store.LoadStatus(); err != nil || last.State != "" {
+			t.Fatalf("the status = %+v, %v, want no word of the gateway", last, err)
+		}
+		if ctx.Err() != nil {
+			t.Fatal("no request failed on the roots of the document")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -425,5 +455,23 @@ func TestAFailoverBeforeTheFirstDocumentGoesOnlyToNamedGateways(t *testing.T) {
 		if doc, err := failover(c.revision, c.ready); err != nil || doc.Revision != 7 {
 			t.Errorf("failover at %d (ready %t) = %v, %v, want the document", c.revision, c.ready, doc, err)
 		}
+	}
+}
+
+// A device that has lost its last place has no organization to look for another gateway
+// in. What its failover ends with is the failure it began with.
+func TestAFailoverOfADeviceWithNoPlaceEndsWithTheFailureItBeganWith(t *testing.T) {
+	node := tsnode.SeamedNaming(tsnode.Seamed(nil, nil, tsnode.Options{}), nil, func() []netip.Addr { return nil })
+	g := &liveGateway{dialTo: gatewayDial(node)}
+	gateway, _ := testGateway(t, machineAt, 443, nil)
+	ep, err := g.prepare(gateway)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.publish(ep)
+	began := errors.New("unreachable")
+	a := Attendance{Session: Session{Node: node}, Identity: state.Node{NodeID: "node-1", NodeCredential: "cred", LastRevision: state.NoRevision}}
+	if doc, err := g.failover(t.Context(), a, false, state.NoRevision, began); doc != nil || err != began {
+		t.Errorf("failover = %v, %v, want the failure it began with", doc, err)
 	}
 }
