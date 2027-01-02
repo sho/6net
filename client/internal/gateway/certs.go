@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -174,6 +175,16 @@ func (l Leaf) Named(addresses []netip.Addr) []netip.Addr {
 	return slices.DeleteFunc(slices.Clone(addresses), func(address netip.Addr) bool {
 		return !slices.Contains(named, address.Unmap())
 	})
+}
+
+// SayUnnamed says in one line which of the addresses a certificate was asked for it does
+// not name, and nothing where it names them all.
+func (l Leaf) SayUnnamed(say func(string, ...any), asked []netip.Addr) {
+	named := l.Named(asked)
+	left := slices.DeleteFunc(slices.Clone(asked), func(address netip.Addr) bool { return slices.Contains(named, address) })
+	if len(left) > 0 {
+		say("gateway: the certificate does not name %s, which it was asked for: a device that dials the gateway there refuses it", strings.Trim(fmt.Sprint(left), "[]"))
+	}
 }
 
 // Certs holds the gateway's current TLS leaf and knows how to get another.
@@ -374,6 +385,7 @@ func (c *Certs) Run(ctx context.Context, addresses func(context.Context) ([]neti
 		}
 
 		c.logf("gateway: certificate issued (%s), good until %s", why, leaf.NotAfter.Format(time.RFC3339))
+		leaf.SayUnnamed(c.logf, held)
 		waiting = false
 		renew = c.Now().Add(c.RenewFloor)
 		if whole.Before(c.Now()) {

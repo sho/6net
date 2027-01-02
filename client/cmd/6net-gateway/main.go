@@ -270,12 +270,10 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 
 	certs := gateway.NewCerts(cfg.Upstream, cfg.Secret, nil, say)
 
-	leaf, named, err := firstCertificate(ctx, certs.Fetch, addresses, node.Addresses, say)
+	_, named, err := firstCertificate(ctx, certs.Fetch, addresses, node.Addresses, say)
 	if err != nil {
 		return refuse(firstCertFailure(err))
 	}
-	say("certificate issued, good until %s", leaf.NotAfter.Format("2006-01-02"))
-
 	// Everything below names this gateway by an address its certificate names.
 	if named != self {
 		say("this gateway names itself %s", named)
@@ -467,6 +465,8 @@ func firstCertificate(
 			switch {
 			case err == nil:
 				if self, err := enroll.SelfPeer(leaf.Named(addresses)); err == nil {
+					say("certificate issued, good until %s", leaf.NotAfter.Format("2006-01-02"))
+					leaf.SayUnnamed(say, addresses)
 					return leaf, self, nil
 				}
 				why = errors.New("the certificate names none of this node's addresses")

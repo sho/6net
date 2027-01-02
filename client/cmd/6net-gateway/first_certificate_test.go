@@ -134,17 +134,26 @@ func TestTheGatewayNamesItselfByAnAddressItsCertificateNames(t *testing.T) {
 	for what, c := range map[string]struct {
 		answer func(*testing.T, http.ResponseWriter, []netip.Addr)
 		self   netip.Addr
+		// unnamed is what the log says that the certificate leaves out.
+		unnamed string
 	}{
-		"all of them":        {issues(), low},
-		"not the lowest":     {issues(high, middle), middle},
-		"one of them":        {issues(high), high},
-		"one it has not got": {issues(append(all, netip.MustParseAddr("fd06:6e7::1"))...), low},
+		"all of them":        {issues(), low, ""},
+		"not the lowest":     {issues(high, middle), middle, low.String()},
+		"one of them":        {issues(high), high, low.String() + " " + middle.String()},
+		"one it has not got": {issues(append(all, netip.MustParseAddr("fd06:6e7::1"))...), low, ""},
 	} {
 		t.Run(what, func(t *testing.T) {
 			control := answering(t, c.answer)
 			self, lines, err := first(t, t.Context(), control, all)
-			if err != nil || self != c.self || len(lines) != 0 || len(control.requests()) != 1 {
-				t.Errorf("names itself %s, want %s: %v, after %d requests, saying %q", self, c.self, err, len(control.requests()), lines)
+			if err != nil || self != c.self || len(control.requests()) != 1 {
+				t.Errorf("names itself %s, want %s: %v, after %d requests", self, c.self, err, len(control.requests()))
+			}
+			want := []string{"certificate issued, good until "}
+			if c.unnamed != "" {
+				want = append(want, "the certificate does not name "+c.unnamed+", which")
+			}
+			if !slices.EqualFunc(lines, want, strings.Contains) {
+				t.Errorf("said %q, want %q", lines, want)
 			}
 		})
 	}
@@ -169,8 +178,8 @@ func TestAGatewayNoneOfWhoseAddressesIsKnownAsksAgain(t *testing.T) {
 			if want := [][]netip.Addr{{low}, {low}, {high, middle}}; !slices.EqualFunc(control.requests(), want, slices.Equal) {
 				t.Errorf("asked for %v, want %v", control.requests(), want)
 			}
-			if len(lines) != 1 || !strings.Contains(lines[0], "asking again") || !strings.Contains(lines[0], "listening on nothing") {
-				t.Errorf("said %q, want one line", lines)
+			if !slices.EqualFunc(lines, []string{"asking again every 1ms, and listening on nothing", "certificate issued"}, strings.Contains) {
+				t.Errorf("said %q, want the wait once and the certificate", lines)
 			}
 		})
 	}
@@ -180,10 +189,10 @@ func TestAGatewayNoneOfWhoseAddressesIsKnownAsksAgain(t *testing.T) {
 func TestAGatewayThatWaitsForItsCertificateSaysSoNowAndThen(t *testing.T) {
 	waits(t, time.Millisecond, 0)
 	_, lines, err := first(t, t.Context(), answering(t, unknown, unknown, unknown, issues()), []netip.Addr{low}, errors.New("not now"), []netip.Addr{low})
-	if err != nil || len(lines) != 4 || !strings.Contains(lines[0], "422 invalid_address") {
-		t.Fatalf("said %q (%v), want the refusal and three lines", lines, err)
+	if err != nil || len(lines) != 5 || !strings.Contains(lines[0], "422 invalid_address") || !strings.Contains(lines[4], "certificate issued") {
+		t.Fatalf("said %q (%v), want the refusal, three lines and the certificate", lines, err)
 	}
-	for _, line := range lines[1:] {
+	for _, line := range lines[1:4] {
 		if !strings.Contains(line, "still no certificate after ") {
 			t.Errorf("said %q", line)
 		}
@@ -314,8 +323,9 @@ func TestAGatewayStartsBeforeItsAddressIsKnown(t *testing.T) {
 			done := make(chan int, 1)
 			go func() { done <- run(running, nil, &stdout, &stderr) }()
 			// asks waits until the gateway has asked three times more for a
-			// certificate for these addresses, and for any where there are none.
-			asks := func(addresses ...netip.Addr) {
+			// certificate for these addresses, and for any where there are none, and
+			// answers the last it asked for.
+			asks := func(addresses ...netip.Addr) (last []netip.Addr) {
 				t.Helper()
 				for left := 3; left > 0; {
 					select {
@@ -323,12 +333,14 @@ func TestAGatewayStartsBeforeItsAddressIsKnown(t *testing.T) {
 						if addresses == nil || slices.Equal(slices.SortedFunc(slices.Values(by), netip.Addr.Compare), addresses) {
 							left--
 						}
+						last = by
 					case code := <-done:
 						t.Fatalf("exit %d, want it to ask again:\n%s%s", code, stdout.String(), stderr.String())
 					}
 				}
+				return last
 			}
-			asks()
+			first := asks()
 
 			if c.then != nil {
 				c.then(t, head, change, stop)
@@ -341,30 +353,40 @@ func TestAGatewayStartsBeforeItsAddressIsKnown(t *testing.T) {
 				if _, err := device.Up(ctx); err != nil {
 					t.Fatal(err)
 				}
+				doorsAt := func(addresses ...netip.Addr) map[string]func() (net.Conn, error) {
+					doors := map[string]func() (net.Conn, error){
+						"the lease port": func() (net.Conn, error) { return net.Dial("tcp", leases) },
+					}
+					for _, address := range addresses {
+						doors["the inbound door at "+address.String()] = func() (net.Conn, error) {
+							ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+							defer cancel()
+							return device.Dial(ctx, "tcp", netip.AddrPortFrom(address, gateway.Port).String())
+						}
+					}
+					return doors
+				}
+				shut := func(addresses ...netip.Addr) {
+					t.Helper()
+					for door, dial := range doorsAt(addresses...) {
+						// Refused, and not merely unanswered: the dial reached the gateway.
+						conn, err := dial()
+						for ; err != nil && !refusedByPeer(err) && ctx.Err() == nil; conn, err = dial() {
+						}
+						if err == nil {
+							conn.Close()
+							t.Errorf("%s accepts while the gateway waits", door)
+						} else if !refusedByPeer(err) {
+							t.Errorf("%s does not refuse while the gateway waits: %v", door, err)
+						}
+					}
+				}
+				// At the addresses it has had since it joined, where a door that was
+				// open would be by now: one at an address it is given comes later.
+				shut(first...)
 				head.Give(t, high, low, middle)
 				asks(low, middle, high)
-				doors := map[string]func() (net.Conn, error){
-					"the lease port": func() (net.Conn, error) { return net.Dial("tcp", leases) },
-				}
-				for _, address := range []netip.Addr{low, middle, high} {
-					doors["the inbound door at "+address.String()] = func() (net.Conn, error) {
-						ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-						defer cancel()
-						return device.Dial(ctx, "tcp", netip.AddrPortFrom(address, gateway.Port).String())
-					}
-				}
-				for door, dial := range doors {
-					// Refused, and not merely unanswered: the dial reached the gateway.
-					conn, err := dial()
-					for ; err != nil && !refusedByPeer(err) && ctx.Err() == nil; conn, err = dial() {
-					}
-					if err == nil {
-						conn.Close()
-						t.Errorf("%s accepts while the gateway waits", door)
-					} else if !refusedByPeer(err) {
-						t.Errorf("%s does not refuse while the gateway waits: %v", door, err)
-					}
-				}
+				shut(low, middle, high)
 				asks(low, middle, high)
 
 				change(issues(middle, high))
@@ -376,7 +398,7 @@ func TestAGatewayStartsBeforeItsAddressIsKnown(t *testing.T) {
 				case code := <-done:
 					t.Fatalf("exit %d:\n%s%s", code, stdout.String(), stderr.String())
 				}
-				for door, dial := range doors {
+				for door, dial := range doorsAt(low, middle, high) {
 					conn, err := dial()
 					for ; err != nil && ctx.Err() == nil; conn, err = dial() {
 						time.Sleep(10 * time.Millisecond)
@@ -394,6 +416,9 @@ func TestAGatewayStartsBeforeItsAddressIsKnown(t *testing.T) {
 			}
 			if n := strings.Count(stdout.String(), "asking again"); n != 1 {
 				t.Errorf("the refusal is said %d times:\n%s", n, stdout.String())
+			}
+			if c.then == nil && strings.Count(stdout.String(), "does not name "+low.String()+", which") != 1 {
+				t.Errorf("the address the certificate leaves out is not said once:\n%s", stdout.String())
 			}
 			if issued := strings.Contains(stdout.String(), "certificate issued"); issued != (c.then == nil) {
 				t.Errorf("a certificate issued: %t:\n%s", issued, stdout.String())

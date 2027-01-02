@@ -3835,7 +3835,9 @@ again and asks again every five seconds, for as long as it takes. It logs the
 first refusal, a line every five minutes, and the certificate. Told to stop while
 it waits, it exits 75. Any other answer ends it with one of the exit codes below.
 Once it has a certificate, the gateway signs its own requests to the control
-plane with the lowest of its addresses that the certificate names.
+plane with the lowest of its addresses that the certificate names. After each
+certificate it fetches, the gateway logs which of the addresses it asked for the
+certificate does not name, in one line, and no line when it names them all.
 
 **Neither the inbound door (443 on the overlay) nor the lease port accepts a
 connection before the gateway holds its certificate**, however long it waits for

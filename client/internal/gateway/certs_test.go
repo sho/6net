@@ -959,3 +959,53 @@ func TestALeafNamesTheAddressesItHolds(t *testing.T) {
 		t.Errorf("names %v, want none", got)
 	}
 }
+
+// Each renewal says what its certificate leaves out, in one line, and says nothing of one
+// that names every address.
+func TestARenewalSaysWhatItsCertificateDoesNotName(t *testing.T) {
+	for what, c := range map[string]struct {
+		names int
+		want  string
+	}{
+		"all":  {len(testAddresses), ""},
+		"some": {1, testAddresses[1].String()},
+		"none": {0, testAddresses[0].String() + " " + testAddresses[1].String()},
+	} {
+		t.Run(what, func(t *testing.T) {
+			server, _ := endpoint(t, testSecret, func(asked []netip.Addr) issued {
+				// Due for renewal as it is issued.
+				return mint(t, "gentility-overlay.internal", asked[:c.names], time.Now().Add(-time.Hour), time.Now().Add(time.Minute))
+			})
+			client := certs(t, server.URL, testSecret)
+			client.CheckEvery, client.RenewFloor, client.RenewRetry = time.Millisecond, time.Millisecond, time.Millisecond
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			// The loop alone says anything, in its own goroutine, which is this one.
+			var lines []string
+			fetched := 0
+			client.Log = func(format string, args ...any) {
+				if strings.Contains(format, "certificate issued") {
+					if fetched++; fetched == 4 {
+						cancel()
+						return
+					}
+				}
+				lines = append(lines, fmt.Sprintf(format, args...))
+			}
+			client.Run(ctx, func(context.Context) ([]netip.Addr, error) { return testAddresses, nil })
+			said := 0
+			for _, line := range lines {
+				if strings.Contains(line, "the certificate does not name") && strings.Contains(line, "which it was asked for") {
+					said++
+					if !strings.Contains(line, "does not name "+c.want+", which") {
+						t.Errorf("said %q, want %q", line, c.want)
+					}
+				}
+			}
+			// The fourth fetch ends the loop, and its line may or may not come.
+			if c.want == "" && said != 0 || c.want != "" && said != 3 && said != 4 || fetched < 4 {
+				t.Errorf("said %d times in %d fetches: %q", said, fetched, lines)
+			}
+		})
+	}
+}
