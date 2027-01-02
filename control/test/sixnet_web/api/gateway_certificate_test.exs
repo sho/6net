@@ -5,6 +5,10 @@ defmodule SixnetWeb.Api.GatewayCertificateTest do
   (`Sixnet.Overlay.issue_gateway_cert/1`). The config channel is asked here as
   the gateway asks it, with a signed peer header, and the head's World of the
   gateway's node is read as the head reads it.
+
+  That World is the map the gateway works by: it asks for the addresses in it.
+  So each test of a way an address comes or goes ends in `agreed/2`, which says
+  that the map and what a certificate names are the same.
   """
 
   # Not async: which verifier the listener runs is the installation's.
@@ -22,9 +26,11 @@ defmodule SixnetWeb.Api.GatewayCertificateTest do
   alias Sixnet.Actor
   alias Sixnet.Overlay
   alias Sixnet.Overlay.CAKey
+  alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Ingress
   alias Sixnet.Overlay.Ingress.SignedPeer
   alias Sixnet.Overlay.IngressSignature
+  alias Sixnet.Overlay.InternalToken
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaim
@@ -32,6 +38,7 @@ defmodule SixnetWeb.Api.GatewayCertificateTest do
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.Prefix
+  alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Repo
   alias SixnetWeb.OverlayRouter
 
@@ -79,6 +86,44 @@ defmodule SixnetWeb.Api.GatewayCertificateTest do
   defp world(%Node{id: id}),
     do: as_head(:get, "/world/#{Repo.get!(Node, id).head_node_id}")["addresses"]
 
+  # What the gateway's map has is what its certificate names, of every address
+  # the gateway has had, and the config channel admits it at each. Answers them.
+  defp agreed(ctx, had) do
+    map = world(ctx.gateway)
+    assert map -- had == []
+    assert named(had) == Enum.filter(had, &(&1 in map))
+
+    for address <- had do
+      assert {address, match?({200, _}, config(address, ctx.gateway_credential))} ==
+               {address, address in map}
+    end
+
+    map
+  end
+
+  # The gateway is given the place again that it had in the network. Nothing in
+  # the product does it for a gateway, so its listener there, which ended with
+  # the place, is put back by hand.
+  defp place_again!(ctx, network) do
+    organization = Repo.get!(Network, network)
+    {:ok, _place} = Grants.ensure(actor(network), ctx.gateway, organization, [])
+    gateway_listener!(network, :approved)
+    render!(ctx.gateway)
+  end
+
+  defp render!(node) do
+    {:ok, _jobs} = RenderWorker.enqueue([node.id])
+    run_jobs()
+  end
+
+  defp gateway_listener!(network, status) do
+    {1, _} =
+      Repo.update_all(
+        from(s in NodeService, where: s.organization_id == ^network and s.kind == :gateway),
+        set: [status: status]
+      )
+  end
+
   defp named(addresses) do
     assert {200, %{"certificate_pem" => pem}} = gateway_certificate(addresses)
     named_addresses(pem)
@@ -102,10 +147,17 @@ defmodule SixnetWeb.Api.GatewayCertificateTest do
     {conn.status, Jason.decode!(conn.resp_body)["error"]}
   end
 
+  # The close alone. What it queued, the gateway's next map among it, waits.
+  defp closes!(ctx, network),
+    do: call!(ctx.credential, :put, "/networks/#{network}/closure", 200)
+
   defp close!(ctx, network) do
-    call!(ctx.credential, :put, "/networks/#{network}/closure", 200)
+    closes!(ctx, network)
     run_jobs()
   end
+
+  defp reopens!(ctx, network),
+    do: call!(ctx.credential, :delete, "/networks/#{network}/closure", 200)
 
   defp end_place!(network, node) do
     place = Repo.get_by!(NodeGrant, organization_id: network, node_id: node)
@@ -129,6 +181,41 @@ defmodule SixnetWeb.Api.GatewayCertificateTest do
 
     assert named(held) == held
     for address <- held, do: assert(config(address, ctx.gateway_credential) == {200, nil})
+  end
+
+  # The map here has an address by each way that one comes: the platform's own
+  # network, a network's first enrolment, a place given again after it ended, a
+  # network that was reopened, and a network made since the last certificate.
+  # The request is the gateway's own: its map's addresses in the map's order,
+  # in this body and with these headers.
+  test "names every address a gateway asks for while its map is current", ctx do
+    end_place!(ctx.two, ctx.gateway.id)
+    place_again!(ctx, ctx.two)
+    close!(ctx, ctx.three)
+    reopens!(ctx, ctx.three)
+    run_jobs()
+    four = served!(ctx.credential)
+
+    map = world(ctx.gateway)
+    networks = [Network.platform_id(), ctx.one, ctx.two, ctx.three, four]
+    assert Enum.sort(map) == networks |> Enum.map(&address!(&1, ctx.gateway.id)) |> Enum.sort()
+
+    body = ~s({"addresses":[#{Enum.map_join(map, ",", &~s("#{&1}"))}]})
+
+    conn =
+      :post
+      |> Plug.Test.conn("/internal/gateway/cert", body)
+      |> put_req_header("authorization", "Bearer " <> InternalToken.mint())
+      |> put_req_header("content-type", "application/json")
+      |> put_req_header("accept", "application/json")
+      |> OverlayRouter.call(OverlayRouter.init([]))
+
+    assert conn.status == 200
+
+    assert conn.resp_body |> Jason.decode!() |> Map.fetch!("certificate_pem") |> named_addresses() ==
+             map
+
+    assert agreed(ctx, map) == map
   end
 
   test "names them in the order asked", ctx do
@@ -213,9 +300,18 @@ defmodule SixnetWeb.Api.GatewayCertificateTest do
         set: [link_id: link]
       )
 
+    render!(ctx.gateway)
+    had = world(ctx.gateway)
     address = address!(ctx.two, ctx.gateway.id)
-    assert named([address]) == [address]
-    assert config(address, ctx.gateway_credential) == {200, nil}
+    assert address in had
+    assert agreed(ctx, had) == had
+
+    Repo.update_all(from(grant in NodeGrant, where: grant.link_id == ^link),
+      set: [status: :inactive]
+    )
+
+    render!(ctx.gateway)
+    assert agreed(ctx, had) == had -- [address]
   end
 
   describe "a request with nothing to name" do
@@ -249,6 +345,28 @@ defmodule SixnetWeb.Api.GatewayCertificateTest do
     for other <- ["2001:db8::1", "10.0.0.1", "not an address"] do
       assert gateway_certificate([kept, other]) == {422, %{"error" => "invalid_address"}}
     end
+  end
+
+  # A close and a reopen with no new map between them: the gateway's map has the
+  # address throughout, and a certificate asked for while the network was closed
+  # does not. The gateway asks again while its map has an address that its
+  # certificate does not name, and that request is named the address.
+  test "names an address again at the next request after its network is reopened, with the " <>
+         "gateway's map the same throughout",
+       ctx do
+    map = world(ctx.gateway)
+    address = address!(ctx.two, ctx.gateway.id)
+
+    closes!(ctx, ctx.two)
+    assert world(ctx.gateway) == map
+    assert named(map) == map -- [address]
+
+    reopens!(ctx, ctx.two)
+    assert world(ctx.gateway) == map
+    assert named(map) == map
+
+    run_jobs()
+    assert agreed(ctx, map) == map
   end
 
   describe "a network that is closed" do
@@ -288,15 +406,51 @@ defmodule SixnetWeb.Api.GatewayCertificateTest do
       refute closed in world(ctx.gateway)
       refute closed in named(world(ctx.gateway) ++ [closed])
     end
+
+    # Nothing is added to a World that cannot be rendered whole. So the address
+    # is the gateway's again, and is not in its map until the other network has
+    # its gateway.
+    test "is in the gateway's map, reopened, once no other network waits for its gateway", ctx do
+      before = world(ctx.gateway)
+      back = address!(ctx.two, ctx.gateway.id)
+      gateway_listener!(ctx.three, :declared)
+      close!(ctx, ctx.two)
+      reopens!(ctx, ctx.two)
+      run_jobs()
+
+      assert world(ctx.gateway) == before -- [back]
+      assert named(before) == before
+
+      gateway_listener!(ctx.three, :approved)
+      render!(ctx.gateway)
+      assert agreed(ctx, before) == before
+    end
+
+    test "is out of the next certificate before it is out of the gateway's map", ctx do
+      before = world(ctx.gateway)
+      closed = address!(ctx.two, ctx.gateway.id)
+
+      closes!(ctx, ctx.two)
+      assert world(ctx.gateway) == before
+      assert named(before) == before -- [closed]
+
+      run_jobs()
+      assert agreed(ctx, before) == before -- [closed]
+    end
   end
 
-  test "a place ended by hand is out of the gateway's World and of its next certificate", ctx do
+  test "a place ended by hand is out of the gateway's World and of its next certificate, and " <>
+         "back in both once it is given again",
+       ctx do
     before = world(ctx.gateway)
     ended = address!(ctx.two, ctx.gateway.id)
     end_place!(ctx.two, ctx.gateway.id)
 
-    assert world(ctx.gateway) == before -- [ended]
-    assert named(before) == before -- [ended]
+    assert agreed(ctx, before) == before -- [ended]
+
+    place_again!(ctx, ctx.two)
+    assert address!(ctx.two, ctx.gateway.id) == ended
+    assert agreed(ctx, before) == before
   end
 
   # `admissible/1` is `admit/2` for a list. Each address here is refused for
