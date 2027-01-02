@@ -123,6 +123,7 @@ func callsOff(args []string) []os.Signal {
 var (
 	euid         = os.Geteuid
 	checkIngress = sixnet.CheckIngress
+	checkIPv6    = sixnet.CheckIPv6
 	// runClient is the daemon itself, from here on.
 	runClient = func(ctx context.Context, c sixnet.Client) error { return c.Run(ctx) }
 )
@@ -443,11 +444,18 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		if !stage && !userspace && euid() != 0 {
 			return errors.New("system interface requires root, or use --userspace")
 		}
-		// A first join in interface mode is refused where the overlay ingress
-		// filter cannot be installed. Asked here, before the enrollment is
-		// written: a join refused after that would leave it in the state
-		// directory, staged for a daemon that would be refused again.
+		// A first join in interface mode is refused where the system's IPv6
+		// cannot be used, and where the overlay ingress filter cannot be
+		// installed. Asked here, before the enrollment is written: a join
+		// refused after that would leave it in the state directory, staged for
+		// a daemon that would be refused again.
 		if !stage && !userspace {
+			if err := checkIPv6(); err != nil {
+				return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
+					"interface mode is refused: %v. Nothing was written and the head was not asked. "+
+						"The overlay is IPv6 only: make this system's IPv6 usable and join again, "+
+						"or join with --userspace, and start it with `6net serve --userspace` every time after", err))
+			}
 			if err := checkIngress(p); err != nil {
 				return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
 					"interface mode is refused: %v. Nothing was written and the enrollment is unspent. "+

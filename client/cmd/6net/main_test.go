@@ -230,8 +230,9 @@ func TestADaemonInInterfaceModeRunsInAnEnvironmentOfItsOwn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wasRun, wasEuid, wasCheck := runClient, euid, checkIngress
-	t.Cleanup(func() { runClient, euid, checkIngress = wasRun, wasEuid, wasCheck })
+	wasRun, wasEuid, wasCheck, wasIPv6 := runClient, euid, checkIngress, checkIPv6
+	t.Cleanup(func() { runClient, euid, checkIngress, checkIPv6 = wasRun, wasEuid, wasCheck, wasIPv6 })
+	checkIPv6 = func() error { return nil }
 	euid = func() int { return 0 }
 	checkIngress = func(sixnet.ProductConfig) error { return nil }
 	environ := func() []string { return slices.Sorted(slices.Values(os.Environ())) }
@@ -369,8 +370,9 @@ func TestJoinRefusedForWantOfTheIngressFilterWritesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wasEuid, wasCheck := euid, checkIngress
-	t.Cleanup(func() { euid, checkIngress = wasEuid, wasCheck })
+	wasEuid, wasCheck, wasIPv6 := euid, checkIngress, checkIPv6
+	t.Cleanup(func() { euid, checkIngress, checkIPv6 = wasEuid, wasCheck, wasIPv6 })
+	checkIPv6 = func() error { return nil }
 	euid = func() int { return 0 }
 	owner := func(sixnet.Service) error { return nil }
 	join := func(dir string) (string, error) {
@@ -409,6 +411,25 @@ func TestJoinRefusedForWantOfTheIngressFilterWritesNothing(t *testing.T) {
 	if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
 		entries, _ := os.ReadDir(dir)
 		t.Fatalf("a refused join left its state directory (%v), holding %v", statErr, entries)
+	}
+
+	// So is one on a system whose IPv6 cannot be used, before the filter is asked about.
+	asked = ""
+	checkIPv6 = func() error { return errors.New("this system's IPv6 cannot be used: disable_ipv6 is set") }
+	out, err = join(dir)
+	if code, _ := exitcodes.Of(err); err == nil || code != exitcodes.Usage || asked != "" {
+		t.Fatalf("a join without IPv6 = %v, with the code %d, and the filter asked about for %q", err, code, asked)
+	}
+	for _, want := range []string{"interface mode is refused", "disable_ipv6 is set", "Nothing was written and the head was not asked", "make this system's IPv6 usable and join again", "join with --userspace", "`6net serve --userspace` every time after"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal %q does not say %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error()+out, "secret") {
+		t.Errorf("the refusal repeats the enrollment: %v %s", err, out)
+	}
+	if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("a join refused for want of IPv6 left its state directory (%v)", statErr)
 	}
 
 	// A staged join, and one in userspace mode, start no interface: neither

@@ -587,6 +587,10 @@ const upWithNoAddress = "tsnet.Up: running, but no ip"
 // Org is left empty because only the config document names organizations, and
 // nothing matches on it — SourceFor picks a source by the destination's /80,
 // which is the only thing an org is on the wire.
+//
+// In interface mode an address is the node's once the interface has it. One that the
+// interface did not take is ErrNoOverlayAddress: a node that came up with no address
+// and waited for one is asked here what upInterface asks of the others.
 func (n *Node) AdoptAddresses(ctx context.Context) ([]netip.Addr, error) {
 	addresses, err := n.Addresses(ctx)
 	if err != nil {
@@ -597,6 +601,11 @@ func (n *Node) AdoptAddresses(ctx context.Context) ([]netip.Addr, error) {
 			"tsnode: %w, so it holds no grant anywhere and has nothing to dial from",
 			ErrNoAddress,
 		)
+	}
+	if n.lacks != nil {
+		if err := n.lacks(); err != nil {
+			return nil, fmt.Errorf("tsnode: %s: %w", n.iface, err)
+		}
 	}
 
 	grants := make([]Grant, 0, len(addresses))

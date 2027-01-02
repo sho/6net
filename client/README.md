@@ -455,12 +455,12 @@ reports the engine's peer listener and does not fail for it.
 `OVERLAY_INGRESS_PLAIN=1` runs the first set as a kernel before 5.12 has it,
 with one table. The tests that send an echo need `ping`, and skip without it.
 
-Two more are for a kernel without nf_tables, which CI does not have. Unload
+These are for a kernel without nf_tables, which CI does not have. Unload
 the module and keep it from loading again, in a VM, then:
 
 ```sh
 sudo OVERLAY_INGRESS_NO_NFTABLES=1 /tmp/ingress.test -test.v -test.run NFTables
-sudo OVERLAY_INGRESS_NO_NFTABLES=1 OVERLAY_INGRESS_JOIN=1 /tmp/tsnode.test -test.v -test.run WithoutTheFilter
+sudo OVERLAY_INGRESS_NO_NFTABLES=1 OVERLAY_INGRESS_JOIN=1 /tmp/tsnode.test -test.v -test.run 'WithoutTheFilter|HasItsAddress'
 ```
 
 ## Release
@@ -680,6 +680,21 @@ whatever a head says. Only IPv6 packets between two addresses in that range
 cross it, in either direction. A machine whose own network uses
 `100.64.0.0/10` (carrier-grade NAT), or that runs Tailscale, is not affected:
 nothing here names that range.
+
+A start in this mode ends with an error where the interface has not got the
+device's address, whether the head names the address at once or the start waits
+for it. The error names the address and says why where that can be told: most
+often the system's IPv6 cannot be used. The service starts again, and comes up
+once the address can be there. On Linux neither `iptables` nor `ip6tables` has
+to be installed.
+
+A first join in this mode is refused on a Linux system whose IPv6 cannot be
+used, or is turned off for new interfaces, as the overlay's is one
+(`net.ipv6.conf.default.disable_ipv6`). Both it and `6net install` refuse
+before they write anything, with the head not asked. Make the system's IPv6
+usable and join again, or run the node in userspace mode, which needs none:
+join with `--userspace`, and start it with `6net serve --userspace` every time
+after. A program asks beforehand with `sixnet.CheckIPv6`.
 
 On Linux the interface comes with a filter of its own: an nftables table
 `ip6 overlay_ingress_6net0`, which drops packets to or from the overlay's

@@ -28,6 +28,7 @@ import (
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/terminal"
 	"github.com/sho/6net/client/internal/thisbuild"
+	"github.com/sho/6net/client/internal/tsnode"
 )
 
 // The defaults an install takes when nobody says otherwise.
@@ -328,6 +329,10 @@ type Options struct {
 	// which only root can do: anyone else's install is a test, and is told
 	// yes. Naming it is how a test stands in a system that has no filter.
 	CheckIngress func(tun string) error
+	// CheckIPv6 says whether the overlay's addresses can be on an interface of
+	// this system (ErrNoIPv6). Empty means asking it, for root's install alone,
+	// as with CheckIngress.
+	CheckIPv6 func() error
 	// RequireIngressFilter installs a daemon that refuses to run in interface
 	// mode without the overlay ingress filter, in every case, and refuses
 	// the install itself where the filter could not be installed.
@@ -355,6 +360,19 @@ func (o Options) found(place string) string {
 // enrollment unspent. A daemon that already has its identity is not refused
 // and neither is its install: both say the filter is missing.
 var ErrNoIngressFilter = errors.New("supervise: this system cannot keep overlay traffic to the overlay's own interface")
+
+// ErrNoIPv6 is an interface install on a Linux system whose IPv6 cannot be used,
+// for a daemon that has yet to join. That daemon would be refused its first join
+// (tsnode.ErrNoIPv6), so the install refuses first, as with ErrNoIngressFilter. One
+// that has its identity is installed: it comes up once there is IPv6.
+var ErrNoIPv6 = errors.New("supervise: this system cannot have the overlay's addresses on an interface")
+
+// processUID and systemIPv6 are what an install asks where Options.CheckIPv6 is empty.
+// They are held in variables so that a test can be root, and a system without IPv6.
+var (
+	processUID = os.Geteuid
+	systemIPv6 = tsnode.CheckIPv6
+)
 
 // ErrPlaceBinaryPath is a --place-binary that is not an absolute, clean path.
 // The unit runs the path as written, so it must be the path whose directories
@@ -422,6 +440,14 @@ func (o Options) withDefaults() Options {
 				return nil
 			}
 			return overlayingress.Check(tun)
+		}
+	}
+	if o.CheckIPv6 == nil {
+		o.CheckIPv6 = func() error {
+			if processUID() != 0 {
+				return nil
+			}
+			return systemIPv6()
 		}
 	}
 	if o.GOOS == "" {
@@ -1125,6 +1151,22 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 			requireFilterFlag, allowUnfilteredFlag))
 	}
 	if opts.Interface && opts.GOOS == "linux" {
+		if err := opts.CheckIPv6(); err != nil {
+			_, identityErr := opts.daemons().LoadNodeInPlace()
+			if identityErr != nil && !state.IsNotEnrolled(identityErr) {
+				return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
+					"supervise: the identity in %s cannot be read: %w. Nothing was installed and the head was not asked. "+
+						"Run install again once the identity can be read",
+					terminal.Text(opts.StateDir), identityErr))
+			}
+			if identityErr != nil || opts.ReplaceIdentity {
+				return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
+					"%w: %v. Nothing was installed and the head was not asked. "+
+						"The overlay is IPv6 only: make this system's IPv6 usable and install again, "+
+						"or run the node in userspace mode, with `%s serve --userspace`, now and every time after",
+					ErrNoIPv6, err, opts.Product.Name))
+			}
+		}
 		if err := opts.CheckIngress(opts.Product.TunName); err != nil {
 			name := opts.Product.Name
 			store := opts.daemons()
