@@ -21,6 +21,8 @@ import (
 // A node that came up in interface mode has its address on the interface, whether
 // ip6tables is installed or not. Where this system's IPv6 is turned off it has none:
 // the start ends, and says which address and why, and comes up once it is on again.
+// A start that waits for its address ends the same way where the interface does not
+// take it.
 //
 // Only where it is asked for, as the other joined node's test is. A kernel without
 // nf_tables holds the same: OVERLAY_INGRESS_NO_NFTABLES says that it is one.
@@ -93,6 +95,27 @@ func TestAJoinedNodeHasItsAddressOnTheInterface(t *testing.T) {
 	set("0")
 	if err := up(); err != nil {
 		t.Errorf("with IPv6 on again: %v", err)
+	}
+
+	// It comes up with no address, and is given one that its interface cannot have.
+	head.NoAddress()
+	node, err = tsnode.Up(ctx, tsnode.Options{ControlURL: head.URL, Hostname: "device", Dir: dir, Interface: true, Warnf: t.Logf, RanOnInterface: tsnode.NoTablesHere})
+	if err != nil {
+		t.Fatalf("a start with no address yet: %v", err)
+	}
+	defer tsnodetest.Close(t, node)
+	if got, err := node.AdoptAddresses(ctx); !errors.Is(err, tsnode.ErrNoAddress) {
+		t.Fatalf("the rig: the node has %v (%v), want none yet", got, err)
+	}
+	set("1")
+	head.Address(t)
+	for end := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if own, err = node.AdoptAddresses(ctx); !errors.Is(err, tsnode.ErrNoAddress) || time.Now().After(end) {
+			break
+		}
+	}
+	if !errors.Is(err, tsnode.ErrNoOverlayAddress) || len(own) != 0 || !strings.Contains(err.Error(), "disable_ipv6 is set") {
+		t.Errorf("an address that the interface did not take was adopted as %v (%v), want ErrNoOverlayAddress and why", own, err)
 	}
 }
 

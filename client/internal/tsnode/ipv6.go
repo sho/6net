@@ -39,7 +39,7 @@ func needIPv6(opts Options) error {
 	if err := CheckIPv6(); err != nil {
 		name := opts.Product.Resolve().Name
 		return fmt.Errorf("tsnode: %w: %w. The overlay is IPv6 only. Nothing was asked of the head, and the enrollment is unspent. "+
-			"Turn this system's IPv6 on and join again, or join with --userspace, and start it with `%s serve --userspace` every time after",
+			"Make this system's IPv6 usable and join again, or join with --userspace, and start it with `%s serve --userspace` every time after",
 			ErrNoIPv6, err, name)
 	}
 	return nil

@@ -2953,7 +2953,7 @@ func TestInstallRefusesAnInterfaceDaemonThatWouldBeRefusedItsFirstJoin(t *testin
 
 // Nor is one installed for a machine that has yet to join and whose IPv6 cannot be
 // used: the install refuses before the filter is asked about and before anything is
-// written, and the enrollment is unspent where it was. A daemon that has its identity
+// written, and the enrollment stays as it is. A daemon that has its identity
 // is installed, and comes up once there is IPv6.
 func TestInstallRefusesAFirstJoinWithoutIPv6(t *testing.T) {
 	off := func() error { return errors.New("this system's IPv6 cannot be used: disable_ipv6 is set") }
@@ -2967,7 +2967,7 @@ func TestInstallRefusesAFirstJoinWithoutIPv6(t *testing.T) {
 	if code, _ := exitcodes.Of(err); !errors.Is(err, ErrNoIPv6) || code != exitcodes.Usage {
 		t.Fatalf("Install = %v (exit %d), want ErrNoIPv6 as a usage error", err, code)
 	}
-	for _, want := range []string{"disable_ipv6 is set", "Nothing was installed", "the enrollment is unspent", "turn this system's IPv6 on and install again", "`6net serve --userspace`"} {
+	for _, want := range []string{"disable_ipv6 is set", "Nothing was installed and the head was not asked", "make this system's IPv6 usable and install again", "`6net serve --userspace`"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal does not say %q: %v", want, err)
 		}
@@ -3000,6 +3000,21 @@ func TestInstallRefusesAFirstJoinWithoutIPv6(t *testing.T) {
 	seedEnrollment(t, plain.SourceStateDir)
 	if err := Install(t.Context(), plain, &fakeRunner{}); err != nil {
 		t.Errorf("an install in userspace mode = %v", err)
+	}
+}
+
+// An install that is given no check of IPv6 asks the system, for root alone.
+func TestAnInstallAsksTheSystemAboutIPv6ForRootAlone(t *testing.T) {
+	wasUID, was := processUID, systemIPv6
+	t.Cleanup(func() { processUID, systemIPv6 = wasUID, was })
+	off := errors.New("turned off by the test")
+	systemIPv6 = func() error { return off }
+	check := Options{}.withDefaults().CheckIPv6
+	for uid, want := range map[int]error{0: off, 501: nil} {
+		processUID = func() int { return uid }
+		if err := check(); err != want {
+			t.Errorf("for the user %d the check answers %v, want %v", uid, err, want)
+		}
 	}
 }
 

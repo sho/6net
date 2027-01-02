@@ -420,7 +420,7 @@ func TestJoinRefusedForWantOfTheIngressFilterWritesNothing(t *testing.T) {
 	if code, _ := exitcodes.Of(err); err == nil || code != exitcodes.Usage || asked != "" {
 		t.Fatalf("a join without IPv6 = %v, with the code %d, and the filter asked about for %q", err, code, asked)
 	}
-	for _, want := range []string{"interface mode is refused", "disable_ipv6 is set", "Nothing was written and the enrollment is unspent", "turn this system's IPv6 on and join again", "join with --userspace", "`6net serve --userspace` every time after"} {
+	for _, want := range []string{"interface mode is refused", "disable_ipv6 is set", "Nothing was written and the head was not asked", "make this system's IPv6 usable and join again", "join with --userspace", "`6net serve --userspace` every time after"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal %q does not say %q", err, want)
 		}

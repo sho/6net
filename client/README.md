@@ -682,17 +682,19 @@ cross it, in either direction. A machine whose own network uses
 nothing here names that range.
 
 A start in this mode ends with an error where the interface has not got the
-device's address, and the error names the address and says why where that can
-be told: most often the system's IPv6 is turned off. The service starts again,
-and comes up once the address can be there. On Linux neither `iptables` nor
-`ip6tables` has to be installed.
+device's address, whether the head names the address at once or the start waits
+for it. The error names the address and says why where that can be told: most
+often the system's IPv6 cannot be used. The service starts again, and comes up
+once the address can be there. On Linux neither `iptables` nor `ip6tables` has
+to be installed.
 
 A first join in this mode is refused on a Linux system whose IPv6 cannot be
-used, and both it and `6net install` refuse before they write anything, with
-the head not asked and the enrollment unspent. Turn the system's IPv6 on and
-join again, or run the node in userspace mode, which needs none: join with
-`--userspace`, and start it with `6net serve --userspace` every time after. A
-program asks beforehand with `sixnet.CheckIPv6`.
+used, or is turned off for new interfaces, as the overlay's is one
+(`net.ipv6.conf.default.disable_ipv6`). Both it and `6net install` refuse
+before they write anything, with the head not asked. Make the system's IPv6
+usable and join again, or run the node in userspace mode, which needs none:
+join with `--userspace`, and start it with `6net serve --userspace` every time
+after. A program asks beforehand with `sixnet.CheckIPv6`.
 
 On Linux the interface comes with a filter of its own: an nftables table
 `ip6 overlay_ingress_6net0`, which drops packets to or from the overlay's

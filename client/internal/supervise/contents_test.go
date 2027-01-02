@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 )
@@ -1144,27 +1145,32 @@ func TestHowRootsDaemonRanIsKept(t *testing.T) {
 // and is refused as a first join where there is none. In a directory that is taken
 // over, another name of the identity's file is no reason against it. What comes by
 // the identity's name after the directory was looked at is not followed and not
-// waited on.
+// waited on. An identity that is there and cannot be read is itself the reason.
 func TestWhetherANodeHasJoinedIsReadInPlace(t *testing.T) {
 	link := func(path, other string) error { return errors.Join(os.Rename(path, other), os.Symlink(other, path)) }
 	pipe := func(path, other string) error {
 		return errors.Join(os.Rename(path, other), unix.Mkfifo(path, 0o600))
+	}
+	text := func(path, other string) error {
+		return errors.Join(os.Rename(path, other), os.WriteFile(path, []byte("{"), 0o600))
 	}
 	for name, c := range map[string]struct {
 		roots  bool                           // the directory is root's already
 		has    func(path, other string) error // what there is from the start, besides the identity
 		comes  func(path, other string) error // what comes once the directory was looked at
 		joined bool
+		unread bool
 	}{
 		"its identity":                   {joined: true},
 		"its identity, with two names":   {has: os.Link, joined: true},
 		"no identity":                    {has: os.Rename},
-		"a link that comes late":         {comes: link},
-		"a pipe that comes late":         {comes: pipe},
+		"a link that comes late":         {comes: link, unread: true},
+		"a pipe that comes late":         {comes: pipe, unread: true},
 		"its identity, root's":           {roots: true, joined: true},
 		"no identity, root's":            {roots: true, has: os.Rename},
-		"a link that comes late, root's": {roots: true, comes: link},
-		"a pipe that comes late, root's": {roots: true, comes: pipe},
+		"a link that comes late, root's": {roots: true, comes: link, unread: true},
+		"a pipe that comes late, root's": {roots: true, comes: pipe, unread: true},
+		"not an identity, root's":        {roots: true, has: text, unread: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := changes(t)
@@ -1204,8 +1210,11 @@ func TestWhetherANodeHasJoinedIsReadInPlace(t *testing.T) {
 				}
 				return
 			}
-			if !errors.Is(err, ErrNoIPv6) {
-				t.Errorf("Install = %v, want ErrNoIPv6", err)
+			if code, _ := exitcodes.Of(err); errors.Is(err, ErrNoIPv6) == c.unread || code != exitcodes.Usage {
+				t.Errorf("Install = %v (exit %d), want ErrNoIPv6 for the reason: %t, and a usage error", err, code, !c.unread)
+			}
+			if c.unread && (!strings.Contains(err.Error(), "the identity in "+m.opts.StateDir+" cannot be read") || !strings.Contains(err.Error(), "Nothing was installed and the head was not asked")) {
+				t.Errorf("the refusal does not say that the identity cannot be read, and what was not done: %v", err)
 			}
 			m.asItWas(t)
 			m.ran(t)

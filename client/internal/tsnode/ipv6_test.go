@@ -45,7 +45,7 @@ func TestAFirstJoinIsRefusedWithoutIPv6(t *testing.T) {
 		if !errors.Is(err, off) || strings.Contains(err.Error(), "secret") {
 			t.Errorf("%s: %v, want the reason in it and no key", what, err)
 		}
-		for _, want := range []string{"interface mode is refused", "IPv6 cannot be used", "Nothing was asked of the head", "the enrollment is unspent", "Turn this system's IPv6 on", "join with --userspace", "`6net serve --userspace` every time after"} {
+		for _, want := range []string{"interface mode is refused", "IPv6 cannot be used", "Nothing was asked of the head", "the enrollment is unspent", "Make this system's IPv6 usable and join again", "join with --userspace", "`6net serve --userspace` every time after"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("%s: the refusal does not say %q: %v", what, want, err)
 			}

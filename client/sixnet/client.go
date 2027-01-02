@@ -272,6 +272,9 @@ func CheckIngress(p ProductConfig) error {
 // system: nil where they can, and on a system that is not asked, which is any but
 // Linux. A first join in interface mode is refused where they cannot (ErrNoIPv6);
 // this is how a caller finds out before it has written an enrollment for that join.
+// It reads what the system says. Only where the system has no IPv6 routing rule at all
+// does it add one, which takes root, and take it out again: a caller that is not root is
+// told there that IPv6 cannot be used.
 func CheckIPv6() error { return tsnode.CheckIPv6() }
 
 // Stage saves enrollment for a later Run. A fresh join must never replace a

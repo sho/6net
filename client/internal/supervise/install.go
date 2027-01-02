@@ -367,6 +367,13 @@ var ErrNoIngressFilter = errors.New("supervise: this system cannot keep overlay 
 // that has its identity is installed: it comes up once there is IPv6.
 var ErrNoIPv6 = errors.New("supervise: this system cannot have the overlay's addresses on an interface")
 
+// processUID and systemIPv6 are what an install asks where Options.CheckIPv6 is empty.
+// They are held in variables so that a test can be root, and a system without IPv6.
+var (
+	processUID = os.Geteuid
+	systemIPv6 = tsnode.CheckIPv6
+)
+
 // ErrPlaceBinaryPath is a --place-binary that is not an absolute, clean path.
 // The unit runs the path as written, so it must be the path whose directories
 // were checked.
@@ -437,10 +444,10 @@ func (o Options) withDefaults() Options {
 	}
 	if o.CheckIPv6 == nil {
 		o.CheckIPv6 = func() error {
-			if os.Geteuid() != 0 {
+			if processUID() != 0 {
 				return nil
 			}
-			return tsnode.CheckIPv6()
+			return systemIPv6()
 		}
 	}
 	if o.GOOS == "" {
@@ -1145,10 +1152,17 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	}
 	if opts.Interface && opts.GOOS == "linux" {
 		if err := opts.CheckIPv6(); err != nil {
-			if _, identityErr := opts.daemons().LoadNodeInPlace(); identityErr != nil || opts.ReplaceIdentity {
+			_, identityErr := opts.daemons().LoadNodeInPlace()
+			if identityErr != nil && !state.IsNotEnrolled(identityErr) {
 				return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
-					"%w: %v. Nothing was installed and the enrollment is unspent. "+
-						"The overlay is IPv6 only: turn this system's IPv6 on and install again, "+
+					"supervise: the identity in %s cannot be read: %w. Nothing was installed and the head was not asked. "+
+						"Run install again once the identity can be read",
+					terminal.Text(opts.StateDir), identityErr))
+			}
+			if identityErr != nil || opts.ReplaceIdentity {
+				return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
+					"%w: %v. Nothing was installed and the head was not asked. "+
+						"The overlay is IPv6 only: make this system's IPv6 usable and install again, "+
 						"or run the node in userspace mode, with `%s serve --userspace`, now and every time after",
 					ErrNoIPv6, err, opts.Product.Name))
 			}

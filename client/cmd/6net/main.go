@@ -452,8 +452,8 @@ func command(ctx context.Context, args []string, in io.Reader, out, stderr io.Wr
 		if !stage && !userspace {
 			if err := checkIPv6(); err != nil {
 				return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
-					"interface mode is refused: %v. Nothing was written and the enrollment is unspent. "+
-						"The overlay is IPv6 only: turn this system's IPv6 on and join again, "+
+					"interface mode is refused: %v. Nothing was written and the head was not asked. "+
+						"The overlay is IPv6 only: make this system's IPv6 usable and join again, "+
 						"or join with --userspace, and start it with `6net serve --userspace` every time after", err))
 			}
 			if err := checkIngress(p); err != nil {

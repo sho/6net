@@ -120,7 +120,7 @@ var (
 	ErrNoIPv6 = tsnode.ErrNoIPv6
 	// ErrNoOverlayAddress reports a start in interface mode that ended because the
 	// interface has not got the node's address, most often because the system's
-	// IPv6 is turned off. Nothing of the node is lost, and a later start comes up
+	// IPv6 cannot be used. Nothing of the node is lost, and a later start comes up
 	// once the address can be there.
 	ErrNoOverlayAddress = tsnode.ErrNoOverlayAddress
 	// ErrIngressFilterLost reports a node stopped because its overlay

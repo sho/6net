@@ -44,6 +44,9 @@ func TestRootStartsNoFirstJoinWithoutIPv6(t *testing.T) {
 	if err := os.WriteFile("/proc/sys/net/ipv6/conf/all/disable_ipv6", []byte("1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := CheckIPv6(); err == nil || !strings.Contains(err.Error(), "disable_ipv6 is set") {
+		t.Errorf("CheckIPv6 = %v, want what the system says", err)
+	}
 	if _, err := os.Lstat(interfaceLockPath); errors.Is(err, os.ErrNotExist) {
 		t.Cleanup(func() { os.Remove(interfaceLockPath) })
 	}

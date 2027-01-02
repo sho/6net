@@ -91,7 +91,9 @@ jobs:
       # The node's test is built as a release is, so that the listeners it
       # finds on the overlay address are the ones an installed binary has.
       - run: go test -c -tags "interface_root,$TAGS" -o "$RUNNER_TEMP/root/tsnode.test" ./internal/tsnode
+      # A test that skips itself passes, so these have to say that they ran.
       - run: |
+          set -o pipefail
           docker run --rm --privileged -e OVERLAY_INGRESS_JOIN=1 \
             -v "$RUNNER_TEMP/root:/t:ro" docker.io/library/alpine:3.22 sh -ec '
               apk add -q iproute2 iputils
@@ -99,7 +101,10 @@ jobs:
               # Again as a kernel before 5.12 has it: one table, with no owner.
               OVERLAY_INGRESS_PLAIN=1 /t/ingress.test -test.count=1
               /t/tsnode.test -test.v -test.count=1 -test.timeout=5m -test.run "Joined|AFailedStart|Listener"
-            '
+            ' | tee "$RUNNER_TEMP/joined.log"
+          for name in AJoinedNodeHasItsAddressOnTheInterface NoNodeIsJoinedInInterfaceModeWithoutIPv6 AFailedStartRanTheSystemsCommandsAlone AFailedStartGivesItsCommandsNothingElse; do
+            grep -F -e "--- PASS: Test$name " "$RUNNER_TEMP/joined.log"
+          done
 
   # The platform gateway's image, built without publishing it.
   gateway-image:

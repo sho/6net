@@ -18,8 +18,17 @@ import (
 	"github.com/sho/6net/client/internal/serve"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/supervise"
+	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 )
+
+// A program that embeds the client tells these refusals by the names it is given here,
+// so they are the node's own errors.
+func TestTheIPv6ErrorsAreTheNodes(t *testing.T) {
+	if ErrNoIPv6 != tsnode.ErrNoIPv6 || ErrNoOverlayAddress != tsnode.ErrNoOverlayAddress {
+		t.Errorf("ErrNoIPv6 is %v and ErrNoOverlayAddress is %v, want the node's", ErrNoIPv6, ErrNoOverlayAddress)
+	}
+}
 
 func fixture(t *testing.T) Enrollment {
 	s := httptest.NewTLSServer(nil)
