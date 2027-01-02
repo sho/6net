@@ -148,6 +148,19 @@ var (
 	// would read is a link that leads nowhere: systemd enables no unit by
 	// that name while the link is there. The error names the link.
 	ErrUnitLeadsNowhere = internal.ErrUnitLeadsNowhere
+	// ErrUnitNotAFile is an Install or a PlanInstall refused, before anything is
+	// written or stopped, because something other than a regular file is at the
+	// path of the service's file: a link, whatever it leads to, a pipe, a
+	// directory, a device or a socket. The error names what is there, where a
+	// link leads, and what puts it right. On Linux a link to /dev/null is
+	// ErrUnitMasked and one that leads nowhere ErrUnitLeadsNowhere. Any of the
+	// three is also an Install that found at its write what came to be there
+	// while it ran. That is left as it is, and the error says what was done by
+	// then.
+	//
+	// It is the error of UnitStateDir, RunsStateDir and OwnsState as well, where
+	// what is there cannot be read as a file. None of them waits for it.
+	ErrUnitNotAFile = internal.ErrUnitNotAFile
 	// ErrUnitElsewhere is an Install with an enrollment to stage refused,
 	// before anything is written or stopped, because the service that is
 	// installed runs the daemon on another state directory than the one the
@@ -450,6 +463,13 @@ const (
 // On Linux it looks for a short while after that who has the lock on the state
 // directory, and is done as soon as the daemon has it (KeptOutError). It waits the
 // whole of that while for a daemon that takes no lock, or that does not come up.
+//
+// On Linux a service's file that is itself a mount point is refused, and the error matches
+// EBUSY. Do not take EBUSY for an install that changed nothing. The refusal made before
+// anything is written or stopped says "is itself a mount point" and that nothing was
+// stopped. Where /proc cannot be read, or the mount was made on the file by another path to
+// its directory, it is not found then, and the file fails to be replaced later, when the
+// service may be stopped: that matches EBUSY as well, and says neither.
 func Install(ctx context.Context, opts Options, runner Runner) error {
 	return internal.Install(ctx, opts, runner)
 }
@@ -464,6 +484,10 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 // yet, or Options.ReplaceIdentity is set, on a Linux system that has no rule for IPv6, it
 // adds one and takes it out again, as Install does, to find whether the system's IPv6 can
 // be used. Options.CheckIPv6 is asked in its place where it is set.
+//
+// On Linux a service's file that is itself a mount point is refused with an error that
+// matches EBUSY. Where the mount is not found (Install) there is a plan, and EBUSY from
+// the Install that follows may then come after the service was stopped.
 //
 // Only root is answered (ErrPlanNeedsRoot).
 //
@@ -482,9 +506,10 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 // the install.
 //
 // A plan is as of the moment it is made, and Install decides again. Install may still
-// refuse after one, for what it finds only by doing it: whether the kernel takes the
-// overlay ingress filter, whether the state directory can be locked and is free, whether
-// the service's daemon has another one (ErrDaemonElsewhere), and whether the copy of the
+// refuse after one, for what it finds only by doing it: whether a first install can link
+// a file in the directory the service's file goes in, whether the kernel takes the overlay
+// ingress filter, whether the state directory can be locked and is free, whether the
+// service's daemon has another one (ErrDaemonElsewhere), and whether the copy of the
 // binary is the program that runs. What a daemon was started with is not asked either.
 // The plan, like Install, goes by the unit's file: not by a User that a drop-in sets, and
 // not by a unit that was written and never loaded.

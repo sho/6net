@@ -116,6 +116,8 @@ func machineAt(t *testing.T, top string) *realInstall {
 		LookupEnv:       environment(minted(t)),
 		ReplaceIdentity: true,
 		Out:             m.said,
+		// The kernel's own answer needs NET_ADMIN, and none of these is about it.
+		CheckIngress: func(string) error { return nil },
 	}
 	m.c = commandsOf(t, m.opts)
 	return m
@@ -769,7 +771,8 @@ func TestRealSystemdInstallRefusesALinkThatLeadsNowhereAtTheUnitsName(t *testing
 			t.Fatalf("an install under a link to nothing in %s = %v, want ErrUnitLeadsNowhere", controlDir, err)
 		}
 		says(t, err, link+` is a link to "`+target+`", and nothing is there`, "Nothing was written, and nothing was stopped",
-			"Remove "+link+" and run `systemctl daemon-reload`, then run the install again")
+			"Remove "+link+" and run `systemctl daemon-reload`")
+		saysNoCommandToRunAgain(t, err)
 		if len(runner.lines) != 0 {
 			t.Errorf("the refused install ran %q", runner.lines)
 		}

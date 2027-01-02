@@ -807,11 +807,9 @@ func TestAChangeThatFailsPartWayIsFinishedByTheNextInstall(t *testing.T) {
 			return func() { m.opts.look.give = give }
 		},
 		"the unit cannot be written": func(t *testing.T, m *changing) func() {
-			if os.Geteuid() == 0 {
-				t.Skip("root writes wherever it likes")
-			}
-			must(t, os.Chmod(filepath.Dir(m.unit), 0o500))
-			return func() { must(t, os.Chmod(filepath.Dir(m.unit), 0o755)) }
+			write := writeUnitText
+			writer(t, func(*os.File, []byte) error { return broken })
+			return func() { writeUnitText = write }
 		},
 		"systemd does not read it": fails("systemctl daemon-reload"),
 		"the start fails":          fails("systemctl enable --now 6net-connector"),
