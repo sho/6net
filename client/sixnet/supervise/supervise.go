@@ -592,8 +592,10 @@ func CheckTakeable(ctx context.Context, opts Options) error {
 //
 // What a link leads to is never removed or changed. A link that cannot be followed ends
 // it with nothing stopped and nothing removed, and so does a unit file that is itself a
-// mount point, which cannot be removed: that error matches EBUSY. Where /proc cannot be
-// read the mount is not found, and the removal fails after the service is stopped.
+// mount point, which cannot be removed: that error matches EBUSY, and says "is itself a
+// mount point" and that nothing was stopped. Do not take EBUSY for an uninstall that
+// changed nothing. Where /proc cannot be read the mount is not found, and the removal fails
+// after the service is stopped: that matches EBUSY as well, and says neither.
 //
 // Uninstall does not restore the system's resolver configuration. The unit does, in its
 // ExecStopPost, when systemd stops an interface service it has the unit of, and so does

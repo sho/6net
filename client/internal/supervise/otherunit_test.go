@@ -239,6 +239,7 @@ func TestUninstallOverALinkThatCannotBeFollowedDoesNothing(t *testing.T) {
 		t.Errorf("Uninstall = %v", err)
 	}
 	says(t, err, path, "Nothing was stopped, and nothing was removed")
+	saysNoCommandToRunAgain(t, err)
 	if _, err := os.Lstat(path); err != nil || len(runner.calls) != 0 {
 		t.Errorf("the link: %v, after %v", err, runner.argv())
 	}
@@ -263,6 +264,7 @@ func TestUninstallOfAFileThatIsAMountPointStopsNothing(t *testing.T) {
 			t.Fatalf("Uninstall = %v, want EBUSY and no StopError", err)
 		}
 		says(t, err, path, "is itself a mount point", "Nothing was stopped, and nothing was removed", "Take the mount away")
+		saysNoCommandToRunAgain(t, err)
 		if len(runner.calls) != 0 || read(t, path) != text || names(t, filepath.Dir(path)) != beside {
 			t.Errorf("after %v there is %s", runner.argv(), names(t, filepath.Dir(path)))
 		}
