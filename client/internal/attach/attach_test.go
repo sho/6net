@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1557,14 +1558,99 @@ func TestDaemon_WhatItCannotLookForIsNotGone(t *testing.T) {
 		t.Skip("root reads through a directory's mode")
 	}
 	store := joined(t)
-	if !(Watcher{Store: store}).DiscardWaiting() {
-		t.Fatal("something waits where nothing was left")
+	if left := (Watcher{Store: store}).DiscardWaiting(); len(left) != 0 {
+		t.Fatalf("%v is there where nothing was left", left)
 	}
 	if err := os.Chmod(store.Dir, 0o300); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Chmod(store.Dir, 0o700) })
-	if (Watcher{Store: store}).DiscardWaiting() {
-		t.Error("a directory that cannot be listed was taken for one in which nothing waits")
+	if left := (Watcher{Store: store}).DiscardWaiting(); !slices.Equal(left, []string{"attach.json", ".attach.taken"}) {
+		t.Errorf("of a directory that cannot be listed it says that %v is there, want either name", left)
+	}
+}
+
+// What is left at a daemon's start by either name of a handoff is taken away where it
+// is a file, a link or a directory with nothing in it. A directory with
+// something in it is nobody's to empty: it stays, and is named.
+func TestDaemon_WhatIsInTheWayAtItsStartIsNamed(t *testing.T) {
+	const waits, taken = "attach.json", ".attach.taken"
+	type made func(t *testing.T, path string)
+	file := func(t *testing.T, path string) {
+		if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	empty := func(t *testing.T, path string) {
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	full := func(t *testing.T, path string) { empty(t, path); file(t, filepath.Join(path, "x")) }
+	link := func(to string) made {
+		return func(t *testing.T, path string) {
+			if err := os.Symlink(to, path); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	theirs := t.TempDir()
+	full(t, filepath.Join(theirs, "directory"))
+	file(t, filepath.Join(theirs, "file"))
+
+	for name, is := range map[string]struct {
+		there map[string]made
+		// left is what stays, and full what of it still has something in it.
+		left, full []string
+	}{
+		"nothing":                                 {nil, nil, nil},
+		"a file that waits":                       {map[string]made{waits: file}, nil, nil},
+		"a file that was taken":                   {map[string]made{taken: file}, nil, nil},
+		"a file of each":                          {map[string]made{waits: file, taken: file}, nil, nil},
+		"links to files":                          {map[string]made{waits: link(theirs + "/file"), taken: link(theirs + "/file")}, nil, nil},
+		"a link to a directory that waits":        {map[string]made{waits: link(theirs + "/directory")}, nil, nil},
+		"a link to a directory that was taken":    {map[string]made{taken: link(theirs + "/directory")}, nil, nil},
+		"an empty directory that waits":           {map[string]made{waits: empty}, nil, nil},
+		"a directory that waits":                  {map[string]made{waits: full}, []string{taken}, []string{taken}},
+		"a directory that was taken":              {map[string]made{taken: full}, []string{taken}, []string{taken}},
+		"a directory in the way of a file":        {map[string]made{waits: file, taken: full}, []string{waits, taken}, []string{taken}},
+		"a directory in the way of a directory":   {map[string]made{waits: full, taken: full}, []string{waits, taken}, []string{waits, taken}},
+		"an empty directory that was taken":       {map[string]made{taken: empty}, nil, nil},
+		"an empty directory in the way of a file": {map[string]made{waits: file, taken: empty}, nil, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := joined(t).Dir
+			for path, makes := range is.there {
+				makes(t, filepath.Join(dir, path))
+			}
+			if err := state.Exclusive(dir, func(held *state.Store) error {
+				if left := (Watcher{Store: held}).DiscardWaiting(); !slices.Equal(left, is.left) {
+					t.Errorf("it says that %v is there, want %v", left, is.left)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var there, kept []string
+			for _, path := range []string{waits, taken} {
+				if _, err := os.Lstat(filepath.Join(dir, path)); err == nil {
+					there = append(there, path)
+				}
+				if _, err := os.Lstat(filepath.Join(dir, path, "x")); err == nil {
+					kept = append(kept, path)
+				}
+			}
+			if !slices.Equal(there, is.left) {
+				t.Errorf("%v is there, want %v", there, is.left)
+			}
+			if !slices.Equal(kept, is.full) {
+				t.Errorf("%v still have what was in them, want %v", kept, is.full)
+			}
+			for _, path := range []string{"file", "directory/x"} {
+				if _, err := os.Lstat(filepath.Join(theirs, path)); err != nil {
+					t.Errorf("what a link leads to: %v", err)
+				}
+			}
+		})
 	}
 }

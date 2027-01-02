@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/sho/6net/client/internal/attach"
@@ -523,7 +524,7 @@ func (c Client) held(ctx context.Context, store *state.Store, proxy socks.Spec, 
 	// the watcher to present.
 	// One that cannot be taken away is not presented either, and the daemon
 	// takes none until it is started again.
-	gone := attach.Watcher{Store: store, Log: c.Log}.DiscardWaiting()
+	left := attach.Watcher{Store: store, Log: c.Log}.DiscardWaiting()
 	// This is the program that takes an enrolment a command leaves in
 	// the directory (attach.Watcher, once the node is up), and it says
 	// so for as long as it holds the directory: a command leaves one
@@ -531,23 +532,19 @@ func (c Client) held(ctx context.Context, store *state.Store, proxy socks.Spec, 
 	// able to say it stops nothing here. A command then leaves nothing
 	// and says why, and so does this daemon's status.
 	var enrollments *state.EnrollmentsStatus
-	if !gone {
+	if len(left) > 0 {
 		enrollments = &state.EnrollmentsStatus{Reason: state.EnrollmentsLeftOver}
 		if c.Log != nil {
-			c.Log("this daemon takes no enrolment that a command leaves for it until it is started again: what was left in %s before its start could not be taken away. Remove that file, and start the daemon again",
-				filepath.Join(c.store().Dir, "attach.json"))
+			for i, name := range left {
+				left[i] = filepath.Join(c.store().Dir, name)
+			}
+			c.Log("this daemon takes no enrolment that a command leaves for it until it is started again: what was left in %s before its start could not be taken away. Remove it, and start the daemon again",
+				strings.Join(left, " and "))
 		}
 	} else if release, err := store.LockWatch(); err == nil {
 		defer release()
 	} else if enrollments = (&state.EnrollmentsStatus{Reason: state.EnrollmentsNotAnnounced}); c.Log != nil {
 		c.Log("this daemon cannot say that it takes enrolments, so a command that adds this device to an organisation will leave it none while it runs: %v", err)
-	}
-	if enrollments != nil {
-		// No watcher runs to delete what a daemon that was killed had taken,
-		// and it holds a nonce.
-		if err := store.DiscardStaleAttach(); err != nil && c.Log != nil {
-			c.Log("attach: %v", err)
-		}
 	}
 	if _, err := store.LoadNode(); state.IsNotEnrolled(err) {
 		if e, err := store.LoadEnrollment(); err == nil {

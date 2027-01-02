@@ -5,7 +5,7 @@ head       https://head.example
 config     revision 5, as of 12s ago
 peers      1 direct
 interface  utun4
-enrollment none taken: an old attach.json could not be removed from the state directory. Remove it, then restart the daemon
+enrollment none taken: an old attach.json or .attach.taken could not be removed from the state directory. Remove it, then restart the daemon
 
 peer paths
   fd06:6e7:0:1::b  direct

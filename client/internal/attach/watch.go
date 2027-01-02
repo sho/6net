@@ -156,17 +156,24 @@ func (w Watcher) RunWithNoPlace(ctx context.Context) {
 // apart: a command leaves nothing for this daemon before that. HTTP and BaseURL
 // are not used.
 //
-// It answers whether nothing waits any more. Where something does, or that cannot
-// be told, the program does not say that it takes handoffs and runs no Watcher:
-// what waits would be taken for one that was left for it.
-func (w Watcher) DiscardWaiting() (gone bool) {
+// It deletes as well what an earlier daemon had taken, and what a stopped command
+// left behind (state.Store.DiscardStaleAttach).
+//
+// It answers the names that are still there of those a handoff has
+// (state.Store.AttachLeft), and none where there is nothing in the way. Where there
+// is one the program does not say that it takes handoffs and runs no Watcher: what
+// waits would be taken for one that was left for it, and what is by the other name
+// keeps any from being taken.
+func (w Watcher) DiscardWaiting() (left []string) {
 	if w.Store == nil {
-		return true
+		return nil
 	}
+	// First, so that what was taken is not in the way of what waits.
+	w.failed(nil, w.Store.DiscardStaleAttach())
 	w.discard(reasonDaemonStarted)
-	waiting, err := w.Store.AttachWaiting()
+	left, err := w.Store.AttachLeft()
 	w.failed(nil, err)
-	return err == nil && !waiting
+	return left
 }
 
 // discard takes the waiting handoff, if there is one, presents nothing, and

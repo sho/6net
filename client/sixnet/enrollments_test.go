@@ -77,6 +77,26 @@ func TestADaemonThatCannotTakeAwayAnEarlierEnrolmentTakesNone(t *testing.T) {
 	}
 }
 
+// What an enrolment is renamed to as it is taken is in a daemon's way where no
+// enrolment waits: it takes none, and names that one alone. What is in it stays.
+func TestADaemonThatCouldTakeNoEnrolmentSaysSo(t *testing.T) {
+	c, _ := deviceWithANode(t)
+	inTheWay(t, c)
+	said := &logged{}
+	c.Log = said.logf
+	daemonWhoseNodeFails(t, c, func() {
+		if watched, err := c.store().Watched(); err != nil || watched {
+			t.Errorf("the daemon says that it takes enrolments: %t, %v", watched, err)
+		}
+	})
+	if taken := filepath.Join(c.Dir, ".attach.taken"); !strings.Contains(said.String(), "what was left in "+taken+" before") {
+		t.Errorf("the daemon said %q, want that %s is in the way", said, taken)
+	}
+	if _, err := os.Lstat(filepath.Join(c.Dir, ".attach.taken", "x")); err != nil {
+		t.Errorf("what was in the way: %v", err)
+	}
+}
+
 // The status of a daemon that takes no enrolments says so and why, for as long as
 // it runs, and it does not come to take them while it does. The next daemon's says
 // nothing of it.

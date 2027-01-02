@@ -357,13 +357,18 @@ func (s *Store) WithdrawAttach() (bool, error) {
 	return true, nil
 }
 
-// AttachWaiting reports whether a handoff is there to be taken. It takes nothing.
-func (s *Store) AttachWaiting() (bool, error) {
+// AttachLeft is which of the two names a handoff has are there, whatever is by them:
+// the one it waits by, and the one it is given as it is taken. It takes nothing. A
+// daemon asks as it starts: something by the first would be taken for a handoff that
+// was left for it, and something by the second keeps it from taking any. Where that
+// cannot be told it answers both, with the error.
+func (s *Store) AttachLeft() ([]string, error) {
+	handoff := []string{attachFile, attachTakenFile}
 	names, err := s.names()
 	if err != nil {
-		return false, fmt.Errorf("looking for an enrolment left for the daemon: %w", err)
+		return handoff, fmt.Errorf("looking for an enrolment left for the daemon: %w", err)
 	}
-	return slices.Contains(names, attachFile), nil
+	return slices.DeleteFunc(handoff, func(name string) bool { return !slices.Contains(names, name) }), nil
 }
 
 // TakeAttach is the daemon's: it takes the waiting handoff, if there is one,

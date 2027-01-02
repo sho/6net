@@ -775,7 +775,7 @@ func field(b *strings.Builder, label, value string) {
 // the state directory to put right.
 func enrollments(b *strings.Builder, snapshot Snapshot) {
 	if e := snapshot.Enrollments; e != nil && !e.Taken && e.Reason == state.EnrollmentsLeftOver {
-		field(b, "enrollment", "none taken: an old attach.json could not be removed from the state directory. Remove it, then restart the daemon")
+		field(b, "enrollment", "none taken: an old attach.json or .attach.taken could not be removed from the state directory. Remove it, then restart the daemon")
 	}
 }
 
