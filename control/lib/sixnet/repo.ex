@@ -16,6 +16,13 @@ defmodule Sixnet.Repo do
   `20261229000120`), because a session that is not this application's, an
   operator's `psql` or a restore, stamps them too.
   `Sixnet.SessionTimeZoneTest` holds both.
+
+  ## An address that cannot be read
+
+  `DATABASE_URL` has a password in it, and Ecto quotes an address it cannot read.
+  So it is read here first, and refused without being printed. Everything that
+  opens the database comes through here: a start, the migrations and every
+  other command of a release.
   """
 
   use Ecto.Repo,
@@ -26,8 +33,24 @@ defmodule Sixnet.Repo do
 
   @impl Ecto.Repo
   def init(_context, config) do
+    if url = config[:url], do: readable!(url)
     parameters = config |> Keyword.get(:parameters, []) |> Keyword.put(:timezone, @time_zone)
     {:ok, Keyword.put(config, :parameters, parameters)}
+  end
+
+  @unreadable "DATABASE_URL is not an address such as ecto://USER:PASS@HOST/DATABASE"
+
+  # Out of the rescue before it raises, so that Ecto's error is not its cause,
+  # and with no stack, so that a command's last line is the one that says it.
+  defp readable!(url) do
+    readable? =
+      try do
+        is_list(Ecto.Repo.Supervisor.parse_url(url))
+      rescue
+        _error -> false
+      end
+
+    if not readable?, do: reraise(RuntimeError, [message: @unreadable], [])
   end
 
   @doc """

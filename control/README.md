@@ -49,7 +49,9 @@ three places. It refuses an empty `DATABASE_URL`, a `PORT` or `OVERLAY_PORT` of
 0, and an `OVERLAY_NUM_CONNECTIONS` of 0. A start takes each of them, and none
 is a service to deploy. It asks `OVERLAY_PORT`, `OVERLAY_NUM_ACCEPTORS` and
 `OVERLAY_NUM_CONNECTIONS` only where `OVERLAY_ENABLED` is on. Where it refuses
-`DATABASE_URL` it does not print it, because the password is in it.
+`DATABASE_URL` it does not print it, because the password is in it. Nor does
+`bin/migrate`, a start or any other command: each refuses a database address that
+cannot be read without printing it.
 
 It refuses three things more that a start goes on with:
 

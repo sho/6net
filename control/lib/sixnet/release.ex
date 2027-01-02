@@ -2302,6 +2302,9 @@ defmodule Sixnet.Release do
       fun.()
     else
       load_app()
+      # Raises on an address that cannot be read. From a child's start the same
+      # refusal would come as that child's exit.
+      _settings = Repo.config()
 
       for app <- Application.spec(@app, :applications),
           do: {:ok, _started} = Application.ensure_all_started(app)
