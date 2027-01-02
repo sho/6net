@@ -92,9 +92,8 @@ type EnrollmentsStatus struct {
 
 const (
 	// EnrollmentsLeftOver is a daemon that found an enrollment left from before
-	// its start (attach.json) and could not take it away. It would otherwise
-	// present one that was not left for it. Somebody removes the file and
-	// starts the daemon again.
+	// its start, by either name it has (Store.AttachLeft), and could not take it
+	// away. Somebody removes it and starts the daemon again.
 	EnrollmentsLeftOver = "left_over"
 	// EnrollmentsNotAnnounced is a daemon that could not take the lock that
 	// tells a command that it takes enrollments. Its log has the error.

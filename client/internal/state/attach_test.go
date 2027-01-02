@@ -286,3 +286,46 @@ func assertNoSecretOnDisk(t *testing.T, dir string) {
 		}
 	}
 }
+
+// What is no private file is said to be deleted where it was. A directory with something
+// in it is not: it stays by the name it was taken by, and the error says that one.
+func TestWhatIsNoPrivateFileIsSaidToBeWhereItIs(t *testing.T) {
+	for name, full := range map[string]bool{"an empty directory": false, "a directory with something in it": true} {
+		t.Run(name, func(t *testing.T) {
+			s := &Store{Dir: t.TempDir()}
+			waits, taken := filepath.Join(s.Dir, attachFile), filepath.Join(s.Dir, attachTakenFile)
+			must(t, os.Mkdir(waits, 0o700))
+			if full {
+				must(t, os.WriteFile(filepath.Join(waits, "x"), nil, 0o600))
+			}
+			_, found, err := s.TakeAttach()
+			if found || err == nil {
+				t.Fatalf("take = %t, %v, want a refusal", found, err)
+			}
+			if _, there := os.Lstat(filepath.Join(taken, "x")); full != (there == nil) {
+				t.Errorf("what was in it: %v", there)
+			}
+			deleted := strings.Contains(err.Error(), "it was deleted unread")
+			if kept := strings.Contains(err.Error(), "could not be deleted: ") && strings.Contains(err.Error(), taken); deleted == full || kept != full {
+				t.Errorf("take = %v, and it is there: %t", err, full)
+			}
+		})
+	}
+}
+
+// What was taken and cannot be deleted is said, and the offers of stopped commands
+// are deleted all the same.
+func TestWhatWasTakenDoesNotKeepStaleOffers(t *testing.T) {
+	s := &Store{Dir: t.TempDir()}
+	must(t, os.MkdirAll(filepath.Join(s.Dir, attachTakenFile, "x"), 0o700))
+	offer := filepath.Join(s.Dir, attachOfferPrefix+"1")
+	must(t, os.WriteFile(offer, []byte("{}"), 0o600))
+	old := time.Now().Add(-2 * attachOfferStaleAfter)
+	must(t, os.Chtimes(offer, old, old))
+	if err := s.DiscardStaleAttach(); err == nil {
+		t.Error("nothing was said of what was taken and is still there")
+	}
+	if _, err := os.Lstat(offer); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the offer of a command that stopped is still there: %v", err)
+	}
+}
