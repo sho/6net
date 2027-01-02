@@ -353,6 +353,35 @@ defmodule Sixnet.Overlay.ReconcileWorkerTest do
       assert [_line] = said()
       for node <- nodes(ctx), do: assert_enqueued(worker: RenderWorker, args: %{node_id: node.id})
     end
+
+    test "asks about slugs last, when the renders are queued" do
+      clear_renders()
+      test = self()
+
+      :telemetry.attach(
+        {__MODULE__, test},
+        [:sixnet, :repo, :query],
+        fn _event, _took, %{query: query}, _config ->
+          if self() == test, do: send(test, {:asked, query})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach({__MODULE__, test}) end)
+      assert :ok = perform_job(ReconcileWorker, %{})
+
+      asked = asked()
+      assert List.last(asked) =~ "octet_length"
+      assert Enum.any?(asked, &(&1 =~ ~s(INSERT INTO "public"."oban_jobs")))
+    end
+
+    defp asked do
+      receive do
+        {:asked, query} -> [query | asked()]
+      after
+        0 -> []
+      end
+    end
   end
 
   describe "the index on render jobs by node" do

@@ -101,8 +101,10 @@ defmodule Sixnet.Overlay.ReconcileWorker do
   @doc """
   Queues the renders the ledgers say are owed, and reports what it found.
 
-  Always `:ok` once the enqueue succeeds — a pass that finds nothing stale is
-  not a failure, and neither is one that skips every node it found. What
+  `:ok` once the enqueue and the question about slugs succeed — a pass that
+  finds nothing stale is not a failure, and neither is one that skips every
+  node it found. Where the question fails, the renders are queued and the job
+  is tried again, which joins the renders still waiting. What
   happened is the `#{inspect(@telemetry)}` telemetry event: `stale` is what was
   found owed, `skipped` how many of those are behind the discard
   ceiling, and `enqueued` the rest. The metadata carries `skipped_node_ids` —

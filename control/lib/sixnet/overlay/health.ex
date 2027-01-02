@@ -61,7 +61,11 @@ defmodule Sixnet.Overlay.Health do
   @stalled_after_seconds 3_600
 
   @doc "The overlay health signals for one organization."
-  @spec report(Network.ref()) :: map()
+  @spec report(%{
+          required(:id) => Ecto.UUID.t(),
+          required(:slug) => String.t(),
+          optional(atom()) => term()
+        }) :: map()
   def report(%{id: _, slug: slug} = org) do
     %{
       head: head_report(),
