@@ -50,19 +50,23 @@ is a service to deploy. It asks `OVERLAY_PORT`, `OVERLAY_NUM_ACCEPTORS` and
 `OVERLAY_NUM_CONNECTIONS` only where `OVERLAY_ENABLED` is on. Where it refuses
 `DATABASE_URL` it does not print it, because the password is in it.
 
-It refuses two things more that a start goes on with:
+It refuses three things more that a start goes on with:
 
 - an `OVERLAY_PLATFORM_HOSTNAME` that is `OVERLAY_BASE_DOMAIN` or a name under
   it;
 - an `OVERLAY_ENABLED` that is not `true` or `1`, `false` or `0`, or unset. It is
-  read as off.
+  read as off;
+- a record in `OVERLAY_PUBLIC_RECORDS` whose address is no IP address, or whose
+  name is neither `OVERLAY_BASE_DOMAIN` nor under it. Each render fails until it
+  is put right.
 
-Given either, `bin/migrate` and the service run, and each logs one error that
-names the setting. `GET /healthz` answers `"settings": "refused"` beside its
-`status`, where it otherwise answers `"settings": "ok"`. The values may grow:
-alarm on any but `ok`. The field is for a monitor and gates no release: the status is
-200 with either value, so a check that goes by the status passes. Only
-`bin/check_settings` stops a deploy.
+Given any of them, `bin/migrate` and the service run, and each logs one error
+for each thing, naming the setting. `GET /healthz` answers
+`"settings": "refused"` beside its `status`, where it otherwise answers
+`"settings": "ok"`.
+The values may grow: alarm on any but `ok`. The field is for a monitor and
+gates no release: the status is 200 with either value, so a check that goes by
+the status passes. Only `bin/check_settings` stops a deploy.
 
 ### Moving a deployment to a `/80` per organization
 
@@ -126,7 +130,7 @@ Settings for the pieces it talks to:
 | `OVERLAY_DERP_OPERATIONS_TOKEN` | Lets the service read the one relay's metrics: one token, taken as written. Only while one region is advertised |
 | `OVERLAY_DERP_OPERATIONS_TOKENS` | The same for several relays: `region=token;region=token`. Never set beside the one above. See [relay regions](#relay-regions) |
 | `OVERLAY_GATEWAY_LEASE_URL` | Where the service asks the gateway for a way onto the network |
-| `OVERLAY_BASE_DOMAIN`, `OVERLAY_PUBLIC_RECORDS` | The domain nodes resolve under, and public records mirrored inside it as `name=address,name=address`, each address IPv4 or IPv6. White space around a name or an address is no part of it. An empty piece, as after a comma at the end, is ignored, and any other piece without exactly one `=` stops a start. Neither a start nor `bin/check_settings` tries the two sides of it: where an address is none, or a name is neither `OVERLAY_BASE_DOMAIN` nor under it, each render fails |
+| `OVERLAY_BASE_DOMAIN`, `OVERLAY_PUBLIC_RECORDS` | The domain nodes resolve under, and public records mirrored inside it as `name=address,name=address`, each address IPv4 or IPv6. White space around a name or an address is no part of it. An empty piece, as after a comma at the end, is ignored, and any other piece without exactly one `=` stops a start. Where an address is no IP address, or a name is neither `OVERLAY_BASE_DOMAIN` nor under it, a start goes on, each render fails, and [`bin/check_settings`](#running-a-release) refuses it |
 | `OVERLAY_PLATFORM_HOSTNAME` | The platform's name (`sixnet.internal`): a DNS record in every node's World, with the gateway's address, and a name in the gateway's certificate. A node dials its gateway's address, and verifies that and not the name. Do not change it once nodes have joined. It must not be `OVERLAY_BASE_DOMAIN` or a name under it, by whole labels: [`bin/check_settings`](#running-a-release) refuses one that is. White space around it is no part of it |
 | `OVERLAY_INGRESS_SECRET_PREVIOUS` | Accepted beside the current secret while it is rotated |
 | `COMPUTER_RUNNERS`, `COMPUTER_RUNNERS_RETIRED` | The runners computers are placed on |

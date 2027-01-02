@@ -7,10 +7,11 @@ defmodule Sixnet.StartSettings do
   deployer to ask beforehand. Each reads settings alone: no database, no
   process, nothing written.
 
-  All but two stop a start. Those two are logged there as an error each and
+  All but three stop a start. Those three are logged there as an error each and
   refused by `refusals/0` alone (`gone_on_with/0`): the platform's name
-  (`Sixnet.Overlay.PlatformName`), and an `OVERLAY_ENABLED` that is no word for
-  on or off, which a start reads as off.
+  (`Sixnet.Overlay.PlatformName`), an `OVERLAY_ENABLED` that is no word for on
+  or off, which a start reads as off, and a record of `OVERLAY_PUBLIC_RECORDS`
+  that no World can have (`Sixnet.Overlay.Render.public_record_faults/2`).
 
   Two more settings of this service's own can stop a start, and both are asked
   where they are used: the encryption key by `Sixnet.Vault` and the node
@@ -35,6 +36,7 @@ defmodule Sixnet.StartSettings do
   alias Sixnet.Overlay.DerpRegions
   alias Sixnet.Overlay.Listener
   alias Sixnet.Overlay.PlatformName
+  alias Sixnet.Overlay.Render
 
   @pool_size "POOL_SIZE, or a pool_size in DATABASE_URL,"
 
@@ -51,7 +53,9 @@ defmodule Sixnet.StartSettings do
 
   @doc "What is refused here and a start goes on with, each said once."
   @spec gone_on_with() :: [String.t()]
-  def gone_on_with, do: Enum.reject([PlatformName.refusal(), node_listener_switch()], &is_nil/1)
+  def gone_on_with do
+    Enum.reject([PlatformName.refusal(), node_listener_switch()], &is_nil/1) ++ public_records()
+  end
 
   @doc "Logs each of `gone_on_with/0` as one error. Never raises on it."
   @spec log_gone_on_with() :: :ok
@@ -119,6 +123,17 @@ defmodule Sixnet.StartSettings do
     unless is_nil(as_set) or as_set in @on_or_off do
       "OVERLAY_ENABLED must be true or 1, false or 0, or unset, not #{inspect(as_set)}. " <>
         "It is read as off"
+    end
+  end
+
+  # Each record by its name, and each thing that is wrong with it.
+  defp public_records do
+    settings = Application.fetch_env!(:sixnet, Sixnet.Overlay)
+    base = Keyword.fetch!(settings, :overlay_base_domain)
+
+    for {name, _address} = record <- Keyword.get(settings, :public_records, []),
+        fault <- Render.public_record_faults(record, base) do
+      "OVERLAY_PUBLIC_RECORDS: the record #{inspect(name)} #{fault}. Each render fails"
     end
   end
 

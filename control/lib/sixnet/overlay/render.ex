@@ -1405,16 +1405,25 @@ defmodule Sixnet.Overlay.Render do
     end
   end
 
-  defp public_record!({name, addr}, base_domain) do
-    unless match?({:ok, _}, :inet.parse_strict_address(String.to_charlist(addr))) do
-      raise "overlay render: public record #{name} has an invalid IP address #{inspect(addr)}"
+  defp public_record!({name, addr} = record, base_domain) do
+    case public_record_faults(record, base_domain) do
+      [] -> %{"name" => name, "addr" => addr}
+      [fault | _more] -> raise "overlay render: public record #{name} #{fault}"
     end
+  end
 
-    unless name == base_domain or String.ends_with?(name, "." <> base_domain) do
-      raise "overlay render: public record #{name} is outside the base domain #{base_domain}"
-    end
+  @doc """
+  What is wrong with a public record, each said so as to follow its name, and
+  `[]` where a World can have it. No World is rendered while one of
+  `:public_records` has a fault.
+  """
+  @spec public_record_faults({String.t(), String.t()}, String.t()) :: [String.t()]
+  def public_record_faults({name, addr}, base_domain) do
+    address? = match?({:ok, _}, :inet.parse_strict_address(String.to_charlist(addr)))
+    inside? = name == base_domain or String.ends_with?(name, "." <> base_domain)
 
-    %{"name" => name, "addr" => addr}
+    if(address?, do: [], else: ["has an invalid IP address #{inspect(addr)}"]) ++
+      if(inside?, do: [], else: ["is outside the base domain #{base_domain}"])
   end
 
   defp fetch_gateway!(gateway_addresses, org_id) do

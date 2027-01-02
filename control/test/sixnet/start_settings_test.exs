@@ -148,6 +148,60 @@ defmodule Sixnet.StartSettingsTest do
     end
   end
 
+  describe "a public record no World can have" do
+    @address ~s|OVERLAY_PUBLIC_RECORDS: the record "a.example.test" has an invalid IP address | <>
+               ~s|"nowhere". Each render fails|
+    @name ~s|OVERLAY_PUBLIC_RECORDS: the record "b.test" is outside the base domain | <>
+            "example.test. Each render fails"
+
+    defp put_records(records),
+      do: put_overlay(overlay_base_domain: "example.test", public_records: records)
+
+    test "the command refuses each, and a start, a migration and the health answer say so",
+         ctx do
+      put_records([
+        {"example.test", "192.0.2.1"},
+        {"a.example.test", "nowhere"},
+        {"b.test", "2001:db8::1"}
+      ])
+
+      error = assert_raise RuntimeError, fn -> Release.check_settings() end
+      assert error.message == "these settings are refused:\n  - #{@address}\n  - #{@name}"
+
+      put_setting(:ecto_repos, [Repository])
+
+      migrate = fn ->
+        assert_raise RuntimeError, "the repository was asked", fn -> Release.migrate() end
+      end
+
+      for run <- [fn -> assert StartSettings.load!() == :ok end, migrate] do
+        log = capture_log(run)
+        assert {times(log, @address), times(log, @name), times(log, "[error]")} == {1, 1, 2}
+      end
+
+      assert %{"status" => "ok", "settings" => "refused"} =
+               ctx.conn |> get("/healthz") |> json_response(200)
+    end
+
+    test "has both sides said where both are wrong, and is one where either is empty" do
+      put_records([{"b.test", "nowhere"}])
+      assert [address, name] = StartSettings.refusals()
+      assert address =~ "invalid IP address" and name =~ "outside the base domain"
+
+      for record <- [{"", "192.0.2.1"}, {"a.example.test", ""}] do
+        put_records([record])
+        assert ["OVERLAY_PUBLIC_RECORDS: the record " <> _rest] = StartSettings.refusals()
+      end
+    end
+
+    test "is none that a render takes" do
+      for records <- [[], [{"example.test", "192.0.2.1"}, {"a.b.example.test", "2001:db8::1"}]] do
+        put_records(records)
+        assert StartSettings.refusals() == []
+      end
+    end
+  end
+
   # By a setting no other of the checks reads, so each is missed if it is gone.
   for {key, settings, said} <- [
         {Sixnet.Overlay.ComputerRunners, [runners: "nope"], "COMPUTER_RUNNERS"},
