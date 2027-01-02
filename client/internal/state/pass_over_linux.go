@@ -58,7 +58,7 @@ func holderStands(d *os.File) (LockHolder, standing) {
 func processStands(pid int, dir *unix.Stat_t) standing {
 	of := filepath.Join(procDir, strconv.Itoa(pid))
 	status, err := os.ReadFile(filepath.Join(of, "status"))
-	if gone(err) {
+	if hasEnded(pid, err) {
 		return passable
 	}
 	unknown, unread := os.ReadFile(overflowUID)
@@ -123,6 +123,17 @@ func processStands(pid int, dir *unix.Stat_t) standing {
 	}
 	return passable
 }
+
+// hasEnded says whether the process pid is there no more, where reading what the system
+// says of it answered err. A /proc that hides processes (hidepid) answers as if one had
+// ended, to root too where it may not look into every process (CAP_SYS_PTRACE). So the
+// process itself is asked for as well.
+func hasEnded(pid int, err error) bool {
+	return gone(err) && errors.Is(askFor(pid), unix.ESRCH)
+}
+
+// askFor is ESRCH for a process that is not there. A test stands in another.
+var askFor = func(pid int) error { return unix.Kill(pid, 0) }
 
 // gone says whether err is a process, or an open file of one, that is there no more.
 func gone(err error) bool {

@@ -184,7 +184,7 @@ func (p *PassedOver) tries(d, f *os.File) {
 				return
 			case <-time.After(every):
 			}
-			if !sameFileAt(d, f) {
+			if replacedAt(d, f) {
 				ended <- heldBy(d, holderOf(d), replaced)
 				return
 			}
@@ -198,6 +198,14 @@ func (p *PassedOver) tries(d, f *os.File) {
 			}
 		}
 	}()
+}
+
+// replacedAt says whether the lock file's name in d leads to no file, or to another than
+// f. Where that cannot be told it has not been found.
+func replacedAt(d, f *os.File) bool {
+	var named unix.Stat_t
+	err := fstatat(int(d.Fd()), lockFile, &named)
+	return err == unix.ENOENT || err == nil && !sameFileAt(d, f)
 }
 
 // end stops the tries, and answers once there are no more.

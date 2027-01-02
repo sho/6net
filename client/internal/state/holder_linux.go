@@ -146,7 +146,7 @@ func taker(pid int) LockHolder {
 	h := LockHolder{PID: pid, UID: -1}
 	of := filepath.Join(procDir, strconv.Itoa(pid))
 	status, err := os.ReadFile(filepath.Join(of, "status"))
-	h.Ended = gone(err)
+	h.Ended = hasEnded(pid, err)
 	for _, said := range strings.Split(string(status), "\n") {
 		// Uid: the real one, the effective, the saved and the file system's.
 		if fields := strings.Fields(said); len(fields) > 1 && fields[0] == "Uid:" {

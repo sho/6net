@@ -35,8 +35,11 @@ func decidedDir(t *testing.T) *decided {
 	t.Cleanup(AsRootOnLinux(func(string, uint32) uint32 { return 0 }))
 	must(t, Exclusive(dir, func(*Store) error { return nil }))
 
-	wasLocks, wasDir, wasUID, wasEvery := procLocks, procDir, overflowUID, passEvery
-	t.Cleanup(func() { procLocks, procDir, overflowUID, passEvery = wasLocks, wasDir, wasUID, wasEvery })
+	wasLocks, wasDir, wasUID, wasEvery, wasAsk := procLocks, procDir, overflowUID, passEvery, askFor
+	t.Cleanup(func() {
+		procLocks, procDir, overflowUID, passEvery, askFor = wasLocks, wasDir, wasUID, wasEvery, wasAsk
+	})
+	askFor = func(int) error { return unix.ESRCH }
 	procLocks, procDir, overflowUID = filepath.Join(c.proc, "locks"), c.proc, filepath.Join(c.proc, "overflowuid")
 	passEvery = 10 * time.Millisecond
 	must(t, os.WriteFile(overflowUID, []byte("65534\n"), 0o644))
@@ -135,6 +138,14 @@ func TestWhoIsPassedOver(t *testing.T) {
 		}},
 		"a process that has ended": {passed: true, how: func(t *testing.T, c *decided) {
 			c.named(t, 7)
+		}},
+		"a process that is there, and that /proc does not show": {says: "The system's lock table names process 7 as the one", how: func(t *testing.T, c *decided) {
+			c.named(t, 7)
+			askFor = func(int) error { return nil }
+		}},
+		"a process that is there and may not be asked for, and that /proc does not show": {says: "The system's lock table names process 7 as the one", how: func(t *testing.T, c *decided) {
+			c.named(t, 7)
+			askFor = func(int) error { return unix.EPERM }
 		}},
 		"a process of root's that has ended and was not waited for": {passed: true, how: func(t *testing.T, c *decided) {
 			c.named(t, 7)
@@ -830,5 +841,34 @@ func TestADaemonWhoseFileWasRemovedEnds(t *testing.T) {
 				t.Fatal("the daemon was not told")
 			}
 		})
+	}
+}
+
+// A lock file that cannot be looked at is not known to be another one, and that ends no
+// daemon that runs.
+func TestALockFileThatCannotBeLookedAtEndsNoDaemon(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root looks at what a mode forbids")
+	}
+	c := decidedDir(t)
+	c.named(t, 7)
+	c.process(t, 7, "1000\t1000\t1000\t1000", sleeping, c.dir)
+	h, err := c.taken(t)
+	must(t, err)
+	must(t, os.Chmod(c.dir, 0o600))
+	select {
+	case err := <-h.over.Ended:
+		t.Errorf("Ended = %v", err)
+	case <-time.After(10 * passEvery):
+	}
+	must(t, os.Chmod(c.dir, 0o700))
+	must(t, os.Remove(filepath.Join(c.dir, lockFile)))
+	select {
+	case err := <-h.over.Ended:
+		if is := new(HeldDirError); !errors.As(err, &is) || is.of != replaced {
+			t.Errorf("Ended = %v, want a HeldDirError for the lock file", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the daemon was not told")
 	}
 }
