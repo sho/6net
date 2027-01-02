@@ -68,7 +68,7 @@ func TestThePlanBesideAnothersLock(t *testing.T) {
 			if code, _ := exitcodes.Of(err); !errors.Is(err, state.ErrBusy) || code != exitcodes.Temporary {
 				t.Fatalf("PlanInstall = %v (%d), want busy and %d", err, code, exitcodes.Temporary)
 			}
-			if want := strings.ReplaceAll(installed.Error(), nothingInstalled, onlyAsked); err.Error() != want {
+			if want := strings.ReplaceAll(installed.Error(), nothingInstalled, "Nothing was written, and nothing was stopped"); err.Error() != want {
 				t.Errorf("PlanInstall = %v\nwant what Install answers, %v", err, want)
 			}
 
@@ -102,7 +102,7 @@ func TestThePlanOfAStoppedServiceBesideAnothersLock(t *testing.T) {
 		if !errors.Is(installed, state.ErrBusy) || !errors.Is(err, state.ErrBusy) {
 			t.Fatalf("%s: Install = %v, and PlanInstall = %v, want both busy", active, installed, err)
 		}
-		if want := strings.ReplaceAll(installed.Error(), nothingInstalled, onlyAsked); err.Error() != want {
+		if want := strings.ReplaceAll(installed.Error(), nothingInstalled, "Nothing was written, and nothing was stopped"); err.Error() != want {
 			t.Errorf("%s: PlanInstall = %v\nwant what Install answers, %v", active, err, want)
 		}
 	}
@@ -134,6 +134,7 @@ func TestThePlanBesideASharedLock(t *testing.T) {
 // any open would end, is there after. One on a file that is read is not waited for, and
 // what could not be read leaves no plan.
 func TestThePlanWaitsForNoLease(t *testing.T) {
+	patience(t, 300*time.Millisecond)
 	m := changes(t)
 	must(t, os.WriteFile(filepath.Join(m.opts.StateDir, state.LockFile), nil, 0o600))
 	belongs(serviceUID, filepath.Join(m.opts.StateDir, state.LockFile))

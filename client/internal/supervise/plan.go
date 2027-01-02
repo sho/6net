@@ -178,7 +178,7 @@ func (d *decision) anothersHaveIt(ctx context.Context, runner Runner) error {
 	if unit := filepath.Base(d.p.unitPath); o.asksForDaemon(d.hadUnit) {
 		_, main, err := o.running(unit)
 		if err != nil {
-			return nil // It is said that the service is not known.
+			return nil // The plan says that the service is not known.
 		}
 		if main != 0 {
 			return o.anothersBeside(unit, main, onlyAsked)

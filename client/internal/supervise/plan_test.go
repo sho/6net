@@ -244,11 +244,14 @@ func TestThePlanIsWhatTheInstallDoes(t *testing.T) {
 	const wedged = "\tstate = not running\n\tjob state = spawn failed\n"
 
 	for name, c := range (rows{
-		"a first install, root's":                       {first("linux", true), stops(ServiceDown, ReasonEnrollment)},
-		"a first install, the service user's":           {first("linux", false), stops(ServiceDown, ReasonEnrollment, ReasonAccount)},
-		"a first install on macOS":                      {first("darwin", true), stops(ServiceDown, ReasonEnrollment)},
-		"a first install that may be unenrolled":        {first("linux", true, rootsAlready), leaves(ServiceDown)},
-		"the service user's, which may be unenrolled":   {first("linux", false, rootsAlready), stops(ServiceDown, ReasonAccount)},
+		"a first install, root's":                     {first("linux", true), stops(ServiceDown, ReasonEnrollment)},
+		"a first install, the service user's":         {first("linux", false), stops(ServiceDown, ReasonEnrollment, ReasonAccount)},
+		"a first install on macOS":                    {first("darwin", true), stops(ServiceDown, ReasonEnrollment)},
+		"a first install that may be unenrolled":      {first("linux", true, rootsAlready), leaves(ServiceDown)},
+		"the service user's, which may be unenrolled": {first("linux", false, rootsAlready), stops(ServiceDown, ReasonAccount)},
+		"one that has run out, which may be unenrolled": {first("linux", true, rootsAlready, func(t *testing.T, opts *Options) {
+			save(t, opts.StateDir, expiredEnrollment())
+		}), leaves(ServiceDown)},
 		"a first install on macOS, unenrolled":          {first("darwin", true, rootsAlready), leaves(ServiceDown)},
 		"to root":                                       {of(changes, nil), stops(ServiceUp, ReasonAccount, ReasonUnit)},
 		"to the service user":                           {of(changesBack, nil), stops(ServiceUp, ReasonAccount, ReasonUnit)},
