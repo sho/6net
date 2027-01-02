@@ -36,8 +36,10 @@ func TestTheLockFileIsMadeAnew(t *testing.T) {
 		}
 	}
 	flock = func(fd, how int) error {
-		if how&unix.LOCK_UN == 0 { // The old one is let go once the new one has the name.
+		if how&unix.LOCK_UN == 0 {
 			before("locked")
+		} else if named, err := os.Lstat(file); err != nil || os.SameFile(was, named) {
+			t.Errorf("the old file was let go before the new one had the name: %v", err)
 		}
 		return unix.Flock(fd, how)
 	}

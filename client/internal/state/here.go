@@ -10,8 +10,8 @@ import (
 
 // hereHeld is what this program holds of one directory. Its mutex is had for as long as
 // a lock of that directory is taken or let go (take, held.release), so that locks is
-// never other than what the system has: a refusal is this program's own doing where
-// locks is not 0, and another's where it is.
+// what this program has at every other moment: a refusal is its own doing where locks is
+// not 0, and another's where it is. The system may have less than that (refusal).
 type hereHeld struct {
 	sync.Mutex
 	locks int

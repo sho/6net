@@ -693,7 +693,7 @@ func Check(tun string) error {
 }
 
 // hold takes the lock that says this process is keeping the filter for tun,
-// until the file is closed or the process ends. It is a file only root can
+// until it is let go (letGo) or the process ends. It is a file only root can
 // open, so nobody else can hold it against us.
 func hold(tun string) (*os.File, error) {
 	var first error

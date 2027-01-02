@@ -44,6 +44,18 @@ func heldByThis(t *testing.T, dir string) {
 	}
 }
 
+// anothers is the directory taken by another program of this version, until the test ends:
+// by what does not count what this one has. So it is the system's locks that refuse it,
+// and that refuse this program what it has.
+func anothers(t *testing.T, dir string) error {
+	t.Helper()
+	d, err := os.Open(dir)
+	must(t, err)
+	h, err := takeBoth(d, unix.LOCK_EX, false)
+	t.Cleanup(func() { h.release(); d.Close() })
+	return err
+}
+
 // A directory this program has is refused to the rest of this program for as long as it
 // has it, also where the system's locks would refuse nobody: the lock file has gone, or
 // is another one, and the lock on the directory is not there.
@@ -126,6 +138,16 @@ func TestWhatAHoldOfThisProgramLeavesToIt(t *testing.T) {
 				}
 			}
 			heldByThis(t, dir)
+		},
+		"a hold let go twice": func(t *testing.T, dir string) {
+			s, release, err := OccupyNamed(dir)
+			must(t, err)
+			must(t, s.Close())
+			again, err := Occupy(dir)
+			must(t, err)
+			release()
+			heldByThis(t, dir)
+			again()
 		},
 		"another directory": func(t *testing.T, dir string) {
 			_, release, err := OccupyNamed(dir)
