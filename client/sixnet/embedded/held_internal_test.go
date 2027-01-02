@@ -215,8 +215,10 @@ func TestAJoinThatFailsWithItsNodeUpHoldsTheStateDirectoryUntilTheEngineIsDown(t
 				t.Fatal(err)
 			}
 			tsnodetest.HeldWhileClosing(t, dir, func(node *tsnode.Node) {
+				own := []netip.Addr{netip.MustParseAddr("fd06:6e7:0:2::a")}
+				tsnode.SeamedNaming(node, own, func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("fd06:6e7:0:2::1")} })
 				join = func(context.Context, enroll.Env, func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
-					return node, []netip.Addr{netip.MustParseAddr("fd06:6e7:0:1::a")}, nil
+					return node, own, nil
 				}
 				up, err := c.bring(dir)
 				if up != nil {
@@ -504,6 +506,7 @@ func TestANodeThatCameUpHoldsItsStateDirectoryUntilItIsClosed(t *testing.T) {
 		}, nil, tsnode.Options{})
 		own := netip.MustParseAddr(ownAddr)
 		node.SetGrants([]tsnode.Grant{{Address: own}})
+		tsnode.SeamedNaming(node, []netip.Addr{own}, func() []netip.Addr { return []netip.Addr{netip.MustParseAddr(gwAddr)} })
 		return node, []netip.Addr{own}, nil
 	}
 	dir := t.TempDir()

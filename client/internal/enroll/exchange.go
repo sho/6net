@@ -205,6 +205,9 @@ func exchange(ctx context.Context, httpClient *http.Client, base string, env Env
 	// and the attributed address is what it is checked against.
 
 	response, err := httpClient.Do(request)
+	if overlayhttp.Untrusted(err) {
+		return state.Node{}, fmt.Errorf("enroll: %s (exchanging at %s: %w)", overlayhttp.UntrustedGateway, base+Path, err)
+	}
 	if err != nil {
 		return state.Node{}, fmt.Errorf("enroll: exchanging at %s: %w", base+Path, err)
 	}

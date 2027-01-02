@@ -35,6 +35,7 @@ import (
 
 	"github.com/sho/6net/client/internal/advert"
 	"github.com/sho/6net/client/internal/exitcodes"
+	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/product"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/terminal"
@@ -70,6 +71,13 @@ const (
 	// and writes this again as it does, so Age and Stale say whether it still
 	// is. SignInExpired is filled where a lapsed sign-in is why.
 	NoPlace State = "no_place"
+	// GatewayUnconfirmed: a program has joined the network, is running, and has
+	// sent nothing to 6net yet: the network has not named the gateway, or the one
+	// it names shows a certificate this machine was not told to trust
+	// (Snapshot.GatewayReason). The program writes it again as it goes on, so Age
+	// and Stale say whether it still does. It is the one state of a running
+	// program that a machine with no identity can have.
+	GatewayUnconfirmed State = "gateway_unconfirmed"
 	// Revoked: an identity that was withdrawn, as the daemon wrote down when it
 	// learned so and stopped. Age is how long ago that was.
 	Revoked State = "revoked"
@@ -103,7 +111,8 @@ type Snapshot struct {
 	Hostname string `json:"hostname,omitempty"`
 	HeadURL  string `json:"head_url,omitempty"`
 
-	// EnrollmentID is the unspent enrollment's, and only Enrolled has one.
+	// EnrollmentID is the unspent enrollment's, and only Enrolled has one, and
+	// GatewayUnconfirmed where the machine has no identity yet.
 	EnrollmentID string `json:"enrollment_id,omitempty"`
 
 	Revision int64 `json:"revision"`
@@ -129,9 +138,16 @@ type Snapshot struct {
 	// reach this one either. It travels as unheard_seconds, as Age does.
 	Unheard time.Duration `json:"-"`
 
+	// GatewayReason is why the gateway is not confirmed, where that does not end by
+	// itself, and only the state GatewayUnconfirmed has one
+	// (state.Status.GatewayReason). Without one the program waits for the network to
+	// name the gateway. One that a reader does not know does not end by itself
+	// either.
+	GatewayReason string `json:"gateway_reason,omitempty"`
+
 	// Enrollments is there while the daemon takes no enrollments that a command
-	// here leaves for it, and only the states Live and NoPlace have it, where they
-	// are not Stale. That it is absent does not say that the daemon takes them, and
+	// here leaves for it, and only the states of a daemon that runs have it, where
+	// they are not Stale. That it is absent does not say that the daemon takes them, and
 	// it is not about EnrollmentID (state.EnrollmentsStatus).
 	Enrollments *state.EnrollmentsStatus `json:"enrollments,omitempty"`
 
@@ -220,6 +236,16 @@ func (s *Snapshot) UnmarshalJSON(data []byte) error {
 // now is the clock. It is a parameter and not a package variable so that a
 // caller can fix it, which is the only way an age is testable.
 //
+// A machine with no identity reads the snapshot for one word alone,
+// GatewayUnconfirmed: beside an enrollment, whoever may read that, and where there
+// is neither only while it is not Stale. A program that was given its enrollment
+// another way is waiting then.
+//
+// A word in the snapshot that this connector does not know is answered as it is
+// written, with the Name, Age and Stale of it. A later connector can add one, and
+// whoever reads State takes one it does not know for a daemon that runs and is not
+// usable yet, and never for Live.
+//
 // The only error it returns is a state directory it cannot read. Every absence
 // is an answer, and so is an identity file it may not open: the snapshot is
 // marked Partial and built from what it can read, because status.json is 0644
@@ -249,7 +275,7 @@ func load(store *state.Store, now time.Time) (Snapshot, error) {
 	node, err := loadNode(store)
 	switch {
 	case state.IsNotEnrolled(err):
-		return enrolling(store, snapshot)
+		return enrolling(store, snapshot, now)
 	case errors.Is(err, fs.ErrPermission):
 		snapshot.Partial = true
 	case err != nil:
@@ -321,6 +347,17 @@ func load(store *state.Store, now time.Time) (Snapshot, error) {
 		snapshot.SignInExpired = last.ExpiredSignIns(now)
 		return snapshot, nil
 	}
+	if last.State == state.StateGatewayUnconfirmed {
+		snapshot.State = GatewayUnconfirmed
+		snapshot.GatewayReason = last.GatewayReason
+		snapshot.Update = advert.Sound(last.Update)
+		return snapshot, nil
+	}
+	if last.State != "" && !answers[State(last.State)] {
+		snapshot.State = State(last.State)
+		snapshot.Name = last.Name
+		return snapshot, nil
+	}
 	if !last.UnheardSince.IsZero() {
 		if unheard := age(last.UnheardSince, now); unheard >= StaleAfter {
 			snapshot.Unheard = unheard
@@ -345,6 +382,12 @@ func load(store *state.Store, now time.Time) (Snapshot, error) {
 	return snapshot, nil
 }
 
+// answers is the states that Load comes to by itself. No program writes one of
+// them in a snapshot, and one that is there says nothing.
+var answers = map[State]bool{
+	NotEnrolled: true, Enrolled: true, Joined: true, Live: true, Stopped: true, Unreadable: true,
+}
+
 // loadNode and loadEnrollment are the Store's readers, held in variables so a
 // test can be refused the way a person is refused a root-owned 0600 file. A
 // chmod would not do it: root reads through one, and tests may run as root.
@@ -356,22 +399,39 @@ var (
 
 // enrolling is the pre-identity half: material a person earned and the daemon
 // has not spent, or nothing at all.
-func enrolling(store *state.Store, snapshot Snapshot) (Snapshot, error) {
+//
+// A program that waits for the gateway to be confirmed is the one thing a snapshot
+// says of a machine with no identity. Any other word there is left by what the
+// machine was before, and so is this one where there is no enrollment beside it and
+// nobody writes it any more.
+func enrolling(store *state.Store, snapshot Snapshot, now time.Time) (Snapshot, error) {
 	enrollment, err := loadEnrollment(store)
+	staged := true
 	switch {
 	case state.IsNoEnrollment(err):
-		return snapshot, nil
+		staged = false
 	case errors.Is(err, fs.ErrPermission):
 		snapshot.State = Enrolled
 		snapshot.Partial = true
-		return snapshot, nil
 	case err != nil:
 		return Snapshot{}, err
+	default:
+		snapshot.State = Enrolled
+		snapshot.EnrollmentID = enrollment.EnrollmentID
+		snapshot.HeadURL = enrollment.HeadURL
 	}
 
-	snapshot.State = Enrolled
-	snapshot.EnrollmentID = enrollment.EnrollmentID
-	snapshot.HeadURL = enrollment.HeadURL
+	last, err := loadStatus(store)
+	if err != nil || last.State != state.StateGatewayUnconfirmed || last.Stopped != nil {
+		return snapshot, nil
+	}
+	old := age(last.WrittenAt, now)
+	if stale := old >= StaleAfter; stale && !staged {
+		return snapshot, nil
+	} else if snapshot.Stale = stale; !stale {
+		snapshot.Enrollments = last.Enrollments
+	}
+	snapshot.State, snapshot.Age, snapshot.GatewayReason = GatewayUnconfirmed, old, last.GatewayReason
 	return snapshot, nil
 }
 
@@ -476,11 +536,7 @@ on this device renews the organizations of the account that signs in:
 		section(&b, "egress", egress(snapshot), "no relay selected")
 
 	case NoPlace:
-		waiting := fmt.Sprintf("no place in any organization, as of %s ago", snapshot.Age)
-		if snapshot.Stale {
-			waiting += " (stale — is the daemon still running?)"
-		}
-		field(&b, "state", waiting)
+		field(&b, "state", running("no place in any organization", snapshot))
 		if snapshot.Name != "" {
 			field(&b, "name", snapshot.Name)
 		}
@@ -501,6 +557,30 @@ device renews the organizations of the account that signs in:
 this device has no place in any organization. Nothing was removed from it. The
 daemon is waiting, and connects by itself once the device is given a place.
 `)
+		}
+
+	case GatewayUnconfirmed:
+		field(&b, "state", running("gateway not confirmed", snapshot))
+		if snapshot.EnrollmentID != "" {
+			field(&b, "enrollment", snapshot.EnrollmentID)
+		}
+		switch {
+		case snapshot.Partial:
+			needsSudo(&b)
+		case snapshot.NodeID != "":
+			identity(&b, snapshot)
+		case snapshot.HeadURL != "":
+			field(&b, "head", snapshot.HeadURL)
+		}
+		ingress(&b, snapshot)
+		enrollments(&b, snapshot)
+		switch snapshot.GatewayReason {
+		case "":
+			fmt.Fprintf(&b, "\n%s.\nIt goes on by itself once the network does.\n", overlayhttp.WaitingForGateway)
+		case state.GatewayUntrustedCertificate:
+			fmt.Fprintf(&b, "\n%s.\nNothing was sent to the gateway. This does not end by itself.\n", overlayhttp.UntrustedGateway)
+		default:
+			fmt.Fprintf(&b, "\n6net's gateway cannot be used: %s.\nNothing was sent to it. This does not end by itself.\n", terminal.Text(snapshot.GatewayReason))
 		}
 
 	case Revoked:
@@ -565,10 +645,30 @@ written no status it can read. Ask as root:
 `, name)
 
 	default:
-		fmt.Fprintf(&b, "\nthis connector cannot describe the state %q.\n", snapshot.State)
+		field(&b, "state", running(string(snapshot.State), snapshot))
+		if snapshot.Name != "" {
+			field(&b, "name", snapshot.Name)
+		}
+		if snapshot.Partial || snapshot.NodeID != "" {
+			identity(&b, snapshot)
+		}
+		fmt.Fprint(&b, `
+the daemon is running and this device is not usable yet. This connector does not
+know the state above, which a later one wrote.
+`)
 	}
 
 	return b.String()
+}
+
+// running is the state line of a daemon that runs and is not serving: what it says,
+// and how long ago it did.
+func running(what string, snapshot Snapshot) string {
+	line := fmt.Sprintf("%s, as of %s ago", what, snapshot.Age)
+	if snapshot.Stale {
+		line += " (stale — is the daemon still running?)"
+	}
+	return line
 }
 
 // identity is the two lines every state that has an identity opens with, or

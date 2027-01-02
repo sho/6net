@@ -130,7 +130,7 @@ func TestUntilIngressLostEndsTheSessionWhenARequiredFilterIsLost(t *testing.T) {
 
 	node := &watched{now: in}
 	ctx, stop := UntilIngressLost(t.Context(), node, true)
-	if node.watcher == nil || ctx.Err() != nil || LostIngress(ctx) != nil {
+	if node.watcher == nil || ctx.Err() != nil || LostIngress(ctx, ctx.Err()) != nil {
 		t.Fatalf("with the filter in place: watcher %v, ended %v", node.watcher != nil, context.Cause(ctx))
 	}
 	for what, state := range map[string]tsnode.Ingress{
@@ -144,7 +144,7 @@ func TestUntilIngressLostEndsTheSessionWhenARequiredFilterIsLost(t *testing.T) {
 		}
 	}
 	node.watcher(lost)
-	if err := LostIngress(ctx); ctx.Err() == nil || !errors.Is(err, ErrIngressFilterLost) || !strings.Contains(err.Error(), "operation not permitted") {
+	if err := LostIngress(ctx, ctx.Err()); ctx.Err() == nil || !errors.Is(err, ErrIngressFilterLost) || !strings.Contains(err.Error(), "operation not permitted") {
 		t.Fatalf("with the filter lost: ended %v, LostIngress %v; want ErrIngressFilterLost saying why", ctx.Err(), err)
 	}
 	// The watcher is given back, and a session stopped is not one lost.
@@ -154,14 +154,14 @@ func TestUntilIngressLostEndsTheSessionWhenARequiredFilterIsLost(t *testing.T) {
 	}
 	ctx, stop = UntilIngressLost(t.Context(), &watched{now: in}, true)
 	stop()
-	if ctx.Err() == nil || LostIngress(ctx) != nil {
-		t.Fatalf("stopped: ended %v, LostIngress %v; want ended and not lost", ctx.Err(), LostIngress(ctx))
+	if ctx.Err() == nil || LostIngress(ctx, ctx.Err()) != nil {
+		t.Fatalf("stopped: ended %v, LostIngress %v; want ended and not lost", ctx.Err(), LostIngress(ctx, ctx.Err()))
 	}
 
 	// Lost already when the session begins.
 	ctx, stop = UntilIngressLost(t.Context(), &watched{now: lost}, true)
 	defer stop()
-	if !errors.Is(LostIngress(ctx), ErrIngressFilterLost) {
+	if !errors.Is(LostIngress(ctx, ctx.Err()), ErrIngressFilterLost) {
 		t.Fatalf("with the filter lost at the start: %v", context.Cause(ctx))
 	}
 
@@ -172,5 +172,19 @@ func TestUntilIngressLostEndsTheSessionWhenARequiredFilterIsLost(t *testing.T) {
 	stop()
 	if ctx != parent || node.set != 0 {
 		t.Fatalf("without the setting: another context %v, and the watcher was set %d times", ctx != parent, node.set)
+	}
+}
+
+// A wait for the gateway that the lost filter ended is both.
+func TestALostFilterTakesNothingFromWhatItEnded(t *testing.T) {
+	lost := IngressLost(true, tsnode.Ingress{Applies: true, Lost: true, Reason: "its table is gone"})
+	ctx, end := context.WithCancelCause(t.Context())
+	end(lost)
+	err := LostIngress(ctx, fmt.Errorf("reaching 6net: %w", unconfirmed(ctx)))
+	if !errors.Is(err, ErrIngressFilterLost) || !errors.Is(err, ErrGatewayUnconfirmed) {
+		t.Errorf("LostIngress = %v, want ErrIngressFilterLost and ErrGatewayUnconfirmed", err)
+	}
+	if err := LostIngress(ctx, context.Canceled); err != lost {
+		t.Errorf("LostIngress of what was only stopped = %v, want %v", err, lost)
 	}
 }

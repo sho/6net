@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/exitcodes"
@@ -172,6 +173,7 @@ func TestEnvFromEnrollmentCarriesTheWholeShape(t *testing.T) {
 		StateDir:     "/var/lib/gentility",
 		Hostname:     "shipyard",
 		GatewayCA:    "-----BEGIN CERTIFICATE-----",
+		ExpiresAt:    time.Date(2026, 9, 6, 12, 0, 0, 0, time.UTC),
 	}
 	if env != want {
 		t.Fatalf("Env = %+v, want %+v", env, want)

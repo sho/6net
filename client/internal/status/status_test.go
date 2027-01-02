@@ -57,6 +57,12 @@ func TestRenderGoldens(t *testing.T) {
 		{"stopped_failed", stoppedFailed()},
 		{"stopped_no_snapshot", stoppedNoSnapshot()},
 		{"stopped_partial", stoppedPartial()},
+		{"gateway_unconfirmed", gatewayUnconfirmed()},
+		{"gateway_unconfirmed_enrolled", gatewayUnconfirmedEnrolled()},
+		{"gateway_unconfirmed_stale", gatewayUnconfirmedStale()},
+		{"gateway_untrusted", gatewayUntrusted()},
+		{"gateway_reason_unknown", gatewayReasonUnknown()},
+		{"state_unknown", stateUnknown()},
 	}
 
 	for _, c := range cases {

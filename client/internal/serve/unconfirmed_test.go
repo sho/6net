@@ -1,0 +1,429 @@
+package serve
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sho/6net/client/internal/config"
+	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/overlayhttp"
+	"github.com/sho/6net/client/internal/state"
+	reading "github.com/sho/6net/client/internal/status"
+	"github.com/sho/6net/client/internal/tsnode"
+	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
+)
+
+// A node's own address, the one of another machine that its organization has a link
+// to, and one that nobody has.
+const (
+	ownAt     = "fd06:6e7:0:1::a"
+	machineAt = "fd06:6e7:0:1::b"
+	nobodyAt  = "fd06:6e7:0:1::c"
+)
+
+// answeringMachine is another machine on the network of a node, which answers over TLS as 6net's gateway does,
+// with a certificate of its own.
+type answeringMachine struct {
+	node *tsnode.Node
+	own  []netip.Addr
+	// name is what the node's network map names as 6net's gateway: nothing to
+	// begin with.
+	name func(gateways ...string)
+	// gateway is this machine with the roots it is verified by.
+	gateway config.Gateway
+	// document is what it answers the first poll with.
+	document config.Document
+
+	opened atomic.Int32
+	mu     sync.Mutex
+	asked  []string
+}
+
+func answeringOne(t *testing.T, ctx context.Context) *answeringMachine {
+	t.Helper()
+	m := &answeringMachine{}
+	node, other, name := tsnodetest.PairNaming(t, ctx, netip.MustParseAddr(ownAt), netip.MustParseAddr(machineAt))
+	m.node, m.name = node, name
+	own, err := node.AdoptAddresses(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.own = own
+	gateway, server := testGateway(t, machineAt, 443, m.answer)
+	m.gateway = gateway
+	m.document = config.Document{RendererVersion: config.RendererVersion, Revision: 7, Gateway: gateway,
+		Grants: []tsnode.ConfigGrant{{Org: "acme", Address: ownAt}}}
+	ln, err := other.Listen(netip.MustParseAddr(machineAt), 443)
+	if err != nil {
+		t.Fatal(err)
+	}
+	over := &http.Server{Handler: server.Config.Handler, TLSConfig: server.TLS, ErrorLog: log.New(io.Discard, "", 0)}
+	go over.ServeTLS(counting{ln, &m.opened}, "", "")
+	t.Cleanup(func() { over.Close() })
+	return m
+}
+
+type counting struct {
+	net.Listener
+	n *atomic.Int32
+}
+
+func (c counting) Accept() (net.Conn, error) {
+	conn, err := c.Listener.Accept()
+	if err == nil {
+		c.n.Add(1)
+	}
+	return conn, err
+}
+
+func (m *answeringMachine) answer(w http.ResponseWriter, r *http.Request) {
+	m.mu.Lock()
+	m.asked = append(m.asked, r.URL.Path)
+	m.mu.Unlock()
+	switch {
+	case r.URL.Path == enroll.Path:
+		_ = json.NewEncoder(w).Encode(map[string]string{"node_id": "node-1", "node_credential": "cred"})
+	case r.URL.Path == config.Path && !r.URL.Query().Has("since"):
+		_ = json.NewEncoder(w).Encode(m.document)
+	case r.URL.Path == config.Path:
+		<-r.Context().Done()
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func (m *answeringMachine) heard(path string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Contains(m.asked, path)
+}
+
+// silent fails the test if the machine was spoken to at all.
+func (m *answeringMachine) silent(t *testing.T) {
+	t.Helper()
+	if n := m.opened.Load(); n != 0 {
+		t.Errorf("%d connections were made to a machine that the network does not name as the gateway", n)
+	}
+}
+
+// started is a daemon on a directory that has an identity, or an enrollment, with
+// the gateway and roots given.
+type started struct {
+	store *state.Store
+	// file is the one that gives the gateway, and was what it held.
+	file string
+	was  []byte
+	stop func() error
+
+	mu   sync.Mutex
+	said []string
+}
+
+const identified, enrolling = "an identity", "an enrollment"
+
+// starting has Run go on m's node, as Default does everything but the join.
+func starting(t *testing.T, ctx context.Context, m *answeringMachine, with, at, roots string, revision int64) *started {
+	t.Helper()
+	s := &started{store: &state.Store{Dir: t.TempDir()}}
+	if with == enrolling {
+		e := enrollment()
+		e.GatewayAddr, e.GatewayCA = at, roots
+		if err := s.store.SaveEnrollment(e); err != nil {
+			t.Fatal(err)
+		}
+		s.file = "enrollment.json"
+	} else {
+		if err := s.store.SaveNode(state.Node{NodeID: "node-1", NodeCredential: "cred", LastRevision: revision, HeadURL: "https://head.example",
+			Hostname: "relay-1", GatewayAddr: at, GatewayPort: 443, CAPEM: roots}); err != nil {
+			t.Fatal(err)
+		}
+		s.file = "node.json"
+	}
+	s.was = s.holds(t)
+	deps := Default(func(format string, args ...any) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.said = append(s.said, fmt.Sprintf(format, args...))
+	})
+	deps.Join = func(context.Context, enroll.Env, func(context.Context) bool) (Session, error) {
+		return Session{Node: m.node, Addresses: m.own}, nil
+	}
+	run, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- Run(run, Options{StateDir: s.store.Dir}, deps) }()
+	var once sync.Once
+	var ended error
+	s.stop = func() error {
+		once.Do(func() { cancel(); ended = <-done })
+		return ended
+	}
+	t.Cleanup(func() { s.stop() })
+	return s
+}
+
+func (s *started) holds(t *testing.T) []byte {
+	t.Helper()
+	held, err := os.ReadFile(filepath.Join(s.store.Dir, s.file))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	return held
+}
+
+// unchanged fails the test if the file that gave the gateway is not what it was.
+func (s *started) unchanged(t *testing.T) {
+	t.Helper()
+	if got := s.holds(t); string(got) != string(s.was) {
+		t.Errorf("%s is now\n%s\nand was\n%s", s.file, got, s.was)
+	}
+}
+
+// times is how often a line of the log held words.
+func (s *started) times(words string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, line := range s.said {
+		if strings.Contains(line, words) {
+			n++
+		}
+	}
+	return n
+}
+
+// shows waits for what `6net status` is to show.
+func (s *started) shows(t *testing.T, ctx context.Context, what string, ok func(reading.Snapshot) bool) {
+	t.Helper()
+	var last reading.Snapshot
+	for {
+		got, err := reading.Load(s.store, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if last = got; ok(got) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			t.Fatalf("status never said %s, and last was %+v; the log:\n%s", what, last, strings.Join(s.said, "\n"))
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func unconfirmedFor(reason string) func(reading.Snapshot) bool {
+	return func(s reading.Snapshot) bool {
+		return s.State == reading.GatewayUnconfirmed && s.GatewayReason == reason && !s.Stale
+	}
+}
+
+func live(s reading.Snapshot) bool { return s.State == reading.Live && s.Revision == 7 }
+
+// A daemon that was given the address of another machine on its network, with that
+// machine's own roots, sends it nothing. It says that it waits, and a stop is a clean
+// one that leaves the directory as it was. When the network names the gateway it goes
+// on by itself.
+func TestADaemonSendsNothingToAMachineTheNetworkDoesNotNameAsItsGateway(t *testing.T) {
+	for _, with := range []string{identified, enrolling} {
+		t.Run(with, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			m := answeringOne(t, ctx)
+			s := starting(t, ctx, m, with, machineAt, m.gateway.CAPEM, state.NoRevision)
+			s.shows(t, ctx, "that it waits", unconfirmedFor(""))
+			// It looks more than once, and sends nothing for that.
+			time.Sleep(time.Second)
+			if err := s.stop(); err != nil {
+				t.Errorf("Run = %v after a stop, want nil", err)
+			}
+			m.silent(t)
+			s.unchanged(t)
+			if _, err := s.store.LoadStatus(); !state.IsNoStatus(err) {
+				t.Errorf("a status is left after the wait: %v", err)
+			}
+			if n := s.times(overlayhttp.WaitingForGateway); n != 1 {
+				t.Errorf("the log said %d times that it waits, want once", n)
+			}
+		})
+	}
+}
+
+func TestADaemonGoesOnOnceTheNetworkNamesItsGateway(t *testing.T) {
+	for _, c := range []struct{ with, at string }{
+		{identified, machineAt}, {enrolling, machineAt},
+		// What was written down is out of date, and the roots are good.
+		{identified, nobodyAt}, {enrolling, nobodyAt},
+	} {
+		t.Run(c.with+" with "+c.at, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			m := answeringOne(t, ctx)
+			s := starting(t, ctx, m, c.with, c.at, m.gateway.CAPEM, state.NoRevision)
+			s.shows(t, ctx, "that it waits", unconfirmedFor(""))
+			m.silent(t)
+			s.unchanged(t)
+
+			m.name(machineAt)
+			s.shows(t, ctx, "that it is live", live)
+			if err := s.stop(); err != nil {
+				t.Errorf("Run = %v", err)
+			}
+			node, err := s.store.LoadNode()
+			if err != nil || node.GatewayAddr != machineAt || node.LastRevision != 7 {
+				t.Errorf("node.json has %s at revision %d, %v, want %s at 7", node.GatewayAddr, node.LastRevision, err, machineAt)
+			}
+			if said := s.times("the network names its gateway at"); said != map[bool]int{true: 1}[c.at != machineAt] {
+				t.Errorf("the log said %d times that the gateway is at another address", said)
+			}
+		})
+	}
+}
+
+// A gateway that the network names and the roots do not vouch for is sent nothing, and
+// what is written down stays. The log and the status say what there is to do, and the
+// daemon goes on trying.
+func TestADaemonSaysThatTheGatewayIsNotOneItWasToldToTrust(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	m := answeringOne(t, ctx)
+	m.name(machineAt)
+	others, _ := testGateway(t, machineAt, 443, nil)
+	s := starting(t, ctx, m, identified, machineAt, others.CAPEM, state.NoRevision)
+	s.shows(t, ctx, "what the matter is", unconfirmedFor(state.GatewayUntrustedCertificate))
+	for before := m.opened.Load(); m.opened.Load() <= before; time.Sleep(10 * time.Millisecond) {
+		if ctx.Err() != nil {
+			t.Fatal("the daemon does not go on trying")
+		}
+	}
+	s.shows(t, ctx, "what the matter is, still", unconfirmedFor(state.GatewayUntrustedCertificate))
+	if err := s.stop(); err != nil {
+		t.Errorf("Run = %v after a stop, want nil", err)
+	}
+	if s.times(overlayhttp.UntrustedGateway) == 0 {
+		t.Error("the log does not say what the matter is")
+	}
+	if m.mu.Lock(); len(m.asked) != 0 {
+		t.Errorf("the gateway was asked %v", m.asked)
+	}
+	m.mu.Unlock()
+	s.unchanged(t)
+	if _, err := s.store.LoadStatus(); !state.IsNoStatus(err) {
+		t.Errorf("the word is left after the daemon ended: %v", err)
+	}
+}
+
+// For an enrollment that is the error the start ends with, and nothing is spent.
+func TestAnEnrollmentIsNotHandedToAGatewayItWasNotToldToTrust(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	m := answeringOne(t, ctx)
+	m.name(machineAt)
+	others, _ := testGateway(t, machineAt, 443, nil)
+	s := starting(t, ctx, m, enrolling, machineAt, others.CAPEM, state.NoRevision)
+	for m.opened.Load() == 0 && ctx.Err() == nil {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := s.stop(); err == nil || !strings.Contains(err.Error(), overlayhttp.UntrustedGateway) {
+		t.Errorf("Run = %v, want it to say %q", err, overlayhttp.UntrustedGateway)
+	}
+	if m.heard(enroll.Path) {
+		t.Error("the enrollment was presented")
+	}
+	s.unchanged(t)
+}
+
+// The roots that a first document names are the ones the node has from then on, and
+// one more that it was started with is gone.
+func TestTheFirstDocumentLeavesOnlyTheRootsItNames(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	m := answeringOne(t, ctx)
+	m.name(machineAt)
+	others, _ := testGateway(t, machineAt, 443, nil)
+	s := starting(t, ctx, m, identified, machineAt, others.CAPEM+m.gateway.CAPEM, state.NoRevision)
+	s.shows(t, ctx, "that it is live", live)
+	s.stop()
+	if node, err := s.store.LoadNode(); err != nil || node.CAPEM != m.gateway.CAPEM {
+		t.Errorf("node.json has the roots\n%s, %v, want only the document's", node.CAPEM, err)
+	}
+}
+
+// A node that has applied a document goes to the address it has from that, whatever
+// its map names.
+func TestADaemonThatHasADocumentGoesByIt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	m := answeringOne(t, ctx)
+	s := starting(t, ctx, m, identified, machineAt, m.gateway.CAPEM, 3)
+	s.shows(t, ctx, "that it is live", live)
+	s.stop()
+	if s.times(overlayhttp.WaitingForGateway) != 0 {
+		t.Error("it waited for the network to name its gateway")
+	}
+}
+
+// Another gateway is looked for, until a document has been applied, only where the
+// network names the platform's, and after that at each address the map has in the
+// node's organizations.
+func TestAFailoverBeforeTheFirstDocumentGoesOnlyToNamedGateways(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	m := answeringOne(t, ctx)
+	m.name(nobodyAt)
+	for {
+		named, err := m.node.NamedGateways(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.Equal(named, []netip.Addr{netip.MustParseAddr(nobodyAt)}) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	store := &state.Store{Dir: t.TempDir()}
+	failover := func(revision int64, ready bool) (*config.Document, error) {
+		identity := state.Node{NodeID: "node-1", NodeCredential: "cred", LastRevision: revision}
+		if err := store.SaveNode(identity); err != nil {
+			t.Fatal(err)
+		}
+		g := &liveGateway{dialTo: gatewayDial(m.node)}
+		kept := m.gateway
+		kept.Address = nobodyAt
+		ep, err := g.prepare(kept)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g.publish(ep)
+		return g.failover(ctx, Attendance{Session: Session{Node: m.node}, Store: store, Identity: identity}, ready, revision, errors.New("unreachable"))
+	}
+	if doc, err := failover(state.NoRevision, false); doc != nil || err == nil {
+		t.Errorf("failover = %v, %v, want the failure it began with", doc, err)
+	}
+	m.silent(t)
+	for _, c := range []struct {
+		revision int64
+		ready    bool
+	}{{3, false}, {state.NoRevision, true}} {
+		if doc, err := failover(c.revision, c.ready); err != nil || doc.Revision != 7 {
+			t.Errorf("failover at %d (ready %t) = %v, %v, want the document", c.revision, c.ready, doc, err)
+		}
+	}
+}

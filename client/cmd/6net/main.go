@@ -574,6 +574,7 @@ func joinAttach(ctx context.Context, p sixnet.ProductConfig, node state.Node, pa
 		Enrollment: e,
 		Via:        state.ViaEnrollment,
 		Confirm:    confirm,
+		Say:        sayTo(stderr),
 		Log: func(format string, args ...any) {
 			if debug {
 				logger.Printf("overlay: "+strings.TrimSuffix(format, "\n"), args...)

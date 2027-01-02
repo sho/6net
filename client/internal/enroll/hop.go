@@ -39,11 +39,17 @@ const PeerHeader = "X-Overlay-Peer"
 // addresses are the ones the head has just attributed. They are read only on a
 // direct hop, where this node has to name itself because there is no gateway to
 // name it — see Direct.
-func Mothership(env Env, identity state.Node, node *tsnode.Node, addresses []netip.Addr) (string, *Hop, error) {
-	caPEM := identity.CAPEM
-	if caPEM == "" {
-		caPEM = env.GatewayCA
+//
+// A node that has applied no config document is given no hop to a gateway that the
+// network does not name (ConfirmGateway), so this may wait for it to. What it
+// settles on is env.GatewayAddr from then on, which is what the exchange writes
+// down: the gateway that answered it.
+func Mothership(ctx context.Context, env *Env, identity state.Node, node *tsnode.Node, addresses []netip.Addr) (string, *Hop, error) {
+	confirmed, err := ConfirmGateway(ctx, *env, identity, node)
+	if err != nil {
+		return "", nil, err
 	}
+	env.GatewayAddr = confirmed
 
 	dial := Dialer(node, env.GatewayAddr)
 	var peer netip.Addr
@@ -53,13 +59,12 @@ func Mothership(env Env, identity state.Node, node *tsnode.Node, addresses []net
 	// of a destination that is in no organization's /80.
 	if Direct(env.GatewayAddr) {
 		dial = nil
-		var err error
 		if peer, err = SelfPeer(addresses); err != nil {
 			return "", nil, err
 		}
 	}
 
-	return NewHop(env.GatewayAddr, caPEM, env.GatewayInsecure, dial, peer)
+	return NewHop(env.GatewayAddr, trusted(*env, identity), env.GatewayInsecure, dial, peer)
 }
 
 // Hop is the way to 6net for as long as a process runs: the client its calls
