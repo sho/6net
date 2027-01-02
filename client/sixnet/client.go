@@ -402,8 +402,8 @@ func (c Client) Run(ctx context.Context) error {
 // that ended before it had the directory (its flags do not go together, the
 // interface is another daemon's) is the last start all the same: it takes
 // the directory to say so, and says nothing where it cannot. A daemon that
-// was refused the directory because another program holds it never says
-// anything, then or after: the file is that program's.
+// was refused the directory because it is held, by another program or by this
+// one, never says anything, then or after: the file is the holder's.
 //
 // A daemon that is killed, or that crashes, writes nothing. Its last
 // snapshot stays as it was and is stale once it is StaleAfter old.

@@ -1977,10 +1977,9 @@ that was revoked closes itself, and the directory is free after that. One
 that ended for any other reason, its config channel refused for one, tells
 the application (`Options.OnEnded`, `Node.Ended`) and holds the directory
 until the application calls `Close`. So an application that calls `Rejoin`
-from `OnEnded` without closing the node that ended gets `state.ErrBusy`,
-where it used to get a second engine on the same key. The error is
-`state.ErrHeldHere` as well: the holder is this same program. Call `Close` on
-the node that ended, then `Rejoin`.
+from `OnEnded` without closing the node that ended gets `state.ErrBusy`. The
+error is `state.ErrHeldHere` as well: the holder is this same program. Call
+`Close` on the node that ended, then `Rejoin`.
 
 Nothing waits for the lock. A directory that is held has one answer
 everywhere but for `Client.Run` in a program that holds it itself
@@ -2015,10 +2014,10 @@ returned. Two errors then say that the directory is held, and no error of
 | `state.ErrBusy` | Another program has it, or may have it. | Leave the device to that program, or start again once it has ended. |
 | `state.ErrHeldHere` | This same program. | Close a node of its own that is still open there. Then call `Run` again after a while in the same process, and wait longer each time. |
 
-In userspace mode `Run` waits five seconds at most for its engine to close. One
-that takes longer keeps the directory, and lets it go as soon as it is down.
-Until then another `Run` in that process ends with `state.ErrHeldHere`. So does
-one beside a `Run` that has not returned, beside a node of `embedded` that has not
+In userspace mode `Run` waits for its engine to close, but not for as long as that
+may take. An engine that is not down when `Run` returns keeps the directory, and lets
+it go as soon as it is down. Until then another `Run` in that process ends with
+`state.ErrHeldHere`. So does one beside a `Run` that has not returned, beside a node of `embedded` that has not
 been closed, and beside a call that is changing the directory.
 
 With an interface, `Run` takes the interface's lock before the directory's. Where a
