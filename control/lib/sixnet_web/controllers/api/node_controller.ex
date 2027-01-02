@@ -1,8 +1,8 @@
 defmodule SixnetWeb.Api.NodeController do
   @moduledoc """
-  The control API's calls for a node by its own id, address or credential, with
-  no network named. Each answers for the calling tenant alone
-  (`Sixnet.Api.Nodes`).
+  The control API's calls for a node by its own id, address or credential, and
+  for what every node of the tenant's is told, with no network named. Each
+  answers for the calling tenant alone (`Sixnet.Api.Nodes`).
   """
 
   # A credential is checked afresh every time it is presented, and leaves no
@@ -12,6 +12,15 @@ defmodule SixnetWeb.Api.NodeController do
     unkeyed: [:verify_credential, :verify_released]
 
   alias Sixnet.Api.Nodes
+
+  @doc """
+  What control tells the tenant's nodes today (`Sixnet.Api.Nodes.settings/1`).
+
+  The set of keys may grow, and `login_origin_from` and `login_origin_error` may
+  have values in a later release that they have not in this one. A reader takes
+  a value it does not know as "not known", and not as an error.
+  """
+  def settings(conn, _params), do: answer(Nodes.settings(conn.assigns.tenant), & &1)
 
   def show(conn, %{"node_id" => id}), do: answer(Nodes.get(conn.assigns.tenant, id), & &1)
 

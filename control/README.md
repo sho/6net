@@ -1572,6 +1572,34 @@ A tenant whose people sign in somewhere other than `LOGIN_ORIGIN` has a
 The last one goes back to `LOGIN_ORIGIN`. Set either before the first device
 joins, and do not change it after.
 
+A tenant reads with its own credential what control tells its nodes today, at
+`GET /api/v1/node-settings`:
+
+    {"login_origin": "https://login.example", "login_origin_from": "tenant",
+     "login_origin_error": null, "head_url": "https://head.example"}
+
+- `login_origin` is the origin, as a config names it. It is null where control
+  names none, and a config then has no `origin`.
+- `login_origin_from` is `tenant` for the tenant's own `login_origin`, and
+  `installation` for `LOGIN_ORIGIN`.
+- `login_origin_error` is null, `missing_login_origin` where neither is set, or
+  `invalid_login_origin` where `LOGIN_ORIGIN` is not an origin.
+- `head_url` is `OVERLAY_HEAD_PUBLIC_URL`, and null where that is not set.
+
+The answer is 200 in each of these cases. Later releases may add keys, and words
+to `login_origin_from` and `login_origin_error`: read a word that is not here as
+"not known".
+
+This call is what control says today. What a node was last given is on its world:
+the `origin` in the `config` of `GET /networks/:id/nodes/:node_id/world`. Two
+things to know where the two are compared:
+
+- A changed setting reaches a node when its config is next rendered, and the
+  device goes on holding the origin it has.
+- Of a device that [two tenants have](#one-device-two-tenants), the config's own
+  `origin` is that of the tenant that enrolled it. Another tenant's is on each of
+  its own `grants`.
+
 A device withdraws itself at the origin it holds, with its node id and its
 own credential (`POST /overlay/self/revoke`, which `6net leave` calls). The
 credential is checked first, and one that is right is always answered
@@ -1962,10 +1990,12 @@ and until then the device holds a config that names no gateway but `gateway`.
 ### A node by itself
 
 These name no network. They answer for the calling tenant's own claim on the
-node: its networks, its owner, its name for it.
+node: its networks, its owner, its name for it. The first is of no one node, and
+says what all of them are told.
 
 | Call | What it does |
 |---|---|
+| `GET /api/v1/node-settings` | What control tells the tenant's nodes today: `login_origin`, the origin it names to them, and `head_url`, the head's address as an enrolment gives it. See [the origin a device holds](#the-origin-a-device-holds) |
 | `GET /api/v1/nodes/:node_id` | `id`, `name`, `status`, `owner`, the `network_ids` it has an address in, `control_closed`, `presence`, and `claim_expires_at` and `claim_lapsed`: when the tenant's claim on it lapses (null for never) and whether it has. A node the tenant let go of is `revoked`, with no networks and a null `presence` |
 | `DELETE /api/v1/nodes/:node_id` | Takes it out of every network of the tenant's, with an optional `reason`. Safe to send again |
 | `PUT /api/v1/nodes/:node_id/claim-expiry` | Sets when the tenant's claim on a person's device lapses, or renews one that has: see [a claim that lapses](#a-claim-that-lapses) |

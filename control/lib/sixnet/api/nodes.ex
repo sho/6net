@@ -26,9 +26,45 @@ defmodule Sixnet.Api.Nodes do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.PlaceAbsence
   alias Sixnet.Repo
+  alias Sixnet.Tenants
   alias Sixnet.Tenants.Tenant
 
   @type error :: {:error, atom() | Ecto.Changeset.t()}
+
+  @typedoc "What control tells a tenant's nodes today, as `settings/1` answers it."
+  @type settings :: %{
+          login_origin: String.t() | nil,
+          login_origin_from: :tenant | :installation,
+          login_origin_error: :missing_login_origin | :invalid_login_origin | nil,
+          head_url: String.t() | nil
+        }
+
+  @doc """
+  The sign-in origin and the head's address that control names to the tenant's
+  nodes now.
+
+  `login_origin` is nil where control names none, and `login_origin_error` then
+  says why. `login_origin_from` is whose setting was read. `head_url` is nil
+  where the installation has no public address for the head.
+  """
+  @spec settings(Tenant.t()) :: {:ok, settings()}
+  def settings(%Tenant{id: tenant_id}) do
+    {from, named} = Tenants.login_origin_from(tenant_id)
+
+    {origin, error} =
+      case named do
+        {:ok, origin} -> {origin, nil}
+        {:error, reason} -> {nil, reason}
+      end
+
+    {:ok,
+     %{
+       login_origin: origin,
+       login_origin_from: from,
+       login_origin_error: error,
+       head_url: Overlay.public_head_url()
+     }}
+  end
 
   @doc """
   The nodes holding an address in the network, with their owner, address and

@@ -66,6 +66,7 @@ defmodule SixnetWeb.Api.ActorRoleTest do
     {:get, "/networks/:network_id/timeline"} => "?limit=200",
     {:get, "/networks/:network_id/check"} => "?from=:node_id&to=:to&port=8080",
     {:get, "/people/:person_id/absences"} => "",
+    {:get, "/node-settings"} => "",
     {:get, "/nodes/:node_id"} => "",
     {:get, "/enrollments/:enrollment_id"} => "",
     {:get, "/resolve"} => "?address=:address",

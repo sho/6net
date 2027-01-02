@@ -16,14 +16,15 @@ defmodule SixnetWeb.Api.IsolationTest do
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Repo
 
-  # Every one that names a record in its path. `GET /events` names none and
-  # `GET /resolve` an address: they are `SixnetWeb.Api.EventsTest`'s and
+  # Every one that names a record in its path. `GET /events` and
+  # `GET /node-settings` name none and `GET /resolve` an address: they are
+  # `SixnetWeb.Api.EventsTest`'s, `SixnetWeb.Api.NodeSettingsTest`'s and
   # `SixnetWeb.Api.NodeLookupTest`'s. `GET /service-kinds` names none either,
   # and a `PUT` of a kind's name defines the caller's own kind of that name,
   # whoever else has one: both are `SixnetWeb.Api.ServiceKindsTest`'s. Reading
   # and retiring a kind by its name are here.
   @routes for %{path: "/api/v1" <> path, verb: verb} <- SixnetWeb.Router.__routes__(),
-              path not in ["/events", "/resolve", "/service-kinds"],
+              path not in ["/events", "/node-settings", "/resolve", "/service-kinds"],
               {verb, path} != {:put, "/service-kinds/:name"},
               do: {verb, path}
 
