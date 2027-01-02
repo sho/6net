@@ -13,17 +13,50 @@ defmodule Sixnet.Release do
   alias Sixnet.Overlay.GrantWorker
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.OrgLinks
+  alias Sixnet.Overlay.PlatformName
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.ServiceKinds
   alias Sixnet.Overlay.TenantRevisions
   alias Sixnet.Repo
+  alias Sixnet.StartSettings
   alias Sixnet.Tenants
   alias Sixnet.Tenants.Tenant
 
   @app :sixnet
 
+  @doc """
+  Says whether the settings this release is given are ones to deploy, for a
+  deployer to ask before anything is stopped:
+
+      bin/check_settings
+
+  It reads the settings as a start does and runs the checks a start makes of
+  them (`Sixnet.StartSettings`). It prints that they pass, or raises with each
+  that is refused, so the command fails. A setting `config/runtime.exs` itself
+  refuses fails it too, before this is reached. It also refuses the one a start
+  only logs: `Sixnet.Overlay.PlatformName`.
+
+  It starts nothing, opens no connection to the database and migrates nothing.
+  So it does not say what only the database can: whether `migrate/0` would go
+  through, and whether a tenant's kind of service bears one of this release's
+  names.
+  """
+  @spec check_settings() :: :ok
+  def check_settings do
+    Application.ensure_loaded(@app)
+
+    case StartSettings.refusals() do
+      [] ->
+        IO.puts("the settings pass")
+
+      refusals ->
+        raise "these settings are refused:\n" <> Enum.map_join(refusals, "\n", &"  - #{&1}")
+    end
+  end
+
   def migrate do
     load_app()
+    :ok = PlatformName.log_refusal()
 
     for repo <- repos() do
       {:ok, _, _} =
