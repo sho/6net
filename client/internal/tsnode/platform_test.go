@@ -122,25 +122,14 @@ func TestANodeIsToldTheGatewaysOfTheOrganizationsItIsIn(t *testing.T) {
 		}
 	}
 
-	// A link alone names no gateway, and is a name still.
+	// A link alone names no gateway.
 	nm.DNS.ExtraRecords = nm.DNS.ExtraRecords[4:]
 	if named, err := n.NamedGateways(t.Context()); err != nil || len(named) != 0 {
 		t.Errorf("NamedGateways of a map with a link alone = %v, %v, want none", named, err)
-	}
-	if has, err := n.HasNames(t.Context()); err != nil || !has {
-		t.Errorf("HasNames of a map with a link = %t, %v", has, err)
-	}
-	nm.DNS.ExtraRecords = []tailcfg.DNSRecord{{Name: "sixnet.internal", Value: "fd06:6e7:0:3::1"}}
-	if has, err := n.HasNames(t.Context()); err != nil || has {
-		t.Errorf("HasNames of a map with a name in another organization = %t, %v", has, err)
 	}
 
 	nm.SelfNode = (&tailcfg.Node{}).View()
 	if named, err := n.NamedGateways(t.Context()); !errors.Is(err, ErrNoAddress) {
 		t.Errorf("NamedGateways of a node with no address = %v, %v, want ErrNoAddress", named, err)
-	}
-	// A failover has no other gateway to ask, and that is no failure of its own.
-	if has, err := n.HasNames(t.Context()); err != nil || has {
-		t.Errorf("HasNames of a node with no address = %t, %v", has, err)
 	}
 }

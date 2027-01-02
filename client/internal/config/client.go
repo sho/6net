@@ -391,11 +391,6 @@ func decode(response *http.Response) (*Document, error) {
 	case http.StatusUpgradeRequired:
 		return nil, exitcodes.Wrap(exitcodes.CapverTooOld, capverTooOld(response))
 
-	// An unknown peer may still have a grant through another gateway.
-	// Run checks for that before returning this refusal to the supervisor.
-	case http.StatusForbidden:
-		return nil, exitcodes.Wrap(exitcodes.EnrollRefused, refusal(response))
-
 	// A 401 is two different things wearing one status, and only one of them
 	// is this node's fault — see fatal401.
 	case http.StatusUnauthorized:
@@ -407,6 +402,11 @@ func decode(response *http.Response) (*Document, error) {
 	case http.StatusBadRequest:
 		return nil, exitcodes.Wrap(exitcodes.Failure, refusal(response))
 
+	// A 403 is among these. It is about the address this node asked from, and
+	// not about the node: unknown_peer is answered alike for an address that
+	// was withdrawn and for one that 6net does not know, and a node cannot
+	// tell which. That it was revoked is said in so many words, by
+	// node_revoked or by the head.
 	default:
 		return nil, refusal(response)
 	}
@@ -487,7 +487,8 @@ func refusal(response *http.Response) error {
 	}
 }
 
-// UnknownPeer identifies a refusal specific to the source organization.
+// UnknownPeer identifies a retryable refusal specific to the source
+// organization: 6net knows no place at the address this node asked from.
 func UnknownPeer(err error) bool {
 	var refused *HTTPError
 	return errors.As(err, &refused) && refused.StatusCode == http.StatusForbidden && refused.Reason == "unknown_peer"

@@ -3129,14 +3129,28 @@ device left it: a device they are running is not said to have stopped.
 
 The daemon stops and exits 3, which the systemd unit does not restart. It
 learns of a revocation in two ways, and either is enough: the config channel
-answers `401 node_revoked`, or `403 unknown_peer` from every gateway that
-[the network names](#another-gateway) for the device; or the head answers a poll
-with `404 node not found`. An outage or a restart of the head or the gateway is
-neither, and is waited out. Nor is `403 unknown_peer` where the network has names
-for the device and none of them can be told to be the gateway's: there may be one
-that was not asked, and the daemon goes on trying the gateway it has.
+answers `401 node_revoked`, or the head answers a poll with `404 node not found`.
+An outage or a restart of the head or the gateway is neither, and is waited out.
 
-`6net status` then says `revoked`, and `status.json` has `"state":"revoked"`.
+Nor is `403 unknown_peer` from the config channel. It says that 6net knows no place
+at the address the device asked from, and it says the same of a device that was
+revoked as of one that was not: a place can have ended without the device being
+removed, and a control plane can have been brought back from an older copy. The
+device cannot tell which, so it keeps its identity and asks again. One that was
+revoked is told so by the head, and ends with that. It is the same for the daemon,
+`join.Run`, `egress.RunRelay`, `egress.RunProxy`, `embedded.Join`, `embedded.Rejoin`
+and the gateway's own node. The daemon asks
+[the other gateways the network names](#another-gateway) as well.
+
+What a refused device goes on asking for is its config, waiting longer each time up
+to a minute. One that was served since it started goes on sending its reports too.
+Each is answered with the same refusal, and the device is given nothing for it. A
+device that was revoked and cannot reach the head goes on like that until it can.
+The log says each refusal, and `6net status` says how long 6net has not been heard
+from where the daemon was served since it started.
+
+Once a revocation has ended it, `6net status` says `revoked`, and `status.json` has
+`"state":"revoked"`.
 The identity is kept. Run `sudo 6net leave` to remove it, then join again with
 a new enrollment, or with `6net login`. That is so however the device joined:
 a device that signed in and was removed from its account has no login left

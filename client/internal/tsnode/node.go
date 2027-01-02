@@ -15,7 +15,6 @@ import (
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/netcheck"
-	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 	"tailscale.com/types/key"
 	"tailscale.com/types/netmap"
@@ -853,16 +852,6 @@ func (n *Node) AfterClose(f func()) {
 	afterDown(down, f)
 }
 
-// HasNames reports whether this node's network map has an address, under any name,
-// in an organization this node is in. NamedGateways may be empty where it has.
-func (n *Node) HasNames(ctx context.Context) (bool, error) {
-	found, _, err := n.recorded(ctx, func(nm *netmap.NetworkMap) []tailcfg.DNSRecord { return nm.DNS.ExtraRecords })
-	if errors.Is(err, ErrNoAddress) {
-		return false, nil
-	}
-	return len(found) > 0, err
-}
-
 // NamedGateways is the addresses at which this node's network map names 6net's
 // own gateway (platformRecords), in the organizations this node is in, lowest
 // first. It is empty where the map names none, and ErrNoAddress where the map
@@ -871,47 +860,17 @@ func (n *Node) HasNames(ctx context.Context) (bool, error) {
 //
 // Which organizations those are is told by this node's own addresses in the same
 // map: the prefix of each is one organization's (OrgPrefix). So it is known
-// before any config document is, and an address to dial each from, where there is
-// none yet, is taken from there too.
+// before any config document is.
 func (n *Node) NamedGateways(ctx context.Context) ([]netip.Addr, error) {
-	gateways, sources, err := n.recorded(ctx, func(nm *netmap.NetworkMap) []tailcfg.DNSRecord {
-		return platformRecords(nm.DNS.Domains, nm.DNS.ExtraRecords)
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	// A newly granted org can reach the head before the config channel.
-	// Bootstrap from the map just as AdoptAddresses does during first join.
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for _, dst := range gateways {
-		org, _ := OrgPrefix(dst)
-		if grant, err := SourceFor(n.grants, dst); err != nil || grant.Address != sources[org] {
-			grants := make([]Grant, 0, len(sources))
-			for _, src := range sources {
-				grants = append(grants, Grant{Address: src})
-			}
-			n.grants = grants
-			break
-		}
-	}
-	return gateways, nil
-}
-
-// recorded is the addresses in the records that from takes out of this node's
-// network map, in the organizations this node is in, lowest first, with this
-// node's own address in each of those.
-func (n *Node) recorded(ctx context.Context, from func(*netmap.NetworkMap) []tailcfg.DNSRecord) ([]netip.Addr, map[netip.Prefix]netip.Addr, error) {
 	if n == nil || n.peerMap == nil {
-		return nil, nil, errors.New("tsnode: a node with no network map")
+		return nil, errors.New("tsnode: a node with no network map")
 	}
 	nm, err := n.peerMap(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if nm == nil || !nm.SelfNode.Valid() {
-		return nil, nil, errors.New("tsnode: no current network map")
+		return nil, errors.New("tsnode: no current network map")
 	}
 	sources := map[netip.Prefix]netip.Addr{}
 	seen := map[netip.Addr]bool{}
@@ -923,10 +882,10 @@ func (n *Node) recorded(ctx context.Context, from func(*netmap.NetworkMap) []tai
 		}
 	}
 	if len(sources) == 0 {
-		return nil, nil, ErrNoAddress
+		return nil, ErrNoAddress
 	}
 	var candidates []netip.Addr
-	for _, record := range from(nm) {
+	for _, record := range platformRecords(nm.DNS.Domains, nm.DNS.ExtraRecords) {
 		// Head emits untyped DNS records (name + IPv6 address, no type).
 		if record.Type != "" && record.Type != "AAAA" {
 			continue
@@ -943,5 +902,21 @@ func (n *Node) recorded(ctx context.Context, from func(*netmap.NetworkMap) []tai
 		candidates = append(candidates, addr)
 	}
 	slices.SortFunc(candidates, netip.Addr.Compare)
-	return candidates, sources, nil
+
+	// A newly granted org can reach the head before the config channel.
+	// Bootstrap from the map just as AdoptAddresses does during first join.
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, dst := range candidates {
+		org, _ := OrgPrefix(dst)
+		if grant, err := SourceFor(n.grants, dst); err != nil || grant.Address != sources[org] {
+			grants := make([]Grant, 0, len(sources))
+			for _, src := range sources {
+				grants = append(grants, Grant{Address: src})
+			}
+			n.grants = grants
+			break
+		}
+	}
+	return candidates, nil
 }

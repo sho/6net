@@ -210,22 +210,14 @@ func TestRunExitsFatalWhenTheMothershipRefusesThisCapver(t *testing.T) {
 	assertFatal(t, err, exitcodes.CapverTooOld, "upgrade it")
 }
 
-// The config channel saying node_revoked, the config channel saying
-// unknown_peer, and the head refusing a rejoin's first poll, end Run the same
-// way: the typed error, exit 3, the mark in status.json, and everything else
-// in the state directory untouched.
-//
-// unknown_peer is what 6net answers a revoked node in practice, because it
-// looks the address up before the credential. It used to end Run with exit 3
-// and no mark, so `6net status` went on saying live whenever the config
-// channel was ahead of the head.
+// The config channel saying node_revoked, and the head refusing a rejoin's
+// first poll, end Run the same way: the typed error, exit 3, the mark in
+// status.json, and everything else in the state directory untouched.
 func TestRunMarksARevokedDeviceAndKeepsItsState(t *testing.T) {
 	refused := exitcodes.Wrap(exitcodes.EnrollRefused, &config.HTTPError{StatusCode: 401, Reason: "node_revoked"})
-	unknown := exitcodes.Wrap(exitcodes.EnrollRefused, &config.HTTPError{StatusCode: 403, Reason: "unknown_peer"})
 	atJoin := exitcodes.Wrap(exitcodes.EnrollRefused, fmt.Errorf("tsnode: joining: %w", tsnode.ErrNodeRevoked))
 	for name, s := range map[string]*spy{
 		"config channel, node_revoked": {attend: refused},
-		"config channel, unknown_peer": {attend: unknown},
 		"join":                         {join: atJoin},
 	} {
 		t.Run(name, func(t *testing.T) {

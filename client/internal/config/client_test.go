@@ -454,15 +454,31 @@ func TestRunDoesNotReapplyTheDocumentItAlreadyHolds(t *testing.T) {
 	}
 }
 
-func TestPull403IsFatal(t *testing.T) {
-	s := store(t)
-	c := client(t, s, func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(t, w, 403, map[string]string{"error": "unknown_peer"})
-	})
+// A 403 is about the address a node asked from, and says the same of a place that
+// was withdrawn as of one that is not known. So it ends nothing: the node asks again,
+// and takes the document on once it is given one.
+func TestRunGoesOnAfterA403(t *testing.T) {
+	for _, body := range []string{`{"error":"unknown_peer"}`, `{"error":"invalid_peer"}`, "Forbidden"} {
+		t.Run(body, func(t *testing.T) {
+			var pulls atomic.Int64
+			c := client(t, store(t), func(w http.ResponseWriter, _ *http.Request) {
+				if pulls.Add(1) <= 2 {
+					http.Error(w, body, http.StatusForbidden)
+					return
+				}
+				writeJSON(t, w, 200, document(3))
+			})
+			c.retry.base = time.Millisecond
 
-	_, err := c.Pull(context.Background())
-	if code, fatal := exitcodes.Of(err); !fatal || code != exitcodes.EnrollRefused {
-		t.Fatalf("exit code = (%d, %v), want a fatal EnrollRefused; err = %v", code, fatal, err)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := c.Run(ctx, func(*Document) error { cancel(); return nil }); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Run = %v, want it to go on until it was stopped", err)
+			}
+			if c.Revision() != 3 {
+				t.Fatalf("revision %d after %d pulls, want the document that came after the refusals", c.Revision(), pulls.Load())
+			}
+		})
 	}
 }
 

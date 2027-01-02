@@ -388,27 +388,12 @@ func (g *liveGateway) failover(ctx context.Context, a Attendance, ready bool, cu
 	}
 	current := g.current.Load().gateway
 	currentAddr := netip.MustParseAddr(current.Address)
-	if len(candidates) == 0 && config.UnknownPeer(cause) {
-		// This ends the daemon only once every gateway has said it. A map that has
-		// names for this node, and none that can be told to be the platform's, may
-		// have a gateway that was not asked.
-		if named, err := a.Session.Node.HasNames(ctx); err != nil {
-			return nil, fmt.Errorf("discovering gateways: %w", err)
-		} else if named {
-			return nil, fmt.Errorf("gateway %s refused this device, and the network map names no gateway to confirm it with: %v", current.Address, cause)
-		}
-	}
-	var retry, refused error
-	if config.OrganizationClosed(cause) || config.ClaimExpired(cause) {
-		retry = cause
-	}
+	// What this ends with where no gateway answers. It is never the last word on
+	// the device by itself: a gateway that cannot be reached, and one that knows no
+	// place at the device's address, are both asked again.
+	failed := cause
 	for _, addr := range candidates {
 		if addr == currentAddr {
-			// A transport failure on a still-live gateway proves nothing about
-			// its grant, even if every other gateway refuses.
-			if !config.UnknownPeer(cause) {
-				retry = cause
-			}
 			continue
 		}
 		if ctx.Err() != nil {
@@ -435,29 +420,17 @@ func (g *liveGateway) failover(ctx context.Context, a Attendance, ready bool, cu
 		ep.client.CloseIdleConnections()
 		if err == nil {
 			// If a fallback gateway returns the same already-applied document still
-			// pointing at the failing gateway, keep backing off instead of spinning,
-			// and strip any fatal exit code (such as 403 unknown_peer during render lag).
+			// pointing at the failing gateway, keep backing off instead of spinning.
 			if ready && doc.Gateway == current && doc.Revision == currentRevision {
-				retry = fmt.Errorf("gateway %s still named after failover probe: %v", current.Address, cause)
+				failed = fmt.Errorf("gateway %s still named after failover probe: %w", current.Address, cause)
 				continue
 			}
 			return doc, nil
 		}
-		if config.UnknownPeer(err) {
-			refused = err
-			continue
-		}
 		if _, fatal := exitcodes.Of(err); fatal {
 			return nil, err
 		}
-		retry = err
+		failed = err
 	}
-	// A transient failure in any live org leaves revocation unconfirmed.
-	if retry != nil {
-		return nil, retry
-	}
-	if refused != nil {
-		return nil, refused
-	}
-	return nil, cause
+	return nil, failed
 }
