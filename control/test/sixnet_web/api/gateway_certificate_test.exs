@@ -195,6 +195,29 @@ defmodule SixnetWeb.Api.GatewayCertificateTest do
     for address <- held, do: assert(config(address, ctx.gateway_credential) == {200, nil})
   end
 
+  # Nothing gives a gateway such a place. The config channel admits a node at
+  # one, and what it admits is what is named.
+  test "names an address held through a link, as the config channel admits it", ctx do
+    offer = %{consumer_slug: Repo.get!(Network, ctx.two).slug}
+
+    %{"link" => %{"id" => link}, "token" => token} =
+      call!(ctx.credential, :post, "/networks/#{ctx.one}/links", 201, offer)
+
+    call!(ctx.credential, :post, "/networks/#{ctx.two}/links/accept", 200, %{token: token})
+
+    {1, _} =
+      Repo.update_all(
+        from(grant in NodeGrant,
+          where: grant.node_id == ^ctx.gateway.id and grant.organization_id == ^ctx.two
+        ),
+        set: [link_id: link]
+      )
+
+    address = address!(ctx.two, ctx.gateway.id)
+    assert named([address]) == [address]
+    assert config(address, ctx.gateway_credential) == {200, nil}
+  end
+
   describe "a request with nothing to name" do
     test "is refused, and nothing is issued", ctx do
       issued = Repo.all(from(key in CAKey, select: key.last_issued_at))

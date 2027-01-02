@@ -46,8 +46,12 @@ again.
 **2. Restore the databases** ([with PostgreSQL's own
 tools](#the-tool-postgresqls-own)), and give each service the address of its
 new one. If the release to be started is newer than the backup, run its
-`bin/migrate`. Then, if the control plane's database was restored, this must be
-run before the control plane is started:
+`bin/migrate`. Run `ANALYZE` in each restored database before its service is
+started: PostgreSQL plans a query by a table's statistics, and a restored
+database may have none.
+
+Then, if the control plane's database was restored, this must be run before the
+control plane is started:
 
     bin/sixnet eval 'Sixnet.Release.restored()'
 
