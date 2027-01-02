@@ -116,6 +116,8 @@ func machineAt(t *testing.T, top string) *realInstall {
 		LookupEnv:       environment(minted(t)),
 		ReplaceIdentity: true,
 		Out:             m.said,
+		// The kernel's own answer needs NET_ADMIN, and none of these is about it.
+		CheckIngress: func(string) error { return nil },
 	}
 	m.c = commandsOf(t, m.opts)
 	return m

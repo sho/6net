@@ -53,6 +53,9 @@ func (o Options) instead(path string, info fs.FileInfo) string {
 	return "Put a copy of the file there in place of the link"
 }
 
+// launchdReads is where launchd reads property lists from.
+var launchdReads = []string{"/Library/LaunchDaemons", "/System/Library/LaunchDaemons", "/Library/LaunchAgents", "/System/Library/LaunchAgents"}
+
 // linksToAnother says whether the link at the service's path leads to a file in a
 // directory the supervisor itself reads services from.
 func (o Options) linksToAnother(path string) bool {
@@ -60,11 +63,12 @@ func (o Options) linksToAnother(path string) bool {
 	if err != nil {
 		return false
 	}
-	dirs := []string{filepath.Dir(path)}
+	dirs, reads := []string{filepath.Dir(path)}, launchdReads
 	if o.GOOS == "linux" {
-		for _, dir := range unitLoadPath {
-			dirs = append(dirs, filepath.Join(o.Root, dir))
-		}
+		reads = unitLoadPath
+	}
+	for _, dir := range reads {
+		dirs = append(dirs, filepath.Join(o.Root, dir))
 	}
 	for _, dir := range dirs {
 		if dir, err = filepath.EvalSymlinks(dir); err == nil && dir == filepath.Dir(to) {
@@ -120,6 +124,9 @@ func readUnitBy(path string, look func(string) (fs.FileInfo, error), how int) ([
 		return nil, notRead(path, info)
 	}
 	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY|how, 0)
+	if errors.Is(err, unix.ELOOP) {
+		return nil, fmt.Errorf("%w: %s has become a link since it was looked at. Take away what is there and run this again", ErrUnitNotAFile, terminal.Text(path))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -152,9 +159,44 @@ func unitDirTakesAFile(dir string) error {
 	return fmt.Errorf("the service's file cannot be written in %s: %w", terminal.Text(dir), err)
 }
 
-// Stood in for by the tests: what writes the text, and what puts the file, and then the
+// unitCanBeReplaced refuses a service's file that something is mounted on: no other file
+// can be given its name, so the new one could only be written into it.
+func unitCanBeReplaced(path string) error {
+	if !unitMountedOn(path) {
+		return nil
+	}
+	return fmt.Errorf("the service's file %s is itself a mount point, and cannot be replaced whole: %w. Take the mount away, so that the file is one in its directory, then install again", terminal.Text(path), unix.EBUSY)
+}
+
+// unitDirLinksAFile refuses a directory in which a file cannot be given a second name,
+// which is how the service's file is put there where none was (placeUnit). It makes a
+// file there and takes it away. One that is not there is made later, and not asked about.
+func unitDirLinksAFile(path string) error {
+	dir := filepath.Dir(path)
+	f, err := newUnit(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("the service's file cannot be written in %s: %w", terminal.Text(dir), err)
+	}
+	defer f.Close()
+	defer os.Remove(f.Name())
+	// Of the names clearUnits knows, should this be killed between the two.
+	second := f.Name() + "0"
+	if err := linkUnit(f.Name(), second); err != nil {
+		return fmt.Errorf("a file in %s cannot be given a second name (a hard link), and that is how the service's file is put in place whole where there is none: %w. The file system there has to support hard links", terminal.Text(dir), err)
+	}
+	os.Remove(second)
+	return nil
+}
+
+// Stood in for by the tests: whether something is mounted on the service's file, what
+// gives a file its name, what writes the text, and what puts the file, and then the
 // directory with its name, on disk.
 var (
+	unitMountedOn = mountedOn
+	linkUnit      = os.Link
 	writeUnitText = func(f *os.File, text []byte) error { _, err := f.Write(text); return err }
 	syncUnit      = (*os.File).Sync
 )
@@ -195,22 +237,18 @@ func placeUnit(path string, text []byte, mode os.FileMode, replaces bool) error 
 		return err
 	}
 	if replaces {
-		switch _, err := os.Lstat(path); {
-		case errors.Is(err, fs.ErrNotExist):
-			replaces = false
-		case err != nil:
+		info, err := os.Lstat(path)
+		if err == nil {
+			err = notAFile(path, info)
+		}
+		if replaces = !errors.Is(err, fs.ErrNotExist); replaces && err != nil {
 			return err
 		}
 	}
 	if replaces {
-		if info, err := os.Lstat(path); err != nil {
-			return err
-		} else if err := notAFile(path, info); err != nil {
-			return err
-		}
 		err = os.Rename(f.Name(), path)
 	} else {
-		err = os.Link(f.Name(), path)
+		err = linkUnit(f.Name(), path)
 	}
 	if err != nil {
 		return err

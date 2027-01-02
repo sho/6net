@@ -1055,6 +1055,11 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		return err
 	}
 	opts = d.opts
+	if !d.hadUnit {
+		if err := unitDirLinksAFile(d.p.unitPath); err != nil {
+			return fmt.Errorf("%w. Nothing was written, and nothing was stopped", err)
+		}
+	}
 	if opts.rewrites {
 		waits := newLeases()
 		defer waits.close()

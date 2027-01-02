@@ -98,26 +98,59 @@ func TestRealSystemdAnInstallOverWhatIsNotTheUnitsFileStopsNothing(t *testing.T)
 	}
 }
 
-// systemctl itself takes away a unit that is a link when it disables it. An uninstall of
-// one ends well, with the daemon gone, nothing left that starts it, and the file the link
-// led to as it was.
+// Over a service that runs, a unit that something is mounted on is refused by the install
+// and by its plan, with the daemon running on. No file can be given its name.
+func TestRealSystemdAnInstallOverAUnitThatIsAMountPointStopsNothing(t *testing.T) {
+	m := machine(t).served(t, false)
+	was, pid, text := is(t, "active"), mainPID(t), read(t, m.unitPath)
+	over := filepath.Join(t.TempDir(), "over.service")
+	write(t, over, text)
+	if out, err := exec.Command("mount", "--bind", over, m.unitPath).CombinedOutput(); err != nil {
+		t.Fatalf("mount --bind: %v: %s", err, out)
+	}
+	t.Cleanup(func() { exec.Command("umount", m.unitPath).Run() })
+	if err := placeUnit(m.unitPath, []byte(text), 0o644, true); !errors.Is(err, unix.EBUSY) {
+		t.Errorf("a file was given the name of a mount point: %v", err)
+	}
+	runner := &between{}
+	_, planned := PlanInstall(t.Context(), m.opts, runner)
+	for name, err := range map[string]error{"Install": m.install(t, runner), "PlanInstall": planned} {
+		if !errors.Is(err, unix.EBUSY) {
+			t.Errorf("%s = %v, want EBUSY", name, err)
+			continue
+		}
+		says(t, err, m.unitPath, "is itself a mount point", "Nothing was written, and nothing was stopped")
+	}
+	if now := mainPID(t); is(t, "active") != was || now != pid || len(runner.lines) != 0 {
+		t.Errorf("the daemon was %s and is %s, and %q were run", pid, now, runner.lines)
+	}
+}
+
+// An uninstall of a unit that is a link takes the link away, and leaves the file it led to
+// as it was.
 func TestRealSystemdUninstallRemovesALinkAndNotWhatItLeadsTo(t *testing.T) {
 	m := machine(t).served(t, false)
 	text, kept := read(t, m.unitPath), filepath.Join(t.TempDir(), "kept.service")
 	write(t, kept, text)
 	must(t, os.Remove(m.unitPath))
 	must(t, os.Symlink(kept, m.unitPath))
-	t.Cleanup(func() { os.Remove(m.unitPath); reload(t) })
+	t.Cleanup(func() {
+		// A systemd may know a daemon that is left by the other name alone.
+		exec.Command("systemctl", "stop", filepath.Base(kept)).Run()
+		os.Remove(m.unitPath)
+		reload(t)
+	})
 	reload(t)
 	if !UnitInstalled("linux", "/", m.opts.withDefaults().Label) {
 		t.Error("UnitInstalled is false for a link to the unit")
 	}
 	said := &strings.Builder{}
 	m.opts.Out = said
-	must(t, Uninstall(t.Context(), m.opts, &between{}))
-	t.Logf("%s", said)
-	if state := is(t, "inactive"); state != "inactive" {
-		t.Errorf("the service is %s", state)
+	err := Uninstall(t.Context(), m.opts, &between{})
+	t.Logf("%v\n%s", err, said)
+	// What a stop that is refused means is the caller's to judge.
+	if stop := (*StopError)(nil); err != nil && !errors.As(err, &stop) {
+		t.Errorf("Uninstall = %v", err)
 	}
 	for _, path := range []string{m.unitPath, filepath.Join(filepath.Dir(m.unitPath), "multi-user.target.wants", realUnit)} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {

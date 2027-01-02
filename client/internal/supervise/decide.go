@@ -88,6 +88,9 @@ func (o Options) looksFirst(ctx context.Context) (*decision, error) {
 	if err := o.unitIsAFile(p.unitPath); err != nil {
 		return nil, fmt.Errorf("%w. Nothing was written, and nothing was stopped", err)
 	}
+	if err := unitCanBeReplaced(p.unitPath); err != nil {
+		return nil, fmt.Errorf("%w. Nothing was written, and nothing was stopped", err)
+	}
 	if err := unitDirTakesAFile(filepath.Dir(p.unitPath)); err != nil {
 		return nil, fmt.Errorf("%w. Nothing was written, and nothing was stopped", err)
 	}

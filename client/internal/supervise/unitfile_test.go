@@ -507,11 +507,147 @@ func TestWhatTakesTheServicesFilesPlaceIsNotRead(t *testing.T) {
 				return info, nil
 			}
 			atOnce(t, func() {
-				if text, err := readUnitBy(path, look, unix.O_NOFOLLOW); err == nil {
-					t.Errorf("read as %q", text)
+				if text, err := readUnitBy(path, look, unix.O_NOFOLLOW); !errors.Is(err, ErrUnitNotAFile) {
+					t.Errorf("read as %q, %v, want ErrUnitNotAFile", text, err)
 				}
 			})
 		})
+	}
+}
+
+// What is no file is not opened to find that out: a program that waits to write into a
+// pipe there is not let go on.
+func TestWhatIsNoFileIsNotOpened(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.service")
+	must(t, unix.Mkfifo(path, 0o644))
+	opened := make(chan error, 1)
+	go func() {
+		f, err := os.OpenFile(path, os.O_WRONLY, 0)
+		if err == nil {
+			f.Close()
+		}
+		opened <- err
+	}()
+	for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		for _, read := range []func(string) ([]byte, error){readUnit, readUnitLed} {
+			if _, err := read(path); !errors.Is(err, ErrUnitNotAFile) {
+				t.Fatalf("read: %v", err)
+			}
+		}
+	}
+	select {
+	case err := <-opened:
+		t.Errorf("the writer was let go on: %v", err)
+	default:
+		f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0)
+		must(t, err)
+		defer f.Close()
+		must(t, <-opened)
+	}
+}
+
+// refusedAtOnce runs an install that is refused before anything is written or stopped,
+// and holds it to that.
+func refusedAtOnce(t *testing.T, s *starts) error {
+	t.Helper()
+	dir := filepath.Dir(s.unit)
+	beside, state := names(t, dir), everythingOrNone(t, s.opts.StateDir)
+	err := Install(context.Background(), s.opts, s.runner)
+	if err == nil {
+		t.Fatal("the install went on")
+	}
+	says(t, err, "Nothing was written, and nothing was stopped")
+	if len(s.runner.calls) != 0 {
+		t.Errorf("commands were run: %v", s.runner.argv())
+	}
+	if now := names(t, dir); now != beside || everythingOrNone(t, s.opts.StateDir) != state {
+		t.Errorf("something was written: %s", now)
+	}
+	return err
+}
+
+// A service's file that something is mounted on cannot be replaced whole, and is refused
+// by the install and by its plan.
+func TestAnInstallOverAFileThatIsAMountPointIsRefused(t *testing.T) {
+	roads(t, func(t *testing.T, road func(*testing.T) *starts, first bool) {
+		if first {
+			return
+		}
+		s, was := road(t), unitMountedOn
+		t.Cleanup(func() { unitMountedOn = was })
+		unitMountedOn = func(path string) bool { return path == s.unit }
+		for name, err := range map[string]error{
+			"the install": refusedAtOnce(t, s),
+			"the plan":    func() error { _, err := s.opts.withDefaults().planned(context.Background(), s.runner); return err }(),
+		} {
+			if !errors.Is(err, unix.EBUSY) || errors.Is(err, ErrUnitNotAFile) {
+				t.Errorf("%s = %v, want EBUSY", name, err)
+			}
+			says(t, err, s.unit, "is itself a mount point", "cannot be replaced whole", "Take the mount away", "Nothing was written, and nothing was stopped")
+		}
+	})
+}
+
+// Where a file cannot be linked there is no first install, which is said before the
+// enrollment is staged. An install over a file links none.
+func TestAFirstInstallWhereNoFileCanBeLinkedIsRefused(t *testing.T) {
+	roads(t, func(t *testing.T, road func(*testing.T) *starts, first bool) {
+		was, tried := linkUnit, 0
+		t.Cleanup(func() { linkUnit = was })
+		linkUnit = func(from, to string) error {
+			tried++
+			return &os.LinkError{Op: "link", Old: from, New: to, Err: unix.EPERM}
+		}
+		s := road(t)
+		if !first {
+			must(t, Install(context.Background(), s.opts, s.runner))
+			if tried != 0 {
+				t.Error("a file was linked")
+			}
+			return
+		}
+		must(t, os.MkdirAll(filepath.Dir(s.unit), 0o755))
+		err := refusedAtOnce(t, s)
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Errorf("Install = %v, want what the link was refused with", err)
+		}
+		says(t, err, filepath.Dir(s.unit), "cannot be given a second name (a hard link)", "has to support hard links")
+		if strings.Contains(err.Error(), "again") {
+			t.Errorf("it says to run it again: %v", err)
+		}
+	})
+}
+
+// A directory that is not there is not asked about, and nothing is made above it.
+func TestADirectoryThatIsNotThereIsNotAskedForALink(t *testing.T) {
+	top := t.TempDir()
+	was := linkUnit
+	t.Cleanup(func() { linkUnit = was })
+	linkUnit = func(from, to string) error { t.Errorf("%s was linked", from); return nil }
+	must(t, os.Chmod(top, 0o555)) // Nothing can be made here, were it tried.
+	t.Cleanup(func() { os.Chmod(top, 0o755) })
+	must(t, unitDirLinksAFile(filepath.Join(top, "system", "a.service")))
+	if all := names(t, top); all != "" {
+		t.Errorf("there is %s", all)
+	}
+}
+
+// A link into any directory the supervisor reads services from leads to another's file.
+func TestALinkToAnotherServiceIsOnlyToBeRemoved(t *testing.T) {
+	for goos, dirs := range map[string][]string{"linux": unitLoadPath, "darwin": launchdReads} {
+		for _, dir := range append(dirs, "/srv/kept") {
+			t.Run(goos+", "+dir, func(t *testing.T) {
+				s := again(t, goos, true, false)
+				other := filepath.Join(s.opts.Root, dir, "another")
+				must(t, os.MkdirAll(filepath.Dir(other), 0o755))
+				must(t, os.WriteFile(other, []byte("[Unit]\n"), 0o644))
+				replace(t, s.unit, other)
+				err := refusedAtOnce(t, s)
+				if theirs := strings.Contains(err.Error(), "put no copy of that file there"); theirs != (dir != "/srv/kept") {
+					t.Errorf("Install = %v", err)
+				}
+			})
+		}
 	}
 }
 

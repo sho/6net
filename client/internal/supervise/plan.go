@@ -66,7 +66,8 @@ const onlyAsked = "Nothing was written, and nothing was stopped"
 // public package.
 //
 // It decides by what Install decides by (decision). Of what Install asks before it
-// writes anything it leaves out the three things that act: whether the kernel takes the
+// writes anything it leaves out the four things that act: whether a file can be linked
+// where a first install puts the service's (unitDirLinksAFile), whether the kernel takes the
 // overlay ingress filter, which puts a table in and takes it out (CheckIngress), whether
 // another program has a lease on what is read, which takes the lease back (noLeases), and
 // whether the state directory's lock is free, which takes the lock (lockAnswers). What

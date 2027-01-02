@@ -4212,7 +4212,15 @@ writing it.
   masked. An install over a file looks again just before the new one takes its name: a
   link made by hand in the moment between is replaced. `systemctl mask` makes none where
   a file is.
-- **A directory that takes no file is refused** before anything is written or stopped.
+- **A directory that takes no file is refused** before anything is written or stopped. So
+  is a first install in a directory on a file system without hard links: the new file is
+  linked to its name there. `supervise.PlanInstall` makes no file to ask by, and does not
+  say this one.
+- **A file that is itself a mount point is refused** (Linux), before anything is written
+  or stopped, and by `supervise.PlanInstall` too: it cannot be replaced whole. The error
+  says so, and matches `EBUSY`. Where `/proc` cannot be read it is not found, and the
+  install fails when it gives the new file its name. On macOS, which mounts on
+  directories alone, it is not checked.
 
 `6net uninstall`, `leave` and `logout` read the file without waiting for a pipe. On macOS
 they read it through a link, and the uninstall removes the link and not what it leads to.
