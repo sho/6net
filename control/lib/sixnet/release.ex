@@ -4,6 +4,7 @@ defmodule Sixnet.Release do
   installed.
   """
   alias Sixnet.Import.Gentility
+  alias Sixnet.MigrationLocks
   alias Sixnet.Overlay.CARotation
   alias Sixnet.Overlay.ComputerRunners
   alias Sixnet.Overlay.ConfigFloor
@@ -54,13 +55,24 @@ defmodule Sixnet.Release do
     end
   end
 
+  @doc """
+  Runs the migrations this database has not had, and then asks whether a
+  tenant's kind of service bears one of this release's names. This is
+  `bin/migrate`.
+
+  It is done only where it ends with status 0. A migration that has waited two
+  seconds for a lock gives up, and the command says which and ends with status
+  75 (`Sixnet.MigrationLocks`). It ends with another status where anything else
+  fails. Each time the migrations that are done stay done, and running it again
+  goes on from there.
+  """
   def migrate do
     load_app()
     :ok = StartSettings.log_gone_on_with()
 
     for repo <- repos() do
       {:ok, _, _} =
-        Ecto.Migrator.with_repo(repo, fn repo ->
+        MigrationLocks.with_repo(repo, :up, fn repo ->
           Ecto.Migrator.run(repo, :up, all: true)
           # After the migrations, and failing the step: this release does not
           # serve a database where a tenant's kind bears one of its own names.
@@ -69,9 +81,19 @@ defmodule Sixnet.Release do
     end
   end
 
+  @doc """
+  Takes back every migration from the last one down to `version`, that one
+  included:
+
+      bin/sixnet eval 'Sixnet.Release.rollback(Sixnet.Repo, 20261231000100)'
+
+  It gives up on a lock as `migrate/0` does, with the same status.
+  """
   def rollback(repo, version) do
     load_app()
-    {:ok, _, _} = Ecto.Migrator.with_repo(repo, &Ecto.Migrator.run(&1, :down, to: version))
+
+    {:ok, _, _} =
+      MigrationLocks.with_repo(repo, :down, &Ecto.Migrator.run(&1, :down, to: version))
   end
 
   @doc """
