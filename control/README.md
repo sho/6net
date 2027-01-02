@@ -39,11 +39,17 @@ It reads settings alone, so there are three things it cannot say: whether the
 migrations will go through, whether a tenant's kind of service bears one of
 this release's names, and whether the ports are free.
 
-Nor does it try the values of `DATABASE_URL`, `POOL_SIZE`, `PORT`,
-`OVERLAY_PORT`, `OVERLAY_NUM_ACCEPTORS` and `OVERLAY_NUM_CONNECTIONS`, or the
-length of `SIXNET_ENCRYPTION_KEY`, which must be 32 bytes before base64.
+Nor does it try the length of `SIXNET_ENCRYPTION_KEY`, which must be 32 bytes
+before base64.
 
-It refuses the rest of what a start refuses, and one thing more: an
+It refuses the rest of what a start refuses, and is stricter than a start in
+three places. It refuses an empty `DATABASE_URL`, a `PORT` or `OVERLAY_PORT` of
+0, and an `OVERLAY_NUM_CONNECTIONS` of 0. A start takes each of them, and none
+is a service to deploy. It asks `OVERLAY_PORT`, `OVERLAY_NUM_ACCEPTORS` and
+`OVERLAY_NUM_CONNECTIONS` only where `OVERLAY_ENABLED` is on. Where it refuses
+`DATABASE_URL` it does not print it, because the password is in it.
+
+It refuses one thing more that a start goes on with: an
 `OVERLAY_PLATFORM_HOSTNAME` that is `OVERLAY_BASE_DOMAIN` or a name under it.
 Given those, `bin/migrate` and the service run, each logs one error naming
 both, and `GET /healthz` answers `"settings": "refused"` beside its `status`
