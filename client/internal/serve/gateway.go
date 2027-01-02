@@ -375,19 +375,29 @@ func (g *liveGateway) update(ctx context.Context, hook Lifecycle, a Attendance, 
 
 // failover uses the installation's existing port and trust root. A probe has
 // no cursor and cannot redirect reporters until the document is adopted.
+//
+// It goes only to what the network map names as the platform's gateway
+// (tsnode.Node.NamedGateways), whether this node has applied a document or not:
+// a probe presents the credential, and what answers it may become the gateway this
+// node goes by. Where the map names none, the node stays with the gateway it has and
+// asks the map again after its next failure.
 func (g *liveGateway) failover(ctx context.Context, a Attendance, ready bool, currentRevision int64, cause error) (*config.Document, error) {
-	discover := a.Session.Node.GatewayCandidates
-	if !ready && enroll.Unproven(a.Identity) {
-		// No document has been applied, so what each probe is made to, with the
-		// credential, is only what the network names as the platform's gateway.
-		discover = a.Session.Node.NamedGateways
-	}
-	candidates, err := discover(ctx)
+	candidates, err := a.Session.Node.NamedGateways(ctx)
 	if err != nil && !errors.Is(err, tsnode.ErrNoAddress) {
 		return nil, fmt.Errorf("discovering gateways: %w", err)
 	}
 	current := g.current.Load().gateway
 	currentAddr := netip.MustParseAddr(current.Address)
+	if len(candidates) == 0 && config.UnknownPeer(cause) {
+		// This ends the daemon only once every gateway has said it. A map that has
+		// names for this node, and none that can be told to be the platform's, may
+		// have a gateway that was not asked.
+		if named, err := a.Session.Node.HasNames(ctx); err != nil {
+			return nil, fmt.Errorf("discovering gateways: %w", err)
+		} else if named {
+			return nil, fmt.Errorf("gateway %s refused this device, and the network map names no gateway to confirm it with: %v", current.Address, cause)
+		}
+	}
 	var retry, refused error
 	if config.OrganizationClosed(cause) || config.ClaimExpired(cause) {
 		retry = cause

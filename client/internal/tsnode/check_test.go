@@ -142,25 +142,26 @@ func TestStatusDoesNotReadPrivatePeerMap(t *testing.T) {
 	}
 }
 
-func TestGatewayCandidatesRefreshLiveSources(t *testing.T) {
+func TestNamedGatewaysRefreshLiveSources(t *testing.T) {
 	self := &tailcfg.Node{Addresses: []netip.Prefix{
 		netip.MustParsePrefix("fd06:6e7:0:2::a/128"), netip.MustParsePrefix("fd06:6e7:0:1::a/128"), netip.MustParsePrefix("100.64.0.1/32"),
 	}}
 	nm := &netmap.NetworkMap{SelfNode: self.View()}
+	nm.DNS.Domains = []string{"acme.overlay.internal"}
 	nm.DNS.ExtraRecords = []tailcfg.DNSRecord{
-		{Value: "fd06:6e7:0:2::1"},
-		{Value: "fd06:6e7:0:1::a"},
-		{Value: "fd06:6e7:0:3::1"},
-		{Value: "invalid"},
-		{Value: "100.64.0.2"},
-		{Type: "A", Value: "fd06:6e7:0:1::2"},
-		{Type: "TXT", Value: "fd06:6e7:0:1::3"},
-		{Type: "AAAA", Value: "fd06:6e7:0:1::1"},
-		{Value: "fd06:6e7:0:2::1"},
+		{Name: "sixnet.internal", Value: "fd06:6e7:0:2::1"},
+		{Name: "sixnet.internal", Value: "fd06:6e7:0:1::a"},
+		{Name: "sixnet.internal", Value: "fd06:6e7:0:3::1"},
+		{Name: "sixnet.internal", Value: "invalid"},
+		{Name: "sixnet.internal", Value: "100.64.0.2"},
+		{Name: "sixnet.internal", Type: "A", Value: "fd06:6e7:0:1::2"},
+		{Name: "sixnet.internal", Type: "TXT", Value: "fd06:6e7:0:1::3"},
+		{Name: "sixnet.internal", Type: "AAAA", Value: "fd06:6e7:0:1::1"},
+		{Name: "sixnet.internal", Value: "fd06:6e7:0:2::1"},
 	}
 	n := &Node{peerMap: func(context.Context) (*netmap.NetworkMap, error) { return nm, nil }}
 	n.SetGrants([]Grant{{Address: netip.MustParseAddr("fd06:6e7:0:1::a")}})
-	got, err := n.GatewayCandidates(t.Context())
+	got, err := n.NamedGateways(t.Context())
 	want := []netip.Addr{netip.MustParseAddr("fd06:6e7:0:1::1"), netip.MustParseAddr("fd06:6e7:0:2::1")}
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("gateways %v, %v", got, err)

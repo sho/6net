@@ -21,6 +21,7 @@ import (
 
 	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/enroll"
+	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/overlayhttp"
 	"github.com/sho/6net/client/internal/state"
 	reading "github.com/sho/6net/client/internal/status"
@@ -50,6 +51,11 @@ type answeringMachine struct {
 	enrollments *state.EnrollmentsStatus
 	// document is what it answers the first poll with.
 	document config.Document
+	// refuses has it answer every poll that the device has no place behind it.
+	refuses atomic.Bool
+	// gone is a gateway whose every dial fails at once, for a daemon that has applied a
+	// document. Without it a dial to an address nobody has takes its whole time.
+	gone string
 
 	opened atomic.Int32
 	mu     sync.Mutex
@@ -100,6 +106,8 @@ func (m *answeringMachine) answer(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == enroll.Path:
 		_ = json.NewEncoder(w).Encode(map[string]string{"node_id": "node-1", "node_credential": "cred"})
+	case r.URL.Path == config.Path && m.refuses.Load():
+		http.Error(w, `{"error":"unknown_peer"}`, http.StatusForbidden)
 	case r.URL.Path == config.Path && !r.URL.Query().Has("since"):
 		_ = json.NewEncoder(w).Encode(m.document)
 	case r.URL.Path == config.Path:
@@ -131,6 +139,8 @@ type started struct {
 	file string
 	was  []byte
 	stop func() error
+	// ended has what the daemon ended with.
+	ended chan error
 
 	mu   sync.Mutex
 	said []string
@@ -141,7 +151,7 @@ const identified, enrolling = "an identity", "an enrollment"
 // starting has Run go on m's node, as Default does everything but the join.
 func starting(t *testing.T, ctx context.Context, m *answeringMachine, with, at, roots string, revision int64) *started {
 	t.Helper()
-	s := &started{store: &state.Store{Dir: t.TempDir()}}
+	s := &started{store: &state.Store{Dir: t.TempDir()}, ended: make(chan error, 1)}
 	if with == enrolling {
 		e := enrollment()
 		e.GatewayAddr, e.GatewayCA = at, roots
@@ -165,13 +175,22 @@ func starting(t *testing.T, ctx context.Context, m *answeringMachine, with, at, 
 	deps.Join = func(context.Context, enroll.Env, func(context.Context) bool) (Session, error) {
 		return Session{Node: m.node, Addresses: m.own}, nil
 	}
+	if m.gone != "" {
+		deps.Attend = func(ctx context.Context, opts Options, a Attendance) error {
+			return runDaemon(ctx, opts, a, deps.Log, func(gateway netip.AddrPort) dialFunc {
+				if gateway.Addr().String() == m.gone {
+					return func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("connection refused") }
+				}
+				return gatewayDial(m.node)(gateway)
+			}, reportTicks{})
+		}
+	}
 	run, cancel := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	go func() { done <- Run(run, Options{StateDir: s.store.Dir, Enrollments: m.enrollments}, deps) }()
+	go func() { s.ended <- Run(run, Options{StateDir: s.store.Dir, Enrollments: m.enrollments}, deps) }()
 	var once sync.Once
 	var ended error
 	s.stop = func() error {
-		once.Do(func() { cancel(); ended = <-done })
+		once.Do(func() { cancel(); ended = <-s.ended })
 		return ended
 	}
 	t.Cleanup(func() { s.stop() })
@@ -410,51 +429,161 @@ func TestADaemonThatHasADocumentGoesByIt(t *testing.T) {
 	}
 }
 
-// Another gateway is looked for, until a document has been applied, only where the
-// network names the platform's, and after that at each address the map has in the
-// node's organizations.
-func TestAFailoverBeforeTheFirstDocumentGoesOnlyToNamedGateways(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	m := answeringOne(t, ctx)
-	m.name(nobodyAt)
+// named waits until the node's map names the gateway at each of want and no other.
+func (m *answeringMachine) named(t *testing.T, ctx context.Context, want ...string) {
+	t.Helper()
+	m.name(want...)
 	for {
-		named, err := m.node.NamedGateways(ctx)
+		got, err := m.node.NamedGateways(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if slices.Equal(named, []netip.Addr{netip.MustParseAddr(nobodyAt)}) {
-			break
+		if slices.EqualFunc(got, want, func(a netip.Addr, b string) bool { return a.String() == b }) {
+			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// failover is a failover of m's node, which has the gateway at, with roots, and the
+// revision its identity was read with.
+func (m *answeringMachine) failover(t *testing.T, ctx context.Context, at, roots string, revision int64, ready bool, cause error) (*config.Document, error) {
+	t.Helper()
 	store := &state.Store{Dir: t.TempDir()}
-	failover := func(revision int64, ready bool) (*config.Document, error) {
-		identity := state.Node{NodeID: "node-1", NodeCredential: "cred", LastRevision: revision}
-		if err := store.SaveNode(identity); err != nil {
-			t.Fatal(err)
-		}
-		g := &liveGateway{dialTo: gatewayDial(m.node)}
-		kept := m.gateway
-		kept.Address = nobodyAt
-		ep, err := g.prepare(kept)
-		if err != nil {
-			t.Fatal(err)
-		}
-		g.publish(ep)
-		return g.failover(ctx, Attendance{Session: Session{Node: m.node}, Store: store, Identity: identity}, ready, revision, errors.New("unreachable"))
+	identity := state.Node{NodeID: "node-1", NodeCredential: "cred", LastRevision: revision}
+	if err := store.SaveNode(identity); err != nil {
+		t.Fatal(err)
 	}
-	if doc, err := failover(state.NoRevision, false); doc != nil || err == nil {
-		t.Errorf("failover = %v, %v, want the failure it began with", doc, err)
+	g := &liveGateway{dialTo: gatewayDial(m.node)}
+	ep, err := g.prepare(config.Gateway{Address: at, Port: 443, CAPEM: roots})
+	if err != nil {
+		t.Fatal(err)
 	}
-	m.silent(t)
-	for _, c := range []struct {
+	g.publish(ep)
+	return g.failover(ctx, Attendance{Session: Session{Node: m.node}, Store: store, Identity: identity}, ready, revision, cause)
+}
+
+// Another gateway is looked for only where the network names the platform's, whether
+// a document has been applied or not. A machine that a link and a public name lead to
+// is not dialled, and so is sent no credential, also where it has a certificate for its
+// address that the node's roots vouch for. The same machine is the gateway once the
+// platform's name leads to it, as after a move.
+func TestAFailoverGoesOnlyToNamedGateways(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	m := answeringOne(t, ctx)
+	others, _ := testGateway(t, nobodyAt, 443, nil)
+	began := errors.New("unreachable")
+	devices := []struct {
+		name     string
 		revision int64
 		ready    bool
-	}{{3, false}, {state.NoRevision, true}} {
-		if doc, err := failover(c.revision, c.ready); err != nil || doc.Revision != 7 {
-			t.Errorf("failover at %d (ready %t) = %v, %v, want the document", c.revision, c.ready, doc, err)
+	}{
+		{"before the first document", state.NoRevision, false},
+		{"started with a document", 3, false},
+		{"applied its first since it started", state.NoRevision, true},
+		{"applied another since it started", 3, true},
+	}
+	for _, named := range [][]string{{nobodyAt}, {}} {
+		m.named(t, ctx, named...)
+		for _, roots := range []string{m.gateway.CAPEM, others.CAPEM} {
+			for _, d := range devices {
+				if doc, err := m.failover(t, ctx, nobodyAt, roots, d.revision, d.ready, began); doc != nil || err != began {
+					t.Errorf("%s, with %v named: failover = %v, %v, want the failure it began with", d.name, named, doc, err)
+				}
+			}
 		}
+	}
+	m.silent(t)
+	m.named(t, ctx, machineAt)
+	for _, d := range devices {
+		if doc, err := m.failover(t, ctx, nobodyAt, m.gateway.CAPEM, d.revision, d.ready, began); err != nil || doc.Revision != 7 {
+			t.Errorf("%s, with the gateway moved: failover = %v, %v, want the document", d.name, doc, err)
+		}
+	}
+}
+
+// A daemon that has applied a document, and whose gateway does not answer, sends
+// nothing to what else its map has, and goes to the gateway once the network names it
+// at another address.
+func TestADaemonWhoseGatewayIsGoneGoesOnlyToTheOneTheNetworkNames(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	m := answeringOne(t, ctx)
+	m.gone = nobodyAt
+	m.named(t, ctx, nobodyAt)
+	s := starting(t, ctx, m, identified, nobodyAt, m.gateway.CAPEM, 3)
+	for s.times("trying again") < 2 {
+		if ctx.Err() != nil {
+			t.Fatal("the daemon did not try its gateway twice")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	m.silent(t)
+	s.unchanged(t)
+	m.named(t, ctx, machineAt)
+	s.shows(t, ctx, "that it is live", live)
+}
+
+// unknownPeer is a gateway's refusal of a device that has no place behind it, as the
+// config loop has it.
+func unknownPeer() error {
+	return exitcodes.Wrap(exitcodes.EnrollRefused, &config.HTTPError{StatusCode: http.StatusForbidden, Reason: "unknown_peer"})
+}
+
+// A device that its gateway refuses is at an end once every gateway the network names
+// has refused it. Names of other things do not count as gateways. But where the map has
+// names and none can be told to be the platform's, there may be one that was not asked.
+func TestARefusalIsTheLastWordOnlyOnceEveryNamedGatewayHasGivenIt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	m := answeringOne(t, ctx)
+	for _, c := range []struct {
+		name  string
+		named []string
+		ends  bool
+	}{
+		{"none named, beside other names", nil, false},
+		{"the gateway in use named, beside other names", []string{nobodyAt}, true},
+	} {
+		m.named(t, ctx, c.named...)
+		doc, err := m.failover(t, ctx, nobodyAt, m.gateway.CAPEM, 3, true, unknownPeer())
+		if _, ends := exitcodes.Of(err); doc != nil || err == nil || ends != c.ends {
+			t.Errorf("%s: failover = %v, %v, want an error that ends the daemon %t", c.name, doc, err, c.ends)
+		}
+	}
+	m.silent(t)
+
+	m.node = tsnodetest.GatewayNode(t, ctx, []string{ownAt}, nil)
+	_, err := m.failover(t, ctx, nobodyAt, m.gateway.CAPEM, 3, true, unknownPeer())
+	if code, _ := exitcodes.Of(err); code != exitcodes.EnrollRefused {
+		t.Errorf("no name at all: failover = %v, want the refusal", err)
+	}
+}
+
+// The same of the whole daemon: refused by the gateway it has, it goes on for as long as
+// the map names none, and ends with 3 once the map names that one.
+func TestADaemonThatIsRefusedEndsOnceTheNetworkNamesWhoRefusedIt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	m := answeringOne(t, ctx)
+	m.refuses.Store(true)
+	s := starting(t, ctx, m, identified, machineAt, m.gateway.CAPEM, 3)
+	for s.times("names no gateway to confirm it with") < 2 {
+		if ctx.Err() != nil {
+			t.Fatal("the daemon did not go on trying the gateway it has")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	m.named(t, ctx, machineAt)
+	select {
+	case err := <-s.ended:
+		s.ended <- err
+		if code, _ := exitcodes.Of(err); code != exitcodes.EnrollRefused {
+			t.Errorf("the daemon ended with %v, want the refusal", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the daemon did not end")
 	}
 }
 

@@ -853,46 +853,65 @@ func (n *Node) AfterClose(f func()) {
 	afterDown(down, f)
 }
 
-// GatewayCandidates discovers gateways and refreshes missing dial sources
-// from the same live map. DNS supplies addresses only, never trust material.
-//
-// Every record of the map in an organization this node is in is one, whatever
-// it is named. What a node that has not applied a config document yet may speak
-// to is NamedGateways.
-func (n *Node) GatewayCandidates(ctx context.Context) ([]netip.Addr, error) {
-	candidates, err := n.gateways(ctx, func(nm *netmap.NetworkMap) []tailcfg.DNSRecord { return nm.DNS.ExtraRecords })
+// HasNames reports whether this node's network map has an address, under any name,
+// in an organization this node is in. NamedGateways may be empty where it has.
+func (n *Node) HasNames(ctx context.Context) (bool, error) {
+	found, _, err := n.recorded(ctx, func(nm *netmap.NetworkMap) []tailcfg.DNSRecord { return nm.DNS.ExtraRecords })
 	if errors.Is(err, ErrNoAddress) {
-		return nil, nil
+		return false, nil
 	}
-	return candidates, err
+	return len(found) > 0, err
 }
 
 // NamedGateways is the addresses at which this node's network map names 6net's
 // own gateway (platformRecords), in the organizations this node is in, lowest
 // first. It is empty where the map names none, and ErrNoAddress where the map
-// gives this node no overlay address, and so no organization.
+// gives this node no overlay address, and so no organization. DNS supplies
+// addresses only, never trust material.
 //
 // Which organizations those are is told by this node's own addresses in the same
 // map: the prefix of each is one organization's (OrgPrefix). So it is known
-// before any config document is.
+// before any config document is, and an address to dial each from, where there is
+// none yet, is taken from there too.
 func (n *Node) NamedGateways(ctx context.Context) ([]netip.Addr, error) {
-	return n.gateways(ctx, func(nm *netmap.NetworkMap) []tailcfg.DNSRecord {
+	gateways, sources, err := n.recorded(ctx, func(nm *netmap.NetworkMap) []tailcfg.DNSRecord {
 		return platformRecords(nm.DNS.Domains, nm.DNS.ExtraRecords)
 	})
-}
-
-// gateways is the addresses in the records that from takes out of this node's
-// network map, in the organizations this node is in, lowest first.
-func (n *Node) gateways(ctx context.Context, from func(*netmap.NetworkMap) []tailcfg.DNSRecord) ([]netip.Addr, error) {
-	if n == nil || n.peerMap == nil {
-		return nil, errors.New("tsnode: a node with no network map")
-	}
-	nm, err := n.peerMap(ctx)
 	if err != nil {
 		return nil, err
 	}
+
+	// A newly granted org can reach the head before the config channel.
+	// Bootstrap from the map just as AdoptAddresses does during first join.
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, dst := range gateways {
+		org, _ := OrgPrefix(dst)
+		if grant, err := SourceFor(n.grants, dst); err != nil || grant.Address != sources[org] {
+			grants := make([]Grant, 0, len(sources))
+			for _, src := range sources {
+				grants = append(grants, Grant{Address: src})
+			}
+			n.grants = grants
+			break
+		}
+	}
+	return gateways, nil
+}
+
+// recorded is the addresses in the records that from takes out of this node's
+// network map, in the organizations this node is in, lowest first, with this
+// node's own address in each of those.
+func (n *Node) recorded(ctx context.Context, from func(*netmap.NetworkMap) []tailcfg.DNSRecord) ([]netip.Addr, map[netip.Prefix]netip.Addr, error) {
+	if n == nil || n.peerMap == nil {
+		return nil, nil, errors.New("tsnode: a node with no network map")
+	}
+	nm, err := n.peerMap(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
 	if nm == nil || !nm.SelfNode.Valid() {
-		return nil, errors.New("tsnode: no current network map")
+		return nil, nil, errors.New("tsnode: no current network map")
 	}
 	sources := map[netip.Prefix]netip.Addr{}
 	seen := map[netip.Addr]bool{}
@@ -904,7 +923,7 @@ func (n *Node) gateways(ctx context.Context, from func(*netmap.NetworkMap) []tai
 		}
 	}
 	if len(sources) == 0 {
-		return nil, ErrNoAddress
+		return nil, nil, ErrNoAddress
 	}
 	var candidates []netip.Addr
 	for _, record := range from(nm) {
@@ -924,21 +943,5 @@ func (n *Node) gateways(ctx context.Context, from func(*netmap.NetworkMap) []tai
 		candidates = append(candidates, addr)
 	}
 	slices.SortFunc(candidates, netip.Addr.Compare)
-
-	// A newly granted org can reach the head before the config channel.
-	// Bootstrap from the map just as AdoptAddresses does during first join.
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for _, dst := range candidates {
-		org, _ := OrgPrefix(dst)
-		if grant, err := SourceFor(n.grants, dst); err != nil || grant.Address != sources[org] {
-			grants := make([]Grant, 0, len(sources))
-			for _, src := range sources {
-				grants = append(grants, Grant{Address: src})
-			}
-			n.grants = grants
-			break
-		}
-	}
-	return candidates, nil
+	return candidates, sources, nil
 }

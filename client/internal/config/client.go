@@ -137,8 +137,9 @@ type Client struct {
 	// OnUnchanged retries optional local work after a successful unchanged poll.
 	OnUnchanged func()
 
-	// Failover probes other live organizations after a transport failure or
-	// unknown_peer. A successful probe always asks for a complete document.
+	// Failover probes the other gateways that the network names, after a transport
+	// failure or a refusal that another organization's gateway may not share. A
+	// successful probe always asks for a complete document.
 	Failover func(context.Context, error) (*Document, error)
 	// unproven is a node that had applied no document when this was made.
 	unproven bool

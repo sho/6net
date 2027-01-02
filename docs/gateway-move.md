@@ -193,8 +193,8 @@ the configuration that names the new one. No lease is open through it by then:
 each ended when its network was moved.
 
 A device that was off for the whole of the move still names the old gateway
-when it comes back. The client then looks for another gateway in the names
-its network map gives it. Try that on one such device before the old gateway
+when it comes back. The client then asks at the address its network map gives
+for the platform's name, and at no other in the map. Try that on one such device before the old gateway
 is taken away for good.
 
 **7. Revoke the old node.** Until then it keeps its place, its address and its

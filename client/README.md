@@ -3129,10 +3129,12 @@ device left it: a device they are running is not said to have stopped.
 
 The daemon stops and exits 3, which the systemd unit does not restart. It
 learns of a revocation in two ways, and either is enough: the config channel
-answers `401 node_revoked`, or `403 unknown_peer` from every gateway the
-device could reach it through; or the head answers a poll with `404 node not
-found`. An outage or a restart of the head or the gateway is neither, and is
-waited out.
+answers `401 node_revoked`, or `403 unknown_peer` from every gateway that
+[the network names](#another-gateway) for the device; or the head answers a poll
+with `404 node not found`. An outage or a restart of the head or the gateway is
+neither, and is waited out. Nor is `403 unknown_peer` where the network has names
+for the device and none of them can be told to be the gateway's: there may be one
+that was not asked, and the daemon goes on trying the gateway it has.
 
 `6net status` then says `revoked`, and `status.json` has `"state":"revoked"`.
 The identity is kept. Run `sudo 6net leave` to remove it, then join again with
@@ -3689,7 +3691,8 @@ What names the gateway is the network's map, which the device gets when it joins
 for links and public names, are always under the domain that the devices' names are
 under, and are never taken for it. Which organizations the device is in, it tells by
 its own addresses in the same map, so it knows that before any config. Once a config
-has been applied the device goes by that.
+has been applied the device goes by that, and by the map only for
+[another gateway](#another-gateway).
 
 This holds for the daemon, `6net login`, a `6net join` that adds an organization
 while no daemon runs, `join.Run`, `egress.RunRelay`, `egress.RunProxy`,
@@ -3769,6 +3772,25 @@ Roots that the device had beside the gateway's own are gone once the first confi
 has named the ones to keep. An account that could read the state directory before
 this one has had the credential and the keys in it. Only a new enrollment changes
 that.
+
+<a id="another-gateway"></a>
+### Another gateway, when the one in use fails
+
+The daemon looks for another gateway when it cannot reach the one it has, and when
+that one answers that the device has no place in its organization, that the
+organization is closed, or that the device's sign-in there has lapsed. It asks for
+its config at the addresses that the network names as 6net's gateway, in the
+organizations the device is in, and at no other address in the map. What is the
+gateway's is told as it is [before the first config](#the-gateway-before-the-first-config),
+and it is the same whether the device has applied one or not.
+
+So a device that was off while its gateway moved finds the new one, and a device in
+two organizations can get its config through the second. The port and the roots stay
+the ones it has until a config names others.
+
+Where the network names no gateway, the device stays with the one it has. It tries
+that again, waiting longer each time up to a limit, and looks at the map each time it
+fails.
 
 ### When a device has no place in any organization
 
