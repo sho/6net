@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,18 +39,23 @@ func TestARevokedGatewayExitsEnrollRefused(t *testing.T) {
 		by   string // who says it
 		at   string // the request the control plane is holding by then, if it got that far
 		code int
+		// The control plane answers the first poll after the document that it knows
+		// no place at the gateway's address.
+		refused bool
 	}{
-		{"by the head", "head", config.Path, exitcodes.EnrollRefused},
-		{"by the head, while it waits for its certificate", "head", gateway.CertPath, exitcodes.EnrollRefused},
-		{"by the head, before it starts", "head", "", exitcodes.EnrollRefused},
-		{"by the config channel", "config channel", config.Path, exitcodes.EnrollRefused},
-		{"not revoked", "nobody", config.Path, exitcodes.OK},
+		{name: "by the head", by: "head", at: config.Path, code: exitcodes.EnrollRefused},
+		{name: "by the head, after the control plane knew no place at its address", by: "head", at: config.Path, code: exitcodes.EnrollRefused, refused: true},
+		{name: "by the head, while it waits for its certificate", by: "head", at: gateway.CertPath, code: exitcodes.EnrollRefused},
+		{name: "by the head, before it starts", by: "head", code: exitcodes.EnrollRefused},
+		{name: "by the config channel", by: "config channel", at: config.Path, code: exitcodes.EnrollRefused},
+		{name: "not revoked", by: "nobody", at: config.Path, code: exitcodes.OK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 			defer cancel()
 			head := tsnodetest.NewHead(t)
 			held, revoke := make(chan struct{}, 1), make(chan struct{})
+			var refusals atomic.Int32
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				hold := func() {
 					held <- struct{}{}
@@ -74,6 +80,10 @@ func TestARevokedGatewayExitsEnrollRefused(t *testing.T) {
 					json.NewEncoder(w).Encode(selfSigned(t, body.Addresses))
 				case config.Path:
 					if r.URL.Query().Has("since") {
+						if tc.refused && refusals.Add(1) == 1 {
+							http.Error(w, `{"error":"unknown_peer"}`, http.StatusForbidden)
+							return
+						}
 						hold()
 						return
 					}

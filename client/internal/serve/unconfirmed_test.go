@@ -53,11 +53,11 @@ type answeringMachine struct {
 	document config.Document
 	// refuses has it answer every poll that the device has no place behind it.
 	refuses atomic.Bool
+	// revoked has it say that the device was revoked.
+	revoked atomic.Bool
 	// gone is a gateway whose every dial fails at once, for a daemon that has applied a
 	// document. Without it a dial to an address nobody has takes its whole time.
 	gone string
-	// dial, where there is one, is every dial of a daemon, to whatever gateway.
-	dial dialFunc
 
 	opened atomic.Int32
 	mu     sync.Mutex
@@ -108,6 +108,8 @@ func (m *answeringMachine) answer(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == enroll.Path:
 		_ = json.NewEncoder(w).Encode(map[string]string{"node_id": "node-1", "node_credential": "cred"})
+	case r.URL.Path == config.Path && m.revoked.Load():
+		http.Error(w, `{"error":"node_revoked"}`, http.StatusUnauthorized)
 	case r.URL.Path == config.Path && m.refuses.Load():
 		http.Error(w, `{"error":"unknown_peer"}`, http.StatusForbidden)
 	case r.URL.Path == config.Path && !r.URL.Query().Has("since"):
@@ -177,14 +179,11 @@ func starting(t *testing.T, ctx context.Context, m *answeringMachine, with, at, 
 	deps.Join = func(context.Context, enroll.Env, func(context.Context) bool) (Session, error) {
 		return Session{Node: m.node, Addresses: m.own}, nil
 	}
-	if m.gone != "" || m.dial != nil {
+	if m.gone != "" {
 		deps.Attend = func(ctx context.Context, opts Options, a Attendance) error {
 			return runDaemon(ctx, opts, a, deps.Log, func(gateway netip.AddrPort) dialFunc {
 				if gateway.Addr().String() == m.gone {
 					return func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("connection refused") }
-				}
-				if m.dial != nil {
-					return m.dial
 				}
 				return gatewayDial(m.node)(gateway)
 			}, reportTicks{})
@@ -565,6 +564,20 @@ func TestARefusalForWantOfAPlaceIsNeverTheLastWord(t *testing.T) {
 	refused("no name at all")
 }
 
+// Another gateway's word that the device was revoked is the last one: nobody is asked
+// after it, and what the next one would have met does not stand in for it.
+func TestAnotherGatewaysWordThatTheDeviceWasRevokedEndsTheFailover(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	m := answeringOne(t, ctx)
+	m.revoked.Store(true)
+	m.named(t, ctx, machineAt, nobodyAt)
+	doc, err := m.failover(t, ctx, "fd06:6e7:0:1::d", m.gateway.CAPEM, 3, true, errors.New("unreachable"))
+	if code, _ := exitcodes.Of(err); doc != nil || !errors.Is(err, tsnode.ErrNodeRevoked) || code != exitcodes.EnrollRefused {
+		t.Errorf("failover = %v, %v (exit code %d), want that the device was revoked", doc, err, code)
+	}
+}
+
 // The same of the whole daemon. Refused by the one gateway the network names, it goes on,
 // keeps its identity and does not say that it was revoked; and it is live once that
 // gateway knows its place.
@@ -591,48 +604,6 @@ func TestADaemonThatIsRefusedForWantOfAPlaceGoesOn(t *testing.T) {
 	}
 	m.refuses.Store(false)
 	s.shows(t, ctx, "that it is live", live)
-}
-
-// A device that was revoked is refused in the same words, and is told by the head. Its
-// daemon ends with that, whatever its gateway goes on answering.
-func TestADaemonThatIsRefusedEndsOnceTheHeadSaysItWasRevoked(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	defer cancel()
-	head := tsnodetest.NewHead(t)
-	node := head.Up(t, ctx, t.TempDir(), nil)
-	own, err := node.AdoptAddresses(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := &answeringMachine{node: node, own: own}
-	gateway, server := testGateway(t, own[0].Next().String(), 443, m.answer)
-	m.refuses.Store(true)
-	m.dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
-	}
-	s := starting(t, ctx, m, identified, gateway.Address, gateway.CAPEM, 3)
-	for s.times("403 unknown_peer; trying again") < 1 {
-		select {
-		case err := <-s.ended:
-			s.ended <- err
-			t.Fatalf("the daemon ended with %v before the head had said anything", err)
-		case <-ctx.Done():
-			t.Fatal("the daemon was not refused")
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
-	head.Answer(tsnodetest.NodeNotFound)
-	select {
-	case err := <-s.ended:
-		s.ended <- err
-		if code, _ := exitcodes.Of(err); code != exitcodes.EnrollRefused || !errors.Is(err, tsnode.ErrNodeRevoked) {
-			t.Errorf("the daemon ended with %v, want that the device was revoked", err)
-		}
-	case <-ctx.Done():
-		t.Fatal("the daemon did not end")
-	}
-	s.unchanged(t)
-	s.shows(t, ctx, "that it was revoked", func(got reading.Snapshot) bool { return got.State == reading.Revoked })
 }
 
 // A device that has lost its last place has no organization to look for another gateway

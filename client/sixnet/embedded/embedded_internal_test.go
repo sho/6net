@@ -295,7 +295,6 @@ func TestNodeEndsOnceWhenTheHeadNoLongerHoldsIt(t *testing.T) {
 	}
 
 	var polls atomic.Int32
-	refused := make(chan struct{}, 1) // asked again after every refusal
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != config.Path {
 			w.WriteHeader(http.StatusNoContent)
@@ -308,15 +307,6 @@ func TestNodeEndsOnceWhenTheHeadNoLongerHoldsIt(t *testing.T) {
 				Grants:  []tsnode.ConfigGrant{{Org: "acme", Address: addresses[0].String()}},
 			})
 			return
-		}
-		if polls.Load() <= 3 {
-			// About the node's address, and no word that it was revoked.
-			http.Error(w, `{"error":"unknown_peer"}`, http.StatusForbidden)
-			return
-		}
-		select {
-		case refused <- struct{}{}:
-		default:
 		}
 		<-r.Context().Done()
 	}))
@@ -335,13 +325,6 @@ func TestNodeEndsOnceWhenTheHeadNoLongerHoldsIt(t *testing.T) {
 		t.Fatalf("a served node kept the mark of a revocation: %v", err)
 	}
 
-	select {
-	case <-refused:
-	case err := <-n.Ended():
-		t.Fatalf("a gateway that knows no place at its address ended the node: %v", err)
-	case <-ctx.Done():
-		t.Fatal("the node did not ask again after it was refused")
-	}
 	for name, outage := range tsnodetest.Outages() {
 		head.Fails(t, 2, outage)
 		if len(n.Ended()) != 0 {
