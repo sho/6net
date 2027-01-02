@@ -60,6 +60,10 @@ func takeableAs(t *testing.T, err, want error, phrases ...string) {
 			t.Fatalf("CheckTakeable = %v, want %v", err, want)
 		}
 	}
+	// It is this program's own doing exactly where the error says so.
+	if errors.Is(err, state.ErrHeldHere) != (err != nil && strings.Contains(err.Error(), "which is this one")) {
+		t.Errorf("CheckTakeable = %v, and state.ErrHeldHere: %t", err, errors.Is(err, state.ErrHeldHere))
+	}
 	if (err == nil) != (want == nil) {
 		t.Fatalf("CheckTakeable = %v, want %v", err, want)
 	}

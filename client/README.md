@@ -4157,7 +4157,8 @@ case err != nil:
 | The system's lock table, for the directory and its `.lock` | Answer |
 | --- | --- |
 | names nobody, or only processes of the service | `nil` |
-| names another process, with a lock of its own or a shared one, the calling process among them | `state.ErrBusy`, 75 |
+| names another process, with a lock of its own or a shared one | `state.ErrBusy`, 75 |
+| names the calling process | `state.ErrBusy`, 75, and `state.ErrHeldHere` |
 | names anybody, and the service has no process or is not installed | `state.ErrBusy`, 75 |
 | has a lock and names no process for it, or names one that may be the service's | `supervise.ErrTakeableUnknown` |
 | cannot be read, or names somebody while systemd does not answer | `supervise.ErrTakeableUnknown` |

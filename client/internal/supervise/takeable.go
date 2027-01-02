@@ -79,6 +79,7 @@ func (o Options) takeable(ctx context.Context) error {
 		}
 	}
 	var others, unsure []string
+	here := false
 	for _, h := range holders {
 		who := holderNamed(h).String()
 		if h.PID == 0 {
@@ -86,7 +87,7 @@ func (o Options) takeable(ctx context.Context) error {
 			continue
 		}
 		if h.PID == os.Getpid() {
-			others = append(others, who+" which is this one,")
+			others, here = append(others, who+" which is this one,"), true
 			continue
 		}
 		switch its, why := whose(h); {
@@ -98,8 +99,12 @@ func (o Options) takeable(ctx context.Context) error {
 	}
 	switch {
 	case len(others) > 0:
-		return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. The system's lock table names %s as what took a lock on it, and that is not the installed service, so stopping the service need not free it",
-			terminal.Text(dir), state.ErrBusy, strings.Join(others, " and ")))
+		err := fmt.Errorf("supervise: %s: %w. The system's lock table names %s as what took a lock on it, and that is not the installed service, so stopping the service need not free it",
+			terminal.Text(dir), state.ErrBusy, strings.Join(others, " and "))
+		if here {
+			err = fmt.Errorf("%w: %w", err, state.ErrHeldHere)
+		}
+		return exitcodes.Wrap(exitcodes.Temporary, err)
 	case len(unsure) > 0:
 		return unknown(strings.Join(unsure, ", and "))
 	}

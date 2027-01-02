@@ -499,7 +499,7 @@ func PlanInstall(ctx context.Context, opts Options, runner Runner) (InstallPlan,
 //     processes of the service.
 //   - state.ErrBusy, with the exit code exitcodes.Temporary: it names a process that is
 //     none of the service's, which the error names too. A shared lock counts, and so does
-//     one that the calling process has itself. Where the service has no process, or there
+//     one that the calling process has itself, which is state.ErrHeldHere as well. Where the service has no process, or there
 //     is no service, every process is another.
 //   - ErrTakeableUnknown: a lock whose process the table does not name, a process that
 //     may be the service's, a table that cannot be read, or a systemd that does not
