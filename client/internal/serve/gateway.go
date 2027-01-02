@@ -105,6 +105,11 @@ type liveGateway struct {
 	// of them. See learn. Nil is nobody to tell.
 	dropped func(before time.Time)
 
+	// doubt is told of a certificate that the roots do not vouch for, and of
+	// one they do, until this node has applied a document. Nil is a node that
+	// had applied one before.
+	doubt *doubt
+
 	mu sync.Mutex
 	// away is when the gateway was first seen to be gone: a connection could
 	// not be made to it, or one kept to it was no longer there to use. It
@@ -200,6 +205,7 @@ func (g *liveGateway) Do(r *http.Request) (*http.Response, error) {
 	req := r.Clone(ctx)
 	req.URL.Scheme, req.URL.Host, req.Host = ep.base.Scheme, ep.base.Host, ep.base.Host
 	response, err := ep.client.Do(req)
+	g.doubt.heard(err)
 
 	// The poll's own outcome ends no poll. There is one, and it has just been
 	// answered or has failed; what it learnt still stands for the next.
@@ -370,8 +376,14 @@ func (g *liveGateway) update(ctx context.Context, hook Lifecycle, a Attendance, 
 // failover uses the installation's existing port and trust root. A probe has
 // no cursor and cannot redirect reporters until the document is adopted.
 func (g *liveGateway) failover(ctx context.Context, a Attendance, ready bool, currentRevision int64, cause error) (*config.Document, error) {
-	candidates, err := a.Session.Node.GatewayCandidates(ctx)
-	if err != nil {
+	discover := a.Session.Node.GatewayCandidates
+	if !ready && enroll.Unproven(a.Identity) {
+		// No document has been applied, so what each probe is made to, with the
+		// credential, is only what the network names as the platform's gateway.
+		discover = a.Session.Node.NamedGateways
+	}
+	candidates, err := discover(ctx)
+	if err != nil && !errors.Is(err, tsnode.ErrNoAddress) {
 		return nil, fmt.Errorf("discovering gateways: %w", err)
 	}
 	current := g.current.Load().gateway

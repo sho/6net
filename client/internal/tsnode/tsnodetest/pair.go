@@ -24,6 +24,14 @@ import (
 // peer.
 func Pair(t *testing.T, ctx context.Context, first, second netip.Addr) (one, other *tsnode.Node, vanish func()) {
 	t.Helper()
+	one, other, vanish, _ = pair(t, ctx, first, second, nil)
+	return one, other, vanish
+}
+
+// pair is Pair with what the first node's map says of names, and a way to have it
+// say something else.
+func pair(t *testing.T, ctx context.Context, first, second netip.Addr, names *tailcfg.DNSConfig) (one, other *tsnode.Node, vanish func(), rename func(*tailcfg.DNSConfig)) {
+	t.Helper()
 	netns.SetEnabled(false)
 	t.Cleanup(func() { netns.SetEnabled(true) })
 	control := &testcontrol.Server{DERPMap: snapshotDERP(t), AllOnline: true, Logf: logger.Discard}
@@ -64,7 +72,7 @@ func Pair(t *testing.T, ctx context.Context, first, second netip.Addr) (one, oth
 			}
 		}
 	}
-	tell := func(k key.NodePublic, self, peer *tailcfg.Node) {
+	tell := func(k key.NodePublic, self, peer *tailcfg.Node, names *tailcfg.DNSConfig) {
 		t.Helper()
 		response, err := control.MapResponse(&tailcfg.MapRequest{NodeKey: k})
 		if err != nil {
@@ -72,6 +80,7 @@ func Pair(t *testing.T, ctx context.Context, first, second netip.Addr) (one, oth
 		}
 		response.Node, response.Peers = self, []*tailcfg.Node{peer}
 		response.PacketFilter = tailcfg.FilterAllowAll
+		response.DNSConfig = names
 		if !control.AddRawMapResponse(k, response) {
 			t.Fatal("node has no map stream")
 		}
@@ -80,8 +89,8 @@ func Pair(t *testing.T, ctx context.Context, first, second netip.Addr) (one, oth
 	one, oneKey := up("one")
 	other, otherKey := up("other")
 	a, b := known(oneKey, first), known(otherKey, second)
-	tell(oneKey, a, b)
-	tell(otherKey, b, a)
+	tell(oneKey, a, b, names)
+	tell(otherKey, b, a, nil)
 	for node, at := range map[*tsnode.Node]netip.Addr{one: first, other: second} {
 		for {
 			seen, err := node.Status(ctx)
@@ -100,10 +109,13 @@ func Pair(t *testing.T, ctx context.Context, first, second netip.Addr) (one, oth
 	}
 
 	return one, other, func() {
-		t.Helper()
-		// The same peer at the same address, by a key that nobody has.
-		gone := b.Clone()
-		gone.Key, gone.DiscoKey, gone.Endpoints = key.NewNode().Public(), key.NewDisco().Public(), nil
-		tell(oneKey, a, gone)
-	}
+			t.Helper()
+			// The same peer at the same address, by a key that nobody has.
+			gone := b.Clone()
+			gone.Key, gone.DiscoKey, gone.Endpoints = key.NewNode().Public(), key.NewDisco().Public(), nil
+			tell(oneKey, a, gone, names)
+		}, func(names *tailcfg.DNSConfig) {
+			t.Helper()
+			tell(oneKey, a, b, names)
+		}
 }

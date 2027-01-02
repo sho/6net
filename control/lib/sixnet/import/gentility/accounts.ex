@@ -21,6 +21,7 @@ defmodule Sixnet.Import.Gentility.Accounts do
 
   alias Sixnet.Import.Gentility.Scrub
   alias Sixnet.Import.Gentility.Source
+  alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Prefix
 
   @ended ~w(revoked retired)
@@ -72,6 +73,7 @@ defmodule Sixnet.Import.Gentility.Accounts do
         ]),
       problems:
         prefix_problems(source, organizations) ++
+          slug_problems(organizations) ++
           purposes ++ duplicate_problems(subjects) ++ dangling(organizations, subjects)
     }
   end
@@ -301,6 +303,14 @@ defmodule Sixnet.Import.Gentility.Accounts do
 
       {:error, :not_an_org_prefix} ->
         "organization #{Ecto.UUID.load!(org.id)} has a prefix outside 6net's range"
+    end
+  end
+
+  # By id: a slug is not repeated in what the import says.
+  defp slug_problems(organizations) do
+    for %{id: id, slug: slug} <- organizations, not Network.one_label?(slug) do
+      "organization #{Ecto.UUID.load!(id)} has a slug that is not one DNS label: it is empty, " <>
+        "has a dot, or is longer than 63 bytes"
     end
   end
 

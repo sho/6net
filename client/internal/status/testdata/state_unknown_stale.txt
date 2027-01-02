@@ -1,0 +1,7 @@
+6net 0.1.0 (node_capver 1)
+state      a_later_state, as of 12s ago (stale — is the daemon still running?)
+name       cedar.morgan.acme.6net.io
+node       node-1  (relay-1)
+head       https://head.example
+
+this connector does not know the state above, which a later one wrote.

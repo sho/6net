@@ -50,12 +50,17 @@ is a service to deploy. It asks `OVERLAY_PORT`, `OVERLAY_NUM_ACCEPTORS` and
 `OVERLAY_NUM_CONNECTIONS` only where `OVERLAY_ENABLED` is on. Where it refuses
 `DATABASE_URL` it does not print it, because the password is in it.
 
-It refuses one thing more that a start goes on with: an
-`OVERLAY_PLATFORM_HOSTNAME` that is `OVERLAY_BASE_DOMAIN` or a name under it.
-Given those, `bin/migrate` and the service run, each logs one error naming
-both, and `GET /healthz` answers `"settings": "refused"` beside its `status`
-where it otherwise answers `"settings": "ok"`. The values may grow: alarm on
-any but `ok`. The field is for a monitor and gates no release: the status is
+It refuses two things more that a start goes on with:
+
+- an `OVERLAY_PLATFORM_HOSTNAME` that is `OVERLAY_BASE_DOMAIN` or a name under
+  it;
+- an `OVERLAY_ENABLED` that is not `true` or `1`, `false` or `0`, or unset. It is
+  read as off.
+
+Given either, `bin/migrate` and the service run, and each logs one error that
+names the setting. `GET /healthz` answers `"settings": "refused"` beside its
+`status`, where it otherwise answers `"settings": "ok"`. The values may grow:
+alarm on any but `ok`. The field is for a monitor and gates no release: the status is
 200 with either value, so a check that goes by the status passes. Only
 `bin/check_settings` stops a deploy.
 
@@ -93,7 +98,7 @@ Two listeners:
   change stream and a node's config poll are held open for up to 60 seconds,
   so the proxy must allow a response at least 120 seconds.
 - **Node listener**, on `OVERLAY_PORT` (24081) at `OVERLAY_BIND_IP`, when
-  `OVERLAY_ENABLED=true`. Only the network's gateway may reach it. Never
+  `OVERLAY_ENABLED` is `true` or `1`. Only the network's gateway may reach it. Never
   publish it.
 
 Required settings:
@@ -121,7 +126,7 @@ Settings for the pieces it talks to:
 | `OVERLAY_DERP_OPERATIONS_TOKEN` | Lets the service read the one relay's metrics: one token, taken as written. Only while one region is advertised |
 | `OVERLAY_DERP_OPERATIONS_TOKENS` | The same for several relays: `region=token;region=token`. Never set beside the one above. See [relay regions](#relay-regions) |
 | `OVERLAY_GATEWAY_LEASE_URL` | Where the service asks the gateway for a way onto the network |
-| `OVERLAY_BASE_DOMAIN`, `OVERLAY_PUBLIC_RECORDS` | The domain nodes resolve under, and public records mirrored inside it as `name=address,name=address`, each address IPv4 or IPv6. White space around a name or an address is no part of it |
+| `OVERLAY_BASE_DOMAIN`, `OVERLAY_PUBLIC_RECORDS` | The domain nodes resolve under, and public records mirrored inside it as `name=address,name=address`, each address IPv4 or IPv6. White space around a name or an address is no part of it. An empty piece, as after a comma at the end, is ignored, and any other piece without exactly one `=` stops a start. Neither a start nor `bin/check_settings` tries the two sides of it: where an address is none, or a name is neither `OVERLAY_BASE_DOMAIN` nor under it, each render fails |
 | `OVERLAY_PLATFORM_HOSTNAME` | The platform's name (`sixnet.internal`): a DNS record in every node's World, with the gateway's address, and a name in the gateway's certificate. A node dials its gateway's address, and verifies that and not the name. Do not change it once nodes have joined. It must not be `OVERLAY_BASE_DOMAIN` or a name under it, by whole labels: [`bin/check_settings`](#running-a-release) refuses one that is. White space around it is no part of it |
 | `OVERLAY_INGRESS_SECRET_PREVIOUS` | Accepted beside the current secret while it is rotated |
 | `COMPUTER_RUNNERS`, `COMPUTER_RUNNERS_RETIRED` | The runners computers are placed on |
@@ -460,6 +465,38 @@ whose slug has the form, closed ones included, and counts them:
   (`--forward vmrunner@…`) names it by its id. It does not hold up the deploy.
 
 There is no migration.
+
+### A slug that is not one DNS label
+
+A network's slug is one DNS label: not empty, without a dot, 63 bytes at most.
+The names its devices are given, `<label>.<slug>.<base domain>`, rest on that. The
+slug of a new network always is one, and an import refuses an organization whose
+slug is not. A row that is here already keeps the slug it has, and three things
+say so:
+
+- the log, once a minute and at error level while an open network has one:
+  `<n> open networks have a slug that is not one DNS label:` and the first ten
+  ids;
+- [`health`](#the-control-api) of that network, where `slug.status` is
+  `not_one_label`;
+- a report, which has closed networks too. It writes nothing:
+
+      bin/sixnet eval 'Sixnet.Release.slugs_not_one_label_report()'
+
+The same by SQL, which only reads:
+
+```sql
+SELECT id, closed_at IS NOT NULL AS closed
+FROM networks
+WHERE slug = '' OR strpos(slug, '.') > 0 OR octet_length(slug) > 63;
+```
+
+No rows, and `0 networks` in the report, is the answer to hope for. **Where a
+network is listed, report it, and edit nothing in the row by hand:** the slug is
+stored in more places than that one. The network is read, renamed, closed and
+reopened as any other, and its devices are still rendered.
+
+It does not hold up a deploy. There is no migration.
 
 ### A person's device is its owner's where they are a member, at the deploy that first has that rule
 
@@ -2136,7 +2173,7 @@ How a network is doing, under the same path:
 | `GET /map` | The nodes and the connections policy permits |
 | `GET /check?from=&to=&port=` | Whether one node may reach another, and by which path or why not. In a closed network nothing may: between two of its nodes it is `allowed: false` with `reason` `network_closed`, until the network is reopened |
 | `GET /nodes/:node_id/world?revision=` | The documents the head and the node were last given, or an earlier revision. The tenant's own nodes, and only under a network the node has a place in now: 404 `not_found`, as `GET /nodes/:node_id` is, once the tenant has let the node go or the node's place in this network has ended |
-| `GET /health` | Whether the head answers and is keeping up, which nodes need attention, and whether the network has its gateway |
+| `GET /health` | Whether the head answers and is keeping up, which nodes need attention, whether the network has its gateway, and whether its slug is one DNS label |
 | `GET /traffic?machine=&peer=&window=&top=` | Bytes for a node, or between two, over `15m`, `1h`, `24h`, `7d` or `30d`. `top` is 1 to 50 |
 | `GET /traffic/live` | [The same as it is measured](#live-traffic), until the caller leaves |
 | `GET /timeline?limit=&before=&node_id=` | What was done in the network and by whom, newest first: `events`, 50 of them or `limit`, up to 200. For the next page send the last one's `at` as `before`, which leaves out any other event of that same instant. `node_id` is a node the tenant has, or had, in this network, and letting one go is `revoked` whether or not another tenant still has it. Of what happens to the device itself, and not in any network, this one tells [what was while it had a place here](#what-the-timeline-tells-of-a-device). An event's `subject` is a `kind`, an `id`, and the `node_id` and `name` of the device it is about, as the tenant calls that device now: for a path, the device it leads to. An enrolment no device has joined with has a null `node_id`, and a label for a `name`: a person's has the one it was made with, and a machine's or a runtime's has the label the machine or runtime has now, also once it has been removed. The exit and the policy have a null `node_id` and the network's name |
@@ -2163,6 +2200,10 @@ four words:
 `approved` is the same question a render asks, so a network whose nodes wait
 for a gateway never says it. The list may grow: read a word that is not here
 as "not `approved`". Nothing in `gateway` names a node.
+
+It answers `slug`, an object with one key, `status`: `ok`, or `not_one_label`
+where the network's slug is [not one DNS label](#a-slug-that-is-not-one-dns-label).
+Read any word but `ok` as not ok.
 
 `world` is read under a network the node has a place in now. A device whose
 person is in two networks and leaves one (`DELETE /members/:person_id`) stays

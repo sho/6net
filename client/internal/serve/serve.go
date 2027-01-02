@@ -182,12 +182,13 @@ type Deps struct {
 // Run is `connector serve`: one node, held on the overlay until ctx ends.
 //
 // It returns nil on a clean stop — a supervisor's SIGTERM, cancelling ctx,
-// whether the node attends, waits for a place, or is still joining — and
-// otherwise the error the caller turns into an exit code with exitcodes.Of. A
-// too-old capver comes back from Attend as a fatal error and is returned as
-// one: there is no fail-static mode, because the config channel is what carries
-// revocations and allowlists, and a node that kept serving while its lifeline
-// was being refused would be a node nobody could revoke.
+// whether the node attends, waits for a place or for the network to name its
+// gateway, or is still joining — and otherwise the error the caller turns into
+// an exit code with exitcodes.Of. A too-old capver comes back from Attend as a
+// fatal error and is returned as one: there is no fail-static mode, because the
+// config channel is what carries revocations and allowlists, and a node that
+// kept serving while its lifeline was being refused would be a node nobody could
+// revoke.
 //
 // A revoked device ends with tsnode.ErrNodeRevoked as exitcodes.EnrollRefused,
 // whether the head or the config channel said so, and status.json says it too.
@@ -223,9 +224,9 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	waiting := &placeless{run: ctx, store: store, opts: opts, logf: logf, every: deps.NoPlaceLook}
 	// Only a device that has its identity waits. A first start has an
 	// enrollment to spend, whose key lasts ten minutes and whose nonce an
-	// hour, and nothing written down that `status` could show a wait by: given
-	// no address it ends, as it always has, and is started again while the
-	// enrollment lasts.
+	// hour, and `status` has no word for a device with no place that has no
+	// identity either: given no address it ends, as it always has, and is
+	// started again while the enrollment lasts.
 	noAddress := waiting.look
 	if spend {
 		noAddress = nil
@@ -295,10 +296,13 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	// node was revoked, so the head's own answer has to end the session too.
 	ctx, stop := session.Node.UntilRevoked(ctx)
 	defer stop()
+	// What follows may wait for the network to name the gateway before it sends
+	// it anything (enroll.ConfirmGateway), and then the status says so.
+	ctx = enroll.WithGatewayWait(ctx, enroll.GatewayWait{Say: logf, Enrollments: opts.Enrollments, Passed: anothers})
 
 	if spend {
 		if identity, err = deps.Exchange(ctx, env, store, session); err != nil {
-			if lost := enroll.LostIngress(ctx); lost != nil {
+			if lost := enroll.LostIngress(ctx, err); lost != nil {
 				return lost
 			}
 			if revoked := enroll.Revoked(ctx, err); revoked != nil {
@@ -312,6 +316,11 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 			return err
 		}
 		logf("exchanged: node %s", identity.NodeID)
+		// The gateway that answered, which the network may have named at another
+		// address than the enrollment did.
+		if at, err := netip.ParseAddr(identity.GatewayAddr); err == nil {
+			env.GatewayAddr = netip.AddrPortFrom(at, uint16(identity.GatewayPort))
+		}
 
 		// The moment there is an identity, and not before: node.json now holds
 		// everything a rejoin needs, and what is left in enrollment.json is an
@@ -333,7 +342,7 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	err = deps.Attend(ctx, opts, Attendance{
 		Env: env, Store: store, Identity: identity, Session: session,
 	})
-	if lost := enroll.LostIngress(ctx); lost != nil {
+	if lost := enroll.LostIngress(ctx, err); lost != nil {
 		return lost
 	}
 	// Attend has drained its heartbeats, so none can write over the mark. The

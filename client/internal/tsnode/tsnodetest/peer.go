@@ -39,7 +39,8 @@ func PeerNodeWithKey(t *testing.T, ctx context.Context) (*tsnode.Node, string, s
 	return peerNode(t, ctx, nil, nil)
 }
 
-// GatewayNode delivers a live self address set and gateway DNS records.
+// GatewayNode delivers a live self address set and gateway DNS records, by the
+// platform's name.
 func GatewayNode(t *testing.T, ctx context.Context, addresses, gateways []string) *tsnode.Node {
 	t.Helper()
 	node, _, _, _ := peerNode(t, ctx, addresses, gateways)
@@ -88,10 +89,7 @@ func ruledNode(t *testing.T, ctx context.Context, addresses, gateways []string) 
 			response.Node.Addresses = append(response.Node.Addresses, netip.PrefixFrom(netip.MustParseAddr(addr), 128))
 		}
 		response.Node.AllowedIPs = response.Node.Addresses
-		response.DNSConfig = &tailcfg.DNSConfig{}
-		for _, addr := range gateways {
-			response.DNSConfig.ExtraRecords = append(response.DNSConfig.ExtraRecords, tailcfg.DNSRecord{Name: "control.example", Value: addr})
-		}
+		response.DNSConfig = names(gateways)
 	}
 	address := netip.MustParseAddr("fd06:6e7:0:1::b")
 	endpoint := netip.MustParseAddrPort("127.0.0.1:54321")

@@ -38,6 +38,14 @@ defmodule Sixnet.Overlay.ReconcileWorker do
   Queued with the rest, each of those passes put the network in front of a
   render another organization's fact had just queued.
 
+  ## It says which networks have a slug that is not one label
+
+  A pass ends by asking for the open networks whose slug is not one DNS label
+  (`Sixnet.Overlay.Network.slug_not_one_label/0`). While there is one it writes
+  a line at error level, with their count and the first ids, and never a slug.
+  Here and not in a render, because a network whose devices are quiet has no
+  render. It changes nothing: their nodes are rendered as any other's.
+
   ## A pass is bounded
 
   Each of the two answers at most `:reconcile_batch` nodes (500 by
@@ -50,6 +58,10 @@ defmodule Sixnet.Overlay.ReconcileWorker do
   Nothing is lost by the cap. A node the pass did not reach is still stale on
   the next one, and the order is stable, so the batch is a prefix that advances
   rather than a sample that reshuffles.
+
+  The question about slugs has no such cap. It reads the ids of the open
+  networks whose slug is not one label, which in a sound installation is none,
+  by a scan of `networks`.
 
   ## The discard ceiling
 
@@ -74,7 +86,10 @@ defmodule Sixnet.Overlay.ReconcileWorker do
 
   import Ecto.Query
 
+  require Logger
+
   alias Sixnet.Overlay.ComputerNodes
+  alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Overlay.Renders
   alias Sixnet.Repo
@@ -84,11 +99,16 @@ defmodule Sixnet.Overlay.ReconcileWorker do
   # How long a discarded render holds its node back. See the moduledoc.
   @discard_ceiling_seconds 3_600
 
+  # How many networks the line about slugs names. The report names them all.
+  @named_networks 10
+
   @doc """
   Queues the renders the ledgers say are owed, and reports what it found.
 
-  Always `:ok` once the enqueue succeeds — a pass that finds nothing stale is
-  not a failure, and neither is one that skips every node it found. What
+  `:ok` once the enqueue and the question about slugs succeed — a pass that
+  finds nothing stale is not a failure, and neither is one that skips every
+  node it found. Where the question fails, the renders are queued and the job
+  is tried again, which joins the renders still waiting. What
   happened is the `#{inspect(@telemetry)}` telemetry event: `stale` is what was
   found owed, `skipped` how many of those are behind the discard
   ceiling, and `enqueued` the rest. The metadata carries `skipped_node_ids` —
@@ -123,6 +143,30 @@ defmodule Sixnet.Overlay.ReconcileWorker do
       # stuck nodes report the same list.
       %{skipped_node_ids: Enum.filter(stale, &MapSet.member?(skipped, &1))}
     )
+
+    say_slugs_not_one_label()
+  end
+
+  # Last, so that the renders are queued whatever comes of it.
+  defp say_slugs_not_one_label do
+    ids =
+      Network.slug_not_one_label()
+      |> Network.open()
+      |> order_by([n], n.id)
+      |> select([n], n.id)
+      |> Repo.all()
+
+    if ids != [] do
+      {named, more} = Enum.split(ids, @named_networks)
+
+      Logger.error(
+        "#{length(ids)} open networks have a slug that is not one DNS label: " <>
+          Enum.join(named, ", ") <>
+          if(more == [], do: "", else: " and #{length(more)} more") <>
+          ". Sixnet.Release.slugs_not_one_label_report() lists them, and " <>
+          "control/README.md says what to do"
+      )
+    end
 
     :ok
   end

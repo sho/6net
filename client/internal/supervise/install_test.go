@@ -1531,7 +1531,7 @@ func TestUninstallOnLinuxDisablesTheService(t *testing.T) {
 	if err := Uninstall(context.Background(), opts, runner); err != nil {
 		t.Fatalf("Uninstall: %v", err)
 	}
-	runner.wants(t, "systemctl disable --now 6net-connector", "systemctl daemon-reload")
+	runner.wants(t, "systemctl stop 6net-connector", "systemctl disable 6net-connector", "systemctl daemon-reload")
 
 	unit := filepath.Join(opts.Root, "etc", "systemd", "system", "6net-connector.service")
 	if _, err := os.Stat(unit); !os.IsNotExist(err) {
@@ -1575,7 +1575,7 @@ func TestUninstallOnLinuxHasSystemdForgetTheUnit(t *testing.T) {
 		if err := Uninstall(context.Background(), opts, runner); err != nil {
 			t.Fatalf("Uninstall: %v", err)
 		}
-		if !there["systemctl disable --now 6net-connector"] {
+		if !there["systemctl stop 6net-connector"] || !there["systemctl disable 6net-connector"] {
 			t.Error("the unit was removed before the service was stopped")
 		}
 		if gone, ran := there["systemctl daemon-reload"]; !ran || gone {
@@ -1615,9 +1615,9 @@ func TestUninstallOnLinuxHasSystemdForgetTheUnit(t *testing.T) {
 			// caller reads in a StopError is that a daemon may still run.
 			t.Fatalf("Uninstall = %v, want a StopError for the one stop", err)
 		}
-		runner.wants(t, "systemctl disable --now 6net-connector", "systemctl daemon-reload")
-		if got := strings.Count(out.String(), "note: "); got != 2 {
-			t.Errorf("%d notes, want one for the stop and one for the reload:\n%s", got, out.String())
+		runner.wants(t, "systemctl stop 6net-connector", "systemctl disable 6net-connector", "systemctl daemon-reload")
+		if got := strings.Count(out.String(), "note: "); got != 3 {
+			t.Errorf("%d notes, want one each for the stop, the disable and the reload:\n%s", got, out.String())
 		}
 	})
 

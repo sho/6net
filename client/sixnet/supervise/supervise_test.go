@@ -148,18 +148,17 @@ func TestUnitInstalledAndUninstallStopError(t *testing.T) {
 	}
 
 	// No unit: no service is installed, nothing is stopped by its name, and
-	// that is no failure. (Until the fourth review of the leave change this
-	// ran `disable --now` and returned a StopError when it failed.)
+	// that is no failure.
 	r := &fakeRunner{
 		failCalls: map[string]error{
-			"systemctl disable --now gentility-connector": errors.New("not running"),
+			"systemctl stop gentility-connector": errors.New("not running"),
 		},
 	}
 	if err := supervise.Uninstall(t.Context(), opts, r); err != nil {
 		t.Fatalf("Uninstall with no unit: %v", err)
 	}
 	for _, argv := range r.ran {
-		if slices.Contains(argv, "--now") {
+		if slices.Contains(argv, "stop") || slices.Contains(argv, "disable") {
 			t.Fatalf("Uninstall with no unit ran %v", argv)
 		}
 	}
@@ -176,6 +175,27 @@ func TestUnitInstalledAndUninstallStopError(t *testing.T) {
 	var stop *supervise.StopError
 	if !errors.As(err, &stop) {
 		t.Fatalf("expected *supervise.StopError, got %v", err)
+	}
+
+	// A link to another unit: not this service's to stop. A program tells it with
+	// errors.As alone, and by a field whether systemd said whose the name is.
+	for id, unconfirmed := range map[string]bool{"Id=another.service\n": false, "MainPID=0\nActiveState=inactive\n": true} {
+		if err := os.WriteFile(filepath.Join(filepath.Dir(unit), "another.service"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("another.service", unit); err != nil {
+			t.Fatal(err)
+		}
+		opts.Show = func(string, []string) (string, error) { return id, nil }
+		r := &fakeRunner{}
+		err := supervise.Uninstall(t.Context(), opts, r)
+		var other *supervise.OtherUnitError
+		if !errors.As(err, &other) || errors.As(err, &stop) || other.Unit != "another.service" || other.Unconfirmed != unconfirmed {
+			t.Errorf("Uninstall = %#v, want an OtherUnitError for another.service, unconfirmed: %t", err, unconfirmed)
+		}
+		if len(r.ran) != 1 || !slices.Equal(r.ran[0], []string{"systemctl", "daemon-reload"}) {
+			t.Errorf("Uninstall ran %v", r.ran)
+		}
 	}
 }
 

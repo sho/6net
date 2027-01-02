@@ -766,6 +766,18 @@ func TestAwaitHealthyWantsTheSameDaemonToStayUp(t *testing.T) {
 	if err := run(t, waits); err != nil {
 		t.Errorf("a daemon that waits for a place: %v", err)
 	}
+	// So does one that waits for the network to name its gateway, or that will
+	// not trust the one named.
+	for _, reason := range []string{"", state.GatewayUntrustedCertificate} {
+		unconfirmed := func(d *daemon, _ int) {
+			if err := d.store.SaveStatus(state.Status{WrittenAt: time.Now(), Revision: state.NoRevision, Connector: "0.4.0", State: state.StateGatewayUnconfirmed, GatewayReason: reason}); err != nil {
+				t.Error(err)
+			}
+		}
+		if err := run(t, unconfirmed); err != nil {
+			t.Errorf("a daemon whose gateway is not confirmed (%q): %v", reason, err)
+		}
+	}
 	// A device that was revoked has no daemon that goes on: the mark is the
 	// last thing one wrote before it ended.
 	revoked := func(d *daemon, _ int) {

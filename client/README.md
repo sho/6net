@@ -1257,8 +1257,8 @@ same.) It says that
 systemd runs a service of that name with no unit file, that nothing was
 written, and to stop it (`systemctl stop 6net-connector.service`, as root)
 and run install again. Nothing here stops that daemon for the person: no
-file says which directory it is on, and `systemctl disable --now` would stop
-it by its name on systemd 239 and 257, whichever directory that is. So none
+file says which directory it is on, and `systemctl stop` would stop
+it by its name, whichever directory that is. So none
 of `leave`, `logout` and `uninstall` is refused for what a run that stopped
 part of the way through removing the service left behind, none of them stops
 a daemon it cannot tie to a directory, and `leave` and `logout` run again go
@@ -1266,7 +1266,7 @@ on to the device.
 
 `6net uninstall` run where there is no unit file, as after an `uninstall`
 or after a `leave` that removed the service, has nothing to stop and stops
-nothing: it never runs `systemctl disable --now` without a unit file. It
+nothing: it stops no service by its name without a unit file. It
 says `no service is installed, so nothing was stopped` and ends with status
 0. (A client before this one ran the `disable --now` all the same and ended
 with `the supervisor did not stop the daemon` and status 1.) Two things can
@@ -1361,7 +1361,7 @@ report, it does not report here either: it restores what it can and says
 nothing of a resolver command that failed, as at the daemon's start.
 
 The cleanup, and what `leave` and `logout` do with the state directory, come
-after the daemon and not beside it. systemd's `disable --now` returns with the
+after the daemon and not beside it. `systemctl stop` returns with the
 daemon gone. launchd's `bootout` returns while it is on its way out, so on macOS
 the three commands then ask launchd until it has let go of the label, for up to
 30 seconds, which is longer than the plist gives the daemon to stop, and say that
@@ -2940,13 +2940,16 @@ words:
 | `joined` | An identity, and no status from a daemon. |
 | `live` | The daemon wrote a status. `stale` is `true` once that is 90 seconds old. |
 | `no_place` | The daemon is running and the device has no place in any organization. It goes `stale` as `live` does. |
+| `gateway_unconfirmed` | A program has joined the network, is running, and has sent 6net nothing yet: [the gateway is not confirmed](#the-gateway-before-the-first-config). It goes `stale` as `live` does. A machine with no identity can have it. |
 | `stopped` | The daemon ended, and said so as it did. `stopped` is why. Never `stale`. |
 | `revoked` | The daemon learned that the device was revoked, and ended. Never `stale`. |
 | `unreadable` | An identity this account may not open, and no status it can read. |
 
-A program that reads `state` must treat a value it does not know as a daemon
-that is not running normally. A later client can add one, as this one adds
-`stopped`.
+A program that reads `state`, here or in `status.json`, takes a value it does
+not know for a daemon that is running and is not usable yet, and never for
+`live`. A later client can add one. `6net status` does the same: it prints such a
+value as it is written, says that the daemon is running and the device is not
+usable yet, and ends with 0.
 
 <a id="a-daemon-that-takes-no-enrollments"></a>
 **A daemon that takes no enrollments says so.** While it runs, `status.json` and
@@ -3652,6 +3655,113 @@ addresses. `6net login` on the device brings it back as it was.
 A device joined with `6net join`, a server's or a gateway's, has no sign-in
 and none of this applies to it.
 
+<a id="the-gateway-before-the-first-config"></a>
+### The gateway, before the first config
+
+A device gets its config from 6net's gateway, and the config says where the
+gateway is and which roots vouch for it. Before the first one, the device has only
+the address and roots that its enrollment gave, or that `node.json` has from it.
+Until it has applied a config it therefore sends nothing, neither the enrollment
+nor its credential, to an address that the network does not name as 6net's
+gateway:
+
+- The network names the address it was given: it uses that.
+- The network names the gateway only at other addresses, in organizations the
+  device is in: it uses one of those, and one in the organization of the address
+  it was given if there is one. It says so in the log. The port and the roots stay
+  the ones it was given, and the certificate has to be one they vouch for.
+  `node.json` keeps the address it had until the first config, unless the gateway in
+  use fails the daemon before that and another that the network names answers it:
+  it then has that one's.
+- The network names none: it waits, looks at what the network says every few
+  seconds, and goes on by itself. It never falls back on the address it was given.
+
+What names the gateway is the network's map, which the device gets when it joins.
+6net's own record in it has the platform's name. The records that members make,
+for links and public names, are always under the domain that the devices' names are
+under, and are never taken for it. Which organizations the device is in, it tells by
+its own addresses in the same map, so it knows that before any config. Once a config
+has been applied the device goes by that.
+
+This holds for the daemon, `6net login`, a `6net join` that adds an organization
+while no daemon runs, `join.Run`, `egress.RunRelay`, `egress.RunProxy`,
+`embedded.Join` and `embedded.Rejoin`. `6net-gateway` is a gateway itself and is not
+part of it. Nor is a connector built for development that is given a loopback
+address, with no network in between. A release refuses such an address, so nothing
+given to a release skips the check.
+
+**What ends the wait** is the first of these:
+
+- The network names the gateway.
+- The program is told to stop, or its context ends.
+- The device is revoked, or an overlay ingress filter that it requires is lost.
+- What it was given to enroll with runs out, where the time is known. It then ends
+  with exit code 4, and the machine has to be enrolled again. The map is looked at
+  before the time is, and a wait that begins with the time past goes on for five
+  seconds: a gateway that is named as it begins, or within those, is used whatever
+  this machine's clock says. A device that has its identity has nothing that runs
+  out, and a time that is still set for it means nothing.
+
+| Who waits | How it ends without a gateway |
+|---|---|
+| The daemon, with an enrollment | 4 as the enrollment runs out, 0 on a stop. |
+| The daemon, with an identity | 0 on a stop. It waits for as long as it takes. |
+| `6net login`, `6net join` with no daemon running | 4 as the enrollment runs out. An interrupt ends it with an error. Nothing was added and the enrollment is not spent. |
+| `join.Run`, `egress.RunRelay`, `egress.RunProxy` | The error of their context. 4 as the enrollment runs out, where `Env.ExpiresAt` or `OVERLAY_EXPIRES_AT` says when that is. |
+| `embedded.Join`, `embedded.Rejoin` | The error of their context, or after `ReadyTimeout`. `embedded.Join` with 4 as the enrollment runs out. |
+
+Wherever the wait ends with an error, that is `sixnet.ErrGatewayUnconfirmed` to
+`errors.Is`, and the context's error too where that ended it.
+
+`Env.ExpiresAt` is about this wait alone. Whether a daemon that starts has an
+enrollment that is still good is asked before it joins.
+
+`6net login` and `6net join` print the sentence below as the wait begins, and go on
+by themselves when it is over. On a new machine that is a moment in which the
+network does not have the gateway's name yet.
+
+**What is written down.** While a program waits, the log says once, and
+`6net status` says,
+
+    waiting for the network to name its gateway; nothing has been sent to the one written here
+
+and `status.json` has `"state":"gateway_unconfirmed"`. It is there for a machine
+that has an enrollment and no identity as well, where nothing else writes that
+file, and anyone who may read `status.json` can read it. In it:
+
+- `written_at`, `state`, `connector` and `revision`, which is -1, are always there.
+  `enrollments` and `update` are there where they have something to say, and
+  `gateway_reason` as below. There is no name, address, organization, service or
+  peer.
+- The file is written again at least every 30 seconds for as long as the program
+  waits. It is stale once `written_at` is 90 seconds old. Both go by the wall clock.
+- When the wait ends the file is what it was before, or is gone if there was none. A
+  program that is killed leaves the word there, and it goes stale.
+
+A device that the network gives no address in the meantime is `no_place`, as
+[below](#when-a-device-has-no-place-in-any-organization). Exit codes and restarts
+are as for that state: `6net status` ends with 0, and an update that restarts a
+daemon into this wait is kept.
+
+**A gateway the device was not told to trust.** Where the network names the gateway
+and its certificate is not one that the roots the device was given vouch for, the
+log and `6net status` say
+
+    the gateway's certificate is not one this machine was told to trust: enroll this machine again
+
+and `gateway_reason`, beside the same `state`, is `untrusted_certificate`. Nothing is
+sent to it. The daemon goes on trying and `node.json` stays as it is, but trying does
+not mend it: the machine has to be enrolled again. The word goes at the first answer
+that is verified. Without a `gateway_reason` the wait is the one above, and ends by
+itself. A later client can add a reason, and a program that does not know one takes
+it for another that does not end by itself. A daemon that has only an enrollment
+ends with the sentence as its error, and its enrollment is not spent.
+
+Roots that the device had beside the gateway's own are gone once the first config
+has named the ones to keep. An account that could read the state directory before
+this one has had the credential and the keys in it. Only a new enrollment changes
+that.
+
 ### When a device has no place in any organization
 
 A device is given no overlay address while it has no place in any
@@ -4266,7 +4376,40 @@ writing it.
 
 `6net uninstall`, `leave` and `logout` read the file without waiting for a pipe. On macOS
 they read it through a link, and the uninstall removes the link and not what it leads to.
-On Linux they refuse a link.
+On Linux they refuse a link, but for one that leads nowhere: the uninstall removes that
+one where no process of the service runs.
+
+`supervise.Uninstall`, as a program calls it, accepts a link, and never removes or changes
+what it leads to. On Linux it asks systemd first what unit it has by the service's name.
+Where that is another unit, or the answer does not tell this service from another, nothing
+is stopped or disabled by the name. What is at the unit's path is removed, systemd reads its
+units again, and the error is a `*supervise.OtherUnitError` that names the other unit. A
+daemon of the service may then be left running, and the error names the process that holds
+the state directory where the system's lock table does. Otherwise it goes by the path:
+
+| At the unit's path | The uninstall |
+| --- | --- |
+| a regular file, a link to a file kept elsewhere, or a link that leads nowhere | stops the service, disables it, removes the path, and has systemd read its units again |
+| a directory | does the same; one that is not empty cannot be removed, and the error says so once the service is stopped and disabled |
+| a link to a file kept elsewhere that has the name of an installed unit | does the same, and runs no `systemctl disable`, which would be one of that unit too; the link that enabled the service is removed from `multi-user.target.wants`, and one made for another target is not |
+| a link to another unit | removes the link and has systemd read its units again; the other unit is neither stopped nor disabled, and the error is a `*supervise.OtherUnitError` that names it |
+| a link to another unit, where systemd still has the service under its own name | stops the service, removes the link, and has systemd read its units again; the other unit is left as it is |
+| a file that is itself a mount point | is refused, with nothing stopped and nothing removed: the file cannot be removed. The error matches `EBUSY`. Where `/proc` cannot be read, or the mount was made on the file by another path to its directory (a bind mount of it), it is not found, and the removal fails once the service is stopped and disabled |
+| a link that cannot be followed | is refused, with nothing stopped and nothing removed |
+
+A stop that is refused is a `*supervise.StopError`, and the path is removed all the same.
+Where the removal fails too, the error is the removal's and matches `*supervise.StopError` as
+well.
+
+A link leads to another unit when the file has another name and is in a directory systemd
+loads units from, or when a link on the way there is: the other unit may itself be a link
+to a file kept elsewhere. Where systemd does not say whose the name is, or does not run, the
+link is taken for another unit's, and the error says so (`Unconfirmed`).
+
+A daemon that was running when systemd read the name as another unit's is one that systemd
+may know no longer, and then no `systemctl` command stops it, or may count as the other
+unit's, and then a stop of that unit stops it too. The error's text says whether the
+service's file was a link to the other unit, or only systemd had the name as that one's.
 
 On NixOS the units in `/etc/systemd/system` are links into the store, which is read-only.
 An install there is refused, with nothing written and nothing stopped: the service has to
