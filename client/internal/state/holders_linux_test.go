@@ -131,7 +131,7 @@ func TestLockedBySaysWhatIsKnownOfEach(t *testing.T) {
 	procDir = t.TempDir()
 	for pid, uids := range map[string]string{"21": "998\t0\t0\t0", "22": "0\t0\t0\t0"} {
 		must(t, os.Mkdir(filepath.Join(procDir, pid), 0o755))
-		must(t, os.WriteFile(filepath.Join(procDir, pid, "comm"), []byte("a\x1bb\n"), 0o644))
+		must(t, os.WriteFile(filepath.Join(procDir, pid, "comm"), []byte("a\x1bb\u202e\n"), 0o644))
 		must(t, os.WriteFile(filepath.Join(procDir, pid, "status"), []byte("Name:\ta\nUid:\t"+uids+"\nGid:\t5\t5\t5\t5\n"), 0o644))
 	}
 	procLocks = filepath.Join(t.TempDir(), "locks")
@@ -144,8 +144,8 @@ func TestLockedBySaysWhatIsKnownOfEach(t *testing.T) {
 		"5: -> FLOCK  ADVISORY  WRITE 25 " + place(dir) + " 0 EOF",
 	}, "\n")+"\n"), 0o644))
 	want := []LockHolder{
-		{PID: 21, Command: "a\uFFFDb", UID: 998, Directory: true},
-		{PID: 22, Command: "a\uFFFDb"},
+		{PID: 21, Command: "a\uFFFDb\uFFFD", UID: 998, Directory: true},
+		{PID: 22, Command: "a\uFFFDb\uFFFD"},
 		{PID: 23, UID: -1, Ended: true, Directory: true},
 	}
 	if got, err := LockedBy(dir); err != nil || !slices.Equal(got, want) {

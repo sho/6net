@@ -49,19 +49,19 @@ type KeptOutHolder struct {
 	// UID is the account that runs it, and -1 where that is not known.
 	UID int
 	// Command is its name, and "" where that is not known. A process names itself:
-	// what a terminal would act on is taken out of it here.
+	// control and format characters are replaced in it here.
 	Command string
 }
 
 // holderNamed is h as it is said, and as an application has it.
 func holderNamed(h state.LockHolder) KeptOutHolder {
-	return KeptOutHolder{PID: h.PID, Ended: h.Ended, UID: h.UID, Command: terminal.Text(h.Command)}
+	return KeptOutHolder{PID: h.PID, Ended: h.Ended, UID: h.UID, Command: terminal.Name(h.Command)}
 }
 
 func (h KeptOutHolder) String() string {
 	who := fmt.Sprintf("process %d", h.PID)
 	if h.Command != "" {
-		who += " (" + terminal.Text(h.Command) + ")"
+		who += " (" + terminal.Name(h.Command) + ")"
 	}
 	switch {
 	case h.Ended:

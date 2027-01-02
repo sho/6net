@@ -67,8 +67,14 @@ func TestTheRefusalOfAHeldDirectoryIsReadFromTheLockTable(t *testing.T) {
 	defer release()
 	name, err := os.ReadFile("/proc/self/comm")
 	must(t, err)
+	// The account the system gives for a process is its main thread's, which another
+	// test may have given another account (asUser).
+	status, err := os.ReadFile("/proc/self/status")
+	must(t, err)
+	_, uids, _ := strings.Cut(string(status), "\nUid:\t")
+	uid, _, _ := strings.Cut(uids, "\t")
 	err = Install(t.Context(), opts, &stepped{fakeRunner: &fakeRunner{}})
-	says(t, err, fmt.Sprintf("names process %d (%s), of uid %d, as what took its lock. ", os.Getpid(), strings.TrimSpace(string(name)), os.Getuid()))
+	says(t, err, fmt.Sprintf("names process %d (%s), of uid %s, as what took its lock. ", os.Getpid(), strings.TrimSpace(string(name)), uid))
 }
 
 // restarts is how often systemd has started the service again.

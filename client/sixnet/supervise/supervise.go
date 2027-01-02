@@ -271,8 +271,8 @@ type (
 	KeptOutError = internal.KeptOutError
 	// KeptOutHolder is one process a KeptOutError names: the one that took the lock.
 	// Where that has ended (Ended), another has what it opened, and the lock with it.
-	// UID is -1 and Command "" where they are not known. A process names itself: what
-	// a terminal would act on is taken out of Command.
+	// UID is -1 and Command "" where they are not known. A process names itself:
+	// control and format characters are replaced in Command.
 	KeptOutHolder = internal.KeptOutHolder
 	// Starting is what Options.BeforeStart is told of the install that calls
 	// it.

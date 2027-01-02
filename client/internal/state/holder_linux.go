@@ -149,10 +149,10 @@ func taker(pid int) LockHolder {
 		}
 	}
 	// The name is the process's own word for itself, and any account can give a
-	// process any name: the terminal's controls are taken out of it here, before it
-	// is anybody's to print.
+	// process any name: what would change the text around it is taken out of it here,
+	// before it is anybody's to print.
 	name, _ := os.ReadFile(filepath.Join(of, "comm"))
-	h.Command = terminal.Text(strings.TrimSpace(string(name)))
+	h.Command = terminal.Name(strings.TrimSpace(string(name)))
 	return h
 }
 

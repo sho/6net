@@ -81,6 +81,8 @@ func TestAnInstallWhoseDaemonIsKeptOutSaysSo(t *testing.T) {
 	ended.Ended, ended.UID, ended.Command = true, -1, ""
 	colored := on(20)
 	colored.Command = "a\x1b[2Jb"
+	turned := on(20)
+	turned.Command = "a\u202eb\u200bc"
 	always := func(all ...state.LockHolder) func(int) ([]state.LockHolder, error) {
 		return func(int) ([]state.LockHolder, error) { return all, nil }
 	}
@@ -101,6 +103,7 @@ func TestAnInstallWhoseDaemonIsKeptOutSaysSo(t *testing.T) {
 		"two that share it":                      {look: always(on(20), on(21)), want: append(held(20), held(21)...)},
 		"one that has ended":                     {look: always(ended), want: []KeptOutHolder{{PID: 40, Ended: true, UID: -1}}},
 		"one with a name a terminal acts on":     {look: always(colored), want: []KeptOutHolder{{PID: 20, UID: 998, Command: "a\uFFFD[2Jb"}}},
+		"one with a name that turns the text":    {look: always(turned), want: []KeptOutHolder{{PID: 20, UID: 998, Command: "a\uFFFDb\uFFFDc"}}},
 		"the daemon":                             {look: always(on(10)), looks: 1},
 		"a process in a group inside":            {look: always(on(11)), looks: 1},
 		"a child of the daemon in another group": {look: always(on(12)), looks: 1},
@@ -174,17 +177,22 @@ func TestAnInstallWhoseDaemonIsKeptOutSaysSo(t *testing.T) {
 // An install that is called off while it looks has done all there is to do.
 func TestAnInstallCalledOffWhileItLooksIsDone(t *testing.T) {
 	shortly(t)
-	startWait = time.Hour
+	startWait = 2 * time.Second
 	m := changes(t)
+	var calledOff time.Time
 	ctx, callOff := context.WithCancel(t.Context())
 	defer callOff()
 	table(m, func(n int) ([]state.LockHolder, error) {
 		if n == 2 {
+			calledOff = time.Now()
 			callOff()
 		}
 		return nil, nil
 	})
 	must(t, Install(ctx, m.opts, m.runner))
+	if took := time.Since(calledOff); took >= startWait {
+		t.Errorf("it ended %v after it was called off", took)
+	}
 	if !strings.HasSuffix(m.said.String(), "could not be checked: context canceled\n") {
 		t.Errorf("it said\n%s", m.said)
 	}
@@ -249,14 +257,14 @@ func TestTheRefusalOfAHeldDirectoryNamesWhoHasIt(t *testing.T) {
 
 // What it says of each.
 func TestWhatAnInstallWhoseDaemonIsKeptOutSays(t *testing.T) {
-	one := KeptOutHolder{PID: 4321, UID: 998, Command: "na\x1bme"}
+	one := KeptOutHolder{PID: 4321, UID: 998, Command: "na\x1bme\u202e"}
 	ended := KeptOutHolder{PID: 4321, UID: -1, Ended: true}
 	const begins = "supervise: io.6net.connector is installed and was started, and cannot run yet: "
 	const ends = ", and the service runs: systemd starts it again every two seconds. Install need not be run again"
 	for want, holders := range map[string][]KeptOutHolder{
-		"process 4321 (na\uFFFDme), of uid 998, holds the lock on its state directory, /var/lib/6net, and is no process of the service. Nothing was done to that process. End it":                                                                                       {one},
-		"process 4321, which has ended since, took the lock on its state directory, /var/lib/6net, and what it handed the directory to still holds it. Nothing was done to what holds it. Stop whatever has the directory open":                                         {ended},
-		"process 4321 (na\uFFFDme), of uid 998, holds the lock on its state directory, /var/lib/6net, and is no process of the service, and process 7 holds the lock on that directory and is no process of the service. Nothing was done to those processes. End them": {one, {PID: 7, UID: -1}},
+		"process 4321 (na\uFFFDme\uFFFD), of uid 998, holds the lock on its state directory, /var/lib/6net, and is no process of the service. Nothing was done to that process. End it":                                                                                       {one},
+		"process 4321, which has ended since, took the lock on its state directory, /var/lib/6net, and what it handed the directory to still holds it. Nothing was done to what holds it. Stop whatever has the directory open":                                               {ended},
+		"process 4321 (na\uFFFDme\uFFFD), of uid 998, holds the lock on its state directory, /var/lib/6net, and is no process of the service, and process 7 holds the lock on that directory and is no process of the service. Nothing was done to those processes. End them": {one, {PID: 7, UID: -1}},
 	} {
 		err := &KeptOutError{Label: "io.6net.connector", StateDir: "/var/lib/6net", Holders: holders}
 		if got := err.Error(); got != begins+want+ends {
