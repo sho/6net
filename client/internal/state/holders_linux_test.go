@@ -116,7 +116,8 @@ func TestHoldersNamesThisProcessOnceForADirectoryItHolds(t *testing.T) {
 }
 
 // LockedBy tells nobody from not knowing, and says of each process who runs it,
-// whether it has ended, and whether it has the directory itself.
+// whether it has ended, whether it has the directory itself, and whether it has what it
+// has for itself alone.
 func TestLockedBySaysWhatIsKnownOfEach(t *testing.T) {
 	_, dir := stateDir(t)
 	file := filepath.Join(dir, lockFile)
@@ -143,11 +144,14 @@ func TestLockedBySaysWhatIsKnownOfEach(t *testing.T) {
 		"5: FLOCK  ADVISORY  READ 23 " + place(dir) + " 0 EOF",
 		"6: FLOCK  ADVISORY  READ 0 " + place(dir) + " 0 EOF",
 		"5: -> FLOCK  ADVISORY  WRITE 25 " + place(dir) + " 0 EOF",
+		"7: FLOCK  ADVISORY  READ 26 " + place(file) + " 0 EOF",
+		"8: FLOCK  ADVISORY  WRITE 26 " + place(dir) + " 0 EOF",
 	}, "\n")+"\n"), 0o644))
 	want := []LockHolder{
 		{PID: 21, Command: "a\uFFFDb\uFFFD", UID: 998, Directory: true},
 		{PID: 22, Command: "a\uFFFDb\uFFFD"},
-		{PID: 23, UID: -1, Ended: true, Directory: true},
+		{PID: 23, UID: -1, Ended: true, Directory: true, Shared: true},
+		{PID: 26, UID: -1, Ended: true, Directory: true},
 	}
 	if got, err := LockedBy(dir); err != nil || !slices.Equal(got, want) {
 		t.Errorf("LockedBy = %+v, %v, want %+v", got, err, want)
@@ -157,7 +161,7 @@ func TestLockedBySaysWhatIsKnownOfEach(t *testing.T) {
 	elsewhere := filepath.Join(t.TempDir(), "elsewhere")
 	must(t, os.Rename(file, elsewhere))
 	must(t, os.Symlink(elsewhere, file))
-	if got, err := LockedBy(dir); err != nil || len(got) != 2 || !got[0].Directory || !got[1].Directory {
+	if got, err := LockedBy(dir); err != nil || len(got) != 3 || !got[0].Directory || !got[1].Directory || !got[2].Directory {
 		t.Errorf("with a link for the lock file, LockedBy = %+v, %v", got, err)
 	}
 	link := filepath.Join(t.TempDir(), "link")

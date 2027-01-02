@@ -35,6 +35,18 @@ type decision struct {
 // daemon has in the state directory, or whose it is, does.
 func (d *decision) stops() bool { return d.staged != nil || d.goes.stops() }
 
+// way is what the install does to the service. placed says that it puts other bytes at
+// the path of the binary.
+func (d *decision) way(placed bool) InstallWay {
+	switch {
+	case d.stops():
+		return InstallStops
+	case d.changed || placed:
+		return InstallRestarts
+	}
+	return InstallLeaves
+}
+
 // close lets go of what settles has opened.
 func (d *decision) close() {
 	if d.staged != nil {
