@@ -7,13 +7,19 @@ defmodule Sixnet.MigrationLocks do
   touched it, and everything that wants the table meanwhile waits behind the
   migration. So the wait is bounded, and a run that reaches the bound ends with
   a status of its own, 75, which is `EX_TEMPFAIL`: nothing is wrong, and the
-  same command is to be run again later.
+  same command is to be run again later. A migration the database ended for a
+  deadlock with another transaction has the same status, for the same reason.
 
   The bound is PostgreSQL's `lock_timeout`, set on the connections the command
   opens and on no other. It is longer than the second PostgreSQL waits before
   it looks for a deadlock, or has an autovacuum give way. It is on waiting for a
   lock and not on the work done under one, so an index takes as long to build
   as it takes. A migration that needs another bound sets its own.
+
+  The bound is asked for as the connection opens, and not by a statement after:
+  a pooler may hand a session on to somebody else with what was set in it. One
+  that refuses the connection for it is not PostgreSQL itself, which is what the
+  migrations need, and the command says so as it fails.
 
   A migration gives up whole where it runs in a transaction. One with
   `@disable_ddl_transaction` keeps the statements it has done, so each of its
@@ -22,6 +28,10 @@ defmodule Sixnet.MigrationLocks do
 
   @limit_ms 2_000
   @gave_up 75
+
+  @pooler "DATABASE_URL goes to a pooler, which refuses the bound on a lock (lock_timeout) " <>
+            "that the migrations ask for as they connect: they need a DATABASE_URL that goes " <>
+            "to PostgreSQL itself"
 
   # Who holds a lock on a table of ours. It begins at the locks and not at the
   # sessions: a role that may not see another's session still sees its locks.
@@ -43,7 +53,7 @@ defmodule Sixnet.MigrationLocks do
   @spec look() :: String.t()
   def look, do: @look
 
-  @doc "The status a command ends with where a migration gave up on a lock."
+  @doc "The status of a command that is to be run again: a lock not had, or a deadlock."
   @spec gave_up() :: pos_integer()
   def gave_up, do: @gave_up
 
@@ -51,8 +61,9 @@ defmodule Sixnet.MigrationLocks do
   Runs `fun` with a connection to `repo` whose waits for a lock are bounded, as
   `Ecto.Migrator.with_repo/2` does. `direction` is the way `fun` migrates.
 
-  Where a migration gives up, it says which on the standard error and exits with
-  `gave_up/0`, which is the status `bin/sixnet eval` then ends with.
+  Where a migration gives up, or is ended for a deadlock, it says which on the
+  standard error and exits with `gave_up/0`, which is the status `bin/sixnet eval`
+  then ends with.
   """
   @spec with_repo(Ecto.Repo.t(), :up | :down, (Ecto.Repo.t() -> result)) ::
           {:ok, result, [atom()]} | {:error, term()}
@@ -64,9 +75,10 @@ defmodule Sixnet.MigrationLocks do
           {:done, fun.(repo)}
         rescue
           error ->
-            case waited_for(error) do
-              nil -> reraise error, __STACKTRACE__
-              lock -> {:gave_up, sentence(repo, direction, lock)}
+            cond do
+              why = passing(error) -> {:gave_up, sentence(repo, direction, why)}
+              pooler?(repo, error) -> :pooler
+              true -> reraise error, __STACKTRACE__
             end
         end
       end)
@@ -78,6 +90,10 @@ defmodule Sixnet.MigrationLocks do
       {:ok, {:gave_up, sentence}, _started} ->
         IO.puts(:stderr, sentence)
         exit({:shutdown, @gave_up})
+
+      # Said here, after the last of what the connections log.
+      {:ok, :pooler, _started} ->
+        reraise RuntimeError, [message: @pooler], []
 
       {:error, reason} ->
         {:error, reason}
@@ -104,26 +120,53 @@ defmodule Sixnet.MigrationLocks do
 
   # Ecto takes the lock of the migrations themselves, which keeps two runs
   # apart, and matches on the answer. What a migration does is raised as it is.
-  defp waited_for(%MatchError{term: {:error, error}}), do: waited_for(error) && :another_run
-  defp waited_for(%Postgrex.Error{postgres: %{code: :lock_not_available}}), do: :a_migration
-  defp waited_for(_another), do: nil
+  defp passing(%MatchError{term: {:error, error}}), do: passing(error) && :their_own_lock
+  defp passing(%Postgrex.Error{postgres: %{code: :lock_not_available}}), do: :a_lock
+  defp passing(%Postgrex.Error{postgres: %{code: :deadlock_detected}}), do: :a_deadlock
+  defp passing(_another), do: nil
 
-  defp sentence(repo, direction, lock) do
+  # Why a connection was refused is only logged, and what waited for one is told
+  # that there was none. So one more is asked for, which answers with the reason.
+  # It is linked to this process, which is not to end with it.
+  defp pooler?(repo, %DBConnection.ConnectionError{}) do
+    trapped = Process.flag(:trap_exit, true)
+    answer = Postgrex.Notifications.start_link(repo.config())
+    Process.flag(:trap_exit, trapped)
+
+    case answer do
+      {:error, %Postgrex.Error{postgres: %{message: message}}} ->
+        message =~ "unsupported startup parameter"
+
+      _connected_or_another ->
+        false
+    end
+  end
+
+  defp pooler?(_repo, _another), do: false
+
+  defp sentence(repo, direction, why) do
     """
-    #{what(repo, direction, lock)}, and it gave up.
-    #{then_what(direction)}
+    #{what(repo, direction, why)}.
+    #{then_what(direction, why)}
     To see who holds a lock, ask the database:
 
     #{@look}\
     """
   end
 
-  defp what(_repo, _direction, :another_run),
-    do: "Another run of the migrations held their lock for #{seconds()} seconds"
+  defp what(_repo, _direction, :their_own_lock) do
+    "The migrations' own lock was not had within #{seconds()} seconds, which another run of " <>
+      "them, or a transaction on their table, causes"
+  end
 
-  defp what(repo, direction, :a_migration) do
+  defp what(repo, direction, :a_lock) do
     "#{who(stopped_at(repo, direction))} waited #{seconds()} seconds for a lock that another " <>
-      "transaction holds"
+      "transaction holds, and it gave up"
+  end
+
+  defp what(repo, direction, :a_deadlock) do
+    "#{who(stopped_at(repo, direction))} was ended by the database for a deadlock with " <>
+      "another transaction; run this again"
   end
 
   defp who({_status, version, name}), do: "Migration #{version} (#{name})"
@@ -159,12 +202,20 @@ defmodule Sixnet.MigrationLocks do
     end)
   end
 
-  defp then_what(:up) do
+  defp then_what(:up, :a_deadlock) do
+    "What was done before stays done, and the next run goes on from there. Do not start the " <>
+      "new version."
+  end
+
+  defp then_what(:down, :a_deadlock),
+    do: "What was taken back before stays so, and the next run goes on from there."
+
+  defp then_what(:up, _a_lock) do
     "What was done before stays done. Do not start the new version: run this again once " <>
       "the lock is free, and it goes on from there."
   end
 
-  defp then_what(:down) do
+  defp then_what(:down, _a_lock) do
     "What was taken back before stays so. Run this again once the lock is free, and it goes " <>
       "on from there."
   end

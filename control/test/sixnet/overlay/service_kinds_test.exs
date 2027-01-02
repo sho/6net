@@ -149,6 +149,21 @@ defmodule Sixnet.Overlay.ServiceKindsTest do
       end
     end
 
+    defmodule Passing do
+      def query(_statement, _params) do
+        postgres = %{code: Process.get(:code), pg_code: "", message: "", severity: "ERROR"}
+        {:error, %Postgrex.Error{postgres: postgres}}
+      end
+    end
+
+    test "a lock that was not had, and a deadlock, are raised as they are, for the migrations" do
+      for code <- [:lock_not_available, :deadlock_detected] do
+        Process.put(:code, code)
+        error = assert_raise Postgrex.Error, fn -> ServiceKinds.refuse_clashes!(Passing) end
+        assert error.postgres.code == code
+      end
+    end
+
     test "a server that cannot answer now cannot be asked; one that refuses the statement has refused it" do
       for {sqlstate, why} <- [
             # Connection exception, insufficient resources, operator intervention.

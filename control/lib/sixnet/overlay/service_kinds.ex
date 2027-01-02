@@ -311,8 +311,9 @@ defmodule Sixnet.Overlay.ServiceKinds do
         raise "this release does not serve this database: " <>
                 Enum.map_join(clashes, "; ", &describe/1)
 
-      # The migrations' own bound on a lock, which the command has a status for.
-      {:error, {_why, %Postgrex.Error{postgres: %{code: :lock_not_available}} = error}} ->
+      # What passes, which the command that migrates has a status for.
+      {:error, {_why, %Postgrex.Error{postgres: %{code: code}} = error}}
+      when code in [:lock_not_available, :deadlock_detected] ->
         raise error
 
       {:error, {_why, error}} ->

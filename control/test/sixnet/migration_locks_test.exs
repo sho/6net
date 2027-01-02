@@ -7,6 +7,7 @@ defmodule Sixnet.MigrationLocksTest do
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureIO
+  import ExUnit.CaptureLog
 
   alias Ecto.Adapters.Postgres
   alias Sixnet.MigrationLocks
@@ -14,10 +15,15 @@ defmodule Sixnet.MigrationLocksTest do
 
   defmodule Repo do
     use Ecto.Repo, otp_app: :sixnet, adapter: Ecto.Adapters.Postgres
+
+    # As the service's own reads its settings.
+    @impl Ecto.Repo
+    defdelegate init(context, config), to: Sixnet.Repo
   end
 
   @stamps 20_261_229_000_120
   @approval 20_261_230_000_100
+  @absences 20_261_230_000_200
   @decisions 20_261_230_000_400
   @last 20_261_231_000_100
 
@@ -104,10 +110,188 @@ defmodule Sixnet.MigrationLocksTest do
     assert done(ctx.conn) < @approval
   end
 
-  test "a second run at once says that it is the other run it waited for", ctx do
+  test "a second run at once says that it is the migrations' own lock it waited for", ctx do
     lock = "schema_migrations IN SHARE UPDATE EXCLUSIVE"
     said = gives_up!(ctx.conn, lock, &Release.migrate/0)
-    assert said =~ "Another run of the migrations held their lock for 2 seconds"
+
+    assert said =~
+             "The migrations' own lock was not had within 2 seconds, which another run of " <>
+               "them, or a transaction on their table, causes."
+  end
+
+  # The migration has `node_claims` and waits for `networks`, and the other
+  # transaction the reverse. Each looks for a deadlock once it has waited for
+  # `deadlock_timeout`, and the one that finds it is ended: the migration's is
+  # the shorter.
+  test "a migration ended for a deadlock has the same status, and is run again", ctx do
+    {:ok, _, _} = Release.rollback(Repo, @absences)
+    test = self()
+
+    other =
+      Task.async(fn ->
+        Postgrex.transaction(ctx.conn, fn conn ->
+          Postgrex.query!(conn, "SET LOCAL deadlock_timeout = '20s'", [])
+          Postgrex.query!(conn, "LOCK TABLE networks IN ROW EXCLUSIVE MODE", [])
+          send(test, :held)
+          waits_for_networks!(conn, 250)
+          Postgrex.query!(conn, "LOCK TABLE node_claims IN ROW EXCLUSIVE MODE", [])
+        end)
+      end)
+
+    assert_receive :held, 5_000
+    said = capture_io(:stderr, fn -> assert catch_exit(Release.migrate()) == {:shutdown, 75} end)
+    assert {:ok, _} = Task.await(other)
+
+    assert said =~
+             "Migration #{@absences} (create_place_absences) was ended by the database for a " <>
+               "deadlock with another transaction; run this again."
+
+    assert said =~ "Do not start the new version."
+    assert done(ctx.conn) == @approval
+    assert [{:ok, _, _}] = Release.migrate()
+    assert done(ctx.conn) == @last
+  end
+
+  test "a rollback ended for a deadlock says what was taken back", ctx do
+    deadlock = fn _repo ->
+      raise %Postgrex.Error{postgres: %{code: :deadlock_detected}}
+    end
+
+    said =
+      capture_io(:stderr, fn ->
+        assert catch_exit(MigrationLocks.with_repo(Repo, :down, deadlock)) == {:shutdown, 75}
+      end)
+
+    assert said =~ "Migration #{done(ctx.conn)} (create_config_number_floor) was ended by"
+    assert said =~ "What was taken back before stays so, and the next run goes on from there."
+  end
+
+  describe "a connection that is refused:" do
+    test "for the bound, as a pooler does, and the command says what it needs", ctx do
+      {_server, port} = server("unsupported startup parameter: lock_timeout")
+      connects_with(ctx.settings, hostname: "127.0.0.1", port: port)
+
+      capture_log(fn ->
+        error = assert_raise RuntimeError, &Release.migrate/0
+        assert error.message =~ "they need a DATABASE_URL that goes to PostgreSQL itself"
+      end)
+    end
+
+    test "for anything else, and the error is as it was", ctx do
+      {_server, port} = server()
+      connects_with(ctx.settings, hostname: "127.0.0.1", port: port)
+      capture_log(fn -> assert_raise DBConnection.ConnectionError, &Release.migrate/0 end)
+    end
+  end
+
+  # The bound is added to the settings the repository has, whatever they are and
+  # wherever they come from, and the address is only one of them.
+  describe "the connections are made with the repository's own settings:" do
+    test "a socket's directory, whatever host the address names", ctx do
+      directory = Path.join("/tmp", "sixnet-#{System.unique_integer([:positive])}")
+      File.mkdir!(directory)
+      on_exit(fn -> File.rm_rf!(directory) end)
+
+      {server, _port} =
+        server("starting up", 0, ifaddr: {:local, Path.join(directory, ".s.PGSQL.5999")})
+
+      connects_with(ctx.settings,
+        url: "ecto://someone:secret@no-such-host.invalid/named",
+        socket_dir: directory,
+        port: 5999
+      )
+
+      for command <- commands() do
+        log = capture_log(fn -> assert_raise DBConnection.ConnectionError, command end)
+        refute log =~ "no-such-host"
+        assert %{"lock_timeout" => "2000", "database" => "named"} = asked_of(server)
+      end
+    end
+
+    test "TLS that is verified, and nothing is asked where it is not", ctx do
+      ours = authority()
+      {server, port} = server("starting up", 0, [], ours.server)
+      url = "ecto://someone:secret@localhost:#{port}/named"
+
+      for command <- commands(), url <- [url, url <> "?ssl=true"] do
+        connects_with(ctx.settings, url: url, ssl: [cacerts: ours.cacerts])
+        capture_log(fn -> assert_raise DBConnection.ConnectionError, command end)
+        assert %{:tls => true, "lock_timeout" => "2000"} = asked_of(server)
+
+        connects_with(ctx.settings, url: url, ssl: [cacerts: authority().cacerts])
+        log = capture_log(fn -> assert_raise DBConnection.ConnectionError, command end)
+        assert log =~ "Unknown CA"
+        assert asked_of(server) == nil
+      end
+    end
+  end
+
+  defp commands, do: [&Release.migrate/0, fn -> Release.rollback(Repo, @approval) end]
+
+  defp connects_with(settings, more) do
+    short = [queue_target: 50, queue_interval: 100]
+    Application.put_env(:sixnet, Repo, settings |> Keyword.merge(short) |> Keyword.merge(more))
+    on_exit(fn -> Application.put_env(:sixnet, Repo, settings) end)
+  end
+
+  # A server that refuses each connection with `message`, over TLS where it has
+  # `tls`, and keeps what the last one asked for as it opened.
+  defp server(message \\ "starting up", port \\ 0, options \\ [], tls \\ nil) do
+    {:ok, listener} = :gen_tcp.listen(port, [:binary, active: false] ++ options)
+    asked = start_supervised!({Agent, fn -> nil end}, id: make_ref())
+    fields = "SFATAL\0VFATAL\0C08P01\0M#{message}\0\0"
+    answer = <<?E, byte_size(fields) + 4::32, fields::binary>>
+    start_supervised!({Task, fn -> refuse_each(listener, tls, asked, answer) end}, id: make_ref())
+
+    port = with {:ok, port} <- :inet.port(listener), do: port
+    {asked, port}
+  end
+
+  defp asked_of(server), do: Agent.get_and_update(server, &{&1, nil})
+
+  defp refuse_each(listener, tls, asked, answer) do
+    {:ok, socket} = :gen_tcp.accept(listener)
+
+    with {:ok, transport, socket} <- secured(socket, tls),
+         {:ok, <<_size::32, 196_608::32, pairs::binary>>} <- transport.recv(socket, 0) do
+      wants =
+        for [name, value] <- pairs |> String.split("\0", trim: true) |> Enum.chunk_every(2),
+            into: %{tls: tls != nil},
+            do: {name, value}
+
+      Agent.update(asked, fn _last -> wants end)
+      transport.send(socket, answer)
+      transport.close(socket)
+    else
+      {:ok, _asked_without_tls} -> Agent.update(asked, fn _last -> :in_the_clear end)
+      {:error, _closed_or_refused} -> :ok
+    end
+
+    refuse_each(listener, tls, asked, answer)
+  end
+
+  defp secured(socket, nil), do: {:ok, :gen_tcp, socket}
+
+  # The client asks whether there is TLS, in eight bytes, before all else.
+  defp secured(socket, tls) do
+    with {:ok, <<8::32, 80_877_103::32>>} <- :gen_tcp.recv(socket, 8),
+         :ok <- :gen_tcp.send(socket, "S"),
+         {:ok, socket} <- :ssl.handshake(socket, tls, 5_000),
+         do: {:ok, :ssl, socket}
+  end
+
+  # An authority of its own, and what a server at `localhost` has from it.
+  defp authority do
+    signed = [digest: :sha256, key: {:namedCurve, :secp256r1}]
+    name = {:Extension, {2, 5, 29, 17}, false, [dNSName: ~c"localhost"]}
+
+    %{server_config: server, client_config: client} =
+      :public_key.pkix_test_data(%{
+        server_chain: %{root: signed, intermediates: [], peer: [extensions: [name]] ++ signed},
+        client_chain: %{root: signed, intermediates: [], peer: signed}
+      })
+
+    %{server: Keyword.take(server, [:cert, :key]), cacerts: client[:cacerts]}
   end
 
   test "the check after the last migration gives up with the same status", ctx do
