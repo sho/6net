@@ -108,6 +108,46 @@ func (c *decided) taken(t *testing.T) (*held, error) {
 	return h, err
 }
 
+// stepping is a daemon that runs beside another's lock, and looks when it is told to.
+type stepping struct {
+	*held
+	step chan time.Time
+	back chan struct{}
+}
+
+func (c *decided) stepping(t *testing.T) *stepping {
+	t.Helper()
+	s := &stepping{step: make(chan time.Time), back: make(chan struct{}, 1)}
+	passAfter = func(time.Duration) <-chan time.Time { s.back <- struct{}{}; return s.step }
+	var err error
+	s.held, err = c.taken(t)
+	passAfter = time.After // The next daemon's own.
+	if err != nil || s.over == nil {
+		t.Fatalf("take = %v: the test set up something else", err)
+	}
+	<-s.back
+	return s
+}
+
+// look has the daemon look once. It answers whether the daemon ended, and with what.
+func (s *stepping) look(t *testing.T) (ended bool, with error) {
+	t.Helper()
+	late := time.After(10 * time.Second)
+	select {
+	case s.step <- time.Time{}:
+	case <-late:
+		t.Fatal("the daemon does not look")
+	}
+	select {
+	case <-s.back:
+	case with = <-s.over.Ended:
+		return true, with
+	case <-late:
+		t.Fatal("the look does not end")
+	}
+	return false, nil
+}
+
 func temporary(err error) bool {
 	code, ok := exitcodes.Of(err)
 	return ok && code == exitcodes.Temporary
@@ -829,24 +869,20 @@ func TestADaemonWhoseFileWasRemovedEnds(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := decidedDir(t)
-			passEvery = time.Second // All of it is between two looks.
+			passEvery = time.Hour // The others' looks.
 			c.named(t, 7)
 			c.process(t, 7, "1000\t1000\t1000\t1000", sleeping, c.dir)
-			h, err := c.taken(t)
-			if err != nil || h.over == nil {
-				t.Fatalf("take = %v: the test set up something else", err)
-			}
+			first := c.stepping(t)
 			then(t, c, filepath.Join(c.dir, lockFile))
-			select {
-			case err := <-h.over.Ended:
-				var is *HeldDirError
-				if !errors.As(err, &is) || is.of != replaced || is.PID != 7 || !errors.Is(err, ErrBusy) || !temporary(err) {
-					t.Errorf("Ended = %v, want a HeldDirError for the lock file", err)
-				} else if s := err.Error(); !strings.Contains(s, "is not the one that this daemon holds") || !strings.Contains(s, "process 7 (other)") || !strings.HasSuffix(s, "the next start puts this right") {
-					t.Errorf("it says %v", s)
-				}
-			case <-time.After(20 * time.Second):
-				t.Fatal("the daemon was not told")
+			ended, err := first.look(t)
+			if !ended {
+				t.Fatal("the daemon runs on")
+			}
+			var is *HeldDirError
+			if !errors.As(err, &is) || is.of != replaced || is.PID != 7 || !errors.Is(err, ErrBusy) || !temporary(err) {
+				t.Errorf("Ended = %v, want a HeldDirError for the lock file", err)
+			} else if s := err.Error(); !strings.Contains(s, "is not the one that this daemon holds") || !strings.Contains(s, "process 7 (other)") || !strings.HasSuffix(s, "the next start puts this right") {
+				t.Errorf("it says %v", s)
 			}
 		})
 	}
@@ -878,5 +914,141 @@ func TestALockFileThatCannotBeLookedAtEndsNoDaemon(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the daemon was not told")
+	}
+}
+
+// A process that is wholly root's and whose open files the system refuses to show may be
+// an older 6net: no daemon starts beside it, and one that runs ends. Any other error says
+// nothing of it, and ends none.
+func TestOneWhoseOpenFilesAreRefusedEndsTheDaemon(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads what a mode forbids")
+	}
+	files := func(c *decided) string { return filepath.Join(c.proc, "8", "fdinfo") }
+	for name, row := range map[string]struct {
+		uids string
+		how  func(t *testing.T, c *decided)
+		ends bool
+	}{
+		"all of them": {uids: roots, ends: true, how: func(t *testing.T, c *decided) {
+			must(t, os.Chmod(files(c), 0))
+			t.Cleanup(func() { os.Chmod(files(c), 0o700) })
+		}},
+		"one of them": {uids: roots, ends: true, how: func(t *testing.T, c *decided) {
+			must(t, os.WriteFile(filepath.Join(files(c), "3"), nil, 0))
+		}},
+		"all of an account's that is not known here": {uids: "0\t65534\t0\t0", how: func(t *testing.T, c *decided) {
+			must(t, os.Chmod(files(c), 0))
+			t.Cleanup(func() { os.Chmod(files(c), 0o700) })
+		}},
+		"none, and they cannot be read": {uids: roots, how: func(t *testing.T, c *decided) {
+			must(t, os.Remove(files(c)))
+			must(t, os.WriteFile(files(c), nil, 0o600)) // ENOTDIR.
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := decidedDir(t)
+			passEvery = time.Hour
+			c.named(t, 7)
+			c.process(t, 7, "1000\t1000\t1000\t1000", sleeping, c.dir)
+			daemon := c.stepping(t)
+			c.process(t, 8, row.uids, sleeping)
+			row.how(t, c)
+			c.named(t, 8)
+			ended, err := daemon.look(t)
+			if ended != row.ends {
+				t.Fatalf("the daemon ended: %t, with %v", ended, err)
+			}
+			if is := new(HeldDirError); ended && (!errors.As(err, &is) || is.PID != 8 || is.of != notPassable || !temporary(err)) {
+				t.Errorf("Ended = %v, want a HeldDirError that names process 8", err)
+			}
+			daemon.release()
+			if h, err := c.taken(t); !errors.Is(err, ErrBusy) {
+				t.Errorf("a start beside it = %v, %v, want busy", h, err)
+			}
+		})
+	}
+}
+
+// Who has the lock, where that cannot be told, is said once, as the second look in a row
+// cannot tell it, and again only once a look could. Nobody has to read it.
+func TestWhatCannotBeToldIsSaidOnce(t *testing.T) {
+	c := decidedDir(t)
+	c.process(t, 7, "1000\t1000\t1000\t1000", sleeping, c.dir)
+	c.process(t, 9, "65534\t65534\t65534\t65534", sleeping, c.dir)
+	c.named(t, 7)
+	daemon := c.stepping(t)
+	told := func() { c.named(t, 7) }
+	nobody := func() { c.named(t) }
+	for n, step := range []struct {
+		look func()
+		says int // the process that is said, and -1 where nothing is
+	}{
+		{told, -1},
+		{nobody, -1}, {told, -1}, {nobody, -1}, // One look in between says nothing.
+		{nobody, 0}, {nobody, -1}, {func() { c.named(t, 9) }, -1}, {func() { must(t, os.Remove(procLocks)) }, -1},
+		{told, -1}, {func() { c.named(t, 9) }, -1}, {func() { c.named(t, 9) }, 9}, {nobody, -1},
+	} {
+		step.look()
+		if ended, err := daemon.look(t); ended {
+			t.Fatalf("look %d: Ended = %v", n, err)
+		}
+		says := -1
+		select {
+		case who := <-daemon.over.Untold:
+			says = who.PID
+		default:
+		}
+		if says != step.says {
+			t.Errorf("look %d says %d, want %d", n, says, step.says)
+		}
+	}
+	for range 3 {
+		for _, look := range []func(){told, nobody, nobody} {
+			look()
+			if ended, err := daemon.look(t); ended {
+				t.Fatalf("with nobody to read it: Ended = %v", err)
+			}
+		}
+	}
+}
+
+// Nothing is passed over where the system does not show this daemon's own lock on its
+// lock file, since it would not show another's either.
+func TestNothingIsPassedOverWhereTheSystemShowsNoLocks(t *testing.T) {
+	was := ownFiles
+	defer func() { ownFiles = was }()
+	for name, line := range map[string]func(c *decided) string{
+		"no lock":           func(*decided) string { return "" },
+		"a lock on another": func(c *decided) string { return "lock:\t" + lineFor(t, "FLOCK", 1, c.dir) + "\n" },
+		"another kind of one": func(c *decided) string {
+			return "lock:\t" + lineFor(t, "POSIX", 1, filepath.Join(c.dir, lockFile)) + "\n"
+		},
+		"no such file": nil,
+		"its lock": func(c *decided) string {
+			return "lock:\t" + lineFor(t, "FLOCK", 1, filepath.Join(c.dir, lockFile)) + "\n"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := decidedDir(t)
+			c.named(t, 7)
+			c.process(t, 7, "1000\t1000\t1000\t1000", sleeping, c.dir)
+			ownFiles = t.TempDir()
+			if line != nil {
+				for n := range 64 { // Whatever number the file has.
+					must(t, os.WriteFile(filepath.Join(ownFiles, strconv.Itoa(n)), []byte("pos:\t0\n"+line(c)), 0o600))
+				}
+			}
+			h, err := c.taken(t)
+			if name == "its lock" {
+				if err != nil || h.over == nil {
+					t.Errorf("take = %v, want the other passed over", err)
+				}
+				return
+			}
+			if is := new(HeldDirError); !errors.As(err, &is) || is.PID != 7 || is.of != notAsked || !temporary(err) {
+				t.Errorf("take = %v, want busy, as where the lock file decides nothing", err)
+			}
+		})
 	}
 }

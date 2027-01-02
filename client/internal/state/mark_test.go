@@ -210,38 +210,43 @@ func TestUnmark(t *testing.T) {
 // So does one of which the name leads elsewhere as it is opened: another file is not
 // emptied, and a pipe is not waited for.
 func TestUnmarkOpensWhatItLookedAt(t *testing.T) {
-	_, dir := stateDir(t)
-	at, aside, next := filepath.Join(dir, lockFile), filepath.Join(dir, "aside"), filepath.Join(dir, "next")
-	must(t, os.WriteFile(aside, []byte("another's"), 0o600))
-	d, err := os.Open(dir)
-	must(t, err)
-	defer d.Close()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for began := time.Now(); time.Since(began) < time.Second; {
-			_ = Unmark(d) // An error, where it is a link or a pipe by then.
-		}
-	}()
-	late := time.After(20 * time.Second)
-	for n := 0; ; n++ {
-		select {
-		case <-done:
+	t.Cleanup(func() { openToEmpty = openat })
+	for name, put := range map[string]func(aside, at string) error{
+		"a link":           os.Symlink,
+		"a pipe":           func(_, at string) error { return unix.Mkfifo(at, 0o600) },
+		"nothing any more": func(string, string) error { return nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, dir := stateDir(t)
+			at, aside := filepath.Join(dir, lockFile), filepath.Join(dir, "aside")
+			must(t, os.WriteFile(aside, []byte("another's"), 0o600))
+			must(t, os.WriteFile(at, []byte("6net"), 0o600))
+			d, err := os.Open(dir)
+			must(t, err)
+			defer d.Close()
+			openToEmpty = func(in int, name string, flags int) (int, error) {
+				if err := errors.Join(os.Remove(at), put(aside, at)); err != nil {
+					t.Error(err)
+				}
+				return openat(in, name, flags)
+			}
+			done := make(chan error, 1)
+			go func() { done <- Unmark(d) }()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Error("Unmark has no error, and nothing was emptied")
+				}
+			case <-time.After(10 * time.Second):
+				// One that reads lets it go on.
+				if fd, err := unix.Open(at, unix.O_RDONLY|unix.O_NONBLOCK, 0); err == nil {
+					defer unix.Close(fd)
+				}
+				t.Fatal("it waits")
+			}
 			if has, err := os.ReadFile(aside); err != nil || string(has) != "another's" {
 				t.Errorf("another file holds %q, %v", has, err)
 			}
-			return
-		case <-late:
-			t.Fatal("it waits")
-		default:
-		}
-		must(t, os.WriteFile(next, []byte("6net"), 0o600))
-		must(t, os.Rename(next, at))
-		if n%2 == 0 {
-			must(t, os.Symlink(aside, next))
-		} else {
-			must(t, unix.Mkfifo(next, 0o600))
-		}
-		must(t, os.Rename(next, at))
+		})
 	}
 }

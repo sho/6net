@@ -94,7 +94,7 @@ func (o Options) leftToTheInstall(c change) (line string, letGo func(), err erro
 		case !errors.Is(err, state.ErrBusy):
 			return "", letGo, fmt.Errorf("supervise: taking the state directory before it is given: %w", err)
 		}
-		held = ", a program is running on it"
+		held = ", a program has its lock"
 	}
 	whose, from := "what is in it is in part", rootsName
 	if top {

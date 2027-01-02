@@ -46,7 +46,9 @@ func TestAStartWithNoIdentityInTheEnginesStateIsReturned(t *testing.T) {
 }
 
 // Run is state.ErrBusy where another program has the state directory, and nowhere else:
-// a program that embeds the client ends for that one to be started again.
+// a program that embeds the client ends for that one to be started again. What an
+// interface asks of the directory has its rows in
+// TestCheckStartAnswersWhatTheDaemonsStartDoes.
 func TestOnlyAHeldStateDirectoryIsBusy(t *testing.T) {
 	joining := func(err error) func(*testing.T, *Client, *serve.Deps) {
 		return func(_ *testing.T, _ *Client, deps *serve.Deps) {
@@ -70,6 +72,17 @@ func TestOnlyAHeldStateDirectoryIsBusy(t *testing.T) {
 			if err := unix.Flock(int(held.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 				t.Fatal(err)
 			}
+		}
+	}
+	// first is a device that has an enrollment, good until then, and no identity.
+	first := func(t *testing.T, c *Client, until time.Time) {
+		if err := os.Remove(filepath.Join(c.Dir, "node.json")); err != nil {
+			t.Fatal(err)
+		}
+		e := fixture(t)
+		e.Origin, e.ExpiresAt = "https://control.example", until.Format(time.RFC3339)
+		if err := c.store().SaveEnrollment(e); err != nil {
+			t.Fatal(err)
 		}
 	}
 	for name, c := range map[string]struct {
@@ -105,6 +118,30 @@ func TestOnlyAHeldStateDirectoryIsBusy(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, false, 0},
+		"the enrollment has run out": {func(t *testing.T, c *Client, _ *serve.Deps) {
+			first(t, c, time.Now().Add(-time.Minute))
+		}, false, exitcodes.MaterialExpired},
+		"the exchange fails": {func(t *testing.T, c *Client, deps *serve.Deps) {
+			first(t, c, time.Now().Add(time.Hour))
+			deps.Exchange = func(context.Context, enroll.Env, *state.Store, serve.Session) (state.Node, error) {
+				return state.Node{}, errors.New("the exchange failed")
+			}
+		}, false, -1},
+		"another account's directory": {func(t *testing.T, _ *Client, _ *serve.Deps) {
+			t.Cleanup(state.As(os.Geteuid() + 1))
+		}, false, -1},
+		"a directory others write in": {func(t *testing.T, c *Client, _ *serve.Deps) {
+			if err := os.Chmod(c.Dir, 0o770); err != nil {
+				t.Fatal(err)
+			}
+		}, false, exitcodes.Usage},
+		"a directory by a link": {func(t *testing.T, c *Client, _ *serve.Deps) {
+			at := filepath.Join(t.TempDir(), "link")
+			if err := os.Symlink(c.Dir, at); err != nil {
+				t.Fatal(err)
+			}
+			c.Dir = at
+		}, false, exitcodes.Usage},
 		"a lock file of no use": {func(t *testing.T, c *Client, _ *serve.Deps) {
 			if err := os.Mkdir(filepath.Join(c.Dir, ".lock"), 0o700); err != nil {
 				t.Fatal(err)

@@ -152,7 +152,7 @@ func TestPrepareDirectoriesGivesNothingBesideAnothersLock(t *testing.T) {
 	names := gives(t, &opts)
 	opts.Out = out
 	must(t, PrepareDirectories(t.Context(), opts, &fakeRunner{}))
-	if want := "left " + opts.StateDir + " to the install: it is root's, a program is running on it"; !strings.HasPrefix(out.String(), want) {
+	if want := "left " + opts.StateDir + " to the install: it is root's, a program has its lock"; !strings.HasPrefix(out.String(), want) {
 		t.Errorf("it said %q, want %q", out, want)
 	}
 	if slices.ContainsFunc(*names, func(name string) bool { return !strings.HasPrefix(name, "..") }) {

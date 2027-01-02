@@ -2131,7 +2131,8 @@ func (o Options) lockAnswers(ctx context.Context, runner Runner, p platform, had
 
 // nothingInstalled is what a refusal made at the lock says was done. The
 // question itself leaves a lock file in a state directory that had none
-// (state.Unoccupied), empty and the daemon's to use, so "nothing was
+// (state.Unoccupied), empty, since who only asks writes nothing in it, and the
+// daemon's to use. So "nothing was
 // written" is said of the installation and not of the machine.
 const nothingInstalled = "Nothing of the installation was written, and nothing was stopped: the one thing this may have left is the state directory's empty lock file (.lock), where it had none"
 

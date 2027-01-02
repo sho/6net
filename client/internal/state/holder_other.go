@@ -22,6 +22,9 @@ func lockedBy(string) ([]LockHolder, error) {
 // holderStands is asked on Linux alone.
 func holderStands(*os.File) (LockHolder, standing) { return LockHolder{}, nobody }
 
+// showsItsLock is asked on Linux alone.
+func showsItsLock(*os.File) bool { return false }
+
 // heldDirectories are the directories processes hold: none here, as
 // holderOf.
 func heldDirectories() []HeldDirectory { return nil }

@@ -256,9 +256,10 @@ func SameDir(d *os.File, dir string) bool {
 // as long as nobody renames it away, which the store can be asked (Held).
 //
 // Ownership covers staging, the whole of a session and leaving. The lock is
-// the directory's lock file and the directory itself (take). Nothing unlinks
-// the lock file, so unlinking a file in the directory never lets a second
-// writer slip in. The directory must be this account's and writable by nobody else,
+// the directory's lock file and the directory itself (take). No program here
+// unlinks the lock file, and only an install of root's that holds both locks puts
+// a new one in its place, which it has locked before (LockAnew). So no second
+// writer slips in by either. The directory must be this account's and writable by nobody else,
 // which is also what makes a file found in it this account's word. What it
 // refuses a directory for, OpenFit refuses it for.
 func Exclusive(dir string, fn func(*Store) error) error {

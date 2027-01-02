@@ -204,7 +204,6 @@ func TestRootTwoStartsAtOnceBesideOneWhoseFileWasRemoved(t *testing.T) {
 		if over == nil {
 			t.Fatal("nothing was passed over: the test set up something else")
 		}
-		time.Sleep(100 * time.Millisecond) // The first look is at once.
 		var in [2]io.Writer
 		var out [2]io.Reader
 		for i := range in {
@@ -283,7 +282,6 @@ func TestRootAStartThatIsKilledMarksNothing(t *testing.T) {
 				if over == nil {
 					t.Fatal("nothing was passed over: the test set up something else")
 				}
-				time.Sleep(100 * time.Millisecond) // The first look is at once.
 				must(t, os.Remove(filepath.Join(dir, lockFile)))
 				if free {
 					other.Kill()
@@ -383,7 +381,6 @@ func TestRootADaemonWhoseFileWasRemovedEnds(t *testing.T) {
 			handle.Close()
 			first := started(t, dir)
 			first.says(t, "runs")
-			time.Sleep(200 * time.Millisecond) // The first look is at once.
 			must(t, os.Remove(filepath.Join(dir, lockFile)))
 			removed := time.Now()
 			next := then(t, dir, other, again)

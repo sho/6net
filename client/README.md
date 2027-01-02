@@ -2102,7 +2102,14 @@ write in. It takes three things of `.lock`: that it is root's, that nobody else
 may open it, and that it says itself that it decides. What it says is one line that
 names the file by its device and inode, so a copy of it says nothing of itself. The
 first program that runs as root on such a directory and takes both locks writes that
-line: no older 6net ran there then, and from then on one that does is root's.
+line: no older 6net ran there then, and from then on one that does is root's. That
+holds under two rules, which nothing here checks:
+
+- A state directory goes from one account to another only through `6net install`. Where
+  its owner was changed by hand, remove its `.lock` before the next start, with nothing
+  running on the directory.
+- A state directory is one machine's 6net's. Do not mount it into a container that runs
+  another 6net.
 
 Once the daemon holds that file and is refused the directory's own lock, it reads
 what has that lock from the system's lock table and from `/proc`. Where no process
@@ -2112,15 +2119,17 @@ runs:
 | A process that is named | The daemon |
 | --- | --- |
 | One of its uids (the real, the effective, the saved, the file system's) is not root's, and is not the number in the fifth row | passes it over |
-| It has ended. The machine's own table names such a one, and a container's names nobody then (the last row) | passes it over |
+| It has ended, and the system has no process by its number. The machine's own table names such a one, and a container's names nobody then (the last row) | passes it over |
 | All four are root's, and none of its open files has the lock on the directory | passes it over |
 | All four are root's, and one of its open files has that lock | is busy, 75: it may be a 6net from before the lock was a file |
 | One of them is the number that stands for an account this user namespace does not have, and the others are that or root's | is busy, 75 |
-| Its uids, or its open files, cannot be read | is busy, 75 |
+| Its uids, or its open files, cannot be read, or `/proc` does not show it (`hidepid`) | is busy, 75 |
 | None is named, or the table cannot be read to its end | is busy, 75 |
 
 Every process that is named has to be passed over, and it is read twice with a
-try for the lock in between. Where nothing is refused nothing of this is read.
+try for the lock in between. Nothing is passed over where the system does not show the
+daemon's own lock on `.lock` in `/proc/self/fdinfo`: it would show no other lock there
+either. Where nothing is refused nothing of this is read.
 Everything but the daemon needs both locks: a command, an install, `join.Run`, the
 two `egress` modes, `embedded` and `6net-gateway` are busy beside any lock on the
 directory.
@@ -2131,26 +2140,38 @@ directory.
 process 4321 (name), of uid 998, has a lock on the state directory. This daemon holds the directory's lock file, which decides, and runs.
 ```
 
-It tries for the lock again every second, and writes one line more when it has it.
-Until then it ends with exit 75, and writes nothing in the directory after, where it
-finds that
+It looks again once a second: it tries for the lock, and writes one line more when it
+has it. Until then it ends with exit 75, and writes nothing in the directory after, at
+the first look that finds that
 
 - a process that is wholly root's has the directory open and locked, as in the
-  fourth row: it may be a 6net from before the lock was a file. The error is the one
-  above, and names it;
+  fourth row, or has the lock and is one whose open files the system refuses to show:
+  it may be a 6net from before the lock was a file. The error is the one above, and
+  names it;
 - `.lock` is gone, or is another file than the one it holds. The error says so, and
   names the process that has the directory's lock where the table does.
 
+Until that look both run: the daemon, and an older 6net that came, or one that started
+on another `.lock`.
+
 The supervisor starts it again. To a program that embeds the client both are
 `state.ErrBusy` (`errors.Is`) and a `*state.HeldDirError` (`errors.As`), as a start on a
-held directory is, and nothing else that `Client.Run` returns is `state.ErrBusy`. A
-holder that cannot be told ends no daemon that runs.
+held directory is, and nothing else that `Client.Run` returns is `state.ErrBusy`.
+
+Where the table names nobody, or cannot be read, or what it names cannot be told from
+an older 6net in any other way, the daemon runs on, for as long as that lasts. There is
+no limit in time, and an older 6net may run beside it meanwhile. It writes one line once
+two looks in a row could not tell, and another only after a look that could:
+
+```
+the state directory is locked, and whether by an older 6net is not known: the system's lock table names no process for it. This daemon runs on, and does not keep an older 6net from running beside it. Make sure that none does
+```
 
 While `.lock` stays the file it is, two programs of this version never run on one
 directory: both need it. Do not remove it.
 
 A `.lock` that does not say that it decides is one whose directory no program of
-root's has had both locks of since the file was made. The daemon is busy beside any
+root's has had both locks of since the file was made or emptied. The daemon is busy beside any
 lock on the directory then. The error names the process where the table does, and says
 what ends it: once nothing has the directory, the next start writes the line. Where
 the line cannot be written the daemon runs on both locks, and passes nothing over at a

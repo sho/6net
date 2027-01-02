@@ -505,8 +505,9 @@ func (c Client) daemon(ctx context.Context, deps serve.Deps, said *bool) error {
 
 // besideAnother ends the daemon's context as what was passed over when the daemon took
 // its state directory says (state.PassedOver): another 6net may run there by then. over
-// is nil where nothing was. taken is asked once the daemon has ended, and answers what
-// it was ended for then, which is state.ErrBusy.
+// is nil where nothing was. What could not be told of who has the lock is logged, and
+// ends nothing. taken is asked once the daemon has ended, and answers what it was ended
+// for then, which is state.ErrBusy.
 func (c Client) besideAnother(ctx context.Context, over *state.PassedOver) (_ context.Context, taken func() error) {
 	if over == nil {
 		return ctx, func() error { return nil }
@@ -517,16 +518,29 @@ func (c Client) besideAnother(ctx context.Context, over *state.PassedOver) (_ co
 	}
 	say("%s has a lock on the state directory. This daemon holds the directory's lock file, which decides, and runs.", over.Holder)
 	ctx, end := context.WithCancelCause(ctx)
-	ended := make(chan error, 1)
-	go func() {
-		var err error
-		select {
-		case <-ctx.Done():
-		case err = <-over.Ended:
-			if err == nil {
-				say("nothing else has a lock on the state directory now. This daemon has it.")
+	look := func() error {
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case who := <-over.Untold:
+				names := "no process"
+				if who.PID != 0 {
+					names = who.String()
+				}
+				say("the state directory is locked, and whether by an older 6net is not known: the system's lock table names %s for it. "+
+					"This daemon runs on, and does not keep an older 6net from running beside it. Make sure that none does", names)
+			case err := <-over.Ended:
+				if err == nil {
+					say("nothing else has a lock on the state directory now. This daemon has it.")
+				}
+				return err
 			}
 		}
+	}
+	ended := make(chan error, 1)
+	go func() {
+		err := look()
 		ended <- err
 		if err != nil {
 			end(serve.ForAnother{Err: err})

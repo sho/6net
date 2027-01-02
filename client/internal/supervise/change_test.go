@@ -935,7 +935,7 @@ func TestPrepareDirectoriesGivesTheServiceUserWhatNoDaemonRanOn(t *testing.T) {
 		"an enrollment":          {holds: []string{"enrollment.json", ".lock"}},
 		"another program's file": {holds: []string{"machine.json"}},
 		"a login":                {holds: []string{"accounts"}},
-		"an enrollment, and a daemon that started": {holds: []string{"enrollment.json"}, running: true, says: "it is root's, a program is running on it"},
+		"an enrollment, and a daemon that started": {holds: []string{"enrollment.json"}, running: true, says: "it is root's, a program has its lock"},
 		"an identity":                       {holds: []string{"node.json"}, says: "it is root's"},
 		"the engine's directory":            {holds: []string{"tailscale"}, says: "it is root's"},
 		"the account's, with an enrollment": {users: true, holds: []string{"enrollment.json"}},

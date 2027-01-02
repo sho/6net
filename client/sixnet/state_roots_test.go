@@ -141,6 +141,9 @@ func TestCheckStartAnswersWhatTheDaemonsStartDoes(t *testing.T) {
 			if ran != (asked == nil) || (started == nil) != (asked == nil) || started != nil && started.Error() != asked.Error() {
 				t.Errorf("the start = %v, ran %t, and CheckStart = %v", started, ran, asked)
 			}
+			if errors.Is(started, state.ErrBusy) {
+				t.Errorf("the start = %v, which is state.ErrBusy, and nobody has the directory", started)
+			}
 			code, fatal := exitcodes.Of(started)
 			if askedCode, askedFatal := exitcodes.Of(asked); code != askedCode || fatal != askedFatal {
 				t.Errorf("the start's code is %d, %t and CheckStart's %d, %t", code, fatal, askedCode, askedFatal)

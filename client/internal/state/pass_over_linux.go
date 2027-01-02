@@ -15,6 +15,35 @@ import (
 // user namespace has none for. A test stands in another.
 var overflowUID = "/proc/sys/kernel/overflowuid"
 
+// ownFiles is where the system says what this process has open. A test stands in another.
+var ownFiles = "/proc/self/fdinfo"
+
+// showsItsLock says whether the system shows the lock that this process has on the open
+// file f among what it keeps of that file, which is where processStands looks for
+// another's.
+func showsItsLock(f *os.File) bool {
+	var st unix.Stat_t
+	if unix.Fstat(int(f.Fd()), &st) != nil {
+		return false
+	}
+	info, _ := os.ReadFile(filepath.Join(ownFiles, strconv.Itoa(int(f.Fd()))))
+	return showsLock(info, &st)
+}
+
+// showsLock says whether info, which the system keeps of an open file, has a lock on
+// what st is of.
+func showsLock(info []byte, st *unix.Stat_t) bool {
+	for _, line := range strings.Split(string(info), "\n") {
+		// lock:	1: FLOCK  ADVISORY  WRITE 1234 fd:01:5678 0 EOF
+		if has, ok := strings.CutPrefix(line, "lock:"); ok {
+			if lock, ok := flockLine(has); ok && lock.on(st) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // holderStands says what the processes are that the system's lock table names for the
 // lock on the open directory d, and answers the one that decides it.
 func holderStands(d *os.File) (LockHolder, standing) {
@@ -51,7 +80,9 @@ func holderStands(d *os.File) (LockHolder, standing) {
 //     neither root nor one that is not known here: it is not.
 //   - It has ended, or none of its open files has the lock: it is not. Something else
 //     has what it opened, or its number is another process's by now.
-//   - Otherwise it may be, or it cannot be told.
+//   - It is wholly root's, and one of its open files has the lock, or the system refuses
+//     to say what they have: it may be.
+//   - Otherwise it cannot be told.
 //
 // What its open files have is read from what the system keeps of them, and nothing is
 // asked of the file systems they are on, which may not answer.
@@ -61,8 +92,8 @@ func processStands(pid int, dir *unix.Stat_t) standing {
 	if hasEnded(pid, err) {
 		return passable
 	}
-	unknown, unread := os.ReadFile(overflowUID)
-	if unread != nil {
+	unknown, err := os.ReadFile(overflowUID)
+	if err != nil {
 		return unsure
 	}
 	// What was not read of it is missing below.
@@ -103,25 +134,26 @@ func processStands(pid int, dir *unix.Stat_t) standing {
 		return passable
 	}
 	if err != nil {
-		return unsure
+		return unread(err)
 	}
 	for _, entry := range open {
 		info, err := os.ReadFile(filepath.Join(of, "fdinfo", entry.Name()))
 		if err != nil && !gone(err) {
-			return unsure
+			return unread(err)
 		}
-		for _, line := range strings.Split(string(info), "\n") {
-			// lock:	1: FLOCK  ADVISORY  WRITE 1234 fd:01:5678 0 EOF
-			has, ok := strings.CutPrefix(line, "lock:")
-			if !ok {
-				continue
-			}
-			if lock, ok := flockLine(has); ok && lock.on(dir) {
-				return older
-			}
+		if showsLock(info, dir) {
+			return older
 		}
 	}
 	return passable
+}
+
+// unread is what a process of root's is whose open files could not be read for err.
+func unread(err error) standing {
+	if errors.Is(err, fs.ErrPermission) {
+		return older
+	}
+	return unsure
 }
 
 // hasEnded says whether the process pid is there no more, where reading what the system

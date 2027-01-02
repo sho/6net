@@ -31,16 +31,23 @@ type PassedOver struct {
 	// may be a 6net that knows no lock file, and where the directory's lock file is not
 	// the one this daemon has. Nothing is tried after that.
 	Ended <-chan error
+	// Untold answers as two looks in a row could not tell whether who has the lock is
+	// such a 6net, and again only once a look could: with the process the table names,
+	// and with one with no number where it names none. That ends no daemon.
+	Untold <-chan LockHolder
 
 	stop, done chan struct{}
 }
 
 // passes is how often the lock table is read before a holder is not known, and
-// passEvery how long there is between two tries for a lock that was passed over. A
-// test shortens it.
+// passEvery how long there is between two tries for a lock that was passed over, by
+// passAfter. A test shortens the one, or has the other come when it says.
 const passes = 3
 
-var passEvery = time.Second
+var (
+	passEvery = time.Second
+	passAfter = time.After
+)
 
 // standing is what the lock table says of who has a directory's lock.
 type standing int
@@ -52,7 +59,8 @@ const (
 	passable
 	// unsure is a process of which that cannot be told.
 	unsure
-	// older is a process that may be a 6net that knows no lock file.
+	// older is a process that may be a 6net that knows no lock file: one that is wholly
+	// root's, and has the lock or does not let it be seen whether it has.
 	older
 )
 
@@ -100,6 +108,10 @@ func marked(f *os.File) bool {
 // there, and is known by that (processStands). One that only asks has f open to be read
 // alone (openLockFile), and writes nothing.
 //
+// That is so of a directory that only `6net install` has given from one account to
+// another (Unmark), and that one machine's 6net has. Nothing here sees that its owner was
+// changed by hand and back, or that a container has it mounted with other accounts.
+//
 // One that cannot be written says nothing, and no daemon passes a lock over by it. That
 // is no reason to refuse one that has both.
 func mark(f *os.File) {
@@ -126,7 +138,7 @@ func Unmark(d *os.File) error {
 	}
 	fd := -1
 	if err == nil {
-		fd, err = openat(int(d.Fd()), lockFile, unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK)
+		fd, err = openToEmpty(int(d.Fd()), lockFile, unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK)
 	}
 	if err == nil {
 		err = unix.Ftruncate(fd, 0)
@@ -138,6 +150,9 @@ func Unmark(d *os.File) error {
 	return nil
 }
 
+// openToEmpty opens what Unmark has looked at. A test puts something else there first.
+var openToEmpty = openat
+
 // passOver asks who has the lock on the open directory d, which was refused to this
 // daemon. f is the lock file, which the daemon has and which decides. It answers what
 // is passed over, with the tries for that lock begun, or nil with the lock taken after
@@ -146,7 +161,13 @@ func Unmark(d *os.File) error {
 // Two looks in a row have to say it, and the lock is tried again in between: what is
 // passed over has it still, and one that lets go and takes it again is met in one of
 // the two.
+//
+// Nothing is where the system does not say of this daemon's own lock file that it has the
+// lock: it would say nothing of another's either.
 func passOver(d, f *os.File) (*PassedOver, error) {
+	if !showsItsLock(f) {
+		return nil, heldBy(d, holderOf(d), notAsked)
+	}
 	seen := false
 	var who LockHolder
 	for range passes {
@@ -171,18 +192,21 @@ func passOver(d, f *os.File) (*PassedOver, error) {
 // has to end, or until end is called. The daemon has to end where a 6net that knows no
 // lock file has the lock, and where the name of the lock file no longer leads to f: what
 // it leads to is another program's to take. A holder that cannot be told from an older
-// 6net is no reason to end a daemon that runs: any account can come and go there.
+// 6net is no reason to end a daemon that runs: any account can come and go there. It is
+// said (Untold), and not at the first look, since a lock that was let go between the try
+// and the look has nobody named for it.
 func (p *PassedOver) tries(d, f *os.File) {
-	ended := make(chan error, 1)
-	p.Ended, p.stop, p.done = ended, make(chan struct{}), make(chan struct{})
-	every := passEvery
+	ended, untold := make(chan error, 1), make(chan LockHolder, 1)
+	p.Ended, p.Untold, p.stop, p.done = ended, untold, make(chan struct{}), make(chan struct{})
+	every, after := passEvery, passAfter
 	go func() {
 		defer close(p.done)
+		not := 0 // how many looks in a row could not tell
 		for {
 			select {
 			case <-p.stop:
 				return
-			case <-time.After(every):
+			case <-after(every):
 			}
 			if replacedAt(d, f) {
 				ended <- heldBy(d, holderOf(d), replaced)
@@ -192,9 +216,19 @@ func (p *PassedOver) tries(d, f *os.File) {
 				ended <- nil
 				return
 			}
-			if who, is := holderStands(d); is == older {
+			switch who, is := holderStands(d); is {
+			case older:
 				ended <- heldBy(d, who, notPassable)
 				return
+			case passable:
+				not = 0
+			default:
+				if not++; not == 2 {
+					select {
+					case untold <- who:
+					default: // Nobody reads it, and the tries go on.
+					}
+				}
 			}
 		}
 	}()
