@@ -17,6 +17,21 @@ defmodule Sixnet.CertificateAssertions do
     Record.extract(:OTPTBSCertificate, from_lib: "public_key/include/OTP-PUB-KEY.hrl")
   )
 
+  @doc "The addresses a certificate names, in its own order, as `:inet` spells them."
+  def named_addresses(pem) do
+    [{:Certificate, der, :not_encrypted}] = :public_key.pem_decode(pem)
+
+    certificate(tbsCertificate: tbs(extensions: extensions)) =
+      :public_key.pkix_decode_cert(der, :otp)
+
+    {:Extension, _oid, _critical, names} = List.keyfind(extensions, {2, 5, 29, 17}, 1)
+
+    for {:iPAddress, octets} <- names do
+      tuple = List.to_tuple(for <<part::16 <- octets>>, do: part)
+      tuple |> :inet.ntoa() |> to_string()
+    end
+  end
+
   def assert_valid_chain(root, chain) do
     # OTP reads calendar:universal_time internally, with no clock option. These
     # samples bracket that read; DateTime.utc_now is the minting clock instead.

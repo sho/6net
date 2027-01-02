@@ -20,6 +20,7 @@ defmodule SixnetWeb.GatewayMoveTest do
   import Ecto.Query
   import ExUnit.CaptureIO
   import ExUnit.CaptureLog
+  import Sixnet.CertificateAssertions, only: [named_addresses: 1]
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Actor
@@ -35,6 +36,7 @@ defmodule SixnetWeb.GatewayMoveTest do
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
+  alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.Platform
@@ -436,6 +438,34 @@ defmodule SixnetWeb.GatewayMoveTest do
       assert out_of(one) =~ "0 listeners removed"
       assert ledgers() == before
     end
+  end
+
+  # Both gateways run through a move, and each asks for a certificate of its own.
+  test "each node of a move is given a certificate for the addresses it holds, until it is " <>
+         "revoked",
+       %{path: path, old: old, one: one} do
+    platform = Network.platform_id()
+    of_old = Enum.map([platform, one], &address!(&1, old))
+
+    # Joined, and not yet named the gateway anywhere.
+    new = joined!(path)
+    of_new = [address!(platform, new)]
+    assert certified(of_new ++ of_old) == of_new ++ of_old
+
+    begin()
+    out_of(:all)
+    run_jobs()
+
+    of_new = Enum.map([platform, one], &address!(&1, new))
+    assert certified(of_new ++ of_old) == of_new ++ of_old
+
+    {:ok, _revoked} = Nodes.revoke(Actor.system(:test), Repo.get!(Node, old), "the move is over")
+    assert certified(of_new ++ of_old) == of_new
+  end
+
+  defp certified(addresses) do
+    assert {200, %{"certificate_pem" => pem}} = gateway_certificate(addresses)
+    named_addresses(pem)
   end
 
   describe "a second move" do

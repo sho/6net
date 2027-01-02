@@ -10,6 +10,7 @@ defmodule SixnetWeb.ApiHelpers do
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Credentials
   alias Sixnet.Overlay.Head.Client
+  alias Sixnet.Overlay.InternalToken
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeGrant
@@ -207,6 +208,21 @@ defmodule SixnetWeb.ApiHelpers do
       end)
 
     answer
+  end
+
+  @doc """
+  The gateway asks for its certificate, and is answered: the status, and the
+  decoded body.
+  """
+  def gateway_certificate(addresses) do
+    conn =
+      :post
+      |> Plug.Test.conn("/internal/gateway/cert", Jason.encode!(%{addresses: addresses}))
+      |> put_req_header("content-type", "application/json")
+      |> put_req_header("authorization", "Bearer " <> InternalToken.mint())
+      |> OverlayRouter.call(OverlayRouter.init([]))
+
+    {conn.status, Jason.decode!(conn.resp_body)}
   end
 
   @doc "Marks a subject removed, at `at`, and lets go of nothing that it holds."

@@ -158,6 +158,50 @@ defmodule Sixnet.Overlay.Ingress do
   end
 
   @doc """
+  The peers `admit/2` would admit now at these addresses, in the order asked,
+  but for the header's signature, which is the request's and not the address's.
+
+  The same query and the same refusals, for a list at once: an address that is
+  refused there, whatever the reason, is left out here. `:invalid_peer` if any
+  of them is not an overlay address.
+  """
+  @spec admissible([String.t()]) :: {:ok, [peer()]} | {:error, :invalid_peer}
+  def admissible(addresses) when is_list(addresses) do
+    with {:ok, asked} <- locate_all(addresses) do
+      open =
+        for {key, resolved} <- granted_at(asked),
+            open(resolved.organization) == :ok,
+            into: %{},
+            do: {key, resolved}
+
+      lapsed =
+        open |> Map.values() |> Enum.map(&{&1.node.id, &1.organization}) |> ClaimExpiry.lapsed()
+
+      {:ok,
+       for {address, key} <- asked,
+           %{node: node, organization: organization} = resolved <- List.wrap(open[key]),
+           not MapSet.member?(lapsed, {node.id, organization.tenant_id}) do
+         Map.put(resolved, :address, address)
+       end}
+    end
+  end
+
+  defp locate_all(addresses) do
+    Enum.reduce_while(addresses, {:ok, []}, fn address, {:ok, asked} ->
+      with {:ok, parsed} <- parse(address),
+           {:ok, prefix, host_index} <- located(parsed) do
+        {:cont, {:ok, [{address, {prefix, host_index}} | asked]}}
+      else
+        refused -> {:halt, refused}
+      end
+    end)
+    |> case do
+      {:ok, asked} -> {:ok, Enum.reverse(asked)}
+      refused -> refused
+    end
+  end
+
+  @doc """
   Whether `presented` is the credential this node was issued.
 
   `node` is the node the ADDRESS resolved to and nothing else: a credential
@@ -212,20 +256,49 @@ defmodule Sixnet.Overlay.Ingress do
   # address the lookup key rather than something compared afterwards.
   defp granted(prefix, host_index) do
     Repo.one(
-      from(grant in NodeGrant,
-        join: organization in Network,
-        on: organization.id == grant.organization_id,
-        join: node in Node,
-        on: node.id == grant.node_id,
-        where:
-          organization.overlay_prefix == ^prefix and grant.host_index == ^host_index and
-            grant.status == ^:active and node.status == ^:active,
-        select: {node, grant, organization}
+      from([grant, organization] in live(),
+        where: organization.overlay_prefix == ^prefix and grant.host_index == ^host_index
       )
     )
     |> case do
       {node, grant, organization} -> {:ok, node, grant, organization}
       nil -> {:error, :unknown_peer}
     end
+  end
+
+  # `granted/2` for a list, by the place asked for.
+  defp granted_at(asked) do
+    {prefixes, host_indexes} = asked |> Enum.map(&elem(&1, 1)) |> Enum.uniq() |> Enum.unzip()
+
+    for {node, grant, organization} <-
+          Repo.all(
+            from([grant, organization] in live(),
+              join:
+                place in fragment(
+                  "SELECT * FROM unnest(?::inet[], ?::bigint[]) AS place (prefix, host_index)",
+                  ^prefixes,
+                  ^host_indexes
+                ),
+              on:
+                organization.overlay_prefix == place.prefix and
+                  grant.host_index == place.host_index
+            )
+          ),
+        into: %{} do
+      {{organization.overlay_prefix, grant.host_index},
+       %{node: node, grant: grant, organization: organization}}
+    end
+  end
+
+  # What a resolved peer is: an active place of an active node.
+  defp live do
+    from(grant in NodeGrant,
+      join: organization in Network,
+      on: organization.id == grant.organization_id,
+      join: node in Node,
+      on: node.id == grant.node_id,
+      where: grant.status == ^:active and node.status == ^:active,
+      select: {node, grant, organization}
+    )
   end
 end

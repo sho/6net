@@ -32,8 +32,11 @@ defmodule SixnetWeb.OverlayInternalRouter do
 
   A missing or unacceptable bearer is a **401**, the same shape
   `SixnetWeb.Plugs.OverlayIngress` uses for a claim it will not believe. A
-  body that is not a list of overlay addresses is a **422**, and an issuer that
-  could not read or mint the root is a **500** — a clause, not a fall-through.
+  body that is not a list of overlay addresses is a **422**, and so is a list
+  with none on it that a gateway's node holds: `invalid_address`. Where some are
+  held the certificate names those, and the answer does not say which were left
+  out: the certificate does. An issuer that could not read or mint the root is a
+  **500** — a clause, not a fall-through.
 
   ## Every answer is JSON with one key
 
@@ -115,10 +118,10 @@ defmodule SixnetWeb.OverlayInternalRouter do
     end
   end
 
-  # A list of strings and nothing else. The renderer is what decides which
-  # addresses the gateway actually holds; what this refuses is a body that is
-  # not a list of addresses at all, which is a 422 rather than a 400 because
-  # the request parsed and the content did not.
+  # A list of strings and nothing else. Which of them the gateway holds is
+  # `Sixnet.Overlay.issue_gateway_cert/1`'s to decide; what this refuses is a
+  # body that is not a list of addresses at all, which is a 422 rather than a
+  # 400 because the request parsed and the content did not.
   defp addresses(%{"addresses" => addresses}) when is_list(addresses) do
     if Enum.all?(addresses, &is_binary/1), do: {:ok, addresses}, else: :error
   end

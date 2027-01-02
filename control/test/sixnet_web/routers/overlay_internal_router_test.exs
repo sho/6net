@@ -18,6 +18,7 @@ defmodule SixnetWeb.OverlayInternalRouterTest do
   use Sixnet.DataCase, async: false
 
   import Sixnet.CertificateAssertions
+  import Sixnet.OverlayFixtures
   import Plug.Conn
   import Plug.Test
 
@@ -25,6 +26,7 @@ defmodule SixnetWeb.OverlayInternalRouterTest do
   alias Sixnet.Overlay.CAKey
   alias Sixnet.Overlay.Ingress
   alias Sixnet.Overlay.InternalToken
+  alias Sixnet.Overlay.Prefix
   alias SixnetWeb.OverlayRouter
 
   @opts OverlayRouter.init([])
@@ -42,11 +44,17 @@ defmodule SixnetWeb.OverlayInternalRouterTest do
       Keyword.put(configured, :ingress_secret, @secret)
     )
 
-    :ok
+    stub_head!()
+    %{node: gateway, grant: grant} = gateway_fixture(overlay_scope_fixture())
+    address = grant_address_string(grant)
+    Process.put(:held, address)
+
+    %{gateway: gateway, address: address}
   end
 
+  # Asks for the address the gateway holds, unless told another body.
   defp request(opts \\ []) do
-    body = Keyword.get(opts, :body, %{addresses: [@address]})
+    body = Keyword.get(opts, :body, %{addresses: [Process.get(:held)]})
 
     conn(:post, @path, Jason.encode!(body))
     |> put_req_header("content-type", "application/json")
@@ -228,14 +236,16 @@ defmodule SixnetWeb.OverlayInternalRouterTest do
     @certificate_message 262_144
     @address_in_certificate 18
 
-    test "as many addresses as a certificate can carry to a node are all named in it" do
-      addresses = longest(div(@certificate_message - 1_024, @address_in_certificate))
+    test "as many addresses as a certificate can carry to a node are all named in it", ctx do
+      count = div(@certificate_message - 1_024, @address_in_certificate)
+      addresses = held!(ctx.gateway, count)
 
-      conn = request(body: %{addresses: addresses})
+      conn = request(body: %{addresses: Enum.map(addresses, &in_full/1)})
 
       assert conn.status == 200
-      certificate = der(body(conn)["certificate_pem"])
-      assert named(certificate) == Enum.map(addresses, &octets/1)
+      pem = body(conn)["certificate_pem"]
+      certificate = der(pem)
+      assert named_addresses(pem) == addresses
 
       # Another thousand bytes of them would not fit.
       assert byte_size(certificate) in (@certificate_message - 1_024)..@certificate_message
@@ -268,21 +278,41 @@ defmodule SixnetWeb.OverlayInternalRouterTest do
     for host <- 1..count, do: "fd06:06e7:0000:ffff:ffff:0000:ffff:" <> hextet(0x1000 + host)
   end
 
-  defp hextet(number), do: number |> Integer.to_string(16) |> String.downcase()
-
-  defp octets(address) do
+  defp in_full(address) do
     {:ok, tuple} = address |> String.to_charlist() |> :inet.parse_ipv6strict_address()
-    for part <- Tuple.to_list(tuple), into: <<>>, do: <<part::16>>
+    tuple |> Tuple.to_list() |> Enum.map_join(":", &hextet/1)
   end
 
-  # The addresses a certificate names, in its own order.
-  defp named(der) do
-    {:OTPCertificate, tbs, _algorithm, _signature} = :public_key.pkix_decode_cert(der, :otp)
+  defp hextet(number),
+    do: number |> Integer.to_string(16) |> String.downcase() |> String.pad_leading(4, "0")
 
-    {:Extension, _oid, _critical, names} =
-      tbs |> elem(tuple_size(tbs) - 1) |> List.keyfind({2, 5, 29, 17}, 1)
+  # So many networks with the gateway in each, and its addresses there. The
+  # rows alone: what is asked is the size of the answer.
+  defp held!(gateway, count) do
+    prefixes = for index <- 1..count, do: Prefix.for_index(0x1000_0000 + index)
 
-    for {:iPAddress, octets} <- names, do: octets
+    Repo.query!(
+      """
+      WITH made AS (
+        INSERT INTO networks (id, name, slug, overlay_prefix, inserted_at, updated_at)
+        SELECT uuidv7(), 'Network', 'held-' || n, prefix, now(), now()
+        FROM unnest($1::inet[]) WITH ORDINALITY AS asked (prefix, n)
+        RETURNING id
+      )
+      INSERT INTO node_grants (node_id, organization_id, host_index, dns_label, inserted_at, updated_at)
+      SELECT $2, id, 1, 'gateway', now(), now() FROM made
+      """,
+      [prefixes, Ecto.UUID.dump!(gateway.id)]
+    )
+
+    # A table filled in one transaction has no statistics, and a service's
+    # tables have.
+    for table <- ~w(networks node_grants), do: Repo.query!("ANALYZE #{table}")
+
+    for prefix <- prefixes do
+      %Postgrex.INET{address: address} = Prefix.address(prefix, 1)
+      address |> :inet.ntoa() |> to_string()
+    end
   end
 
   describe "an issuer that cannot answer" do
