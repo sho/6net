@@ -4255,26 +4255,40 @@ writing it.
 
 `6net uninstall`, `leave` and `logout` read the file without waiting for a pipe. On macOS
 they read it through a link, and the uninstall removes the link and not what it leads to.
-On Linux they refuse a link.
+On Linux they refuse a link, but for one that leads nowhere: the uninstall removes that
+one where no process of the service runs.
 
 `supervise.Uninstall`, as a program calls it, accepts a link, and never removes or changes
-what it leads to. On Linux:
+what it leads to. On Linux it asks systemd first what unit it has by the service's name.
+Where that is another unit, or the answer does not tell this service from another, nothing
+is stopped or disabled by the name. What is at the unit's path is removed, systemd reads its
+units again, and the error is a `*supervise.OtherUnitError` that names the other unit. A
+daemon of the service may then be left running, and the error names the process that holds
+the state directory where the system's lock table does. Otherwise it goes by the path:
 
 | At the unit's path | The uninstall |
 | --- | --- |
 | a regular file, a link to a file kept elsewhere, or a link that leads nowhere | stops the service, disables it, removes the path, and has systemd read its units again |
+| a directory | does the same; one that is not empty cannot be removed, and the error says so once the service is stopped and disabled |
+| a link to a file kept elsewhere that has the name of an installed unit | does the same, and runs no `systemctl disable`, which would be one of that unit too; the link that enabled the service is removed |
 | a link to another unit | removes the link and has systemd read its units again; the other unit is neither stopped nor disabled, and the error is a `*supervise.OtherUnitError` that names it |
 | a link to another unit, where systemd still has the service under its own name | stops the service, removes the link, and has systemd read its units again; the other unit is left as it is |
-| a file that is itself a mount point | is refused, with nothing stopped and nothing removed: the file cannot be removed. The error matches `EBUSY`. Where `/proc` cannot be read, or the mount was made on the file by another path to its directory (a bind mount of it), it is not found, and the removal fails once the service is stopped |
+| a file that is itself a mount point | is refused, with nothing stopped and nothing removed: the file cannot be removed. The error matches `EBUSY`. Where `/proc` cannot be read, or the mount was made on the file by another path to its directory (a bind mount of it), it is not found, and the removal fails once the service is stopped and disabled |
 | a link that cannot be followed | is refused, with nothing stopped and nothing removed |
 
+A stop that is refused is a `*supervise.StopError`, and the path is removed all the same.
+Where the removal fails too, the error is the removal's and matches `*supervise.StopError` as
+well.
+
 A link leads to another unit when the file has another name and is in a directory systemd
-loads units from, or when a link on the way there is: the other unit may itself be a link to
-a file kept elsewhere. Where systemd does not say whose the name is, or does not run, the link
-is taken for another unit's, and the error says so (`Unconfirmed`). A daemon that was running when
-systemd read the name as another unit's is one that systemd may know no longer, and then no
-`systemctl` command stops it, or may count as the other unit's, and then a stop of that unit
-stops it too; the error names it where the system's lock table does.
+loads units from, or when a link on the way there is: the other unit may itself be a link
+to a file kept elsewhere. Where systemd does not say whose the name is, or does not run, the
+link is taken for another unit's, and the error says so (`Unconfirmed`).
+
+A daemon that was running when systemd read the name as another unit's is one that systemd
+may know no longer, and then no `systemctl` command stops it, or may count as the other
+unit's, and then a stop of that unit stops it too. The error's text says whether the
+service's file was a link to the other unit, or only systemd had the name as that one's.
 
 On NixOS the units in `/etc/systemd/system` are links into the store, which is read-only.
 An install there is refused, with nothing written and nothing stopped: the service has to

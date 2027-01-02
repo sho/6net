@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 
 	"github.com/sho/6net/client/internal/terminal"
 	"golang.org/x/sys/unix"
@@ -69,6 +70,15 @@ func (o Options) linksToAnother(path string) bool {
 // readsServicesFrom says whether in, which has no link in it, is a directory the
 // supervisor reads services from: the one the service's path is in among them.
 func (o Options) readsServicesFrom(path, in string) bool {
+	return slices.ContainsFunc(o.serviceDirs(path), func(dir string) bool {
+		dir, err := filepath.EvalSymlinks(dir)
+		return err == nil && dir == in
+	})
+}
+
+// serviceDirs are the directories the supervisor reads services from, the one the
+// service's path is in first.
+func (o Options) serviceDirs(path string) []string {
 	dirs, reads := []string{filepath.Dir(path)}, launchdReads
 	if o.GOOS == "linux" {
 		reads = unitLoadPath
@@ -76,12 +86,7 @@ func (o Options) readsServicesFrom(path, in string) bool {
 	for _, dir := range reads {
 		dirs = append(dirs, filepath.Join(o.Root, dir))
 	}
-	for _, dir := range dirs {
-		if dir, err := filepath.EvalSymlinks(dir); err == nil && dir == in {
-			return true
-		}
-	}
-	return false
+	return dirs
 }
 
 // notAFile is nil where info, of what is at path, is a regular file's, and otherwise

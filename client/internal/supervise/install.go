@@ -14,6 +14,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -2295,6 +2296,9 @@ func probe(ctx context.Context, runner Runner, argv []string) loadedState {
 // returned after everything else Uninstall does has been done, so `uninstall`
 // can read it as the note it has always printed. `leave` reads it as a reason
 // not to forget an identity a daemon that may still be running holds.
+//
+// Where the unit could not be removed either, the error is that one, and this is in
+// it (errors.As).
 type StopError struct {
 	// Failures are the supervisor's own answers, one per command it refused.
 	Failures []error
@@ -2379,7 +2383,7 @@ func Uninstall(ctx context.Context, opts Options, runner Runner) error {
 	clearUnits(p.unitPath)
 	if err := os.Remove(p.unitPath); err != nil {
 		if !os.IsNotExist(err) {
-			return fmt.Errorf("supervise: removing %s: %w", p.unitPath, err)
+			return unremoved(p.unitPath, err, unstopped)
 		}
 		fmt.Fprintf(opts.Out, "no unit at %s\n", p.unitPath)
 	} else {
@@ -2406,6 +2410,16 @@ func Uninstall(ctx context.Context, opts Options, runner Runner) error {
 	return nil
 }
 
+// unremoved is an uninstall that could not remove the service's file at path, which err
+// says why, with a stop that was refused before it, if one was.
+func unremoved(path string, err error, refused ...error) error {
+	err = fmt.Errorf("supervise: removing %s: %w", path, err)
+	if refused = slices.DeleteFunc(refused, func(err error) bool { return err == nil }); len(refused) > 0 {
+		return fmt.Errorf("%w; and %w", err, &StopError{Failures: refused})
+	}
+	return err
+}
+
 // uninstallSystemd is Uninstall on Linux.
 //
 // With a unit file, systemd is asked to stop the service and then to disable
@@ -2417,14 +2431,18 @@ func Uninstall(ctx context.Context, opts Options, runner Runner) error {
 // at all. A disable that fails after it is said and is no error: the service
 // is stopped, and the link that enabled it is removed here.
 //
-// A link to a file that is kept elsewhere is such a unit, whatever systemd
-// calls it, and so is one that leads nowhere. A link to another unit, in a
-// directory systemd loads units from, is not (otherUnit): a stop or a disable
-// by the service's name is one of the other unit. Only the link is removed,
-// and systemd told. But where systemd has not read its units since the link
-// came there, it still runs the service under its own name (unitID), and that
-// one is stopped. It is not disabled: the disable reads the files, and there
-// the name is the other unit's.
+// A link to a file that is kept elsewhere is such a unit, and so is one that
+// leads nowhere. But a stop goes by what systemd has by the service's name,
+// so it is asked first (whose). Where that is another unit's, a stop or a
+// disable by the name is one of the other unit: only what is at the path is
+// removed, and systemd told. Where systemd does not say, it goes by the path:
+// a link to another unit, in a directory systemd loads units from, is taken
+// for that one's (otherUnit). And where the path is such a link and systemd
+// has not read its units since it came there, systemd still runs the service
+// under its own name, and that one is stopped. It is not disabled: the
+// disable reads the files, and there the name is the other unit's. Nor is a
+// service whose file is kept elsewhere by an installed unit's name
+// (disablesAnother). What enabled it is removed here.
 //
 // With no unit file nothing is stopped. A stop goes by the name, whether or
 // not this program can say what it runs, and with the file gone nothing can: on systemd 239 and 257 it stops a daemon whose unit
@@ -2464,7 +2482,7 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 		return refused
 	}
 
-	// other is the unit the link leads to, where the name is that one's.
+	// other is the unit whose the name is, where that is another.
 	var other *OtherUnitError
 	var refused []error
 	if installed {
@@ -2472,28 +2490,25 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 		if err != nil {
 			return err
 		}
-		unit := filepath.Base(p.unitPath)
-		id := unit
-		if to != "" {
-			// A systemd that does not run is one more that does not say.
-			if id = ""; booted {
-				id = opts.unitID(unit)
-			}
+		// A systemd that does not run is one more that does not say.
+		id := ""
+		if booted {
+			id = opts.whose(p.unitPath)
 		}
-		switch id {
-		case unit:
+		switch {
+		case id == filepath.Base(p.unitPath), id == "" && to == "":
 			if !booted {
 				break
 			}
 			// What a refused stop means is the caller's to judge (StopError).
 			refused = run(p.stop)
-			if to == "" {
+			if !opts.disablesAnother(p.unitPath) {
 				run(p.deactivate)
 			}
-		case "":
-			other = &OtherUnitError{Unit: to, Unconfirmed: true}
+		case id == "":
+			other = &OtherUnitError{Unit: to, Unconfirmed: true, linked: true}
 		default:
-			other = &OtherUnitError{Unit: id}
+			other = &OtherUnitError{Unit: id, linked: id == to}
 		}
 	}
 
@@ -2503,7 +2518,7 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 			if other != nil {
 				return &OtherUnitFailure{Unit: other.Unit, Err: err}
 			}
-			return fmt.Errorf("supervise: removing %s: %w", p.unitPath, err)
+			return unremoved(p.unitPath, err, refused...)
 		}
 		if installed {
 			// A disable takes away a unit that is a link.
@@ -2538,7 +2553,7 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 		// What systemd still holds is then this program's own leftover,
 		// which the next command knows for what it is (NoUnitElsewhere).
 		if failed := run(p.forget); other != nil && len(failed) > 0 {
-			return &OtherUnitFailure{Unit: other.Unit, Err: fmt.Errorf("the link was removed, and systemd was not told: %w", failed[0])}
+			return &OtherUnitFailure{Unit: other.Unit, Err: fmt.Errorf("what was at the service's path was removed, and systemd was not told: %w", failed[0])}
 		}
 		// And a service that had failed is listed as failed until it is told
 		// otherwise, unit or no unit. Only one that is: systemd 239 and 257

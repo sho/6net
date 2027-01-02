@@ -30,6 +30,11 @@ func TestRealSystemdUninstallOfEachKindOfPath(t *testing.T) {
 		// unit: the uninstall ends with an OtherUnitError. still: the daemon runs on.
 		unit, still bool
 		silent      bool
+		// either: systemd may have the name as the other unit's or as the service's, by its
+		// version, and the two above go by which.
+		either bool
+		// gone: the other unit's file is, so that it cannot be enabled.
+		gone bool
 	}
 	keep := func(name string) func(t *testing.T, path, kept string) {
 		return func(t *testing.T, path, kept string) {
@@ -46,17 +51,36 @@ func TestRealSystemdUninstallOfEachKindOfPath(t *testing.T) {
 		keep(otherName)(t, filepath.Join(filepath.Dir(path), otherName), kept)
 		replace(t, path, otherName)
 	}
+	// read has systemd read the service's name as the other unit's, and then changes the path.
+	read := func(then func(t *testing.T, path, kept string)) func(t *testing.T, path, kept string) {
+		return func(t *testing.T, path, kept string) {
+			text := read(t, path)
+			replace(t, path, otherName)
+			reload(t)
+			must(t, os.Remove(path))
+			write(t, path, text)
+			then(t, path, kept)
+		}
+	}
 	for what, c := range map[string]row{
-		"a file":                                {change: func(*testing.T, string, string) {}, hooked: true},
-		"a link to a file of the same name":     {change: keep(realUnit), reloaded: true, hooked: true},
-		"a link to a file of another name":      {change: keep("kept.service"), reloaded: true, hooked: true},
-		"a link that leads nowhere":             {change: lead("/srv/6net-test-nothing/" + realUnit), reloaded: true},
-		"a mask":                                {change: lead(os.DevNull), reloaded: true},
-		"another unit, before systemd reads it": {change: lead(otherName), hooked: true},
-		"another unit, and a daemon left":       {change: lead(otherName), reloaded: true, unit: true, still: true},
-		"another unit that is a link":           {change: linked, reloaded: true, unit: true, still: true},
-		"another that is a link, before":        {change: linked, hooked: true},
-		"another unit, and no answer":           {change: lead(otherName), reloaded: true, unit: true, still: true, silent: true},
+		"a file":                                                  {change: func(*testing.T, string, string) {}, hooked: true},
+		"a link to a file of the same name":                       {change: keep(realUnit), reloaded: true, hooked: true},
+		"a link to a file of another name":                        {change: keep("kept.service"), reloaded: true, hooked: true},
+		"a link that leads nowhere":                               {change: lead("/srv/6net-test-nothing/" + realUnit), reloaded: true},
+		"a mask":                                                  {change: lead(os.DevNull), reloaded: true},
+		"another unit, before systemd reads it":                   {change: lead(otherName), hooked: true},
+		"another unit, and a daemon left":                         {change: lead(otherName), reloaded: true, unit: true, still: true},
+		"another unit that is a link":                             {change: linked, reloaded: true, unit: true, still: true},
+		"another that is a link, before":                          {change: linked, hooked: true},
+		"a file, read as another unit's":                          {change: read(func(*testing.T, string, string) {}), unit: true, still: true},
+		"a link to a file kept elsewhere, read as another unit's": {change: read(keep("kept.service")), unit: true, still: true},
+		"another unit that is gone, read before": {change: read(func(t *testing.T, path, _ string) {
+			replace(t, path, otherName)
+			must(t, os.Remove(filepath.Join(filepath.Dir(path), otherName)))
+		}), unit: true, still: true, gone: true},
+		"a link to a file by an installed unit's name": {change: keep(otherName), reloaded: true, either: true},
+		"one that systemd has not read":                {change: keep(otherName), hooked: true},
+		"another unit, and no answer":                  {change: lead(otherName), reloaded: true, unit: true, still: true, silent: true},
 	} {
 		t.Run(what, func(t *testing.T) {
 			// Under /run the lock table names who has the directory (machineAt).
@@ -125,10 +149,14 @@ func TestRealSystemdUninstallOfEachKindOfPath(t *testing.T) {
 			t.Logf("%q: %v", runner.lines, err)
 
 			var other *OtherUnitError
+			if c.either {
+				c.unit = errors.As(err, &other)
+				c.hooked, c.still = !c.unit, c.unit && runs()
+			}
 			if c.unit {
 				if !errors.As(err, &other) || other.Unit != otherName || other.Unconfirmed != c.silent {
 					t.Errorf("Uninstall = %#v, want an OtherUnitError for %s, unconfirmed: %t", err, otherName, c.silent)
-				} else {
+				} else if c.still {
 					says(t, err, fmt.Sprint(pid), m.opts.StateDir)
 				}
 			} else if err != nil {
@@ -150,6 +178,9 @@ func TestRealSystemdUninstallOfEachKindOfPath(t *testing.T) {
 			}
 			// The other unit is as it was on every row.
 			for question, want := range map[string]string{"is-active": "active", "is-enabled": "enabled"} {
+				if c.gone && question == "is-enabled" {
+					continue
+				}
 				if out, _ := exec.Command("systemctl", question, otherName).Output(); strings.TrimSpace(string(out)) != want {
 					t.Errorf("the other unit: %s: %s", question, out)
 				}
