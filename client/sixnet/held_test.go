@@ -133,8 +133,8 @@ func TestWhateverRunsANodeHoldsItsStateDirectory(t *testing.T) {
 			go func() { second <- (Client{Dir: store.Dir, Log: secondLog}).Run(secondCtx) }()
 			select {
 			case err := <-second:
-				if code, typed := exitcodes.Of(err); !errors.Is(err, state.ErrBusy) || !typed || code != exitcodes.Temporary {
-					t.Errorf("a second start = %v with the code %d (typed %v), want state.ErrBusy with %d", err, code, typed, exitcodes.Temporary)
+				if code, typed := exitcodes.Of(err); !errors.Is(err, state.ErrHeldHere) || !typed || code != exitcodes.Temporary {
+					t.Errorf("a second start = %v with the code %d (typed %v), want state.ErrHeldHere with %d", err, code, typed, exitcodes.Temporary)
 				}
 			case <-secondUp:
 				t.Errorf("a second engine came up on the directory of a running node")
@@ -223,8 +223,8 @@ func TestTheDaemonHoldsItsStateDirectoryUntilItsEngineIsDown(t *testing.T) {
 			t.Errorf("the daemon left no last word: %+v, %v", status, err)
 		}
 		err := c.run(t.Context(), deps)
-		if !errors.Is(err, state.ErrBusy) || !strings.Contains(err.Error(), "its engine has not finished closing") {
-			t.Errorf("run again beside its own engine it ended with %v, want state.ErrBusy, saying whose the engine is", err)
+		if !errors.Is(err, state.ErrHeldHere) || !strings.Contains(err.Error(), "its engine has not finished closing") {
+			t.Errorf("run again beside its own engine it ended with %v, want state.ErrHeldHere, saying whose the engine is", err)
 		}
 	})
 }

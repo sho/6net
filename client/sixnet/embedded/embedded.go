@@ -113,7 +113,8 @@ type Options struct {
 	// A revoked node closes itself once OnEnded returns. A node that ended
 	// for any other reason is not closed, and holds its state directory
 	// until Close is called: a Rejoin before that finds the directory held
-	// by this same program (state.ErrBusy). Close the node, then Rejoin.
+	// by this same program (state.ErrBusy, and state.ErrHeldHere). Close the
+	// node, then Rejoin.
 	OnEnded func(err error)
 }
 
@@ -522,7 +523,7 @@ func (n *Node) Ended() <-chan error { return n.ended }
 // Close stops background loops and shuts down the embedded overlay engine.
 // Calling Close multiple times is safe. The engine is waited for for five
 // seconds; one that takes longer keeps the state directory until it is down, so
-// that Join and Rejoin on it answer state.ErrBusy.
+// that Join and Rejoin on it answer state.ErrBusy, and state.ErrHeldHere.
 func (n *Node) Close() {
 	n.closeOnce.Do(func() {
 		if n.closeFn != nil {

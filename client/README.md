@@ -1969,23 +1969,23 @@ brought a second node up on the same key.
 The directory is let go once the node's engine is down. Where one of them
 returns before that, because the engine took longer to close than it is waited
 for, the directory stays held until the engine is down or the program ends.
-Whoever wants it meanwhile is told that it is in use, and by most calls in that
-same program that the program itself is the holder.
+Whoever wants it meanwhile is told that it is in use, and in that same program
+that the program itself is the holder (`state.ErrHeldHere`, below).
 
 An embedded node that ends does not let the directory go by ending. A node
 that was revoked closes itself, and the directory is free after that. One
 that ended for any other reason, its config channel refused for one, tells
 the application (`Options.OnEnded`, `Node.Ended`) and holds the directory
 until the application calls `Close`. So an application that calls `Rejoin`
-from `OnEnded` without closing the node that ended gets `state.ErrBusy`,
-where it used to get a second engine on the same key. The error says that
-the holder is this same program. Call `Close` on the node that ended, then
-`Rejoin`.
+from `OnEnded` without closing the node that ended gets `state.ErrBusy`. The
+error is `state.ErrHeldHere` as well: the holder is this same program. Call
+`Close` on the node that ended, then `Rejoin`.
 
 Nothing waits for the lock. A directory that is held has one answer
-everywhere: an error that is `state.ErrBusy`
-(`github.com/sho/6net/client/sixnet/state`), for which `exitcodes.Of` gives
-75, `Temporary`.
+everywhere but for `Client.Run` in a program that holds it itself
+([below](#a-program-that-holds-the-directory-itself)): an error that is
+`state.ErrBusy` (`github.com/sho/6net/client/sixnet/state`). `exitcodes.Of`
+gives 75, `Temporary`, for every one.
 
 | Started on a directory that is held | Ends with |
 | --- | --- |
@@ -1995,11 +1995,42 @@ everywhere: an error that is `state.ErrBusy`
 | `6net-gateway` | Exit 75. |
 | `supervise.Install` with an enrollment to stage | `state.ErrBusy`, 75, with nothing in the directory changed and the service started again if the install had stopped it ([below](#an-install-that-stages-an-enrollment)). |
 | The service that `6net install` has just started, on Linux | The install ends with exit code 6, with everything it does done ([below](#an-install-whose-daemon-is-kept-out)). |
-| `Client.Run`, `Client.Stage`, `Client.Leave`, `join.Run`, `egress.RunRelay`, `egress.RunProxy`, `embedded.Join`, `embedded.Rejoin` | An error for which `errors.Is(err, state.ErrBusy)` holds and `exitcodes.Of(err)` is 75. What to do with it is the caller's. |
+| `Client.Stage`, `Client.Leave`, `join.Run`, `egress.RunRelay`, `egress.RunProxy`, `embedded.Join`, `embedded.Rejoin` | An error for which `errors.Is(err, state.ErrBusy)` holds and `exitcodes.Of(err)` is 75. Where this same program is the holder, `errors.Is(err, state.ErrHeldHere)` holds too. What to do with it is the caller's. |
+| `Client.Run`, held by another program | The same: `state.ErrBusy`, 75. |
+| `Client.Run`, held by this same program | `state.ErrHeldHere`, 75, and not `state.ErrBusy`. |
 
 75 is none of the codes that mean do not start again (2, 3, 4 and 5), so a
 supervisor with `Restart=on-failure` starts the program again and finds the
 directory free once whatever held it is gone.
+
+#### A program that holds the directory itself
+
+A program that embeds the client may call `Client.Run` again after it has
+returned. Two errors then say that the directory is held, and no error of
+`Run`'s is both:
+
+| `errors.Is` | Who has the directory | What to do |
+| --- | --- | --- |
+| `state.ErrBusy` | Another program has it, or may have it. | Leave the device to that program, or start again once it has ended. |
+| `state.ErrHeldHere` | This same program. | Close a node of its own that is still open there. Then call `Run` again after a while in the same process, and wait longer each time. |
+
+In userspace mode `Run` waits for its engine to close, but not for as long as that
+may take. An engine that is not down when `Run` returns keeps the directory, and lets
+it go as soon as it is down. Until then another `Run` in that process ends with
+`state.ErrHeldHere`. So does one beside a `Run` that has not returned, beside a node of `embedded` that has not
+been closed, and beside a call that is changing the directory.
+
+With an interface, `Run` takes the interface's lock before the directory's. Where a
+daemon has that one, this program's or another's, `Run` ends with
+`sixnet.ErrInterfaceBusy`, 75, and with neither of these.
+
+Nothing tells an engine that will be down late from one that never will. One that
+never is keeps the directory until the process ends, and only a new process is
+past it. When to start one is the program's to decide.
+
+A `Run` that is refused the directory, with either error, writes nothing in it: the
+status there is the holder's. `6net serve` calls `Run` once in its process, and a
+directory that is held is another program's to it.
 
 #### An install whose daemon is kept out
 
@@ -2171,7 +2202,8 @@ on another `.lock`.
 
 The supervisor starts it again. To a program that embeds the client both are
 `state.ErrBusy` (`errors.Is`) and a `*state.HeldDirError` (`errors.As`), as a start on a
-held directory is, and nothing else that `Client.Run` returns is `state.ErrBusy`.
+directory that another program holds is, and nothing else that `Client.Run` returns is
+`state.ErrBusy`.
 
 Where the table names nobody, or cannot be read, or what it names cannot be told from
 an older 6net in any other way, the daemon runs on, for as long as that lasts. There is
@@ -3839,7 +3871,8 @@ keeps the directory until it is down, or until the program ends. In userspace
 mode a join that fails, or is ended while it is under way, closes its engine and
 waits for it in the same way before it returns its error, and the directory is
 kept in the same way: until the engine is down the next join on it ends with
-`state.ErrBusy`, and says that this same program holds it. `client.Attach`, where
+`state.ErrBusy` and `state.ErrHeldHere`, and the next `Run` with `state.ErrHeldHere`
+alone ([above](#a-program-that-holds-the-directory-itself)). `client.Attach`, where
 it brings a node up itself, keeps the directory until the engine of that node is
 down too.
 
