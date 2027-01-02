@@ -194,6 +194,23 @@ defmodule Sixnet.StartSettingsTest do
       end
     end
 
+    test "is one whose name is the base domain's but for its case or a final dot" do
+      for name <- ["A.EXAMPLE.TEST", "a.example.test.", "Example.Test"] do
+        put_records([{name, "192.0.2.1"}])
+        assert [said] = StartSettings.refusals()
+        assert said =~ "the record #{inspect(name)} is outside the base domain"
+      end
+    end
+
+    test "is said once where it is set twice, and with no control character as it is" do
+      record = {"\e[31m.b.test", "192.0.2.1"}
+      put_records([record, record, {"a.example.test", "\e[31m"}])
+
+      assert [name, address] = StartSettings.refusals()
+      assert name =~ ~S|"\e[31m.b.test"| and address =~ ~S|"\e[31m"|
+      refute name =~ "\e" or address =~ "\e"
+    end
+
     test "is none that a render takes" do
       for records <- [[], [{"example.test", "192.0.2.1"}, {"a.b.example.test", "2001:db8::1"}]] do
         put_records(records)

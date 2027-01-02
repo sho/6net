@@ -57,8 +57,11 @@ It refuses three things more that a start goes on with:
 - an `OVERLAY_ENABLED` that is not `true` or `1`, `false` or `0`, or unset. It is
   read as off;
 - a record in `OVERLAY_PUBLIC_RECORDS` whose address is no IP address, or whose
-  name is neither `OVERLAY_BASE_DOMAIN` nor under it. Each render fails until it
-  is put right.
+  name is neither `OVERLAY_BASE_DOMAIN` nor under it. The domain and the end of
+  the name are compared as they are written, so one in another case, or with a
+  final dot that the other has not, is refused. Each render fails until it is
+  put right: no device is given a new network map or config document, and a path
+  that is closed stays in the maps that devices hold.
 
 Given any of them, `bin/migrate` and the service run, and each logs one error
 for each thing, naming the setting. `GET /healthz` answers

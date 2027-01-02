@@ -1416,6 +1416,10 @@ defmodule Sixnet.Overlay.Render do
   What is wrong with a public record, each said so as to follow its name, and
   `[]` where a World can have it. No World is rendered while one of
   `:public_records` has a fault.
+
+  The name and the base domain are compared as they are written, their case and
+  a final dot included. That is stricter than
+  `Sixnet.Overlay.PlatformName.under?/2`.
   """
   @spec public_record_faults({String.t(), String.t()}, String.t()) :: [String.t()]
   def public_record_faults({name, addr}, base_domain) do

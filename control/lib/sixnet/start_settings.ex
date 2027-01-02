@@ -7,7 +7,7 @@ defmodule Sixnet.StartSettings do
   deployer to ask beforehand. Each reads settings alone: no database, no
   process, nothing written.
 
-  All but three stop a start. Those three are logged there as an error each and
+  All but three stop a start. Those three are logged there as errors and
   refused by `refusals/0` alone (`gone_on_with/0`): the platform's name
   (`Sixnet.Overlay.PlatformName`), an `OVERLAY_ENABLED` that is no word for on
   or off, which a start reads as off, and a record of `OVERLAY_PUBLIC_RECORDS`
