@@ -103,7 +103,7 @@ func GatewayWaitOf(ctx context.Context) GatewayWait {
 // no gateway and no overlay in between (Direct): a release is not built as one,
 // and refuses such an address (Pinned).
 func ConfirmGateway(ctx context.Context, env Env, identity state.Node, node *tsnode.Node) (netip.AddrPort, error) {
-	if env.StateDir != "" {
+	if env.StateDir != "" && !GatewayWaitOf(ctx).Passed() {
 		if err := (&state.Store{Dir: env.StateDir}).ClearUnconfirmed(); err != nil {
 			GatewayWaitOf(ctx).Say("could not take back that an earlier program waited for the gateway: %v", err)
 		}

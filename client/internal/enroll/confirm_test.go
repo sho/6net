@@ -314,6 +314,43 @@ func TestAWaitWritesNothingInADirectoryThatIsAnothers(t *testing.T) {
 	})
 }
 
+// A mark that is in the directory as this starts is taken away, and the file with it
+// where the mark was all it held. Where the directory is another program's by then the
+// mark is that one's, and stays.
+func TestOnlyAMarkInItsOwnDirectoryIsTakenAway(t *testing.T) {
+	for _, passed := range []bool{false, true} {
+		env, store := given(t)
+		aside, err := store.SetStatusAside()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := aside.Mark(time.Now(), version.Connector, "", nil); err != nil {
+			t.Fatal(err)
+		}
+		ctx := WithGatewayWait(t.Context(), GatewayWait{Passed: func() bool { return passed }})
+		applied := state.Node{NodeID: "device", NodeCredential: "credential"}
+		if got, err := ConfirmGateway(ctx, env, applied, nil); err != nil || got != env.GatewayAddr {
+			t.Errorf("ConfirmGateway = %v, %v", got, err)
+		}
+		last, err := store.LoadStatus()
+		if there := err == nil && last.State == state.StateGatewayUnconfirmed; there != passed || !passed && !state.IsNoStatus(err) {
+			t.Errorf("another program's directory %t: the status is %+v, %v", passed, last, err)
+		}
+	}
+}
+
+// A device that is revoked while it waits ends with the code of one that is, whoever
+// waits.
+func TestAWaitOfARevokedDeviceEndsWithItsExitCode(t *testing.T) {
+	env, _ := given(t)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(tsnode.ErrNodeRevoked)
+	_, err := confirm(ctx, env, unprovenNode, none)
+	if code, _ := exitcodes.Of(err); code != exitcodes.EnrollRefused || !errors.Is(err, ErrGatewayUnconfirmed) {
+		t.Errorf("confirm = %v (exit code %d), want %d", err, code, exitcodes.EnrollRefused)
+	}
+}
+
 // A program that is killed while it waits puts nothing back: what it wrote stays,
 // and goes stale. The next start takes it away.
 func TestAWaitThatIsKilledLeavesAMarkThatGoesStale(t *testing.T) {
