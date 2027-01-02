@@ -30,16 +30,26 @@ func TestADaemonSaysThatItCannotTellWhoHasTheLock(t *testing.T) {
 	says("process 7, of uid 998, has a lock on the state directory. This daemon holds the directory's lock file, which decides, and runs.")
 	const line = "the state directory is locked, and whether by an older 6net is not known: the system's lock table names %s for it. " +
 		"This daemon runs on, and does not keep an older 6net from running beside it. Make sure that none does"
-	untold <- state.LockHolder{}
+	tells(t, untold, state.LockHolder{})
 	says(fmt.Sprintf(line, "no process"))
-	untold <- state.LockHolder{PID: 9, UID: 65534, Command: "other"}
+	tells(t, untold, state.LockHolder{PID: 9, UID: 65534, Command: "other"})
 	says(fmt.Sprintf(line, "process 9 (other), of uid 65534,"))
 	if err := context.Cause(ctx); err != nil {
 		t.Errorf("the daemon was ended: %v", err)
 	}
-	ended <- nil
+	tells(t, ended, nil)
 	says("nothing else has a lock on the state directory now. This daemon has it.")
 	if err := taken(); err != nil {
 		t.Errorf("it was ended for %v", err)
+	}
+}
+
+// tells gives the daemon what one of the channels it listens on says.
+func tells[T any](t *testing.T, to chan<- T, what T) {
+	t.Helper()
+	select {
+	case to <- what:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("nothing took %v", what)
 	}
 }

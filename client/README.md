@@ -2171,11 +2171,11 @@ While `.lock` stays the file it is, two programs of this version never run on on
 directory: both need it. Do not remove it.
 
 A `.lock` that does not say that it decides is one whose directory no program of
-root's has had both locks of since the file was made or emptied. The daemon is busy beside any
-lock on the directory then. The error names the process where the table does, and says
-what ends it: once nothing has the directory, the next start writes the line. Where
-the line cannot be written the daemon runs on both locks, and passes nothing over at a
-later start.
+root's has had both locks of since the file was made or emptied. The daemon is busy
+beside any lock on the directory then. The error names the process where the table
+does, and says what ends it: once nothing has the directory, the next start writes the
+line. Where the line cannot be written the daemon runs on both locks, and passes
+nothing over at a later start.
 
 On Linux `6net install` for a daemon that runs as root makes `.lock` a new file, so
 that no handle from before is on the one that decides. It does so only where it holds

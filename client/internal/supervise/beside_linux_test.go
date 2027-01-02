@@ -96,7 +96,11 @@ func TestAnInstallStopsNoDaemonBesideAnothersLock(t *testing.T) {
 				m.opts.Kin = processes{daemonPID: {1, "/system.slice/" + keptOutUnit}}.kin
 			}
 			before := everything(t, m.opts.StateDir)
-			notForIt(t, m, Install(t.Context(), m.opts, m.runner), before, other)
+			err := Install(t.Context(), m.opts, m.runner)
+			notForIt(t, m, err, before, other)
+			if c.ended && !strings.Contains(err.Error(), ", which has ended since,") {
+				t.Errorf("the error does not say that the process has ended: %v", err)
+			}
 			if wasRun(m.runner, m.c.stop) {
 				t.Errorf("the service was stopped: %q", m.runner.argv())
 			}

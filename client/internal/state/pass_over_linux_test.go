@@ -143,6 +143,10 @@ func (s *stepping) look(t *testing.T) (ended bool, with error) {
 	case with = <-s.over.Ended:
 		return true, with
 	case <-late:
+		go func() {
+			for range s.over.Untold { // So that the daemon can be stopped.
+			}
+		}()
 		t.Fatal("the look does not end")
 	}
 	return false, nil
