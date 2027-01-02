@@ -247,6 +247,7 @@ func Run(ctx context.Context, opts Options) error {
 		HTTP:       client,
 		Status:     heartbeat(node, say),
 		Ready:      configs.Ready,
+		Refused:    configs.Refused,
 		Log:        say,
 	}
 	wg.Go(func() { presence.Run(runCtx) })
@@ -257,6 +258,7 @@ func Run(ctx context.Context, opts Options) error {
 		HTTP:       client,
 		Read:       node.PeerCounters,
 		Ready:      configs.Ready,
+		Refused:    configs.Refused,
 		Log:        say,
 	}
 	wg.Go(func() { counted.Run(runCtx) })

@@ -409,9 +409,6 @@ revoked_status() {
   state=$(client_state "$1")
   [ "$state" = revoked ] || fail "6net status says $state, not revoked"
   ok "6net status says revoked"
-  if grep -q 'answered 403 unknown_peer' "$RUN/log/dev-$1.log"; then
-    note "$1 was told by the config channel (403 unknown_peer), before the head"
-  fi
 }
 
 # stops DEVICE: its daemon is told to stop, and has.

@@ -137,8 +137,9 @@ type Client struct {
 	// OnUnchanged retries optional local work after a successful unchanged poll.
 	OnUnchanged func()
 
-	// Failover probes other live organizations after a transport failure or
-	// unknown_peer. A successful probe always asks for a complete document.
+	// Failover probes the other gateways that the network names, after a transport
+	// failure or a refusal that another organization's gateway may not share. A
+	// successful probe always asks for a complete document.
 	Failover func(context.Context, error) (*Document, error)
 	// unproven is a node that had applied no document when this was made.
 	unproven bool
@@ -172,7 +173,25 @@ type Client struct {
 	asked     time.Time
 	give      context.CancelCauseFunc
 	abandoned time.Time
+
+	// refused is the gateway's refusal of this node for its place in an
+	// organization, until a gateway serves it.
+	refused error
+
+	// failed is what the gateway in use last failed with, and failing since
+	// when, where no gateway has served this node since. others is that Run is
+	// to ask the other gateways next (AskOthers): turn ends the turn of the loop
+	// that is under way, and early the wait before the next.
+	failed  error
+	failing time.Time
+	others  bool
+	turn    context.CancelCauseFunc
+	early   chan struct{}
 }
+
+// errOthers ends a turn of the loop for AskOthers. The next one begins with the
+// other gateways.
+var errOthers = errors.New("config: the other gateways are asked first")
 
 // New builds a client for one node.
 //
@@ -216,6 +235,7 @@ func New(baseURL string, node state.Node, store *state.Store, hop overlayhttp.Ho
 		window:     pollWindow,
 		bound:      pollWindow + pollMargin,
 		gap:        abandonGap,
+		early:      make(chan struct{}, 1),
 	}
 }
 
@@ -226,6 +246,100 @@ func (c *Client) Ready() bool {
 	defer c.mu.Unlock()
 	return c.ready
 }
+
+// Refused is the gateway's refusal of this node for its place in an organization
+// (unknown_peer, organization_closed, claim_expired), from the ask that got it until
+// a gateway serves the node. It is nil otherwise, and a failure that is no such
+// refusal does not change it.
+//
+// A refused node asks for its config and for nothing else: 6net refuses whatever
+// comes from its address alike, and the config is how it learns that it is served
+// again. So every report asks here before it sends.
+func (c *Client) Refused() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.refused
+}
+
+// Failing is since when this node's gateway has failed it, so that it looks for
+// another, with no gateway having served it since. It is zero otherwise, and always
+// where there is no Failover.
+func (c *Client) Failing() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.failing
+}
+
+// AskOthers has Run ask the other gateways at once, in place of the ask that is under
+// way or the wait before the next one. It is for whoever sees that the network names
+// one that was not asked. It answers false, and does nothing, unless Failing.
+func (c *Client) AskOthers() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.failed == nil || c.others {
+		return false
+	}
+	c.others = true
+	if c.turn != nil {
+		c.turn(errOthers)
+	}
+	select {
+	case c.early <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// begin is the start of one turn of the loop. What it answers is the failure to ask
+// the other gateways for, if that is how the turn is to begin.
+func (c *Client) begin(turn context.CancelCauseFunc) (others error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.others {
+		others = c.failed
+	}
+	c.others, c.turn = false, turn
+	select {
+	case <-c.early:
+	default:
+	}
+	return others
+}
+
+func (c *Client) ended() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.turn = nil
+}
+
+// failedWith notes what the gateway in use answered an ask with. elsewhere says that
+// it is something another gateway may not share.
+func (c *Client) failedWith(err error, elsewhere bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if noPlace(err) {
+		c.refused = err
+	}
+	switch {
+	case !elsewhere:
+		c.failed, c.failing = nil, time.Time{}
+	case c.failed == nil:
+		c.failed, c.failing = err, time.Now()
+	default:
+		c.failed = err
+	}
+}
+
+// served notes that a gateway answered this node for its config.
+func (c *Client) served() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.refused, c.failed, c.failing, c.others = nil, nil, time.Time{}, false
+}
+
+// noPlace says whether err is a gateway's refusal of this node for its place in one
+// organization.
+func noPlace(err error) bool { return UnknownPeer(err) || OrganizationClosed(err) || ClaimExpired(err) }
 
 // Revision is the config revision this node has applied, or state.NoRevision.
 func (c *Client) Revision() int64 {
@@ -390,11 +504,6 @@ func decode(response *http.Response) (*Document, error) {
 	case http.StatusUpgradeRequired:
 		return nil, exitcodes.Wrap(exitcodes.CapverTooOld, capverTooOld(response))
 
-	// An unknown peer may still have a grant through another gateway.
-	// Run checks for that before returning this refusal to the supervisor.
-	case http.StatusForbidden:
-		return nil, exitcodes.Wrap(exitcodes.EnrollRefused, refusal(response))
-
 	// A 401 is two different things wearing one status, and only one of them
 	// is this node's fault — see fatal401.
 	case http.StatusUnauthorized:
@@ -406,6 +515,11 @@ func decode(response *http.Response) (*Document, error) {
 	case http.StatusBadRequest:
 		return nil, exitcodes.Wrap(exitcodes.Failure, refusal(response))
 
+	// A 403 is among these. It is about the address this node asked from, and
+	// not about the node: unknown_peer is answered alike for an address that
+	// was withdrawn and for one that 6net does not know, and a node cannot
+	// tell which. That it was revoked is said in so many words, by
+	// node_revoked or by the head.
 	default:
 		return nil, refusal(response)
 	}
@@ -486,7 +600,8 @@ func refusal(response *http.Response) error {
 	}
 }
 
-// UnknownPeer identifies a refusal specific to the source organization.
+// UnknownPeer identifies a retryable refusal specific to the source
+// organization: 6net knows no place at the address this node asked from.
 func UnknownPeer(err error) bool {
 	var refused *HTTPError
 	return errors.As(err, &refused) && refused.StatusCode == http.StatusForbidden && refused.Reason == "unknown_peer"
@@ -529,7 +644,7 @@ func (c *Client) Run(ctx context.Context, apply func(*Document) error) error {
 		// node whose gateway has stopped signing peer headers would otherwise
 		// sit silent for as long as it takes somebody to notice.
 		switch {
-		case ctx.Err() != nil, err == nil, errors.Is(err, ErrUnchanged), errors.Is(err, ErrNotRendered):
+		case ctx.Err() != nil, err == nil, errors.Is(err, ErrUnchanged), errors.Is(err, ErrNotRendered), errors.Is(err, errOthers):
 		case errors.Is(err, ErrAbandoned):
 			c.logf("%v", err)
 		default:
@@ -543,6 +658,8 @@ func (c *Client) Run(ctx context.Context, apply func(*Document) error) error {
 				timer.Stop()
 				return ctx.Err()
 			case <-timer.C:
+			case <-c.early:
+				timer.Stop()
 			}
 		}
 	}
@@ -555,7 +672,23 @@ func (c *Client) once(ctx context.Context, apply func(*Document) error) (time.Du
 	if c.full {
 		revision = state.NoRevision
 	}
-	doc, err := c.pull(ctx, revision)
+	turn, end := context.WithCancelCause(ctx)
+	defer end(nil)
+	var doc *Document
+	err := c.begin(end)
+	defer c.ended()
+	if err == nil {
+		doc, err = c.pull(turn, revision)
+	}
+	// Ended for AskOthers, and with no answer of its own.
+	passed := func() bool {
+		_, fatal := exitcodes.Of(err)
+		return err != nil && !fatal && !errors.Is(err, ErrUnchanged) && !errors.Is(err, ErrNotRendered) &&
+			context.Cause(turn) == errOthers
+	}
+	if passed() {
+		return 0, errOthers
+	}
 	if errors.Is(err, ErrAbandoned) {
 		// Straight back, with no wait and no probe of another gateway: the
 		// ask was given up because its connection was, which says nothing
@@ -565,12 +698,23 @@ func (c *Client) once(ctx context.Context, apply func(*Document) error) (time.Du
 	}
 
 	var transport *url.Error
-	if c.Failover != nil && ctx.Err() == nil && (UnknownPeer(err) || OrganizationClosed(err) || ClaimExpired(err) || errors.As(err, &transport)) {
-		doc, err = c.Failover(ctx, err)
+	elsewhere := c.Failover != nil && ctx.Err() == nil && (noPlace(err) || errors.As(err, &transport))
+	if err != nil && ctx.Err() == nil && !errors.Is(err, ErrUnchanged) && !errors.Is(err, ErrNotRendered) {
+		c.failedWith(err, elsewhere)
+	}
+	if elsewhere {
+		doc, err = c.Failover(turn, err)
+		if passed() {
+			return 0, errOthers
+		}
 		if err == nil || errors.Is(err, ErrUnchanged) || errors.Is(err, ErrNotRendered) {
 			// Never refresh the previous organization's binding on a probe's 304.
 			c.full = true
 		}
+	}
+
+	if err == nil || errors.Is(err, ErrUnchanged) || errors.Is(err, ErrNotRendered) {
+		c.served()
 	}
 
 	switch {

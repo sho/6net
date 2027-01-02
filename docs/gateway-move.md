@@ -193,9 +193,13 @@ the configuration that names the new one. No lease is open through it by then:
 each ended when its network was moved.
 
 A device that was off for the whole of the move still names the old gateway
-when it comes back. The client then looks for another gateway in the names
-its network map gives it. Try that on one such device before the old gateway
-is taken away for good.
+when it comes back. The client then asks at the address its network map gives
+for the platform's name, and at no other in the map. So a device that is started
+before its map names the new gateway is served only once the map names it, and
+that can take about a minute after it starts. Until then its log says that it
+cannot reach the old one. That is not a failed move: give it that minute before
+you look further. Try that on one such device before the old gateway is taken
+away for good.
 
 **7. Revoke the old node.** Until then it keeps its place, its address and its
 name in each network it served. Do it after step 6, when step 5 answers as

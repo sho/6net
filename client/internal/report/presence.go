@@ -24,6 +24,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -116,6 +117,11 @@ type Reporter struct {
 	// it is serving. config.Client.Ready, in the connector.
 	Ready func() bool
 
+	// Refused is why 6net would take nothing from this node, or nil: no beat is
+	// sent while it is not nil, and Beaten is told of it in the beat's place. The
+	// config loop has logged it. config.Client.Refused, in the connector.
+	Refused func() error
+
 	// Interval is how often to beat. Zero means DefaultInterval.
 	Interval time.Duration
 
@@ -173,6 +179,7 @@ func (r *Reporter) Run(ctx context.Context) error {
 			r.Beaten(err)
 		}
 		switch {
+		case errors.As(err, new(held)):
 		case err != nil && ctx.Err() == nil:
 			r.logf("%v", err)
 		case err == nil && !beaten:
@@ -201,13 +208,24 @@ func pause(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// Beat sends one heartbeat.
+// held is a beat that was not sent, and why (Reporter.Refused).
+type held struct{ error }
+
+func (h held) Unwrap() error { return h.error }
+
+// Beat sends one heartbeat. The status is read for it whether it is sent or not: a
+// caller that writes down what the node is does so as it is read.
 func (r *Reporter) Beat(ctx context.Context) error {
 	status, err := r.Status(ctx)
 	if err != nil {
 		// Nothing is sent: see the package doc — half a snapshot is worse than
 		// none, because the row records what a beat leaves out as absent.
 		return fmt.Errorf("report: this node cannot say what it is: %w", err)
+	}
+	if r.Refused != nil {
+		if err := r.Refused(); err != nil {
+			return held{err}
+		}
 	}
 	status.Version = version.Connector
 	status.Capver = version.NodeCapver

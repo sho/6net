@@ -9,6 +9,7 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -109,6 +110,12 @@ type liveGateway struct {
 	// one they do, until this node has applied a document. Nil is a node that
 	// had applied one before.
 	doubt *doubt
+
+	// since and looked are the addresses that the network named as 6net's gateway
+	// when another was last looked for, while this node's own has failed it since
+	// then. They are mu's.
+	since  time.Time
+	looked map[netip.Addr]bool
 
 	mu sync.Mutex
 	// away is when the gateway was first seen to be gone: a connection could
@@ -373,32 +380,90 @@ func (g *liveGateway) update(ctx context.Context, hook Lifecycle, a Attendance, 
 	})
 }
 
+// firstLook is how long after this node's gateway failed it the network's map is read
+// for another, doubled each time up to mostLook. A look sends nothing.
+const (
+	firstLook = time.Second
+	mostLook  = 5 * time.Second
+)
+
+// notLooked is which of the addresses named were not named when another gateway was
+// last looked for, in the time that this node's own has failed it since.
+func (g *liveGateway) notLooked(since time.Time, named []netip.Addr) []netip.Addr {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.looked == nil || !since.Equal(g.since) {
+		g.since, g.looked = since, map[netip.Addr]bool{}
+	}
+	current := g.current.Load().gateway.Address
+	var first []netip.Addr
+	for _, addr := range named {
+		if !g.looked[addr] && addr.String() != current {
+			first = append(first, addr)
+		}
+	}
+	return first
+}
+
+// look reads the network's map now and again while this node's gateway fails it, and
+// has the config loop ask the others at once when the map first names one that was
+// not there to ask. A map that names the same ones changes nothing: they are asked
+// again as often as the node's own is.
+func (g *liveGateway) look(ctx context.Context, configs *config.Client, named func(context.Context) ([]netip.Addr, error), after func(time.Duration) <-chan time.Time, logf func(string, ...any)) {
+	wait := firstLook
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-after(wait):
+		}
+		since := configs.Failing()
+		if since.IsZero() {
+			wait = firstLook
+			continue
+		}
+		wait = min(2*wait, mostLook)
+		addresses, err := named(ctx)
+		if err != nil {
+			continue
+		}
+		if first := g.notLooked(since, addresses); len(first) > 0 && configs.AskOthers() {
+			logf("the network names 6net's gateway at %s now: asking there", first[0])
+		}
+	}
+}
+
 // failover uses the installation's existing port and trust root. A probe has
 // no cursor and cannot redirect reporters until the document is adopted.
-func (g *liveGateway) failover(ctx context.Context, a Attendance, ready bool, currentRevision int64, cause error) (*config.Document, error) {
-	discover := a.Session.Node.GatewayCandidates
-	if !ready && enroll.Unproven(a.Identity) {
-		// No document has been applied, so what each probe is made to, with the
-		// credential, is only what the network names as the platform's gateway.
-		discover = a.Session.Node.NamedGateways
-	}
-	candidates, err := discover(ctx)
+//
+// It goes only to what the network map names as the platform's gateway
+// (tsnode.Node.NamedGateways), whether this node has applied a document or not:
+// a probe presents the credential, and what answers it may become the gateway this
+// node goes by. Where the map names none, the node stays with the gateway it has, and
+// asks at the first one that the map names after that (look).
+//
+// since is when this node's gateway began to fail it. An address that the map did not
+// name the last time since then is asked before the others.
+func (g *liveGateway) failover(ctx context.Context, a Attendance, ready bool, currentRevision int64, since time.Time, cause error) (*config.Document, error) {
+	candidates, err := a.Session.Node.NamedGateways(ctx)
 	if err != nil && !errors.Is(err, tsnode.ErrNoAddress) {
 		return nil, fmt.Errorf("discovering gateways: %w", err)
 	}
+	first := g.notLooked(since, candidates)
+	candidates = append(first, slices.DeleteFunc(candidates, func(addr netip.Addr) bool { return slices.Contains(first, addr) })...)
+	g.mu.Lock()
+	for _, addr := range candidates {
+		g.looked[addr] = true
+	}
+	g.mu.Unlock()
 	current := g.current.Load().gateway
 	currentAddr := netip.MustParseAddr(current.Address)
-	var retry, refused error
-	if config.OrganizationClosed(cause) || config.ClaimExpired(cause) {
-		retry = cause
-	}
+	// What this ends with where no gateway answers. It is never the last word on
+	// the device by itself: a gateway that cannot be reached, and one that knows no
+	// place at the device's address, are both asked again.
+	failed := cause
 	for _, addr := range candidates {
 		if addr == currentAddr {
-			// A transport failure on a still-live gateway proves nothing about
-			// its grant, even if every other gateway refuses.
-			if !config.UnknownPeer(cause) {
-				retry = cause
-			}
 			continue
 		}
 		if ctx.Err() != nil {
@@ -425,29 +490,17 @@ func (g *liveGateway) failover(ctx context.Context, a Attendance, ready bool, cu
 		ep.client.CloseIdleConnections()
 		if err == nil {
 			// If a fallback gateway returns the same already-applied document still
-			// pointing at the failing gateway, keep backing off instead of spinning,
-			// and strip any fatal exit code (such as 403 unknown_peer during render lag).
+			// pointing at the failing gateway, keep backing off instead of spinning.
 			if ready && doc.Gateway == current && doc.Revision == currentRevision {
-				retry = fmt.Errorf("gateway %s still named after failover probe: %v", current.Address, cause)
+				failed = fmt.Errorf("gateway %s still named after failover probe: %w", current.Address, cause)
 				continue
 			}
 			return doc, nil
 		}
-		if config.UnknownPeer(err) {
-			refused = err
-			continue
-		}
 		if _, fatal := exitcodes.Of(err); fatal {
 			return nil, err
 		}
-		retry = err
+		failed = err
 	}
-	// A transient failure in any live org leaves revocation unconfirmed.
-	if retry != nil {
-		return nil, retry
-	}
-	if refused != nil {
-		return nil, refused
-	}
-	return nil, cause
+	return nil, failed
 }

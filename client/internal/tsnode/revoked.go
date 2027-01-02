@@ -23,8 +23,8 @@ import (
 
 // ErrNodeRevoked reports that this node's identity was withdrawn: the head
 // answered that it holds no such node, or the config channel that the node is
-// revoked or that no gateway knows it (enroll.Revoked). Neither an outage nor
-// a restart of the head or the gateway is it.
+// revoked (enroll.Revoked). Neither an outage nor a restart of the head or the
+// gateway is it, nor a gateway that knows no place at the node's address.
 var ErrNodeRevoked = errors.New(
 	"this device was revoked, so restarting will not bring it back — " +
 		"remove its saved identity with leave, then enroll it again",

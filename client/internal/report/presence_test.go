@@ -3,9 +3,11 @@ package report
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -379,5 +381,72 @@ func TestHeartbeatTellsBeatenHowEachBeatWent(t *testing.T) {
 
 	if err := <-outcomes; err != nil {
 		t.Fatalf("a beat the mothership took was reported as %v", err)
+	}
+}
+
+// While 6net refuses this node no beat is sent. What the node is is still read, and
+// Beaten is told why; and a beat is sent again once the node is served. A beat that
+// failed in another way holds nothing back.
+func TestNoBeatIsSentWhileTheNodeIsRefused(t *testing.T) {
+	sink := &recorder{}
+	ticks := make(chan time.Time)
+	r := reporter(t, sink, ticks)
+	var refused atomic.Pointer[error]
+	r.Refused = func() error {
+		if err := refused.Load(); err != nil {
+			return *err
+		}
+		return nil
+	}
+	var read atomic.Int32
+	status := r.Status
+	r.Status = func(ctx context.Context) (Status, error) { read.Add(1); return status(ctx) }
+	var mu sync.Mutex
+	said := 0
+	r.Log = func(string, ...any) { mu.Lock(); said++; mu.Unlock() }
+	outcomes := make(chan error, 1)
+	r.Beaten = func(err error) { outcomes <- err }
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx) }()
+	beat := func(what string, sent int, want error) {
+		t.Helper()
+		if err := <-outcomes; !errors.Is(err, want) || want == nil && err != nil {
+			t.Fatalf("%s: Beaten was told %v, want %v", what, err, want)
+		}
+		if got := sink.count(); got != sent {
+			t.Fatalf("%s: %d beats were sent, want %d", what, got, sent)
+		}
+	}
+	beat("served", 1, nil)
+	no := errors.New("unknown_peer")
+	refused.Store(&no)
+	for range 3 {
+		ticks <- time.Now()
+		beat("refused", 1, no)
+	}
+	if got := read.Load(); got != 4 {
+		t.Errorf("the status was read %d times, want once for each of 4 beats", got)
+	}
+	refused.Store(nil)
+	ticks <- time.Now()
+	beat("served again", 2, nil)
+
+	sink.mu.Lock()
+	sink.status = 502
+	sink.mu.Unlock()
+	for sent := 3; sent < 5; sent++ {
+		ticks <- time.Now()
+		if err := <-outcomes; err == nil || sink.count() != sent {
+			t.Fatalf("after a failure: %v, and %d beats were sent, want %d", err, sink.count(), sent)
+		}
+	}
+	cancel()
+	<-done
+	mu.Lock()
+	defer mu.Unlock()
+	if said != 3 {
+		t.Errorf("the log has %d lines, want the first beat and the two failures", said)
 	}
 }

@@ -285,11 +285,11 @@ func TestDaemonHomeRemoval(t *testing.T) {
 	grantAcme := tsnode.ConfigGrant{Org: "acme", Address: "fd06:6e7:0:2::a"}
 	// Share the live Acme map across sequential cases. Each daemon starts
 	// with fresh persisted state and adopts the map as it would on join.
-	live := tsnodetest.GatewayNode(t, t.Context(), []string{grantAcme.Address}, []string{acme})
-	defer live.Close()
+	node := tsnodetest.GatewayNode(t, t.Context(), []string{grantAcme.Address}, []string{acme})
+	defer node.Close()
 	for _, tc := range []struct {
-		name                             string
-		offline, single, revoked, closed bool
+		name                     string
+		offline, revoked, closed bool
 		// The home organization's claim on the device has lapsed.
 		lapsed      bool
 		probeStatus int
@@ -301,19 +301,13 @@ func TestDaemonHomeRemoval(t *testing.T) {
 		{name: "unchanged probe", probeStatus: 304},
 		{name: "render pending", probeStatus: 409},
 		{name: "transient probe", probeStatus: 503},
-		{name: "single org removed", single: true},
-		{name: "all refuse", probeStatus: 403},
-		{name: "offline and all live gateways refuse", offline: true, probeStatus: 403},
+		{name: "all refuse, and then one does not", probeStatus: 403},
+		{name: "offline, and all live gateways refuse and then one does not", offline: true, probeStatus: 403},
 		{name: "credential revoked", revoked: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
-			node := live
-			if tc.single {
-				node = tsnodetest.GatewayNode(t, ctx, []string{grantBeta.Address}, []string{beta})
-				defer node.Close()
-			}
 			if _, err := node.AdoptAddresses(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -332,10 +326,7 @@ func TestDaemonHomeRemoval(t *testing.T) {
 					t.Error("dialled removed org after restart")
 				}
 				if r.URL.Query().Get("since") == "" {
-					grants := []tsnode.ConfigGrant{grantBeta}
-					if !tc.single {
-						grants = append(grants, grantAcme)
-					}
+					grants := []tsnode.ConfigGrant{grantBeta, grantAcme}
 					json.NewEncoder(w).Encode(config.Document{RendererVersion: config.RendererVersion, Revision: 1, Gateway: a, Grants: grants})
 					return
 				}
@@ -415,11 +406,11 @@ func TestDaemonHomeRemoval(t *testing.T) {
 			select {
 			case err := <-done:
 				code, _ := exitcodes.Of(err)
-				if code != exitcodes.EnrollRefused || !(tc.single || tc.revoked || tc.probeStatus == 403) {
+				if code != exitcodes.EnrollRefused || !tc.revoked {
 					t.Fatalf("unexpected daemon exit %v", err)
 				}
-				if (probes.Load() > 0) != (tc.probeStatus == 403) {
-					t.Fatal("incorrect fallback attempts")
+				if probes.Load() > 0 {
+					t.Fatal("another gateway was asked after the device was said to be revoked")
 				}
 				return
 			case <-polled:
@@ -432,7 +423,7 @@ func TestDaemonHomeRemoval(t *testing.T) {
 					t.Errorf("exit: %v", err)
 				}
 			}()
-			if tc.single || tc.revoked || tc.probeStatus == 403 {
+			if tc.revoked {
 				t.Fatal("expected fatal refusal")
 			}
 			ticks <- time.Now()

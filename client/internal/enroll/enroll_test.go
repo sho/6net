@@ -987,11 +987,10 @@ func TestTheEnvironmentsGatewayInTheLegacyRangeIsTakenAsGiven(t *testing.T) {
 	}
 }
 
-// A revoked node is told so three ways, and each is the same revocation:
-// the head ending the session, the config channel's node_revoked, and the
-// unknown_peer 6net answers a node whose address names nothing any more.
-// Nothing else is one, and neither is an unknown_peer from the exchange,
-// which is a first join that was never admitted.
+// A revoked node is told so two ways, and each is the same revocation: the
+// head ending the session, and the config channel's node_revoked. Nothing else
+// is one. An unknown_peer is about the address, and is answered for nodes that
+// were not revoked too.
 func TestRevokedIsWhicheverRefusalCameFirst(t *testing.T) {
 	headSaid, stop := context.WithCancelCause(context.Background())
 	stop(tsnode.ErrNodeRevoked)
@@ -1009,8 +1008,8 @@ func TestRevokedIsWhicheverRefusalCameFirst(t *testing.T) {
 		},
 		"config channel, unknown_peer": {
 			context.Background(),
-			exitcodes.Wrap(exitcodes.EnrollRefused, &config.HTTPError{StatusCode: 403, Reason: "unknown_peer"}),
-			true,
+			&config.HTTPError{StatusCode: 403, Reason: "unknown_peer"},
+			false,
 		},
 		"config channel, bad_credential": {
 			context.Background(),

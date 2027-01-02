@@ -141,7 +141,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 	}()
 	configs := config.New(base, a.Identity, a.Store, g)
 	configs.Failover = func(ctx context.Context, cause error) (*config.Document, error) {
-		return g.failover(ctx, a, configs.Ready(), configs.Revision(), cause)
+		return g.failover(ctx, a, configs.Ready(), configs.Revision(), configs.Failing(), cause)
 	}
 	configs.Log = func(format string, args ...any) { logf(format, args...) }
 	g.dropped = configs.Abandon
@@ -158,6 +158,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 		HTTP:       g,
 		Status:     status(a, advertised, documents, logf),
 		Ready:      configs.Ready,
+		Refused:    configs.Refused,
 		Log:        func(format string, args ...any) { logf(format, args...) },
 		Beaten:     func(err error) { documents.beaten(err, time.Now()) },
 	}
@@ -166,7 +167,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 
 	// What this node's filter refused, and what it had no path for, once a
 	// minute (internal/refusal). Its own endpoint, not a heartbeat field.
-	refused := &refusal.Reporter{BaseURL: base, Credential: a.Identity.NodeCredential, HTTP: g, Log: logf}
+	refused := &refusal.Reporter{BaseURL: base, Credential: a.Identity.NodeCredential, HTTP: g, Log: logf, Refused: configs.Refused}
 	refused.Ticks, refused.Attempts = ticks.refusal, ticks.attempts
 	reporters.Go(func() { refused.Run(ctx) })
 
@@ -178,12 +179,16 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 		HTTP:       g,
 		Read:       a.Session.Node.PeerCounters,
 		Ready:      configs.Ready,
+		Refused:    configs.Refused,
 		Log:        logf,
 	}
 	if ticks.traffic != nil {
 		counted.After = func(time.Duration) <-chan time.Time { return ticks.traffic }
 	}
 	reporters.Go(func() { counted.Run(ctx) })
+
+	// Another gateway, when the network first names it while this one fails.
+	reporters.Go(func() { g.look(ctx, configs, a.Session.Node.NamedGateways, time.After, logf) })
 
 	// An enrolment the owner of the state directory left for this daemon, to
 	// give this device to a second tenant (internal/attach). The daemon

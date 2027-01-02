@@ -121,17 +121,15 @@ func TestANodeIsToldTheGatewaysOfTheOrganizationsItIsIn(t *testing.T) {
 			t.Errorf("the node has no address of its own to reach %s from: %v", gateway, err)
 		}
 	}
-	// The link is a candidate still, for a node that has applied a document.
-	if all, err := n.GatewayCandidates(t.Context()); err != nil || !slices.Contains(all, netip.MustParseAddr("fd06:6e7:0:1::9")) {
-		t.Errorf("GatewayCandidates = %v, %v", all, err)
+
+	// A link alone names no gateway.
+	nm.DNS.ExtraRecords = nm.DNS.ExtraRecords[4:]
+	if named, err := n.NamedGateways(t.Context()); err != nil || len(named) != 0 {
+		t.Errorf("NamedGateways of a map with a link alone = %v, %v, want none", named, err)
 	}
 
 	nm.SelfNode = (&tailcfg.Node{}).View()
 	if named, err := n.NamedGateways(t.Context()); !errors.Is(err, ErrNoAddress) {
 		t.Errorf("NamedGateways of a node with no address = %v, %v, want ErrNoAddress", named, err)
-	}
-	// A failover has no other gateway to ask, and that is no failure of its own.
-	if all, err := n.GatewayCandidates(t.Context()); err != nil || len(all) != 0 {
-		t.Errorf("GatewayCandidates of a node with no address = %v, %v, want none", all, err)
 	}
 }

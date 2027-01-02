@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/sho/6net/client/internal/config"
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
@@ -199,21 +198,18 @@ func upRefusal(err error) error {
 // session ran on (tsnode.Node.UntilRevoked), and err what it returned.
 //
 // There are two ways to learn it and either may come first. The head says so
-// on its next poll, which ends ctx. The config channel says so, which is err:
-// with a 401 node_revoked, or with the 403 unknown_peer that 6net answers a
-// node with once it is revoked, because the address is looked up before the
-// credential and a revoked node's address names nothing. The config channel
-// cannot say either once the head has taken the overlay path to the gateway
-// away.
+// on its next poll, which ends ctx. The config channel says so, which is err,
+// with a 401 node_revoked. It cannot once the head has taken the overlay path
+// to the gateway away.
 //
-// An unknown_peer reaches here only as the config loop's last word. The
-// daemon's loop has by then asked every other gateway this node could have a
-// grant through, and each said the same (serve's failover). It is also what a
-// node that has lost every organization it was in is told, and the remedy is
-// the same one: enrol again.
+// A 403 unknown_peer is neither. 6net looks the address up before the
+// credential, and answers the same for the address of a revoked node, for one
+// whose place there ended, and for one it does not know. A node that was
+// revoked hears it from the head; any other is served again once its address
+// names it (config's decode).
 func Revoked(ctx context.Context, err error) error {
 	switch {
-	case errors.Is(err, tsnode.ErrNodeRevoked), config.UnknownPeer(err):
+	case errors.Is(err, tsnode.ErrNodeRevoked):
 		return exitcodes.Wrap(exitcodes.EnrollRefused, fmt.Errorf("%w (%w)", tsnode.ErrNodeRevoked, err))
 	case errors.Is(context.Cause(ctx), tsnode.ErrNodeRevoked):
 		return exitcodes.Wrap(exitcodes.EnrollRefused, tsnode.ErrNodeRevoked)

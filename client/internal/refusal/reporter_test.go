@@ -3,11 +3,13 @@ package refusal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -33,7 +35,7 @@ func (m *mothership) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(m.status)
 }
 
-func harness(t *testing.T, status int) (*mothership, chan Attempt, chan time.Time, *[]string, func()) {
+func harness(t *testing.T, status int, configure ...func(*Reporter)) (*mothership, chan Attempt, chan time.Time, *[]string, func()) {
 	// Both channels are unbuffered, so a send completes only once the loop
 	// has taken it: a second tick proves the first tick's report is done.
 	m := &mothership{status: status}
@@ -45,6 +47,9 @@ func harness(t *testing.T, status int) (*mothership, chan Attempt, chan time.Tim
 		BaseURL: srv.URL, Credential: "node-secret", HTTP: srv.Client(),
 		Attempts: in, Ticks: ticks, Now: func() time.Time { return t0 },
 		Log: func(f string, a ...any) { mu.Lock(); lines = append(lines, fmt.Sprintf(f, a...)); mu.Unlock() },
+	}
+	for _, configure := range configure {
+		configure(r)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -212,5 +217,35 @@ func hand[T any](t *testing.T, to chan<- T, value T, what string) {
 	case to <- value:
 	case <-time.After(10 * time.Second):
 		t.Fatalf("the reporter did not take %s", what)
+	}
+}
+
+// While 6net refuses this node nothing is sent, and what is counted meanwhile goes out
+// once the node is served.
+func TestNothingIsSentWhileTheNodeIsRefused(t *testing.T) {
+	var refused atomic.Bool
+	m, in, ticks, _, stop := harness(t, http.StatusNoContent, func(r *Reporter) {
+		r.Refused = func() error {
+			if refused.Load() {
+				return errors.New("unknown_peer")
+			}
+			return nil
+		}
+	})
+	refused.Store(true)
+	in <- Attempt{Side: Destination, Src: mac, Dst: cedar, Port: 8080}
+	ticks <- t0
+	in <- Attempt{Side: Destination, Src: mac, Dst: cedar, Port: 8080}
+	m.mu.Lock()
+	if len(m.batches) != 0 {
+		t.Errorf("sent %+v while the node was refused", m.batches)
+	}
+	m.mu.Unlock()
+	refused.Store(false)
+	ticks <- t0
+	ticks <- t0
+	stop()
+	if len(m.batches) != 1 || m.batches[0].Edges[0].Count != 2 {
+		t.Fatalf("batches %+v, want one with both", m.batches)
 	}
 }

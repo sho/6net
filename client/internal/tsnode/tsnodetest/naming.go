@@ -24,13 +24,16 @@ func names(gateways []string) *tailcfg.DNSConfig {
 }
 
 // PairNaming is Pair, where the first node's map has names: the platform's name for
-// each of gateways, and a link of an organization's to the second node's address.
+// each of gateways, and a link of an organization's and a public name, each to the
+// second node's address.
 // name has the map name other gateways instead. It names none to begin with.
 func PairNaming(t *testing.T, ctx context.Context, first, second netip.Addr) (one, other *tsnode.Node, name func(gateways ...string)) {
 	t.Helper()
 	linked := func(gateways []string) *tailcfg.DNSConfig {
 		said := names(gateways)
-		said.ExtraRecords = append(said.ExtraRecords, tailcfg.DNSRecord{Name: "printer.acme.mesh.example", Value: second.String()})
+		said.ExtraRecords = append(said.ExtraRecords,
+			tailcfg.DNSRecord{Name: "printer.acme.mesh.example", Value: second.String()},
+			tailcfg.DNSRecord{Name: "www.mesh.example", Value: second.String()})
 		return said
 	}
 	one, other, _, rename := pair(t, ctx, first, second, linked(nil))

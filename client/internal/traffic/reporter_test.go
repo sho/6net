@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -544,5 +545,46 @@ func TestLateTicksDoNotReanchor(t *testing.T) {
 	}
 	if lines := l.containing("stepped back"); len(lines) != 0 {
 		t.Fatalf("re-anchored on late ticks: %v", lines)
+	}
+}
+
+// While 6net refuses this node nothing is sent, and what is sampled meanwhile goes out
+// once the node is served. A send that failed in another way is tried again.
+func TestNothingIsSentWhileTheNodeIsRefused(t *testing.T) {
+	m := newMothership(http.StatusOK, 10_000)
+	var refused atomic.Bool
+	g := start(t, m, func(r *Reporter) {
+		r.Refused = func() error {
+			if refused.Load() {
+				return errors.New("unknown_peer")
+			}
+			return nil
+		}
+	})
+	g.interval(t)
+	g.send(t)
+	g.interval(t)
+
+	refused.Store(true)
+	g.sample(t0)
+	g.sample(t0.Add(time.Second))
+	for range 3 {
+		g.due <- time.Time{}
+		if d := g.interval(t); d != readyPoll {
+			t.Fatalf("refused, waited %s", d)
+		}
+	}
+	select {
+	case b := <-m.batches:
+		t.Fatalf("posted %+v while the node was refused", b)
+	default:
+	}
+	refused.Store(false)
+	m.set(http.StatusBadGateway, 0)
+	for _, what := range []string{"served again", "after a failure"} {
+		if b := g.send(t); len(b.Covered) == 0 {
+			t.Fatalf("%s: the batch %+v has not the seconds sampled while the node was refused", what, b)
+		}
+		g.interval(t)
 	}
 }
