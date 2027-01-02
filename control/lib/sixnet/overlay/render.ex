@@ -1427,7 +1427,7 @@ defmodule Sixnet.Overlay.Render do
     inside? = name == base_domain or String.ends_with?(name, "." <> base_domain)
 
     if(address?, do: [], else: ["has an invalid IP address #{inspect(addr)}"]) ++
-      if(inside?, do: [], else: ["is outside the base domain #{base_domain}"])
+      if(inside?, do: [], else: ["is outside the base domain #{inspect(base_domain)}"])
   end
 
   defp fetch_gateway!(gateway_addresses, org_id) do

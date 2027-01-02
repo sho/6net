@@ -132,7 +132,8 @@ defmodule Sixnet.StartSettings do
     base = Keyword.fetch!(settings, :overlay_base_domain)
 
     for {name, _address} = record <- Keyword.get(settings, :public_records, []),
-        fault <- Render.public_record_faults(record, base) do
+        fault <- Render.public_record_faults(record, base),
+        uniq: true do
       "OVERLAY_PUBLIC_RECORDS: the record #{inspect(name)} #{fault}. Each render fails"
     end
   end

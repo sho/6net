@@ -152,7 +152,7 @@ defmodule Sixnet.StartSettingsTest do
     @address ~s|OVERLAY_PUBLIC_RECORDS: the record "a.example.test" has an invalid IP address | <>
                ~s|"nowhere". Each render fails|
     @name ~s|OVERLAY_PUBLIC_RECORDS: the record "b.test" is outside the base domain | <>
-            "example.test. Each render fails"
+            ~s|"example.test". Each render fails|
 
     defp put_records(records),
       do: put_overlay(overlay_base_domain: "example.test", public_records: records)
@@ -209,6 +209,9 @@ defmodule Sixnet.StartSettingsTest do
       assert [name, address] = StartSettings.refusals()
       assert name =~ ~S|"\e[31m.b.test"| and address =~ ~S|"\e[31m"|
       refute name =~ "\e" or address =~ "\e"
+
+      log = capture_log(fn -> StartSettings.load!() end)
+      assert {times(log, name), times(log, address), times(log, "[error]")} == {1, 1, 2}
     end
 
     test "is none that a render takes" do
