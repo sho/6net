@@ -19,9 +19,11 @@ defmodule Sixnet.Overlay.ReconcileWorkerTest do
   use Sixnet.DataCase, async: true
   use Oban.Testing, repo: Sixnet.Repo
 
+  import ExUnit.CaptureLog, only: [capture_log: 1]
   import Sixnet.OverlayFixtures
 
   alias Sixnet.Overlay
+  alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.ReachGrantEvent
   alias Sixnet.Overlay.ReconcileWorker
   alias Sixnet.Overlay.Render.Store
@@ -288,6 +290,97 @@ defmodule Sixnet.Overlay.ReconcileWorkerTest do
       assert :ok = perform_job(ReconcileWorker, %{})
 
       assert_enqueued(worker: RenderWorker, args: %{"node_id" => ctx.laptop.id})
+    end
+  end
+
+  describe "a pass, of slugs that are not one DNS label" do
+    defp said do
+      log = capture_log(fn -> assert :ok = perform_job(ReconcileWorker, %{}) end)
+      log |> String.split("\n") |> Enum.filter(&(&1 =~ "DNS label"))
+    end
+
+    defp slugged!(slug) do
+      network = network_of(overlay_scope_fixture())
+      {1, _} = Repo.update_all(from(n in Network, where: n.id == ^network.id), set: [slug: slug])
+      network.id
+    end
+
+    test "says nothing where there is none" do
+      assert said() == []
+    end
+
+    test "says it each minute while there is one, by id and never by slug", ctx do
+      id = slugged!("first.second")
+
+      for _minute <- 1..2 do
+        assert [line] = said()
+        assert line =~ "[error] 1 open networks have a slug that is not one DNS label: #{id}. "
+        refute line =~ "first"
+        refute line =~ ctx.scope.network_id
+      end
+
+      Repo.update_all(from(n in Network, where: n.id == ^id), set: [slug: "first-second"])
+      assert said() == []
+    end
+
+    test "leaves a closed network out" do
+      id = slugged!("first.second")
+
+      Repo.update_all(from(n in Network, where: n.id == ^id),
+        set: [closed_at: DateTime.utc_now()]
+      )
+
+      assert said() == []
+    end
+
+    test "names ten, and counts the rest" do
+      ids = for n <- 1..12, do: slugged!("first.#{n}")
+      {named, rest} = ids |> Enum.sort() |> Enum.split(10)
+
+      assert [line] = said()
+      assert line =~ "12 open networks"
+      assert line =~ Enum.join(named, ", ") <> " and 2 more. "
+      for id <- rest, do: refute(line =~ id)
+    end
+
+    test "queues the renders that are owed as in any other", ctx do
+      {1, _} =
+        Repo.update_all(from(n in Network, where: n.id == ^ctx.scope.network_id),
+          set: [slug: "first.second"]
+        )
+
+      clear_renders()
+      assert [_line] = said()
+      for node <- nodes(ctx), do: assert_enqueued(worker: RenderWorker, args: %{node_id: node.id})
+    end
+
+    test "asks about slugs last, when the renders are queued" do
+      clear_renders()
+      test = self()
+
+      :telemetry.attach(
+        {__MODULE__, test},
+        [:sixnet, :repo, :query],
+        fn _event, _took, %{query: query}, _config ->
+          if self() == test, do: send(test, {:asked, query})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach({__MODULE__, test}) end)
+      assert :ok = perform_job(ReconcileWorker, %{})
+
+      asked = asked()
+      assert List.last(asked) =~ "octet_length"
+      assert Enum.any?(asked, &(&1 =~ ~s(INSERT INTO "public"."oban_jobs")))
+    end
+
+    defp asked do
+      receive do
+        {:asked, query} -> [query | asked()]
+      after
+        0 -> []
+      end
     end
   end
 

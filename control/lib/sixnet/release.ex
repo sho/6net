@@ -1250,31 +1250,54 @@ defmodule Sixnet.Release do
   `control/README.md` has the steps.
   """
   def slugs_of_id_form_report do
-    networks = with_services(&Network.with_slugs_of_id_form/0)
-    IO.puts(Enum.join(slugs_of_id_form_lines(networks), "\n"))
+    with_services(&Network.with_slugs_of_id_form/0)
+    |> slug_lines(&"#{&1.id} (#{&1.slug})", "a slug of the form of an id")
+    |> IO.puts()
   end
 
-  defp slugs_of_id_form_lines(networks) do
+  @doc """
+  Lists the networks whose slug is not one DNS label, for each tenant: one that
+  is empty, has a dot, or is longer than 63 bytes. A new network's is always
+  one, and an import refuses one that is not.
+
+      bin/sixnet eval 'Sixnet.Release.slugs_not_one_label_report()'
+
+  It writes nothing, queues nothing and starts no listener, so it is safe
+  beside the release that is serving. A line for each tenant that has one, a
+  line for each of its networks, closed ones included, by id and never by its
+  slug, and then a line of totals:
+
+      tenant <id>: 2 networks
+        network <id>
+        network <id>, closed
+      2 networks of 1 tenants have a slug that is not one DNS label
+
+  `control/README.md` says what to do.
+  """
+  def slugs_not_one_label_report do
+    with_services(&Network.with_slugs_not_one_label/0)
+    |> slug_lines(& &1.id, "a slug that is not one DNS label")
+    |> IO.puts()
+  end
+
+  # A report of networks by what their slug is, each written by `named`.
+  defp slug_lines(networks, named, what) do
     tenants = chunk_by(networks, & &1.tenant_id)
 
     lines =
       for {tenant_id, held} <- tenants,
           line <- [
             "tenant #{tenant_id || "none"}: #{length(held)} networks"
-            | Enum.map(held, &slug_of_id_form_line/1)
+            | Enum.map(held, &slug_line(&1, named))
           ],
           do: line
 
-    lines ++
-      [
-        "#{length(networks)} networks of #{length(tenants)} tenants have a slug " <>
-          "of the form of an id"
-      ]
+    total = "#{length(networks)} networks of #{length(tenants)} tenants have #{what}"
+    Enum.join(lines ++ [total], "\n")
   end
 
-  defp slug_of_id_form_line(network) do
-    "  network #{network.id} (#{network.slug})" <>
-      if(Network.closed?(network), do: ", closed", else: "")
+  defp slug_line(network, named) do
+    "  network #{named.(network)}" <> if(Network.closed?(network), do: ", closed", else: "")
   end
 
   @doc """
