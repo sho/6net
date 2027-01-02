@@ -36,6 +36,11 @@ const (
 	// mothership's floor. Only a new binary fixes it.
 	CapverTooOld = 5
 
+	// NotRunning is an install that did its work, and whose daemon cannot run until
+	// something else on the machine is put right. Running the install again changes
+	// nothing. A daemon does not end with it.
+	NotRunning = 6
+
 	// Temporary is retryable: the supervisor should restart us. 75 is
 	// sysexits' EX_TEMPFAIL, which is what systemd's and launchd's own
 	// documentation reaches for.

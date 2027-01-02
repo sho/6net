@@ -11,6 +11,7 @@ const (
 	EnrollRefused   = internal.EnrollRefused
 	MaterialExpired = internal.MaterialExpired
 	CapverTooOld    = internal.CapverTooOld
+	NotRunning      = internal.NotRunning
 	Temporary       = internal.Temporary
 	Restart         = internal.Restart
 )

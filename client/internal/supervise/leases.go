@@ -27,13 +27,14 @@ var (
 // leases is one look's waiting for them.
 type leases struct {
 	left time.Duration
-	said bool
+	// said are the files it was said of that they are waited for.
+	said map[string]bool
 	// open is every file that was opened. While it is, nobody has a new lease on
 	// it that a reader would wait for.
 	open []*os.File
 }
 
-func newLeases() *leases { return &leases{left: leasePatience} }
+func newLeases() *leases { return &leases{left: leasePatience, said: map[string]bool{}} }
 
 func (l *leases) close() {
 	for _, f := range l.open {
@@ -77,9 +78,15 @@ func (o Options) unleased(ctx context.Context, dir *os.File, l *leases, late boo
 		if l.left <= 0 {
 			return &unfitError{which, o.StateDir, fmt.Errorf("a program that has it open has a lease on it, and did not let go: %w", unix.EAGAIN), late}
 		}
-		if !l.said {
-			l.said = true
-			fmt.Fprintf(o.Out, "waiting for %s in %s: a program that has it open has a lease on it, which the system takes back\n", which, terminal.Text(o.StateDir))
+		var unsaid []string
+		for _, name := range names {
+			if !l.said[name] {
+				l.said[name] = true
+				unsaid = append(unsaid, name)
+			}
+		}
+		if len(unsaid) > 0 {
+			fmt.Fprintf(o.Out, "waiting for %s in %s: a program that has it open has a lease on it, which the system takes back\n", strings.Join(unsaid, ", "), terminal.Text(o.StateDir))
 		}
 		asked := time.Now()
 		select {

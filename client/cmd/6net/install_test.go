@@ -225,6 +225,23 @@ func TestInstallOnABinaryRootDoesNotOwnNamesJoinToo(t *testing.T) {
 	}
 }
 
+// An install whose daemon is kept out of its state directory is done. It is said as
+// the library says it, with an exit code of its own, also beside what else went wrong.
+func TestInstallWhoseDaemonIsKeptOutEndsWithACodeOfItsOwn(t *testing.T) {
+	kept := &supervise.KeptOutError{Label: "io.6net.connector", StateDir: "/var/lib/6net", Holders: []supervise.KeptOutHolder{{PID: 4321, UID: 998, Command: "other"}}}
+	for _, answered := range []error{kept, fmt.Errorf("install: %w", kept), errors.Join(kept, exitcodes.Wrap(exitcodes.Temporary, errors.New("the copy")))} {
+		was := installService
+		t.Cleanup(func() { installService = was })
+		asked := 0
+		installService = func(context.Context, sixnet.Service, string) error { asked++; return answered }
+		var out, stderr bytes.Buffer
+		code := runWithDeps(t.Context(), []string{"install"}, strings.NewReader(""), &out, &stderr, sixnet.Service.CheckOwner, accountDeps{})
+		if code != 6 || asked != 1 || stderr.String() != "6net: "+answered.Error()+"\n" || out.Len() != 0 {
+			t.Errorf("exit %d after %d installs, and it said\n%s%s", code, asked, &out, &stderr)
+		}
+	}
+}
+
 // Whatever else an install ends with is this command's as it is: the same
 // error, the same exit code, and no error where there was none.
 func TestInstallSaysEverythingElseAsItWas(t *testing.T) {

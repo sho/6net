@@ -12,7 +12,23 @@ import (
 type LockHolder struct {
 	PID     int
 	Command string
+
+	// UID is the account the process was started by, and -1 where that is not known.
+	// Ended says that it took the lock and has ended.
+	UID   int
+	Ended bool
+	// Directory says that it is named for the directory itself, and not for the lock
+	// file alone. LockedBy alone answers it.
+	Directory bool
 }
+
+// LockedBy is Holders for a caller that has to tell nobody from not knowing: every
+// process the table names for the state directory at dir or for its lock file, each
+// once, with an error where the directory, the file or the table cannot be read. It
+// takes no lock. A link by either name is not followed.
+//
+// Nobody is still no proof: see Holders for what the table leaves out.
+func LockedBy(dir string) ([]LockHolder, error) { return lockedBy(dir) }
 
 // Holders are the processes the system's lock table names as holding the
 // lock on the state directory at dir: on the directory, which every 6net

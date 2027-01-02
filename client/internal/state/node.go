@@ -127,9 +127,14 @@ var ErrNodeNotAFile = errors.New("the identity is not a regular file in the stat
 // are a few thousand more.
 const maxNode = 1 << 20
 
+// spareNode is what the daemon may add to an identity with its first configuration:
+// the origin, the revision, and a gateway's address (RecordOrigin, AdvanceRevision,
+// RecordGateway).
+const spareNode = 4 << 10
+
 // NodeReadable says whether node, as NodeAnew writes it, is one LoadNodeInPlace
-// reads.
-func NodeReadable(node Node) bool { return fits(node, maxNode) }
+// reads, and is still once the daemon has had its first configuration.
+func NodeReadable(node Node) bool { return fits(node, maxNode-spareNode) }
 
 // fits says whether value is no longer than max as it is written.
 func fits(value any, max int) bool {

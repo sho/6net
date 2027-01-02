@@ -366,6 +366,9 @@ func (s Service) checkState() error {
 	return nil
 }
 
+// Install installs the service and starts it. It needs root. A
+// supervise.KeptOutError (errors.As) is an install that is done, whose daemon
+// another process keeps out of its state directory.
 func (s Service) Install(ctx context.Context, placeBinary string) error {
 	if os.Geteuid() != 0 {
 		return errors.New("install requires root")

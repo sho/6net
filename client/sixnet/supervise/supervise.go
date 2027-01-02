@@ -249,6 +249,31 @@ type (
 	// An enrollment out of the install's environment, or out of a directory that is
 	// not the service user's, is not asked about.
 	UnconfirmedHeadError = internal.UnconfirmedHeadError
+	// KeptOutError is an Install that did all it does, and whose daemon does not run
+	// because a process that is not the service's has the lock on its state
+	// directory (errors.As).
+	//
+	// Install returns it on Linux alone, and after everything else: the unit is
+	// written, the service is enabled and started, and all of that is said on
+	// Options.Out, its last line included. Nothing of it is undone, and nothing is
+	// left to do but to end that process: systemd starts the daemon again until it
+	// has the directory. So it is not state.ErrBusy to errors.Is, which is an Install
+	// that changed nothing, and it has no exit code of its own (exitcodes.Of):
+	// `6net install` ends with exitcodes.NotRunning.
+	//
+	// It is what the system's lock table said at the end of a short check. The same
+	// process was named at every look of its last part, and no process of the service
+	// had the directory at any look. It may be out of date when it is read. It is not
+	// made where nobody is named, as for a daemon that is slow to start, one that
+	// takes no lock, and one that ended for a reason of its own. Where the table, or
+	// whose a process is, could not be read, Options.Out says so. So no error is not
+	// a daemon that runs.
+	KeptOutError = internal.KeptOutError
+	// KeptOutHolder is one process a KeptOutError names: the one that took the lock.
+	// Where that has ended (Ended), another has what it opened, and the lock with it.
+	// UID is -1 and Command "" where they are not known. A process names itself:
+	// control and format characters are replaced in Command.
+	KeptOutHolder = internal.KeptOutHolder
 	// Starting is what Options.BeforeStart is told of the install that calls
 	// it.
 	//
@@ -349,6 +374,10 @@ type (
 // Options.PlaceBinary put in other bytes, and leaves it alone otherwise. A binary
 // that was replaced at the same path in another way is not noticed, and restarts
 // nothing.
+//
+// On Linux it looks for a short while after that who has the lock on the state
+// directory, and is done as soon as the daemon has it (KeptOutError). It waits the
+// whole of that while for a daemon that takes no lock, or that does not come up.
 func Install(ctx context.Context, opts Options, runner Runner) error {
 	return internal.Install(ctx, opts, runner)
 }

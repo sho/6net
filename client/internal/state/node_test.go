@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"math"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -479,5 +480,31 @@ func TestHoldsMachineSeesEachPieceAlone(t *testing.T) {
 	}
 	if s.HoldsMachine() {
 		t.Fatalf("a bearer alone holds a machine")
+	}
+}
+
+// An identity that an install may keep is read by the next one too, with what the
+// daemon writes in it once it has had a configuration.
+func TestAnIdentityThatIsKeptIsReadAfterItsFirstConfiguration(t *testing.T) {
+	node := Node{NodeID: "node_01", NodeCredential: "credential", HeadURL: "https://head.example", Hostname: "host", LastRevision: NoRevision}
+	bare, err := json.Marshal(node)
+	must(t, err)
+	largest := node
+	largest.CAPEM = strings.Repeat("A", maxNode-spareNode-len(bare)-len(`,"ca_pem":""`))
+	larger := largest
+	larger.CAPEM += "A"
+	if !NodeReadable(largest) || NodeReadable(larger) {
+		t.Fatalf("%d bytes of certificates are not the most that is kept", len(largest.CAPEM))
+	}
+	s := &Store{Dir: t.TempDir()}
+	must(t, s.SaveNode(largest))
+	must(t, s.RecordOrigin("https://"+strings.Repeat("a", 2040)))
+	must(t, s.AdvanceRevision(math.MaxInt64))
+	now, err := s.LoadNode()
+	must(t, err)
+	now.GatewayAddr, now.GatewayPort = "fd06:6e7:1111:2222:3333:4444:5555:6666", 65535
+	must(t, s.SaveNode(now))
+	if got, err := s.LoadNodeInPlace(); err != nil || got != now {
+		t.Errorf("LoadNodeInPlace = %d bytes of certificates, %v", len(got.CAPEM), err)
 	}
 }
