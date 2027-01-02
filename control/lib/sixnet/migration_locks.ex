@@ -127,17 +127,23 @@ defmodule Sixnet.MigrationLocks do
 
   # Why a connection was refused is only logged, and what waited for one is told
   # that there was none. So one more is asked for, which answers with the reason.
-  # It is linked to this process, which is not to end with it.
+  # It is linked to this process, which is not to end with it, and it is not
+  # kept where it connects. A server that says nothing has five seconds.
   defp pooler?(repo, %DBConnection.ConnectionError{}) do
     trapped = Process.flag(:trap_exit, true)
-    answer = Postgrex.Notifications.start_link(repo.config())
+    answer = repo.config() |> Keyword.put(:timeout, 5_000) |> Postgrex.Notifications.start_link()
     Process.flag(:trap_exit, trapped)
 
     case answer do
       {:error, %Postgrex.Error{postgres: %{message: message}}} ->
-        message =~ "unsupported startup parameter"
+        message =~ "unsupported startup parameter" and message =~ "lock_timeout"
 
-      _connected_or_another ->
+      {:ok, connected} ->
+        Process.unlink(connected)
+        Process.exit(connected, :shutdown)
+        false
+
+      _another ->
         false
     end
   end

@@ -63,8 +63,8 @@ defmodule Sixnet.Release do
   It is done only where it ends with status 0. A migration that has waited two
   seconds for a lock gives up, and the command says which and ends with status
   75 (`Sixnet.MigrationLocks`), as it does where the database ended one for a
-  deadlock. It ends with another status where anything else fails. Each time the migrations that are done stay done, and running it again
-  goes on from there.
+  deadlock. It ends with another status where anything else fails. Each time the
+  migrations that are done stay done, and running it again goes on from there.
   """
   def migrate do
     load_app()

@@ -171,16 +171,55 @@ defmodule Sixnet.MigrationLocksTest do
       {_server, port} = server("unsupported startup parameter: lock_timeout")
       connects_with(ctx.settings, hostname: "127.0.0.1", port: port)
 
+      # With no stack, so that a command's last line is the one that says it.
       capture_log(fn ->
-        error = assert_raise RuntimeError, &Release.migrate/0
+        {error, stack} =
+          try do
+            Release.migrate()
+          rescue
+            error in RuntimeError -> {error, __STACKTRACE__}
+          end
+
         assert error.message =~ "they need a DATABASE_URL that goes to PostgreSQL itself"
+        assert stack == []
       end)
     end
 
     test "for anything else, and the error is as it was", ctx do
-      {_server, port} = server()
-      connects_with(ctx.settings, hostname: "127.0.0.1", port: port)
-      capture_log(fn -> assert_raise DBConnection.ConnectionError, &Release.migrate/0 end)
+      for message <- [
+            "starting up",
+            "unsupported startup parameter: another",
+            ~s(invalid value for parameter "lock_timeout": "x")
+          ] do
+        {_server, port} = server(message)
+        connects_with(ctx.settings, hostname: "127.0.0.1", port: port)
+        capture_log(fn -> assert_raise DBConnection.ConnectionError, &Release.migrate/0 end)
+      end
+    end
+  end
+
+  test "a connection that is lost is asked for once more, and that one is not kept", ctx do
+    lost = fn _repo -> raise DBConnection.ConnectionError, "lost" end
+    before = {Process.info(self(), [:links, :trap_exit]), sessions(ctx.conn)}
+
+    assert_raise DBConnection.ConnectionError, "lost", fn ->
+      MigrationLocks.with_repo(Repo, :up, lost)
+    end
+
+    assert {Process.info(self(), [:links, :trap_exit]), sessions(ctx.conn)} == before
+    refute_received {:EXIT, _pid, _reason}
+  end
+
+  # Those that open and close meanwhile are waited for.
+  defp sessions(conn, tries \\ 100) do
+    sql = "SELECT pid FROM pg_stat_activity WHERE datname = current_database() ORDER BY pid"
+    %{rows: rows} = Postgrex.query!(conn, sql, [])
+
+    if length(rows) > 1 and tries > 0 do
+      Process.sleep(20)
+      sessions(conn, tries - 1)
+    else
+      rows
     end
   end
 
