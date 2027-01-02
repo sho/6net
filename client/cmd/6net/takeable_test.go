@@ -4,12 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/supervise"
+	"github.com/sho/6net/client/sixnet"
 )
 
 // Before the service that runs the directory is stopped for a leave or a logout, it is
@@ -117,5 +119,21 @@ func TestLogoutThatKeepsTheKeyDoesNotAskWhoHasTheDirectory(t *testing.T) {
 	m.events, m.another = seen, func(os.FileInfo) error { return exitcodes.Wrap(exitcodes.Temporary, state.ErrBusy) }
 	if code, _, stderr := run6net(t, m, "logout", "--state-dir", dir); code != 0 || seen.all() != "DELETE /cli/v1/device" || !node.HoldsMachine() || loggedIn(auth) {
 		t.Errorf("logout = %d, did %q: %s", code, seen.all(), stderr)
+	}
+}
+
+// A command that was handed no service asks this machine's.
+func TestACommandAsksThisMachineWhoHasTheDirectory(t *testing.T) {
+	was := thisMachine.takeable
+	t.Cleanup(func() { thisMachine.takeable = was })
+	thisMachine.takeable = realMachine.takeable
+	dir := t.TempDir()
+	running(t, dir)
+	want := state.ErrHeldHere
+	if runtime.GOOS != "linux" {
+		want = errors.ErrUnsupported
+	}
+	if err := (accountDeps{}).serviceTakeable(t.Context(), sixnet.Service{Product: sixnet.ProductConfig{StateDir: dir}}); !errors.Is(err, want) {
+		t.Errorf("serviceTakeable = %v, want %v", err, want)
 	}
 }

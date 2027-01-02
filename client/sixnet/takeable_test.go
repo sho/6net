@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -106,5 +107,24 @@ func TestAServiceIsAskedWhoHasTheOpenDirectory(t *testing.T) {
 	}
 	if err := s.checkTakeable(t.Context(), "linux", root); !errors.Is(err, supervise.ErrTakeableUnknown) {
 		t.Errorf("with another directory by its name, CheckTakeable = %v", err)
+	}
+}
+
+// As a program asks it, of the machine it runs on: a directory that the program holds
+// itself is busy where the system has a table of locks, and not known where it has none.
+func TestAServiceAsksThisMachineWhoHasTheDirectory(t *testing.T) {
+	p := DefaultProduct()
+	p.StateDir = t.TempDir()
+	release, err := state.Occupy(p.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	want := state.ErrHeldHere
+	if runtime.GOOS != "linux" {
+		want = errors.ErrUnsupported
+	}
+	if err := (Service{Product: p}).CheckTakeable(t.Context()); !errors.Is(err, want) || errors.Is(err, state.ErrBusy) != (runtime.GOOS == "linux") {
+		t.Errorf("CheckTakeable = %v, want %v", err, want)
 	}
 }
