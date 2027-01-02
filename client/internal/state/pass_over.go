@@ -291,6 +291,7 @@ func (s *Store) LockAnew() error {
 		f.Close()
 		return failed(err)
 	}
+	unlock(s.taken.file)
 	s.taken.file.Close()
 	s.taken.file = f
 	return nil

@@ -391,19 +391,7 @@ func TestTwoCallsOfThisProgramThatArriveTogetherSayWhoHoldsIt(t *testing.T) {
 // file and was refused the directory.
 func TestWhatWasLetGoIsFreeWhileACommandIsStarted(t *testing.T) {
 	_, dir := stateDir(t)
-	flock = func(fd, how int) error {
-		err := unix.Flock(fd, how)
-		if err == nil && how&unix.LOCK_UN == 0 {
-			// The same open file again, as a command has it.
-			if again, err := unix.Dup(fd); err != nil {
-				t.Error(err)
-			} else {
-				t.Cleanup(func() { unix.Close(again) })
-			}
-		}
-		return err
-	}
-	t.Cleanup(func() { flock = unix.Flock })
+	startingACommand(t)
 	free := func(after string) {
 		t.Helper()
 		release, err := Occupy(dir)

@@ -76,6 +76,31 @@ func TestTheInterfaceHeldByAnotherConnectorIsBusy(t *testing.T) {
 	again()
 }
 
+// The interface is free once its lock is let go, also while this program starts a command,
+// which has the lock's file open until it runs.
+func TestTheInterfaceLetGoIsFreeWhileACommandIsStarted(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "interface.lock")
+	interfaceFlock = func(fd, how int) error {
+		err := unix.Flock(fd, how)
+		if err == nil && how&unix.LOCK_UN == 0 {
+			again, err := unix.Dup(fd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { unix.Close(again) })
+		}
+		return err
+	}
+	t.Cleanup(func() { interfaceFlock = unix.Flock })
+	for range 2 {
+		release, err := holdInterface(path)
+		if err != nil {
+			t.Fatalf("holdInterface = %v", err)
+		}
+		release()
+	}
+}
+
 // A file system that refuses the lock is not a held interface, and starting
 // again cannot mend it: it is state.ErrNoLocks with the exit code Usage, in
 // words about the interface's lock and not about the state directory. It was
@@ -168,10 +193,10 @@ func TestWhatElseTheInterfaceLockAnswers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("a lock interrupted twice: %v", err)
 		}
-		release()
 		if *calls != 3 {
 			t.Errorf("flock was called %d times, want 3", *calls)
 		}
+		release()
 	})
 	t.Run("something else", func(t *testing.T) {
 		answering(t, unix.EIO)

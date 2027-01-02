@@ -457,7 +457,7 @@ func (k *kept) reach(tun string) error {
 	}
 	k.lock, k.barred = lock, nil
 	if err := removeTable(k, probeName(tun)); err != nil {
-		k.lock.Close()
+		letGo(k.lock)
 		k.lock, k.barred = nil, err
 		return err
 	}
@@ -693,7 +693,7 @@ func Check(tun string) error {
 }
 
 // hold takes the lock that says this process is keeping the filter for tun,
-// until the file is closed or the process ends. It is a file only root can
+// until it is let go (letGo) or the process ends. It is a file only root can
 // open, so nobody else can hold it against us.
 func hold(tun string) (*os.File, error) {
 	var first error
@@ -716,6 +716,13 @@ func hold(tun string) (*os.File, error) {
 		return file, nil
 	}
 	return nil, fmt.Errorf("no lock for the filter: %w", first)
+}
+
+// letGo lets go of the lock on the open file lock, and closes it. Closing it alone is not
+// enough: a command that is being started has it open until it runs, and the lock with it.
+func letGo(lock *os.File) {
+	unix.Flock(int(lock.Fd()), unix.LOCK_UN)
+	lock.Close()
 }
 
 // kept is what a process holds while the tables of one interface's name are
@@ -856,7 +863,7 @@ func (k *kept) release() {
 	}
 	k.drop()
 	if k.lock != nil {
-		k.lock.Close()
+		letGo(k.lock)
 		k.lock = nil
 	}
 }

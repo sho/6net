@@ -150,13 +150,26 @@ func outsiders(t *testing.T, handle *os.File, by statetest.Way) *statetest.Runni
 }
 
 // runsBeside fails where a start runs on a directory that a daemon runs on already, or
-// is refused for anything else than a lock file that does not say that it decides.
+// is refused for anything else than a lock file that does not say that it decides. The
+// start stands for another program's, and is made by what does not count this one's.
 func runsBeside(t *testing.T, dir string) {
 	t.Helper()
 	var is *HeldDirError
-	if err := oneStart(dir); !errors.As(err, &is) || is.of != unmarked {
+	if err := ofAnother(t, dir, unix.LOCK_EX); !errors.As(err, &is) || is.of != unmarked {
 		t.Errorf("the next start = %v, want it busy for a lock file that is not marked", err)
 	}
+}
+
+// ofAnother takes the directory and lets it go, as a daemon of another program does, or
+// one that only asks.
+func ofAnother(t *testing.T, dir string, how int) error {
+	t.Helper()
+	d, err := os.Open(dir)
+	must(t, err)
+	defer d.Close()
+	h, err := takeBoth(d, how, how == unix.LOCK_EX)
+	h.release()
+	return err
 }
 
 // A daemon from before the lock was a file, of the account whose the directory was, is
@@ -255,8 +268,7 @@ func TestRootWhoAsksMarksNothing(t *testing.T) {
 			t.Fatal("nothing was passed over: the test set up something else")
 		}
 		must(t, os.Remove(filepath.Join(dir, lockFile)))
-		_, err := Unoccupied(dir)
-		must(t, err)
+		must(t, ofAnother(t, dir, unix.LOCK_SH))
 		if _, err := os.Lstat(filepath.Join(dir, lockFile)); err != nil {
 			t.Fatalf("who asked made no lock file: %v", err)
 		}

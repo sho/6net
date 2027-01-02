@@ -61,13 +61,18 @@ func lock(d *os.File, how int) error {
 		case err == unix.EINTR:
 			continue
 		case err == unix.EWOULDBLOCK:
-			return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("%s: %w", d.Name(), ErrBusy))
+			return inUse(d)
 		case err == unix.ENOLCK, err == unix.ENOTSUP, err == unix.EOPNOTSUPP, err == unix.ENOSYS:
 			return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf("%s: %w (the system said: %v)", d.Name(), ErrNoLocks, err))
 		default:
 			return fmt.Errorf("locking the state directory %s: %w", d.Name(), err)
 		}
 	}
+}
+
+// inUse is the open state directory, or its lock file, held.
+func inUse(d *os.File) error {
+	return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("%s: %w", d.Name(), ErrBusy))
 }
 
 // flock is the system's. A test stands in a file system that answers
@@ -452,9 +457,10 @@ func occupy(dir string, flags int, fit func(*os.File) error) (taken *held, relea
 // Unoccupied reports whether nothing holds the lock on a state directory, and
 // keeps nothing: the lock is tried, shared, and let go at once, as every
 // program takes it (take), so a directory with no lock file yet is left with
-// one. Like Occupy it applies none of Exclusive's rules about the directory
-// and follows links. It makes no directory: one that is not there is held by
-// nobody.
+// one, but for a directory that this same program has exclusively: that is
+// held, and no lock is tried. Like Occupy it applies none of Exclusive's rules
+// about the directory and follows links. It makes no directory: one that is
+// not there is held by nobody.
 //
 // It is for a caller that is about to stop a service and write beside the
 // directory before it takes the lock (an install that stages an enrollment),

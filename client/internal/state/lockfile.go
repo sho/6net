@@ -133,8 +133,9 @@ type held struct {
 	file *os.File
 	// over is the directory's own lock, where that was passed over.
 	over *PassedOver
-	// here counts it among what this program holds.
-	here *hereHeld
+	// here counts it among what this program holds, and alone says that it is exclusive.
+	here  *hereHeld
+	alone bool
 }
 
 // release lets the lock go, in the reverse of the order it was taken in: the
@@ -150,6 +151,9 @@ func (h *held) release() {
 		h.here.Lock()
 		defer h.here.Unlock()
 		h.here.locks--
+		if h.alone {
+			h.here.alone--
+		}
 		h.here = nil
 	}
 	if h.over != nil {
@@ -211,6 +215,9 @@ func unlock(f *os.File) {
 //
 // A file that is not one this program made is a LockFileError. A directory that this
 // same program holds is ErrHeldHere beside what it is (heldHere).
+//
+// A directory that this program has exclusively is refused, to one that only asks too,
+// whatever the system's locks say of it (hereHeld.refusal).
 func take(d *os.File, how int, beside bool) (*held, error) {
 	here, err := hereOf(d)
 	if err != nil {
@@ -218,12 +225,17 @@ func take(d *os.File, how int, beside bool) (*held, error) {
 	}
 	here.Lock()
 	defer here.Unlock()
+	if err := here.refusal(d); err != nil {
+		return nil, err
+	}
 	h, err := takeBoth(d, how, beside)
 	if err != nil {
 		return nil, here.holder(err)
 	}
 	here.locks++
-	h.here = here
+	if h.here, h.alone = here, how == unix.LOCK_EX; h.alone {
+		here.alone++
+	}
 	return h, nil
 }
 
@@ -251,6 +263,7 @@ func takeBoth(d *os.File, how int, beside bool) (*held, error) {
 		// made again in between is another file, which another program can
 		// lock while this one holds the first.
 		if !sameFileAt(d, f) {
+			unlock(f)
 			f.Close()
 			if tries < 3 {
 				continue

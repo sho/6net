@@ -35,7 +35,14 @@ func TestTheLockFileIsMadeAnew(t *testing.T) {
 			t.Errorf("the new file had the name before it was %s: %v", what, err)
 		}
 	}
-	flock = func(fd, how int) error { before("locked"); return unix.Flock(fd, how) }
+	flock = func(fd, how int) error {
+		if how&unix.LOCK_UN == 0 {
+			before("locked")
+		} else if named, err := os.Lstat(file); err != nil || os.SameFile(was, named) {
+			t.Errorf("the old file was let go before the new one had the name: %v", err)
+		}
+		return unix.Flock(fd, how)
+	}
 	whose = func(string, uint32) uint32 { before("marked"); return 0 }
 	must(t, s.LockAnew())
 	flock, whose = unix.Flock, func(string, uint32) uint32 { return 0 }
@@ -64,8 +71,8 @@ func TestTheLockFileIsMadeAnew(t *testing.T) {
 	made, err := os.OpenFile(file, os.O_RDWR, 0)
 	must(t, err)
 	defer made.Close()
-	if err := unix.Flock(int(made.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != unix.EWOULDBLOCK {
-		t.Errorf("a lock on the new file = %v, want it held", err)
+	if err := unix.Flock(int(made.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != unix.EWOULDBLOCK {
+		t.Errorf("a shared lock on the new file = %v, want it held by one that has it alone", err)
 	}
 	// Once more, over the one it has made itself, and in a directory that is not root's.
 	whose = func(string, uint32) uint32 { return 4242 }

@@ -110,9 +110,7 @@ func TestAProgramFromBeforeTheLockFileAndOneAfterExcludeEachOtherBothWays(t *tes
 	})
 	t.Run("a newer daemon holds it, and a newer program arrives", func(t *testing.T) {
 		_, dir := stateDir(t)
-		release, err := Occupy(dir)
-		must(t, err)
-		defer release()
+		must(t, anothers(t, dir))
 		a := each(t, dir)
 		for name, err := range a.takers() {
 			if !busy(err) {
@@ -507,7 +505,7 @@ func TestAStoreThatHoldsTheLockIsNotBusyAgainstItself(t *testing.T) {
 					t.Errorf("Lock, asked of the store Exclusive holds the directory for (time %d) = %v, want nil", i+1, err)
 				}
 			}
-			if err := Exclusive(dir, func(*Store) error { return nil }); !busy(err) || heldDir(err) != nil {
+			if err := anothers(t, dir); !busy(err) || heldDir(err) != nil {
 				t.Errorf("a second program on the directory = %v, want a plain busy", err)
 			}
 			return nil
@@ -524,7 +522,7 @@ func TestAStoreThatHoldsTheLockIsNotBusyAgainstItself(t *testing.T) {
 				t.Errorf("Lock (time %d) = %v, want nil", i+1, err)
 			}
 		}
-		if err := Exclusive(dir, func(*Store) error { return nil }); !busy(err) {
+		if err := anothers(t, dir); !busy(err) {
 			t.Errorf("a second program on the directory = %v, want busy", err)
 		}
 		must(t, held.Close())
@@ -700,7 +698,7 @@ func TestTheLockFileIsOpenedForWritingWhenTheLockIsExclusive(t *testing.T) {
 		if got := access(t, taken.file); got != unix.O_RDONLY {
 			t.Errorf("the file is open with access %#o, want reading, %#o", got, unix.O_RDONLY)
 		}
-		if err := Exclusive(dir, func(*Store) error { return nil }); !busy(err) || heldDir(err) != nil {
+		if err := anothers(t, dir); !busy(err) || heldDir(err) != nil {
 			t.Errorf("a second program on the directory = %v, want a plain busy", err)
 		}
 		taken.release()
@@ -896,8 +894,8 @@ func TestDeletingAnIdentityKeepsTheLockFile(t *testing.T) {
 	if len(names) != 1 || names[0] != lockFile {
 		t.Errorf("an emptied directory holds %v, want the lock file and nothing else", names)
 	}
-	if err := Exclusive(dir, func(*Store) error { return nil }); !busy(err) || heldDir(err) != nil {
-		t.Errorf("Exclusive on a directory whose identity was just deleted under a held lock = %v, want a plain busy", err)
+	if err := anothers(t, dir); !busy(err) || heldDir(err) != nil {
+		t.Errorf("a second program on a directory whose identity was just deleted under a held lock = %v, want a plain busy", err)
 	}
 }
 
@@ -929,7 +927,7 @@ func TestALockFileReplacedWhileItIsTakenIsTakenAgain(t *testing.T) {
 	if locked.Ino != named.Ino {
 		t.Errorf("the lock is on inode %d, and the lock file is inode %d", locked.Ino, named.Ino)
 	}
-	if err := Exclusive(dir, func(*Store) error { return nil }); !busy(err) || heldDir(err) != nil {
+	if err := anothers(t, dir); !busy(err) || heldDir(err) != nil {
 		t.Errorf("a second program on the directory = %v, want a plain busy", err)
 	}
 }
