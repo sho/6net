@@ -282,6 +282,28 @@ defmodule Sixnet.StartSettingsTest do
       end
     end
 
+    # A start opens the database by the same settings.
+    for {what, command} <- [
+          {"a start", quote(do: Sixnet.Repo.config())},
+          {"the migrations", quote(do: Release.migrate())},
+          {"taking them back", quote(do: Release.rollback(Sixnet.Repo, 1))},
+          {"another command", quote(do: Release.create_tenant("name"))}
+        ] do
+      test "an address that cannot be read is refused by #{what} without printing it" do
+        for url <- [
+              "postgres//user:s3cret@db.example/name",
+              "ecto://user:s3cret@db.example",
+              "ecto://user:s3cret@db.example/name?ssl=yes",
+              "ecto:///user:s3cret@db.example",
+              "ecto://user:s3cret@db.example/name?pool_size=x"
+            ] do
+          put_database(url)
+          error = assert_raise RuntimeError, fn -> unquote(command) end
+          assert error.message == @database_refusal
+        end
+      end
+    end
+
     test "the pool has a connection, whichever setting says how many" do
       for size <- [0, -1] do
         put_database("ecto://db.example/name", size)

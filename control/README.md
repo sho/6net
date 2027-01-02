@@ -22,7 +22,8 @@ Needs Elixir 1.20, Erlang/OTP 29 and PostgreSQL 18.
     docker build --platform linux/amd64 -t sixnet-control .
 
 The image runs `bin/server`. Run `bin/migrate` once before each new version
-starts; it is safe to run again.
+starts, and start it only where that [ended with status
+0](#the-exit-status-of-binmigrate); it is safe to run again.
 
 Every deploy needs one step before that, and before the running version is
 stopped: run the new version's `bin/check_settings` with the environment the
@@ -48,7 +49,9 @@ three places. It refuses an empty `DATABASE_URL`, a `PORT` or `OVERLAY_PORT` of
 0, and an `OVERLAY_NUM_CONNECTIONS` of 0. A start takes each of them, and none
 is a service to deploy. It asks `OVERLAY_PORT`, `OVERLAY_NUM_ACCEPTORS` and
 `OVERLAY_NUM_CONNECTIONS` only where `OVERLAY_ENABLED` is on. Where it refuses
-`DATABASE_URL` it does not print it, because the password is in it.
+`DATABASE_URL` it does not print it, because the password is in it. Nor does
+`bin/migrate`, a start or any other command: each refuses a database address that
+cannot be read without printing it.
 
 It refuses three things more that a start goes on with:
 
@@ -70,6 +73,81 @@ for each thing, naming the setting. `GET /healthz` answers
 The values may grow: alarm on any but `ok`. The field is for a monitor and
 gates no release: the status is 200 with either value, so a check that goes by
 the status passes. Only `bin/check_settings` stops a deploy.
+
+### The exit status of `bin/migrate`
+
+Go on to start the new version only where `bin/migrate` ended with status 0.
+Any other status ends the deploy there, with the running version left as it is.
+
+- **Take the status from `bin/migrate` itself.** In a pipeline it is the last
+  command's status that counts, unless the shell is told otherwise
+  (`set -o pipefail`). Where the output is to be filtered, capture it first.
+- **Do not run it as a step whose failure is passed over.** A tool that goes on
+  after it, with a warning or without, is the wrong tool for it.
+- **A row in `schema_migrations` is not the proof.** It says that one migration
+  is done. `bin/migrate` does more after the last of them (it asks whether a
+  tenant's kind of service [bears one of this release's
+  names](#letting-tenants-define-kinds-of-service)), and only its status says
+  that all of it passed.
+
+| Status | |
+|---|---|
+| 0 | Done. Start the new version |
+| 75 | A migration, or the check after the last of them, waited two seconds for a lock that another transaction holds, and gave up; or the database ended it for a deadlock with another transaction; or another run of the migrations is going. Nothing is wrong: run `bin/migrate` again once that transaction or that run is over |
+| any other | It failed, and it says why. Put that right first |
+
+A tool that runs it again by itself does so on 75 alone, three times at most and
+with a pause before each, and then stops for a person: a lock may be held for
+good, and a deadlock may come again.
+
+Whatever the status, the migrations that were done stay done, and the next run
+goes on from there.
+
+A migration that changes a table waits until every transaction that has touched
+it is over, and every request that wants the table waits behind the migration.
+A transaction that stays open, such as a backup of the database in progress,
+would hold up both, and that is why the wait is bounded. So look before
+migrating, and after a status of 75, which prints the same statement. This only
+reads:
+
+    SELECT a.pid, a.usename, a.application_name, a.state,
+           date_trunc('second', clock_timestamp() - a.xact_start) AS open_for,
+           count(DISTINCT l.relation) AS tables, pg_blocking_pids(a.pid) AS waits_for
+      FROM pg_locks l
+      JOIN pg_class c ON c.oid = l.relation AND c.relkind = 'r'
+                     AND c.relnamespace = 'public'::regnamespace
+      JOIN pg_stat_activity a ON a.pid = l.pid
+     WHERE l.granted AND a.datname = current_database() AND a.pid <> pg_backend_pid()
+     GROUP BY a.pid, a.usename, a.application_name, a.state, a.xact_start
+     ORDER BY a.xact_start;
+
+It shows who holds a lock on a table of the service, for how long its
+transaction has been open, on how many tables, and which processes it waits for
+itself. Nothing there, or only what has been open for less than a second, is
+the time to migrate. It shows no statement, since one can carry the values it
+writes. To a database role that may not see another role's sessions, `state`
+and `open_for` are empty, and the row is there all the same. One that begins
+after the look is met by the bound. A prepared transaction holds its locks with
+no session, so the statement does not show it: `pg_prepared_xacts` lists those.
+
+`bin/migrate` and a rollback need a `DATABASE_URL` that goes to PostgreSQL
+itself. They ask for the bound as they connect (`lock_timeout`), and a pooler
+such as PgBouncer refuses a connection that does, with `unsupported startup
+parameter`. The command then fails, with another status than 75, and its last
+line says what it needs. Do not have the pooler ignore the parameter: the
+migrations would then wait with no bound.
+
+The bound is on waiting for a lock. An index that is built holds its table for
+as long as that takes.
+
+Taking migrations back has the same bound and the same status:
+
+    bin/sixnet eval 'Sixnet.Release.rollback(Sixnet.Repo, <version>)'
+
+It takes back every migration from the last one down to that one, that one
+included. Where it gives up, the ones it has taken back stay so, the one it
+names and those before it are as they were or, where that migration runs without
+a transaction, taken back in part; running it again finishes it.
 
 ### Moving a deployment to a `/80` per organization
 
