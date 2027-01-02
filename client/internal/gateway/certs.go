@@ -72,6 +72,10 @@ const (
 	// through at once. And an address that arrives with the allowance spent
 	// waits a minute at most, which is what every one of them used to wait.
 	addressBurst = 4
+
+	// SayEvery is how often the gateway says again what is still so: that it has no
+	// certificate yet, and which addresses its certificate does not name.
+	SayEvery = 5 * time.Minute
 )
 
 // The reasons Run fetches, as they are logged.
@@ -177,16 +181,6 @@ func (l Leaf) Named(addresses []netip.Addr) []netip.Addr {
 	})
 }
 
-// SayUnnamed says in one line which of the addresses a certificate was asked for it does
-// not name, and nothing where it names them all.
-func (l Leaf) SayUnnamed(say func(string, ...any), asked []netip.Addr) {
-	named := l.Named(asked)
-	left := slices.DeleteFunc(slices.Clone(asked), func(address netip.Addr) bool { return slices.Contains(named, address) })
-	if len(left) > 0 {
-		say("gateway: the certificate does not name %s, which it was asked for: a device that dials the gateway there refuses it", strings.Trim(fmt.Sprint(left), "[]"))
-	}
-}
-
 // Certs holds the gateway's current TLS leaf and knows how to get another.
 //
 // Nothing about a leaf is persisted, here or on the app: a fresh key is
@@ -209,6 +203,8 @@ type Certs struct {
 	RenewFloor   time.Duration
 	RenewRetry   time.Duration
 	AddressBurst int
+	// SayEvery is how often SayUnnamed says the same addresses.
+	SayEvery time.Duration
 
 	upstream *url.URL
 	secret   []byte
@@ -216,6 +212,10 @@ type Certs struct {
 
 	mu      sync.RWMutex
 	current *Leaf
+
+	// What SayUnnamed said last, and when.
+	unnamed []netip.Addr
+	said    time.Time
 }
 
 // NewCerts builds the client that fetches the gateway's leaf from upstream.
@@ -234,9 +234,26 @@ func NewCerts(upstream *url.URL, secret []byte, httpClient *http.Client, log fun
 		RenewFloor:   renewFloor,
 		RenewRetry:   renewRetry,
 		AddressBurst: addressBurst,
+		SayEvery:     SayEvery,
 		upstream:     upstream,
 		secret:       secret,
 		http:         httpClient,
+	}
+}
+
+// SayUnnamed says in one line which of the addresses leaf was asked for it does not
+// name, and nothing where it names them all. The same addresses are said once in each
+// SayEvery, however many certificates leave them out. It is for the one goroutine that
+// fetches.
+func (c *Certs) SayUnnamed(leaf *Leaf, asked []netip.Addr) {
+	named := leaf.Named(asked)
+	left := slices.DeleteFunc(slices.Clone(asked), func(address netip.Addr) bool { return slices.Contains(named, address) })
+	slices.SortFunc(left, netip.Addr.Compare)
+	if slices.Equal(left, c.unnamed) && (len(left) == 0 || c.Now().Sub(c.said) < c.SayEvery) {
+		return
+	}
+	if c.unnamed, c.said = left, c.Now(); len(left) > 0 {
+		c.logf("gateway: the certificate does not name %s, which it was asked for: a device that dials the gateway there refuses it", strings.Trim(fmt.Sprint(left), "[]"))
 	}
 }
 
@@ -385,7 +402,7 @@ func (c *Certs) Run(ctx context.Context, addresses func(context.Context) ([]neti
 		}
 
 		c.logf("gateway: certificate issued (%s), good until %s", why, leaf.NotAfter.Format(time.RFC3339))
-		leaf.SayUnnamed(c.logf, held)
+		c.SayUnnamed(leaf, held)
 		waiting = false
 		renew = c.Now().Add(c.RenewFloor)
 		if whole.Before(c.Now()) {

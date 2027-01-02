@@ -24,6 +24,7 @@ import (
 	"github.com/sho/6net/client/internal/gateway"
 	"github.com/sho/6net/client/internal/report"
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/traffic"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 )
@@ -106,7 +107,8 @@ func first(t *testing.T, ctx context.Context, c *controlPlane, lists ...any) (se
 	if err != nil {
 		t.Fatal(err)
 	}
-	certs := gateway.NewCerts(upstream, []byte("secret"), nil, nil)
+	say := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	certs := gateway.NewCerts(upstream, []byte("secret"), nil, say)
 	read := 0
 	held := func(context.Context) ([]netip.Addr, error) {
 		read++
@@ -117,8 +119,7 @@ func first(t *testing.T, ctx context.Context, c *controlPlane, lists ...any) (se
 			return list.([]netip.Addr), nil
 		}
 	}
-	say := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
-	leaf, self, err := firstCertificate(ctx, certs.Fetch, lists[0].([]netip.Addr), held, say)
+	leaf, self, err := firstCertificate(ctx, certs, lists[0].([]netip.Addr), held, say)
 	if (leaf == nil) != (err != nil) {
 		t.Errorf("firstCertificate = %v, %v", leaf, err)
 	}
@@ -275,6 +276,8 @@ func TestAGatewayStartsBeforeItsAddressIsKnown(t *testing.T) {
 	} {
 		t.Run(what, func(t *testing.T) {
 			waits(t, 20*time.Millisecond, time.Hour)
+			t.Cleanup(func() { trafficAfter = nil })
+			trafficAfter = func(time.Duration) <-chan time.Time { return time.After(20 * time.Millisecond) }
 			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 			defer cancel()
 			var mu sync.Mutex
@@ -284,7 +287,7 @@ func TestAGatewayStartsBeforeItsAddressIsKnown(t *testing.T) {
 				defer mu.Unlock()
 				answer = to
 			}
-			asked, document, beat := make(chan []netip.Addr, 1024), make(chan string, 1), make(chan string, 1)
+			asked, document, beat, counted := make(chan []netip.Addr, 1024), make(chan string, 1), make(chan string, 1), make(chan string, 1)
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case gateway.CertPath:
@@ -318,6 +321,12 @@ func TestAGatewayStartsBeforeItsAddressIsKnown(t *testing.T) {
 				case report.Path:
 					select {
 					case beat <- r.Header.Get(gateway.PeerHeader):
+					default:
+					}
+					w.WriteHeader(http.StatusNoContent)
+				case traffic.Path:
+					select {
+					case counted <- r.Header.Get(gateway.PeerHeader):
 					default:
 					}
 					w.WriteHeader(http.StatusNoContent)
@@ -408,7 +417,7 @@ func TestAGatewayStartsBeforeItsAddressIsKnown(t *testing.T) {
 				asks(low, middle, high)
 
 				change(issues(middle, high))
-				for what, requests := range map[string]chan string{"asks for its document": document, "beats": beat} {
+				for what, requests := range map[string]chan string{"asks for its document": document, "beats": beat, "reports its traffic": counted} {
 					select {
 					case by := <-requests:
 						if by != middle.String() {

@@ -960,7 +960,45 @@ func TestALeafNamesTheAddressesItHolds(t *testing.T) {
 	}
 }
 
-// Each renewal says what its certificate leaves out, in one line, and says nothing of one
+// What a certificate does not name is said when it changes, and now and then while it
+// does not.
+func TestTheSameUnnamedAddressesAreSaidNowAndThen(t *testing.T) {
+	one, other := testAddresses[0], testAddresses[1]
+	naming := func(named ...netip.Addr) *Leaf {
+		leaf := &Leaf{Certificate: tls.Certificate{Leaf: &x509.Certificate{}}}
+		for _, address := range named {
+			leaf.Certificate.Leaf.IPAddresses = append(leaf.Certificate.Leaf.IPAddresses, address.AsSlice())
+		}
+		return leaf
+	}
+	now, lines := time.Now(), 0
+	client := NewCerts(nil, nil, nil, func(string, ...any) { lines++ })
+	client.Now = func() time.Time { return now }
+	for i, step := range []struct {
+		after time.Duration
+		leaf  *Leaf
+		asked []netip.Addr
+		says  int
+	}{
+		{0, naming(one), testAddresses, 1},
+		{time.Minute, naming(one), testAddresses, 0},
+		{SayEvery - time.Minute, naming(one), testAddresses, 1}, // SayEvery after the last line
+		{SayEvery - 1, naming(one), testAddresses, 0},
+		{0, naming(other), testAddresses, 1},       // another one in its place
+		{0, naming(), testAddresses, 1},            // both
+		{0, naming(), []netip.Addr{other, one}, 0}, // the same two
+		{0, naming(one, other), testAddresses, 0},  // none is left out
+		{0, naming(one, other), testAddresses, 0},
+		{0, naming(), testAddresses, 1}, // and two again
+	} {
+		now, lines = now.Add(step.after), 0
+		if client.SayUnnamed(step.leaf, step.asked); lines != step.says {
+			t.Errorf("step %d: said %d times, want %d", i, lines, step.says)
+		}
+	}
+}
+
+// A renewal says what its certificate leaves out, in one line, and says nothing of one
 // that names every address.
 func TestARenewalSaysWhatItsCertificateDoesNotName(t *testing.T) {
 	for what, c := range map[string]struct {
@@ -1002,8 +1040,8 @@ func TestARenewalSaysWhatItsCertificateDoesNotName(t *testing.T) {
 					}
 				}
 			}
-			// The fourth fetch ends the loop, and its line may or may not come.
-			if c.want == "" && said != 0 || c.want != "" && said != 3 && said != 4 || fetched < 4 {
+			// Once, however many certificates leave them out.
+			if c.want == "" && said != 0 || c.want != "" && said != 1 || fetched < 4 {
 				t.Errorf("said %d times in %d fetches: %q", said, fetched, lines)
 			}
 		})
