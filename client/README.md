@@ -4051,11 +4051,19 @@ return supervise.Install(ctx, opts, runner)
 | `InstallStops` | Stops the service, changes the state directory while it holds it, and starts the service. `BeforeStart` is told `Stopped` in this case and in no other. |
 
 `Reasons` has each reason there is for it: `ReasonEnrollment`, `ReasonAccount`,
-`ReasonUnit`, `ReasonBinary` and `ReasonUnspawned`. A later release may add one, so a
-program goes by `Way` for a reason it does not know. `Service` says whether the
+`ReasonUnit`, `ReasonBinary` and `ReasonUnspawned`. `Service` says whether the
 service is up, down, or not known to be either. `Interrupts` is true unless the
 install leaves the service or the service is down, and so also where the service is
 not known, and of the empty plan that comes with an error.
+
+A later release may add a reason, a way or an answer for the service. A program goes
+by `Way` for a reason it does not know, and takes a `Way` or a `Service` it does not
+know for one that interrupts, as `Interrupts` does.
+
+The plan is about the service of the label and product in `opts`. A service under
+another label that runs the same state directory is another program to it: the plan may
+be that the service is left, and down, while that one runs, and a plan that would stop
+the service is refused as busy where that one is known to have the directory.
 
 With `AllowUnenrolled` and nothing to enroll from, the answer is a plan, as the
 install is not refused. What `Install` refuses before it has decided what to do,

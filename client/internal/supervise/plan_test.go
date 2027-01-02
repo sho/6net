@@ -325,6 +325,32 @@ func TestThePlanOfAnErrorInterrupts(t *testing.T) {
 	}
 }
 
+// A later release may have another way, or another word for the service. Neither is taken
+// for a service that is left alone.
+func TestAPlanThatIsNotKnownInterrupts(t *testing.T) {
+	for _, plan := range []InstallPlan{
+		{Way: "another", Service: ServiceUp}, {Way: "another", Service: ServiceUnknown}, {Way: "another", Service: "another"},
+		{Way: InstallRestarts, Service: "another"}, {Way: InstallStops, Service: "another"},
+	} {
+		if !plan.Interrupts() {
+			t.Errorf("%+v interrupts nothing", plan)
+		}
+	}
+}
+
+// The directory that an enrollment is read from is let go with the answer.
+func TestThePlanKeepsNoDirectoryOpen(t *testing.T) {
+	m := changes(t)
+	seedEnrollment(t, m.opts.SourceStateDir)
+	m.opts.ReplaceIdentity = true
+	s := startsOf(t, m.opts, m.runner)
+	leavesNothingOpen(t, func() {
+		if plan, err := s.asked(t); err != nil || !slices.Contains(plan.Reasons, ReasonEnrollment) {
+			t.Fatalf("PlanInstall = %+v, %v, want one with an enrollment", plan, err)
+		}
+	})
+}
+
 // Where nobody says whether the service runs, the plan stands, and says so.
 func TestThePlanWhereTheSupervisorDoesNotAnswer(t *testing.T) {
 	m := changes(t)

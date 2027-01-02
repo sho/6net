@@ -361,7 +361,11 @@ type (
 	// InstallPlan is what an Install would do to the service (PlanInstall). Way is
 	// what it does, and Service whether there is anything for it to interrupt. Reasons
 	// are all there are for a Way that is not InstallLeaves, in the order of the
-	// constants. A later release may add one: go by Way for a reason you do not know.
+	// constants.
+	//
+	// A later release may add a reason, a way or an answer for the service. Go by Way
+	// for a reason you do not know. Take a Way you do not know for one that stops the
+	// service, and a Service you do not know for one that is up: Interrupts does.
 	//
 	// The plan beside an error is empty, and Interrupts is true of it: do not go by a
 	// plan that came with an error.
@@ -450,6 +454,12 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 // be used. Options.CheckIPv6 is asked in its place where it is set.
 //
 // Only root is answered (ErrPlanNeedsRoot).
+//
+// A plan speaks of the service of the label and the product in opts, and of no other. A
+// service under another label that runs the same state directory is another program to
+// it, as it is to Install: a plan that leaves or restarts the service, or finds it down,
+// says nothing of that one, and a plan that would stop the service is refused as busy
+// where that one is known to have the directory.
 //
 // What Install refuses before it has decided what to do, PlanInstall refuses with the
 // same error and an empty plan. Where the install would stop the service, and on Linux
