@@ -12,7 +12,7 @@ defmodule SixnetWeb.HealthController do
 
   use SixnetWeb, :controller
 
-  alias Sixnet.Overlay.PlatformName
+  alias Sixnet.StartSettings
 
   def show(conn, _params) do
     case Ecto.Adapters.SQL.query(Sixnet.Repo, "SELECT 1", [], timeout: 2_000) do
@@ -28,5 +28,5 @@ defmodule SixnetWeb.HealthController do
 
   # The other settings that are refused stop a start, so a service that answers
   # has none of them.
-  defp settings, do: if(PlatformName.refusal(), do: "refused", else: "ok")
+  defp settings, do: if(StartSettings.gone_on_with() == [], do: "ok", else: "refused")
 end

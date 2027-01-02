@@ -7,8 +7,10 @@ defmodule Sixnet.StartSettings do
   deployer to ask beforehand. Each reads settings alone: no database, no
   process, nothing written.
 
-  All but one stop a start. The platform's name (`Sixnet.Overlay.PlatformName`)
-  is logged there as an error and refused by `refusals/0` alone.
+  All but two stop a start. Those two are logged there as an error each and
+  refused by `refusals/0` alone (`gone_on_with/0`): the platform's name
+  (`Sixnet.Overlay.PlatformName`), and an `OVERLAY_ENABLED` that is no word for
+  on or off, which a start reads as off.
 
   Two more settings of this service's own can stop a start, and both are asked
   where they are used: the encryption key by `Sixnet.Vault` and the node
@@ -26,6 +28,8 @@ defmodule Sixnet.StartSettings do
   machine. Nor is the encryption key's length.
   """
 
+  require Logger
+
   alias Sixnet.Overlay.ComputerRunners
   alias Sixnet.Overlay.DerpMetricsWorker
   alias Sixnet.Overlay.DerpRegions
@@ -36,12 +40,22 @@ defmodule Sixnet.StartSettings do
 
   @checks [ComputerRunners, DerpRegions, DerpMetricsWorker]
 
+  @on_or_off ~w(true 1 false 0)
+
   @doc "What a start asks. Raises on the first setting that stops it."
   @spec load!() :: :ok
   def load! do
     Enum.each(@checks, fn check -> :ok = check.load!() end)
-    PlatformName.log_refusal()
+    log_gone_on_with()
   end
+
+  @doc "What is refused here and a start goes on with, each said once."
+  @spec gone_on_with() :: [String.t()]
+  def gone_on_with, do: Enum.reject([PlatformName.refusal(), node_listener_switch()], &is_nil/1)
+
+  @doc "Logs each of `gone_on_with/0` as one error. Never raises on it."
+  @spec log_gone_on_with() :: :ok
+  def log_gone_on_with, do: Enum.each(gone_on_with(), &Logger.error/1)
 
   @doc "Every setting that is refused, each said once, and `[]` where none is."
   @spec refusals() :: [String.t()]
@@ -57,7 +71,7 @@ defmodule Sixnet.StartSettings do
 
     stopping = Enum.flat_map(asked ++ own ++ node_listener(), &refusal/1)
 
-    Enum.uniq(stopping ++ List.wrap(PlatformName.refusal()))
+    Enum.uniq(stopping ++ gone_on_with())
   end
 
   defp refusal(check) do
@@ -96,6 +110,16 @@ defmodule Sixnet.StartSettings do
 
   defp main_port! do
     port!("PORT", Application.get_env(:sixnet, SixnetWeb.Endpoint)[:http][:port])
+  end
+
+  # `nil` where it is unset, or empty.
+  defp node_listener_switch do
+    as_set = Application.get_env(:sixnet, :overlay, [])[:enabled_as_set]
+
+    unless is_nil(as_set) or as_set in @on_or_off do
+      "OVERLAY_ENABLED must be true or 1, false or 0, or unset, not #{inspect(as_set)}. " <>
+        "It is read as off"
+    end
   end
 
   # Nothing where the listener is off: its settings are then not used.

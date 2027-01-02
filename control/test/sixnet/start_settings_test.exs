@@ -96,6 +96,46 @@ defmodule Sixnet.StartSettingsTest do
     end
   end
 
+  describe "a switch of the node listener that is no word for on or off" do
+    @switch ~s|OVERLAY_ENABLED must be true or 1, false or 0, or unset, not "TRUE". | <>
+              "It is read as off"
+
+    test "the command refuses, naming it, and a start and the health answer say so", ctx do
+      put_listener(enabled: false, enabled_as_set: "TRUE")
+
+      error = assert_raise RuntimeError, fn -> Release.check_settings() end
+      assert error.message == "these settings are refused:\n  - " <> @switch
+
+      log = capture_log(fn -> assert StartSettings.load!() == :ok end)
+      assert times(log, @switch) == 1
+      assert times(log, "[error]") == 1
+
+      assert %{"status" => "ok", "settings" => "refused"} =
+               ctx.conn |> get("/healthz") |> json_response(200)
+    end
+
+    test "each of the two things a start goes on with is said" do
+      put_overlay(@under)
+      put_listener(enabled: false, enabled_as_set: "TRUE")
+      assert StartSettings.refusals() == [@refusal, @switch]
+
+      log = capture_log(fn -> assert StartSettings.load!() == :ok end)
+      assert {times(log, @refusal), times(log, @switch), times(log, "[error]")} == {1, 1, 2}
+    end
+
+    test "is none of the words there are, nor none" do
+      for word <- ["true", "1", "false", "0", nil] do
+        put_listener(enabled: word in ~w(true 1), enabled_as_set: word)
+        assert StartSettings.refusals() == []
+      end
+
+      for word <- ["yes", "on", "off", "no", "True", " true", "true\n", " ", "2"] do
+        put_listener(enabled: false, enabled_as_set: word)
+        assert ["OVERLAY_ENABLED must be " <> _rest] = StartSettings.refusals()
+      end
+    end
+  end
+
   # By a setting no other of the checks reads, so each is missed if it is gone.
   for {key, settings, said} <- [
         {Sixnet.Overlay.ComputerRunners, [runners: "nope"], "COMPUTER_RUNNERS"},

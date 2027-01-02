@@ -13,8 +13,6 @@ defmodule Sixnet.Overlay.PlatformName do
   `GET /healthz` answers `"settings": "refused"` for as long as it runs.
   """
 
-  require Logger
-
   @doc """
   Whether `name` is `base` or a name under it.
 
@@ -45,12 +43,5 @@ defmodule Sixnet.Overlay.PlatformName do
       "OVERLAY_PLATFORM_HOSTNAME (#{inspect(name)}) must not be OVERLAY_BASE_DOMAIN " <>
         "(#{inspect(base)}) or a name under it"
     end
-  end
-
-  @doc "Logs `refusal/0` as one error where there is one. Never raises on it."
-  @spec log_refusal() :: :ok
-  def log_refusal do
-    if refusal = refusal(), do: Logger.error(refusal)
-    :ok
   end
 end
