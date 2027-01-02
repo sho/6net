@@ -20,7 +20,8 @@ func TestANodesGatewayIsNotAtItsOwnAddress(t *testing.T) {
 	n, asked := dialled(t, Grant{Org: "acme", Address: addr(t, "fd06:6e7:0:1::1")})
 	n.status = engineHolds(addr(t, "fd06:6e7:0:1::1"), addr(t, "fd06:6e7:0:1::5"))
 
-	for _, own := range []string{"[fd06:6e7:0:1::1]:443", "[fd06:6e7:0:1::1]:8443", "[fd06:6e7:0:1::5]:443"} {
+	for _, own := range []string{"[fd06:6e7:0:1::1]:443", "[fd06:6e7:0:1::1]:8443", "[fd06:6e7:0:1::5]:443",
+		"[fd06:6e7:0:1::1%eth0]:443", "[fd06:6e7:0:1::5%eth0]:443"} {
 		_, err := n.DialGateway(t.Context(), netip.MustParseAddrPort(own))
 		if !errors.Is(err, ErrOwnAddress) || !strings.Contains(err.Error(), "enroll this node again") {
 			t.Errorf("DialGateway(%s), the node's own = %v, want ErrOwnAddress and what to do", own, err)
@@ -155,7 +156,11 @@ func TestADialThatSharesAQuestionHasItsOwnTime(t *testing.T) {
 				}
 				first, giveUp := context.WithTimeout(t.Context(), tc.gone)
 				defer giveUp()
-				go n.DialGateway(first, own)
+				started, waited := time.Now(), make(chan time.Duration, 1)
+				go func() {
+					n.DialGateway(first, own)
+					waited <- time.Since(started)
+				}()
 				time.Sleep(time.Second)
 				if _, err := n.DialGateway(t.Context(), own); !errors.Is(err, ErrOwnAddress) {
 					t.Errorf("the second dial = %v, want ErrOwnAddress", err)
@@ -163,7 +168,45 @@ func TestADialThatSharesAQuestionHasItsOwnTime(t *testing.T) {
 				if got := int(asks.Load()); got != len(tc.answers) {
 					t.Errorf("the engine was asked %d times, want %d", got, len(tc.answers))
 				}
+				if got, want := <-waited, min(tc.gone, ownWait); got != want {
+					t.Errorf("the first dial waited %s, want %s", got, want)
+				}
 			})
 		})
 	}
+}
+
+// Close ends a dial that waits for the engine to say what it holds, as it ends one
+// that is under way, and the engine of a closed node is not asked.
+func TestCloseEndsADialThatWaitsForWhatTheEngineHolds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gateway := netip.MustParseAddrPort("[fd06:6e7:0:1::2]:443")
+		n, asked := dialled(t, Grant{Org: "acme", Address: addr(t, "fd06:6e7:0:1::1")})
+		n.close = func() {}
+		free := make(chan struct{})
+		defer close(free)
+		var asks atomic.Int32
+		n.status = func(context.Context) (*ipnstate.Status, error) {
+			asks.Add(1)
+			<-free
+			return nil, errors.New("late")
+		}
+
+		started, said := time.Now(), make(chan error, 1)
+		go func() {
+			_, err := n.DialGateway(t.Context(), gateway)
+			said <- err
+		}()
+		synctest.Wait()
+		n.Close()
+		saysClosed(t, "a dial that waited for the engine", <-said)
+		_, err := n.DialGateway(t.Context(), gateway)
+		saysClosed(t, "a dial after the close", err)
+		if waited := time.Since(started); waited != 0 {
+			t.Errorf("the two dials of a closed node waited %s for its engine, want no time", waited)
+		}
+		if asks.Load() != 1 || len(*asked) != 0 {
+			t.Errorf("the engine was asked %d times and dialled %v, want 1 and none", asks.Load(), *asked)
+		}
+	})
 }

@@ -523,7 +523,7 @@ func (n *Node) DialInOrg(ctx context.Context, dst netip.AddrPort) (net.Conn, err
 func (n *Node) DialGateway(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
 	if n.surelyHolds(ctx, dst.Addr()) {
 		return nil, fmt.Errorf("tsnode: dial the gateway at %s: %w, and a node's gateway is another machine. "+
-			"Where what this node has kept names a wrong address and a wrong certificate for its gateway, "+
+			"If this goes on, correct the gateway's address that this node was given, or "+
 			"enroll this node again", dst, ErrOwnAddress)
 	}
 
@@ -546,11 +546,18 @@ const ownWait = 2 * time.Second
 // surelyHolds is Holds with a yes alone for a yes, and no more than ownWait for the
 // engine's answer. The engine is asked beside the caller, because in interface mode
 // its status waits for a lock that it holds while it sets routes and firewall rules,
-// whatever becomes of the context.
+// whatever becomes of the context. Close ends the wait as it ends a dial, and the
+// engine of a closed node is not asked.
 func (n *Node) surelyHolds(ctx context.Context, addr netip.Addr) bool {
 	addr = addr.WithZone("").Unmap()
 	if n.granted(addr) == nil {
 		return true
+	}
+	n.mu.Lock()
+	dials := n.dialsLocked()
+	n.mu.Unlock()
+	if dials.Err() != nil {
+		return false
 	}
 	ctx, cancel := context.WithTimeout(ctx, ownWait)
 	defer cancel()
@@ -559,6 +566,8 @@ func (n *Node) surelyHolds(ctx context.Context, addr netip.Addr) bool {
 		select {
 		case <-asked.done:
 		case <-ctx.Done():
+			return false
+		case <-dials.Done():
 			return false
 		}
 		if asked.err == nil {
@@ -581,9 +590,12 @@ type selfAsk struct {
 }
 
 // askSelf asks the engine for its status, or gives the question that is not answered
-// yet: however many wait, and however long the engine is stuck, a node has one. It
-// is no caller's own, so that none that gives up takes it from the others. mine is
-// whether this call began it.
+// yet: however many wait, a node has one. It is no caller's own, so that none that
+// gives up takes it from the others. mine is whether this call began it.
+//
+// In interface mode that is one for as long as the engine is stuck. In userspace
+// mode the question ends after ownWait and the next dial asks another, while the
+// engine's side of the first (the LocalAPI's handler) stays until it is stuck no more.
 func (n *Node) askSelf() (asked *selfAsk, mine bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
