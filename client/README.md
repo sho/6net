@@ -4269,10 +4269,12 @@ what it leads to. On Linux:
 | a link that cannot be followed | is refused, with nothing stopped and nothing removed |
 
 A link leads to another unit when the file has another name and is in a directory systemd
-loads units from. Where systemd does not say whose the name is, or does not run, the link
+loads units from, or when a link on the way there is: the other unit may itself be a link to
+a file kept elsewhere. Where systemd does not say whose the name is, or does not run, the link
 is taken for another unit's, and the error says so (`Unconfirmed`). A daemon that was running when
-systemd read the name as another unit's is one that systemd knows no longer, and no
-`systemctl` command stops it; the error names it where the system's lock table does.
+systemd read the name as another unit's is one that systemd may know no longer, and then no
+`systemctl` command stops it, or may count as the other unit's, and then a stop of that unit
+stops it too; the error names it where the system's lock table does.
 
 On NixOS the units in `/etc/systemd/system` are links into the store, which is read-only.
 An install there is refused, with nothing written and nothing stopped: the service has to

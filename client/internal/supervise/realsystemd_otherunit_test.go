@@ -33,12 +33,18 @@ func TestRealSystemdUninstallOfEachKindOfPath(t *testing.T) {
 	}
 	keep := func(name string) func(t *testing.T, path, kept string) {
 		return func(t *testing.T, path, kept string) {
-			must(t, os.Rename(path, filepath.Join(kept, name)))
-			must(t, os.Symlink(filepath.Join(kept, name), path))
+			// Written and not renamed: the two may be on different file systems.
+			write(t, filepath.Join(kept, name), read(t, path))
+			replace(t, path, filepath.Join(kept, name))
 		}
 	}
 	lead := func(to string) func(t *testing.T, path, kept string) {
 		return func(t *testing.T, path, _ string) { replace(t, path, to) }
+	}
+	// linked is another unit that is itself a link to a file kept elsewhere.
+	linked := func(t *testing.T, path, kept string) {
+		keep(otherName)(t, filepath.Join(filepath.Dir(path), otherName), kept)
+		replace(t, path, otherName)
 	}
 	for what, c := range map[string]row{
 		"a file":                                {change: func(*testing.T, string, string) {}, hooked: true},
@@ -48,6 +54,8 @@ func TestRealSystemdUninstallOfEachKindOfPath(t *testing.T) {
 		"a mask":                                {change: lead(os.DevNull), reloaded: true},
 		"another unit, before systemd reads it": {change: lead(otherName), hooked: true},
 		"another unit, and a daemon left":       {change: lead(otherName), reloaded: true, unit: true, still: true},
+		"another unit that is a link":           {change: linked, reloaded: true, unit: true, still: true},
+		"another that is a link, before":        {change: linked, hooked: true},
 		"another unit, and no answer":           {change: lead(otherName), reloaded: true, unit: true, still: true, silent: true},
 	} {
 		t.Run(what, func(t *testing.T) {

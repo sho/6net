@@ -43,24 +43,40 @@ func (e *OtherUnitFailure) Error() string {
 }
 func (e *OtherUnitFailure) Unwrap() error { return e.Err }
 
-// otherUnit is the name of the file that a link at path leads to, where that is another
-// unit's: a file by another name than path's in a directory systemd loads units from.
-// It is empty for anything else at path, a link to a file kept elsewhere and one that
-// leads nowhere among them: whatever systemd calls such a unit, it is the service's. A
-// link that cannot be followed is an error.
+// otherUnit is the name of another unit that a link at path leads to or through: a file,
+// or one more link, by another name than path's in a directory systemd loads units from.
+// Of several it is the last. It is empty for anything else at path, a link to a file kept
+// elsewhere and one that leads nowhere among them: whatever systemd calls such a unit, it
+// is the service's. A link that cannot be followed is an error.
 func (o Options) otherUnit(path string) (string, error) {
-	to, err := filepath.EvalSymlinks(path)
-	if err != nil {
+	if _, err := filepath.EvalSymlinks(path); err != nil {
 		switch _, stat := os.Stat(path); {
 		case errors.Is(stat, fs.ErrNotExist), errors.Is(stat, syscall.ELOOP), errors.Is(stat, syscall.ENOTDIR):
 			return "", nil
 		}
 		return "", fmt.Errorf("supervise: %s is a link, and where it leads cannot be read: %w. Nothing was stopped, and nothing was removed", terminal.Text(path), err)
 	}
-	if name := filepath.Base(to); name != filepath.Base(path) && o.linksToAnother(path) {
-		return name, nil
+	// Another unit may itself be a link to a file kept elsewhere (`systemctl link`), and
+	// this service's name is then that unit's all the same. So each step is looked at.
+	// It leads somewhere, so the steps end.
+	other := ""
+	for at := path; ; {
+		to, err := os.Readlink(at)
+		if err != nil {
+			return other, nil
+		}
+		if !filepath.IsAbs(to) {
+			to = filepath.Dir(at) + "/" + to
+		}
+		dir, name := filepath.Split(to)
+		if dir, err = filepath.EvalSymlinks(dir); err != nil {
+			return "", fmt.Errorf("supervise: %s is a link, and where it leads cannot be read: %w. Nothing was stopped, and nothing was removed", terminal.Text(path), err)
+		}
+		if strings.Trim(name, ".") != "" && name != filepath.Base(path) && o.readsServicesFrom(path, dir) {
+			other = name
+		}
+		at = filepath.Join(dir, name)
 	}
-	return "", nil
 }
 
 // unitID is the name systemd itself has for a unit that is asked about by the name unit,
@@ -90,7 +106,8 @@ func (o Options) unitID(unit string) string {
 
 // stillLocked says which other processes the system's lock table names for the state
 // directory, as the end of a sentence, and nothing where it names none or cannot be read.
-// systemd does not know a process of the service whose unit it read again as another's.
+// Once systemd has read the service's name as another unit's, it may know a process of the
+// service no longer, or have it as that unit's.
 func (o Options) stillLocked() string {
 	if at, err := os.Lstat(o.StateDir); err != nil || !at.IsDir() {
 		return ""

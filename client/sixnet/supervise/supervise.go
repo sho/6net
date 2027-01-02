@@ -229,7 +229,7 @@ type (
 	Activation = internal.Activation
 	// OtherUnitError is an Uninstall on Linux that found a link to another unit at the
 	// path of the service's own: a link to a file by another name in a directory systemd
-	// loads units from. It is returned last, when the rest was done: the link is removed,
+	// loads units from, or through a link by such a name there. It is returned last, when the rest was done: the link is removed,
 	// and a systemd that runs has read its units again. Unit, which is never empty, names the other
 	// unit, which was neither stopped nor disabled. It is no StopError, and a caller
 	// tells it with errors.As.
@@ -238,8 +238,9 @@ type (
 	//
 	//   - false: systemd has the service's name as one of Unit's, and knows no process
 	//     by it that is not Unit's. A daemon of this service that was running when
-	//     systemd came to read the name that way is one it knows no longer, and no
-	//     command to systemd reaches it. Where the system's lock table names a process
+	//     systemd came to read the name that way is one it may know no longer, and then no
+	//     command to systemd reaches it, or may have as Unit's, and then a stop of Unit
+	//     stops it too. Where the system's lock table names a process
 	//     for the state directory, the error's text names it.
 	//   - true: systemd did not say whose the name is, or does not run, and Unit is the
 	//     name of the file the link led to. The service by this name may still be running.
@@ -584,7 +585,7 @@ func CheckTakeable(ctx context.Context, opts Options) error {
 //     from, or a link that leads nowhere: the service is stopped, then disabled, the path
 //     is removed, and systemd reads its units again. A stop that is refused is a
 //     *StopError. A disable that fails after it is a line in Options.Out.
-//   - A link to another unit: the link is removed and systemd reads its units again. The
+//   - A link to another unit, also one that is itself a link: the link is removed and systemd reads its units again. The
 //     other unit is neither stopped nor disabled, and the error is an *OtherUnitError.
 //     Where systemd still has this service under its own name, it is stopped first, and
 //     that is no error.

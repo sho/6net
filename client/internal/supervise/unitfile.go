@@ -63,9 +63,12 @@ var launchdReads = []string{"/Library/LaunchDaemons", "/System/Library/LaunchDae
 // directory the supervisor itself reads services from.
 func (o Options) linksToAnother(path string) bool {
 	to, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return false
-	}
+	return err == nil && o.readsServicesFrom(path, filepath.Dir(to))
+}
+
+// readsServicesFrom says whether in, which has no link in it, is a directory the
+// supervisor reads services from: the one the service's path is in among them.
+func (o Options) readsServicesFrom(path, in string) bool {
 	dirs, reads := []string{filepath.Dir(path)}, launchdReads
 	if o.GOOS == "linux" {
 		reads = unitLoadPath
@@ -74,7 +77,7 @@ func (o Options) linksToAnother(path string) bool {
 		dirs = append(dirs, filepath.Join(o.Root, dir))
 	}
 	for _, dir := range dirs {
-		if dir, err = filepath.EvalSymlinks(dir); err == nil && dir == filepath.Dir(to) {
+		if dir, err := filepath.EvalSymlinks(dir); err == nil && dir == in {
 			return true
 		}
 	}

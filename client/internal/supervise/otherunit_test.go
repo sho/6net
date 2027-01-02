@@ -96,6 +96,25 @@ func TestUninstallGoesByWhatIsAtTheUnitsPath(t *testing.T) {
 			must(t, os.WriteFile(filepath.Join(lib, "packaged.service"), nil, 0o644))
 			replace(t, path, filepath.Join(lib, "packaged.service"))
 		}, id: "Id=\n", ran: []string{rereads}, unit: "packaged.service", unconfirmed: true, asked: 1},
+		"another, itself a link to a file kept elsewhere": {put: func(t *testing.T, path, aside string) {
+			kept := filepath.Join(aside, "kept.service")
+			must(t, os.Rename(filepath.Join(filepath.Dir(path), "another.service"), kept))
+			must(t, os.Symlink(kept, filepath.Join(filepath.Dir(path), "another.service")))
+			replace(t, path, "another.service")
+		}, id: "Id=another.service\n", ran: []string{rereads}, unit: "another.service", asked: 1},
+		"another, kept elsewhere by the service's name, and no answer": {put: func(t *testing.T, path, aside string) {
+			must(t, os.Rename(path, filepath.Join(aside, ourName)))
+			replace(t, filepath.Join(filepath.Dir(path), "another.service"), filepath.Join(aside, ourName))
+			replace(t, path, "another.service")
+		}, id: "no answer", ran: []string{rereads}, unit: "another.service", unconfirmed: true, asked: 1},
+		"another, through a third unit's name and two links elsewhere": {put: func(t *testing.T, path, aside string) {
+			must(t, os.Mkdir(filepath.Join(aside, "in"), 0o755))
+			must(t, os.Symlink(filepath.Join(aside, "in", "one"), filepath.Join(filepath.Dir(path), "third.service")))
+			must(t, os.Symlink("../two", filepath.Join(aside, "in", "one")))
+			must(t, os.Symlink(filepath.Join(filepath.Dir(path), "another.service"), filepath.Join(aside, "two")))
+			replace(t, path, "third.service")
+		}, id: "Id=\n", ran: []string{rereads}, unit: "another.service", unconfirmed: true, asked: 1},
+		"a directory above": {put: linkTo(".."), id: "Id=another.service\n", ran: ours},
 		"the service's own name in one of them": {put: func(t *testing.T, path, _ string) {
 			lib := filepath.Join(filepath.Dir(path), "../../../usr/lib/systemd/system")
 			must(t, os.MkdirAll(lib, 0o755))
@@ -109,7 +128,7 @@ func TestUninstallGoesByWhatIsAtTheUnitsPath(t *testing.T) {
 			if at, err := os.Lstat(path); err == nil && at.Mode()&fs.ModeSymlink != 0 {
 				led, _ = filepath.EvalSymlinks(path)
 			}
-			text, _ := os.ReadFile(led)
+			text, unread := os.ReadFile(led)
 			asked := 0
 			calling(&opts, c.id, &asked)
 			runner := &fakeRunner{}
@@ -145,7 +164,7 @@ func TestUninstallGoesByWhatIsAtTheUnitsPath(t *testing.T) {
 			if left := names(t, wants); left != "another.service" {
 				t.Errorf("enabled are %q, want the other unit alone", left)
 			}
-			if led != "" {
+			if unread == nil {
 				if now, err := os.ReadFile(led); err != nil || string(now) != string(text) {
 					t.Errorf("what the link led to was changed: %v", err)
 				}
