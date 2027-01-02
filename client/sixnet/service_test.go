@@ -666,6 +666,25 @@ func TestReleaseSaysWhatAnUninstallThatFailedHadDone(t *testing.T) {
 		}
 	}
 
+	// Another service's unit was at the service's name. Nothing is withdrawn, also where
+	// the uninstall did not finish there.
+	for _, fails := range []error{&supervise.OtherUnitError{Unit: "another.service"}, &supervise.OtherUnitError{Unit: "another.service", Unconfirmed: true},
+		&supervise.OtherUnitFailure{Unit: "another.service", Err: refused}} {
+		service = halfDone{installed: true, fails: fails}
+		uninstalled, err = releaseOf(t, t.TempDir(), &service, nil)
+		if !uninstalled || !errors.Is(err, fails) {
+			t.Fatalf("another unit was at the service's name: uninstalled %t, %v", uninstalled, err)
+		}
+		for _, want := range []string{"another.service", "left as it was", "Nothing was withdrawn", "identity was kept", "run leave again"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("it does not say %q: %v", want, err)
+			}
+		}
+		if strings.Contains(err.Error(), "stopped and removed") {
+			t.Errorf("it says that the service was stopped: %v", err)
+		}
+	}
+
 	failed := errors.New("restoring the resolver: permission denied")
 	service = halfDone{installed: true, fails: failed}
 	uninstalled, err = releaseOf(t, t.TempDir(), &service, nil)

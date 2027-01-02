@@ -1,0 +1,166 @@
+//go:build linux
+
+package supervise
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// What an uninstall does with what is at the unit's path, against the machine's own
+// systemd. Each row goes by what is left: what runs and what is enabled, whether the
+// ExecStopPost of a service that was stopped has run, and that what a link led to is as
+// it was. None goes by what systemd calls the service, which differs between versions.
+func TestRealSystemdUninstallOfEachKindOfPath(t *testing.T) {
+	const otherName = "6net-test-another.service"
+	// reloaded is whether systemd reads its units between the change and the uninstall.
+	type row struct {
+		change   func(t *testing.T, path, kept string)
+		reloaded bool
+		// hooked: the ExecStopPost runs. systemd has none for a unit whose text is gone.
+		hooked bool
+		// unit: the uninstall ends with an OtherUnitError. still: the daemon runs on.
+		unit, still bool
+		silent      bool
+	}
+	keep := func(name string) func(t *testing.T, path, kept string) {
+		return func(t *testing.T, path, kept string) {
+			must(t, os.Rename(path, filepath.Join(kept, name)))
+			must(t, os.Symlink(filepath.Join(kept, name), path))
+		}
+	}
+	lead := func(to string) func(t *testing.T, path, kept string) {
+		return func(t *testing.T, path, _ string) { replace(t, path, to) }
+	}
+	for what, c := range map[string]row{
+		"a file":                                {change: func(*testing.T, string, string) {}, hooked: true},
+		"a link to a file of the same name":     {change: keep(realUnit), reloaded: true, hooked: true},
+		"a link to a file of another name":      {change: keep("kept.service"), reloaded: true, hooked: true},
+		"a link that leads nowhere":             {change: lead("/srv/6net-test-nothing/" + realUnit), reloaded: true},
+		"a mask":                                {change: lead(os.DevNull), reloaded: true},
+		"another unit, before systemd reads it": {change: lead(otherName), hooked: true},
+		"another unit, and a daemon left":       {change: lead(otherName), reloaded: true, unit: true, still: true},
+		"another unit, and no answer":           {change: lead(otherName), reloaded: true, unit: true, still: true, silent: true},
+	} {
+		t.Run(what, func(t *testing.T) {
+			// Under /run the lock table names who has the directory (machineAt).
+			m := machineAt(t, "/run/sixnet-test-install")
+			beside := filepath.Dir(m.unitPath)
+			otherPath, otherWants := filepath.Join(beside, otherName), filepath.Join(beside, "multi-user.target.wants", otherName)
+			ran := func(name string) string { return filepath.Join("/run", "6net-test-ran-"+name) }
+			t.Cleanup(func() {
+				exec.Command("systemctl", "stop", otherName).Run()
+				for _, path := range []string{otherPath, otherWants, ran("ours"), ran("other")} {
+					os.Remove(path)
+				}
+				reload(t)
+			})
+			if _, err := os.Lstat(otherPath); err == nil {
+				t.Fatalf("%s is there already", otherPath)
+			}
+			text := func(name, program string) string {
+				return fmt.Sprintf("[Service]\nExecStart=%s\nExecStopPost=/bin/touch %s\n[Install]\nWantedBy=multi-user.target\n", program, ran(name))
+			}
+			write(t, m.unitPath, text("ours", "/usr/bin/flock "+m.opts.StateDir+" /bin/sleep 1000"))
+			write(t, otherPath, text("other", "/bin/sleep 1000"))
+			reload(t)
+			if out, err := exec.Command("systemctl", "enable", "--now", realUnit, otherName).CombinedOutput(); err != nil {
+				t.Fatalf("systemctl enable --now: %v: %s", err, out)
+			}
+			pid, err := strconv.Atoi(mainPID(t))
+			must(t, err)
+			if pid == 0 {
+				t.Fatal("the service has no process")
+			}
+			started, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+			must(t, err)
+			runs := func() bool {
+				now, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+				return err == nil && statStart(string(now)) == statStart(string(started)) && !strings.Contains(string(now), ") Z ")
+			}
+			t.Cleanup(func() {
+				// The daemon systemd knows no longer, and the program it runs.
+				if runs() {
+					children, _ := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/children", pid, pid))
+					for _, child := range strings.Fields(string(children)) {
+						if n, err := strconv.Atoi(child); err == nil {
+							syscall.Kill(n, syscall.SIGKILL)
+						}
+					}
+					syscall.Kill(pid, syscall.SIGKILL)
+				}
+			})
+			time.Sleep(100 * time.Millisecond) // flock has the directory.
+
+			kept := t.TempDir()
+			c.change(t, m.unitPath, kept)
+			led, _ := filepath.EvalSymlinks(m.unitPath)
+			before, _ := os.ReadFile(led)
+			if c.reloaded {
+				reload(t)
+			}
+			if c.silent {
+				m.opts.Show = func(_ string, properties []string) (string, error) {
+					return strings.Join(properties, "=\n") + "=\n", nil
+				}
+			}
+			runner := &between{}
+			err = Uninstall(t.Context(), m.opts, runner)
+			t.Logf("%q: %v", runner.lines, err)
+
+			var other *OtherUnitError
+			if c.unit {
+				if !errors.As(err, &other) || other.Unit != otherName || other.Unconfirmed != c.silent {
+					t.Errorf("Uninstall = %#v, want an OtherUnitError for %s, unconfirmed: %t", err, otherName, c.silent)
+				} else {
+					says(t, err, fmt.Sprint(pid), m.opts.StateDir)
+				}
+			} else if err != nil {
+				t.Errorf("Uninstall = %v", err)
+			}
+			if runs() != c.still {
+				t.Errorf("the service's process runs: %t, want %t", !c.still, c.still)
+			}
+			if _, err := os.Lstat(ran("ours")); (err == nil) != c.hooked {
+				t.Errorf("the ExecStopPost has run: %t, want %t", err == nil, c.hooked)
+			}
+			for _, path := range []string{m.unitPath, filepath.Join(beside, "multi-user.target.wants", realUnit)} {
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("%s: %v", path, err)
+				}
+			}
+			if now, err := os.ReadFile(led); led != m.unitPath && led != "" && led != os.DevNull && (err != nil || string(now) != string(before)) {
+				t.Errorf("what the link led to was changed: %v", err)
+			}
+			// The other unit is as it was on every row.
+			for question, want := range map[string]string{"is-active": "active", "is-enabled": "enabled"} {
+				if out, _ := exec.Command("systemctl", question, otherName).Output(); strings.TrimSpace(string(out)) != want {
+					t.Errorf("the other unit: %s: %s", question, out)
+				}
+			}
+			if _, err := os.Lstat(ran("other")); err == nil {
+				t.Error("the other unit was stopped")
+			}
+			if strings.Contains(systemdSays(t), "ActiveState=active") {
+				t.Errorf("systemd still runs the service: %s", systemdSays(t))
+			}
+		})
+	}
+}
+
+// statStart is when the process of a /proc/<pid>/stat started.
+func statStart(stat string) string {
+	fields := strings.Fields(stat[strings.LastIndex(stat, ")")+1:])
+	if len(fields) < 20 {
+		return ""
+	}
+	return fields[19]
+}

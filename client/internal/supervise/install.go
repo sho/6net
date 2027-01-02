@@ -917,7 +917,7 @@ func platformFor(o Options) (platform, error) {
 			unitPath:         filepath.Join(o.Root, "/etc/systemd/system", name+".service"),
 			render:           RenderSystemd,
 			activate:         [][]string{{"systemctl", "daemon-reload"}, {"systemctl", "enable", "--now", name}},
-			deactivate:       [][]string{{"systemctl", "disable", "--now", name}},
+			deactivate:       [][]string{{"systemctl", "disable", name}},
 			restart:          [][]string{{"systemctl", "restart", name}},
 			forget:           [][]string{{"systemctl", "daemon-reload"}},
 			reload:           [][]string{{"systemctl", "daemon-reload"}},
@@ -2322,8 +2322,9 @@ func (e *StopError) Error() string {
 // daemon gone.
 //
 // A stop the supervisor refused, or that was not over in the time there is for
-// it, is a *StopError, returned last; any other error ends Uninstall where it
-// happened.
+// it, is a *StopError, returned last. On Linux a link to another unit at the
+// service's path is an *OtherUnitError, returned last too. Any other error ends
+// Uninstall where it happened.
 //
 // The caller's context calls it off until it begins, and not after. One that
 // has ended by then is that context's error, with nothing stopped and nothing
@@ -2407,14 +2408,26 @@ func Uninstall(ctx context.Context, opts Options, runner Runner) error {
 
 // uninstallSystemd is Uninstall on Linux.
 //
-// With a unit file, systemd is asked to disable and stop the service, the
-// file is removed, and systemd is told to read its units again and to drop
-// the record of a failure, which it otherwise keeps for a unit that is gone
-// (`systemctl --failed` goes on listing it as not-found).
+// With a unit file, systemd is asked to stop the service and then to disable
+// it, the file is removed, and systemd is told to read its units again and to
+// drop the record of a failure, which it otherwise keeps for a unit that is
+// gone (`systemctl --failed` goes on listing it as not-found). The stop comes
+// first and by itself: a disable takes away a unit that is a link, and a
+// service systemd has no unit for is stopped without its ExecStopPost, or not
+// at all. A disable that fails after it is said and is no error: the service
+// is stopped, and the link that enabled it is removed here.
 //
-// With no unit file nothing is stopped. `disable --now` stops a service by
-// its name whether or not this program can say what it runs, and with the
-// file gone nothing can: on systemd 239 and 257 it stops a daemon whose unit
+// A link to a file that is kept elsewhere is such a unit, whatever systemd
+// calls it, and so is one that leads nowhere. A link to another unit, in a
+// directory systemd loads units from, is not (otherUnit): a stop or a disable
+// by the service's name is one of the other unit. Only the link is removed,
+// and systemd told. But where systemd has not read its units since the link
+// came there, it still runs the service under its own name (unitID), and that
+// one is stopped. It is not disabled: the disable reads the files, and there
+// the name is the other unit's.
+//
+// With no unit file nothing is stopped. A stop goes by the name, whether or
+// not this program can say what it runs, and with the file gone nothing can: on systemd 239 and 257 it stops a daemon whose unit
 // was moved away, whatever directory that daemon runs on. So there is no
 // service of this program's here, which is said, and is no failure. What is
 // still cleared is what an install left that has no file to go with it: the
@@ -2434,27 +2447,61 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 	installed := err == nil
 	booted := opts.booted()
 
-	var refused []error
-	if installed && booted {
-		for _, argv := range p.deactivate {
+	// run says what it ran, and what the supervisor refused, which is carried on
+	// from: the unit is removed all the same.
+	run := func(argvs [][]string) (refused []error) {
+		for _, argv := range argvs {
 			if err := runToItsEnd(ctx, runner, argv); err != nil {
-				// Said and carried on from: the unit is removed all the
-				// same, and what it means is the caller's to judge
-				// (StopError).
 				fmt.Fprintf(opts.Out, "note: %v\n", err)
 				refused = append(refused, err)
 				continue
 			}
 			fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
 		}
+		return refused
+	}
+
+	// other is the unit the link leads to, where the name is that one's.
+	var other *OtherUnitError
+	var refused []error
+	if installed && booted {
+		to, err := opts.otherUnit(p.unitPath)
+		if err != nil {
+			return err
+		}
+		unit := filepath.Base(p.unitPath)
+		id := unit
+		if to != "" {
+			id = opts.unitID(unit)
+		}
+		switch id {
+		case unit:
+			// What a refused stop means is the caller's to judge (StopError).
+			refused = run(p.stop)
+			if to == "" {
+				run(p.deactivate)
+			}
+		case "":
+			other = &OtherUnitError{Unit: to, Unconfirmed: true}
+		default:
+			other = &OtherUnitError{Unit: id}
+		}
 	}
 
 	clearUnits(p.unitPath)
 	if err := os.Remove(p.unitPath); err != nil {
 		if !os.IsNotExist(err) {
+			if other != nil {
+				return &OtherUnitFailure{Unit: other.Unit, Err: err}
+			}
 			return fmt.Errorf("supervise: removing %s: %w", p.unitPath, err)
 		}
-		fmt.Fprintf(opts.Out, "no unit at %s\n", p.unitPath)
+		if installed {
+			// A disable takes away a unit that is a link.
+			fmt.Fprintf(opts.Out, "systemctl removed %s\n", p.unitPath)
+		} else {
+			fmt.Fprintf(opts.Out, "no unit at %s\n", p.unitPath)
+		}
 	} else {
 		fmt.Fprintf(opts.Out, "removed %s\n", p.unitPath)
 	}
@@ -2481,12 +2528,8 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 		// unit that is gone. A reload that fails is said and passed over.
 		// What systemd still holds is then this program's own leftover,
 		// which the next command knows for what it is (NoUnitElsewhere).
-		for _, argv := range p.forget {
-			if err := runToItsEnd(ctx, runner, argv); err != nil {
-				fmt.Fprintf(opts.Out, "note: %v\n", err)
-				continue
-			}
-			fmt.Fprintf(opts.Out, "ran %s\n", strings.Join(argv, " "))
+		if failed := run(p.forget); other != nil && len(failed) > 0 {
+			return &OtherUnitFailure{Unit: other.Unit, Err: fmt.Errorf("the link was removed, and systemd was not told: %w", failed[0])}
 		}
 		// And a service that had failed is listed as failed until it is told
 		// otherwise, unit or no unit. Only one that is: systemd 239 and 257
@@ -2508,6 +2551,11 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 		fmt.Fprintln(opts.Out, "no service is installed, so nothing was stopped")
 	}
 	fmt.Fprintf(opts.Out, "%s is left in place — this stops supervising the connector, it does not un-enrol this machine\n", opts.StateDir)
+	if other != nil {
+		other.holder = opts.stillLocked()
+		fmt.Fprintf(opts.Out, "note: %v\n", other)
+		return other
+	}
 	if len(refused) > 0 {
 		return &StopError{Failures: refused}
 	}
