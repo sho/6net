@@ -120,12 +120,21 @@ defmodule Sixnet.Tenants do
   """
   @spec login_origin(Ecto.UUID.t() | nil) ::
           {:ok, String.t()} | {:error, :missing_login_origin | :invalid_login_origin}
-  def login_origin(nil), do: Urls.login_origin()
+  def login_origin(tenant_id), do: tenant_id |> login_origin_from() |> elem(1)
 
-  def login_origin(tenant_id) do
+  @doc """
+  `login_origin/1`, and whose setting it is. Both come of one read, so they
+  are of the same moment.
+  """
+  @spec login_origin_from(Ecto.UUID.t() | nil) ::
+          {:tenant | :installation,
+           {:ok, String.t()} | {:error, :missing_login_origin | :invalid_login_origin}}
+  def login_origin_from(nil), do: {:installation, Urls.login_origin()}
+
+  def login_origin_from(tenant_id) do
     case Repo.one(from(t in Tenant, where: t.id == ^tenant_id, select: t.login_origin)) do
-      nil -> Urls.login_origin()
-      origin -> {:ok, origin}
+      nil -> {:installation, Urls.login_origin()}
+      origin -> {:tenant, {:ok, origin}}
     end
   end
 

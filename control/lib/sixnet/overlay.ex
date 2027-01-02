@@ -2717,14 +2717,18 @@ defmodule Sixnet.Overlay do
   """
   @spec head_control_url() :: String.t()
   def head_control_url do
-    config = Application.fetch_env!(:sixnet, Sixnet.Overlay.Head)
-    public_url = config[:public_url]
+    public_head_url() ||
+      :sixnet |> Application.fetch_env!(Sixnet.Overlay.Head) |> Keyword.fetch!(:base_url)
+  end
 
-    if is_binary(public_url) and String.trim(public_url) != "" do
-      public_url
-    else
-      Keyword.fetch!(config, :base_url)
-    end
+  @doc """
+  The head's public address, or nil where none is set. Never the internal one
+  that `head_control_url/0` falls back to.
+  """
+  @spec public_head_url() :: String.t() | nil
+  def public_head_url do
+    public_url = Application.fetch_env!(:sixnet, Sixnet.Overlay.Head)[:public_url]
+    if is_binary(public_url) and String.trim(public_url) != "", do: public_url
   end
 
   @doc """

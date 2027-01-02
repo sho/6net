@@ -876,7 +876,9 @@ Gentility unit. Offline staging takes no routes or DNS ownership.
 - `sudo 6net leave` stops the installed service, revokes this device **in all
   organizations**, then removes its local identity and snapshots. Stop a
   foreground session first. If revocation fails, retry leave with the same
-  state directory. The service may already be stopped.
+  state directory. The service may already be stopped. On Linux, where another
+  program is known to have the state directory, leave ends with 75 before it stops
+  the service ([below](#whether-another-program-has-the-state-directory)).
 - Manage individual memberships through the organization. Joining again
   with a new key would create a different device.
 
@@ -1623,6 +1625,32 @@ the daemon, the unit has been removed by then all the same, and `leave` says
 that too: the unit was removed, the daemon may still be running, the identity
 was kept. Stop the daemon and run `leave` again.
 
+Nor is the service stopped where another program than the service is known to have
+the state directory. Before `leave` removes the service, and before `logout` asks the
+account, each asks [who has the directory](#whether-another-program-has-the-state-directory).
+Where that is another program the command ends with 75 and names it: the service runs
+on, and the command has withdrawn and removed nothing, here or from the account. Stop
+that program and run the command again.
+
+A `logout` that keeps the device's key stops no service, and does not ask. Where the
+machine's own record shows only after the account has answered that the key is to go, it
+asks then: the service runs on and nothing is removed here, and the device is off the
+account.
+
+Where it is not known, the command goes on and finds out when it takes the directory,
+with the service gone by then. So it is on macOS, which has no table of locks to
+read. With another program on the directory there:
+
+- `leave` ends with 75 with the service removed. The device is still on 6net, its key
+  is on the machine, and nothing runs it. Stop the other program and run `leave` again,
+  or `sudo 6net install` to start the service again.
+- `logout` ends with 75 with the service removed and the device removed from the
+  account. Its key and the login are on the machine. Stop the other program and run
+  `logout` again: it finishes without asking the account.
+
+On Linux the same can happen where the lock table does not show the other program, or
+where that program comes for the directory once the table has been read.
+
 `6net install` refuses a path that the supervisor's unit cannot hold, or
 that the supervisor will not start a program from, before anything is
 written:
@@ -2086,9 +2114,12 @@ are apart from that:
 - Where the installed service runs the directory, the service's daemon is
   what holds the lock, and the service is stopped only after the account
   has answered. So that logout asks first, removes the service, and then
-  takes the lock. Something else taking the directory in the moment after
-  the service stops still ends it busy with the device removed; it says so,
-  and run again it finishes without asking.
+  takes the lock. Another program that is known to have the directory ends it
+  busy before the account is asked. One that is not known to, or that takes
+  the directory in the moment after the service stops, ends it busy with the
+  device removed
+  ([above](#the-service-and-the-state-directory)); run again, it finishes without
+  asking.
 
 What only reads a directory takes no lock and is refused by none: `6net
 status`, `Client.Status`, `Client.Diagnostics`, and a program that reads the
@@ -4113,6 +4144,52 @@ that is `state.ErrBusy`.
 
 A plan is as of the moment it is made. `Install` decides again, and may still refuse:
 the package's documentation says for what.
+
+### Whether another program has the state directory
+
+`supervise.CheckTakeable` says whether another program than the installed service is
+known to have the state directory. It is for a program that is about to stop the
+service and then needs the directory for itself: to withdraw the device, or to
+install for another account. `6net leave` and `6net logout` ask it, and so does
+`sixnet.Release` of a `sixnet.Service`, or of any other `sixnet.Supervisor` with a
+method `CheckTakeable(context.Context) error`.
+
+```go
+switch err := supervise.CheckTakeable(ctx, opts); {
+case errors.Is(err, state.ErrBusy):
+	return err // Another program has it, and the error names it. Stop nothing.
+case errors.Is(err, supervise.ErrTakeableUnknown):
+	// Not known. Only taking the directory tells.
+case err != nil:
+	return err // There is no such directory, or it cannot be looked at.
+}
+```
+
+| The system's lock table, for the directory and its `.lock` | Answer |
+| --- | --- |
+| names nobody, or only processes of the service | `nil` |
+| names another process, with a lock of its own or a shared one | `state.ErrBusy`, 75 |
+| names the calling process | `state.ErrBusy`, 75, and `state.ErrHeldHere` |
+| names anybody, and the service has no process or is not installed | `state.ErrBusy`, 75 |
+| has a lock and names no process for it, or names one that may be the service's | `supervise.ErrTakeableUnknown` |
+| cannot be read, or names somebody while systemd does not answer | `supervise.ErrTakeableUnknown` |
+| is not there to read: macOS | `supervise.ErrTakeableUnknown`, and `errors.ErrUnsupported` |
+
+A directory that is not there is `fs.ErrNotExist`, one named by a symbolic link
+`state.ErrLinkedDir`, and one the calling account may not read `fs.ErrPermission`. Root
+is answered whoever's the directory is.
+
+That the service's daemon runs says nothing of the directory: a daemon may hold no
+lock while another program has it. So the answer goes by whom the table names.
+
+It takes no lock and changes nothing. The answer is a reading, and `nil` is no
+promise: a program may come for the directory right after, and the table does not show
+every holder. It leaves out one in another process namespace, one on another machine
+that shares the file system, any at all on a file system that reports another device
+for a file than the one it is locked by, such as btrfs, and, asked inside a container,
+a lock whose taker has ended and handed on what it opened. A program that only waits
+for the lock is not named either, and has it as soon as the service lets go. A program
+that must be sure still has to take the directory.
 
 ### An install that stages an enrollment
 

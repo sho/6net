@@ -77,6 +77,9 @@ type Service struct {
 	free  func() (bool, error)
 	holds func() []state.HeldDirectory
 	kin   func(pid int) (parent int, group string, err error)
+	// holders stands in for who the lock table names for the state directory
+	// (supervise.Options.Holders).
+	holders func(dir string) []int
 }
 
 // Of is the service asked about the state directory a departure holds, and
@@ -145,7 +148,7 @@ func (s Service) Installed() bool {
 
 // unit is the installed service's unit, for the package that reads it.
 func (s Service) unit(goos, root string) supervise.Options {
-	return supervise.Options{Product: s.Product.Resolve(), GOOS: goos, Root: root, Show: s.show, Property: s.property, Process: s.process, Seen: s.seen, Held: s.held, Absent: s.absent, Free: s.free, Holds: s.holds, Kin: s.kin}
+	return supervise.Options{Product: s.Product.Resolve(), GOOS: goos, Root: root, Show: s.show, Property: s.property, Process: s.process, Seen: s.seen, Held: s.held, Absent: s.absent, Free: s.free, Holds: s.holds, Kin: s.kin, Holders: s.holders}
 }
 
 // CheckOwner prevents a second product taking over the host routes and DNS.
@@ -199,8 +202,26 @@ func (s Service) supervises(goos, root string) (bool, error) {
 	return supervise.RunsStateDir(unit)
 }
 
+// CheckTakeable is nil where nothing shows that another program than the installed
+// service has the state directory, and state.ErrBusy, with the exit code
+// exitcodes.Temporary, where one has: no withdrawal could take the directory with the
+// service stopped (supervise.CheckTakeable, which says what each answer means and does
+// not mean). It is asked of the directory that is held open, where Of or On gave one.
+// Root is answered, and an account that may read the directory.
+func (s Service) CheckTakeable(ctx context.Context) error {
+	return s.checkTakeable(ctx, runtime.GOOS, "/")
+}
+
+func (s Service) checkTakeable(ctx context.Context, goos, root string) error {
+	return supervise.CheckTakeable(ctx, s.unit(goos, root))
+}
+
 // Supervisor is the machine's installed service, as a device that is being
 // withdrawn needs it. Service is one.
+//
+// One that has a method CheckTakeable(context.Context) error as well, as Service has, is
+// asked by Release whether another program has the state directory. One that has none is
+// not asked.
 type Supervisor interface {
 	// Installed reports whether any service of this product is installed.
 	Installed() bool
@@ -246,8 +267,18 @@ type Supervisor interface {
 // past either: it is the daemon that is told an origin. So neither is found after
 // that.
 //
-// What cannot be asked beforehand is whether the directory is free. The
-// service's own daemon holds it until the service is stopped.
+// Nor is the service touched where another program than the service is known to have the
+// state directory (Service.CheckTakeable): with the service gone the withdrawal would be
+// refused, and the device left with nothing running it. That is state.ErrBusy, with the
+// exit code exitcodes.Temporary, and the service runs on.
+//
+// Where that is not known Release goes on, and the withdrawal finds out at the lock. So
+// it is on macOS, which has no table of locks to read: with another program on the
+// directory, the service is uninstalled there, the withdrawal is then state.ErrBusy, and
+// the device is still on 6net with its key here and nothing running it. Stop that program
+// and run the leave again, or install the service again. The same can happen on Linux
+// where the lock table does not show the other program, or where that program comes for
+// the directory once this has been asked.
 //
 // uninstalled says whether the service's unit was removed, and that is so
 // whenever it was, error or no error. An uninstall that removed the unit and
@@ -281,6 +312,12 @@ func Release(ctx context.Context, d *Departure, service Supervisor, out io.Write
 		return false, fmt.Errorf("%w. Nothing was removed", err)
 	}
 	if supervises {
+		asked, asks := service.(interface{ CheckTakeable(context.Context) error })
+		if asks {
+			if err := asked.CheckTakeable(ctx); errors.Is(err, state.ErrBusy) {
+				return false, fmt.Errorf("%w. Nothing was withdrawn, and nothing was removed: the installed service was not stopped", err)
+			}
+		}
 		if err := service.Uninstall(ctx); err != nil {
 			if service.Installed() {
 				// Refused before it began, or stopped short of the unit.

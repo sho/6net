@@ -7,18 +7,20 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/sixnet"
 )
 
 // asked counts the questions this package's tests put to the machine they
 // run on about its installed service.
-var asked struct{ installed, supervises, uninstall, owner, cleanup atomic.Int64 }
+var asked struct{ installed, supervises, takeable, uninstall, owner, cleanup atomic.Int64 }
 
 // realMachine, realInstall and realHost are what TestMain put a machine of
 // nobody's in the place of. They are for a test on a machine that is thrown away,
@@ -29,6 +31,10 @@ var (
 	realInstall = installService
 	realHost    = host
 )
+
+// daemonHolds is a file beside a state directory that has this program, as its daemon,
+// take the directory.
+const daemonHolds = "the-daemon-holds-it"
 
 // TestMain runs this package's tests on a machine that has no service
 // installed, whatever the machine they run on has.
@@ -50,10 +56,18 @@ func TestMain(m *testing.M) {
 	// This program as a daemon that systemd starts, for the tests that
 	// install a service on a machine that is nobody's: `<path> serve
 	// --state-dir <dir>`, as the unit says. It takes no lock, as a daemon
-	// by the ways a program runs a device took none at client/v0.3.3, and
-	// waits to be stopped. As `cleanup` it has nothing to clean.
+	// by the ways a program runs a device took none at client/v0.3.3, unless
+	// there is a file daemonHolds beside the directory, and waits to be
+	// stopped. As `cleanup` it has nothing to clean.
 	if len(os.Args) > 1 && (os.Args[1] == "serve" || os.Args[1] == "cleanup") {
 		if os.Args[1] == "serve" {
+			if at := slices.Index(os.Args, "--state-dir") + 1; at > 0 && at < len(os.Args) {
+				if _, err := os.Stat(filepath.Join(filepath.Dir(os.Args[at]), daemonHolds)); err == nil {
+					if _, err := state.Occupy(os.Args[at]); err != nil {
+						panic(err)
+					}
+				}
+			}
 			stop := make(chan os.Signal, 1)
 			signal.Notify(stop, syscall.SIGTERM)
 			select {
@@ -70,6 +84,10 @@ func TestMain(m *testing.M) {
 	thisMachine.supervises = func(sixnet.Service) (bool, error) {
 		asked.supervises.Add(1)
 		return false, nil
+	}
+	thisMachine.takeable = func(context.Context, sixnet.Service) error {
+		asked.takeable.Add(1)
+		return errors.New("a test reached the machine's own lock table")
 	}
 	thisMachine.uninstall = func(context.Context, sixnet.Service) error {
 		asked.uninstall.Add(1)
@@ -106,7 +124,7 @@ func TestACommandAsksTheMachineInOnePlace(t *testing.T) {
 	if code := run(t.Context(), []string{"cleanup", "--interface", "--state-dir", t.TempDir()}, nil, &out, &out); code != 1 || asked.cleanup.Load() != cleanup+1 {
 		t.Errorf("cleanup = exit %d, and it was asked to clean up %d times: %s", code, asked.cleanup.Load()-cleanup, &out)
 	}
-	if deps := defaultAccountDeps(&out); deps.ServiceInstalled != nil || deps.ServiceSupervises != nil || deps.UninstallService != nil {
+	if deps := defaultAccountDeps(&out); deps.ServiceInstalled != nil || deps.ServiceSupervises != nil || deps.ServiceTakeable != nil || deps.UninstallService != nil {
 		t.Error("a person's command is handed a service, and does not ask thisMachine")
 	}
 }

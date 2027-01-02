@@ -42,6 +42,15 @@ func holderOf(d *os.File) LockHolder {
 	return LockHolder{UID: -1}
 }
 
+// LockTable has the file at path stand in for the system's lock table until the function
+// it returns is called. It is for a test of a package that reads the table: a lock that
+// it names no process for cannot be made. No command calls it.
+func LockTable(path string) (back func()) {
+	was := procLocks
+	procLocks = path
+	return func() { procLocks = was }
+}
+
 // flockHeld is one line of the system's lock table that says a lock (flock)
 // is held: by which process, and on which file, by its device and inode.
 type flockHeld struct {
@@ -104,8 +113,8 @@ func flockLine(text string) (flockHeld, bool) {
 	return flockHeld{pid: n, major: major, minor: minor, inode: inode, shared: fields[3] == "READ"}, true
 }
 
-// lockedBy is LockedBy on Linux.
-func lockedBy(dir string) ([]LockHolder, error) {
+// locksOn is LocksOn on Linux.
+func locksOn(dir string) ([]LockHolder, error) {
 	fd, err := openat(unix.AT_FDCWD, dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW)
 	if err != nil {
 		return nil, fmt.Errorf("opening %s: %w", dir, err)
@@ -123,12 +132,12 @@ func lockedBy(dir string) ([]LockHolder, error) {
 	}
 	lines, err := readFlocks()
 	if err != nil {
-		return nil, fmt.Errorf("reading the system's lock table: %w", err)
+		return nil, fmt.Errorf("%w: %v", ErrNoLockTable, err)
 	}
 	var all []LockHolder
 	for _, line := range lines {
 		onDir := line.on(&d)
-		if line.pid == 0 || !onDir && !(hasFile && line.on(&file)) {
+		if !onDir && !(hasFile && line.on(&file)) {
 			continue
 		}
 		if i := slices.IndexFunc(all, func(h LockHolder) bool { return h.PID == line.pid }); i >= 0 {
@@ -136,7 +145,10 @@ func lockedBy(dir string) ([]LockHolder, error) {
 			all[i].Shared = all[i].Shared && line.shared
 			continue
 		}
-		h := taker(line.pid)
+		h := LockHolder{UID: -1}
+		if line.pid != 0 {
+			h = taker(line.pid)
+		}
 		h.Directory, h.Shared = onDir, line.shared
 		all = append(all, h)
 	}

@@ -1,8 +1,10 @@
 package state
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"slices"
 
 	"golang.org/x/sys/unix"
 
@@ -21,10 +23,11 @@ type LockHolder struct {
 	UID   int
 	Ended bool
 	// Directory says that it is named for the directory itself, and not for the lock
-	// file alone. LockedBy alone answers it.
+	// file alone. LockedBy and LocksOn answer it, and Holders does not.
 	Directory bool
 	// Shared says that every lock it is named for is a shared one, which keeps out
-	// nobody that only asks (Unoccupied). LockedBy alone answers it.
+	// nobody that only asks (Unoccupied). LockedBy and LocksOn answer it, and Holders
+	// does not.
 	Shared bool
 }
 
@@ -49,7 +52,18 @@ func (h LockHolder) String() string {
 // takes no lock. A link by either name is not followed.
 //
 // Nobody is still no proof: see Holders for what the table leaves out.
-func LockedBy(dir string) ([]LockHolder, error) { return lockedBy(dir) }
+func LockedBy(dir string) ([]LockHolder, error) {
+	all, err := LocksOn(dir)
+	return slices.DeleteFunc(all, func(h LockHolder) bool { return h.PID == 0 }), err
+}
+
+// LocksOn is LockedBy with the locks of which the table does not say who took them: they
+// are a holder that is process 0.
+func LocksOn(dir string) ([]LockHolder, error) { return locksOn(dir) }
+
+// ErrNoLockTable is a system that keeps no table of locks, or one that cannot be read.
+// An error of LockedBy that is not this one is about the directory.
+var ErrNoLockTable = errors.New("the system's table of locks cannot be read")
 
 // Holders are the processes the system's lock table names as holding the
 // lock on the state directory at dir: on the directory, which every 6net

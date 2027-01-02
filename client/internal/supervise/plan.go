@@ -200,10 +200,6 @@ func (o Options) showsItHeld() bool {
 	if o.Holders != nil {
 		return len(o.Holders(o.StateDir)) > 0
 	}
-	locked := o.looks().locked
-	if locked == nil {
-		locked = state.LockedBy
-	}
-	holders, _ := locked(o.StateDir)
+	holders, _ := o.lockedBy(o.StateDir)
 	return slices.ContainsFunc(holders, func(h state.LockHolder) bool { return !h.Shared })
 }

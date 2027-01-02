@@ -234,3 +234,15 @@ func TestThePlanOfAnInstallIsToldToRootAlone(t *testing.T) {
 		}
 	}
 }
+
+// What an embedder tells the answers of CheckTakeable apart by.
+func TestCheckTakeableAnswersByTheErrorsOfThisPackage(t *testing.T) {
+	opts := supervise.Options{GOOS: "darwin", Root: t.TempDir(), StateDir: t.TempDir()}
+	if err := supervise.CheckTakeable(t.Context(), opts); !errors.Is(err, supervise.ErrTakeableUnknown) || !errors.Is(err, errors.ErrUnsupported) {
+		t.Errorf("on a system with no lock table, CheckTakeable = %v", err)
+	}
+	opts.StateDir += "/none"
+	if err := supervise.CheckTakeable(t.Context(), opts); !errors.Is(err, os.ErrNotExist) || errors.Is(err, supervise.ErrTakeableUnknown) {
+		t.Errorf("with no directory, CheckTakeable = %v", err)
+	}
+}
