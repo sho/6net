@@ -135,6 +135,12 @@ func refusalKeepsNoDirectoryOpen(t *testing.T, used bool) {
 			t.Fatal(err)
 		}
 	}
+	leavesNothingOpen(t, func() { refused(Install(context.Background(), opts, runner)) })
+}
+
+// leavesNothingOpen fails where what is done over and over leaves a file open each time.
+func leavesNothingOpen(t *testing.T, do func()) {
+	t.Helper()
 	open := func() int {
 		entries, err := os.ReadDir("/dev/fd")
 		if err != nil {
@@ -143,12 +149,12 @@ func refusalKeepsNoDirectoryOpen(t *testing.T, used bool) {
 		return len(entries)
 	}
 	defer debug.SetGCPercent(debug.SetGCPercent(-1))
-	refused(Install(context.Background(), opts, runner))
+	do()
 	before := open()
 	for range 25 {
-		refused(Install(context.Background(), opts, runner))
+		do()
 	}
 	if after := open(); after > before {
-		t.Errorf("%d files are open after 25 refusals, and %d were before them: each refusal left one open", after, before)
+		t.Errorf("%d files are open after 25 times, and %d were before them: each time left one open", after, before)
 	}
 }

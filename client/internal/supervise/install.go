@@ -537,6 +537,27 @@ func (o Options) program() (*thisbuild.Build, error) {
 // is placed, and nothing is stopped.
 var ErrUnconfirmed = thisbuild.ErrUnconfirmed
 
+// binaryAt is the file at the path a binary is placed at, nil for none, and the hash of
+// its bytes.
+//
+// Lstat, not Stat: a symlink at the target pointing at this very binary
+// would otherwise pass for it, and the daemon would run the person's copy
+// as root. Only a regular file is the binary in place; anything else is
+// replaced by the rename, and counts as a change: it has the hash of nothing.
+func binaryAt(target string) (existing fs.FileInfo, hash [sha256.Size]byte, err error) {
+	existing, err = os.Lstat(target)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil, hash, nil
+	case err == nil && existing.Mode().IsRegular():
+		hash, err = hashOf(target)
+	}
+	if err != nil {
+		return nil, hash, fmt.Errorf("supervise: reading %s: %w", target, err)
+	}
+	return existing, hash, nil
+}
+
 // placeBinary copies this binary to PlaceBinary under Root, and says whether
 // the bytes there changed — the daemon still running the old ones is then
 // owed a restart. Content decides, not mtime: Desk places the binary on every
@@ -561,20 +582,9 @@ func placeBinary(ctx context.Context, o Options) (bool, error) {
 	}
 	defer source.File.Close()
 	target := filepath.Join(o.Root, o.PlaceBinary)
-
-	// Lstat, not Stat: a symlink at the target pointing at this very binary
-	// would otherwise pass for it, and the daemon would run the person's copy
-	// as root. Only a regular file is the binary in place; anything else is
-	// replaced by the rename, and counts as a change.
-	var before [sha256.Size]byte
-	existing, err := os.Lstat(target)
-	switch {
-	case err == nil && existing.Mode().IsRegular():
-		if before, err = hashOf(target); err != nil {
-			return false, fmt.Errorf("supervise: reading %s: %w", target, err)
-		}
-	case err != nil && !errors.Is(err, fs.ErrNotExist):
-		return false, fmt.Errorf("supervise: reading %s: %w", target, err)
+	existing, before, err := binaryAt(target)
+	if err != nil {
+		return false, err
 	}
 
 	dir := filepath.Dir(target)
@@ -1039,96 +1049,11 @@ func isLink(dir string) bool {
 //
 // The last thing it does is to look who has the directory (keptOut).
 func Install(ctx context.Context, opts Options, runner Runner) error {
-	opts = opts.withDefaults()
-	if opts.BinaryPath != "" && opts.PlaceBinary != "" {
-		return ErrBinaryAndPlaceBinary
-	}
-	if opts.PlaceBinary != "" && (!filepath.IsAbs(opts.PlaceBinary) || filepath.Clean(opts.PlaceBinary) != opts.PlaceBinary) {
-		return fmt.Errorf("%w: got %q", ErrPlaceBinaryPath, opts.PlaceBinary)
-	}
-	if err := stateDirNoLink(opts.StateDir); err != nil {
-		return err
-	}
-	if err := stateDirNotByProc(opts); err != nil {
-		return err
-	}
-
-	p, err := platformFor(opts)
+	d, err := opts.withDefaults().looksFirst(ctx)
 	if err != nil {
 		return err
 	}
-	// Before anything is written: a unit on a machine systemd did not start
-	// is a file nothing will ever run, and one every later command then has
-	// to be told about.
-	if opts.GOOS == "linux" && !opts.booted() {
-		name := opts.Product.Resolve().Name
-		return fmt.Errorf("%w, so no service can be installed. Nothing was written. Run `%s serve --state-dir %s` under whatever starts programs on this machine, restarting it on any exit", ErrNotBooted, name, opts.StateDir)
-	}
-	if opts.GOOS == "linux" {
-		if err := opts.notMasked(p.unitPath); err != nil {
-			return err
-		}
-		if err := opts.notLoadedMasked(p.unitPath); err != nil {
-			return err
-		}
-		if err := opts.noDaemonWithoutUnit(p.unitPath); err != nil {
-			return err
-		}
-	}
-	unit, err := opts.unit()
-	if err != nil {
-		return err
-	}
-	// Rendering is also the validation — a relative binary path or an empty
-	// directory is refused here, before the first mkdir.
-	text, err := p.render(unit)
-	if err != nil {
-		return err
-	}
-
-	// Only root's install is placing a binary for a root daemon, and only root
-	// can own the directories it asks for. An unprivileged run is a test.
-	if opts.PlaceBinary != "" && opts.Euid() == 0 {
-		if err := CheckPlacement(filepath.Join(opts.Root, opts.PlaceBinary)); err != nil {
-			return err
-		}
-	}
-	// Where the daemon will run as root, root's install will not run it from
-	// where it stands unless root alone could have put it there. --place-binary
-	// answers that by running a copy root owns instead. A server's daemon on
-	// Linux runs as the service user, and its binary is not asked about.
-	if p.daemonIsRoot(opts.Interface) && opts.PlaceBinary == "" && opts.Euid() == 0 {
-		if err := ownedByRoot(opts.Product, unit.BinaryPath); err != nil {
-			return err
-		}
-	}
-
-	// The directories the daemon keeps its state and its logs in are asked
-	// about too, before anything in them is read: root's daemon may be given
-	// only ones root alone can change, and the service user only what is its
-	// own or root's to give.
-	if opts.Euid() == 0 {
-		if err := opts.directories(ctx, p, nil); err != nil {
-			return fmt.Errorf("%w. Nothing was written, and nothing was stopped", err)
-		}
-	}
-	// Read before anything is written, so that whether the unit changed is
-	// decided against what the supervisor was last given. No unit at all is a
-	// first install, which activation alone starts.
-	previous, err := os.ReadFile(p.unitPath)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("supervise: reading %s: %w", p.unitPath, err)
-	}
-	hadUnit := err == nil
-	changed := hadUnit && string(previous) != text
-	goes, err := opts.change(ctx, p, string(previous))
-	if opts.Euid() != 0 {
-		// Only root gives anything. Anyone else's install is a test.
-		goes.gives, goes.unit = false, false
-	} else if err != nil {
-		return fmt.Errorf("%w. Nothing was written, and nothing was stopped", err)
-	}
-	opts.rewrites = goes.gives && opts.Interface
+	opts = d.opts
 	if opts.rewrites {
 		waits := newLeases()
 		defer waits.close()
@@ -1145,28 +1070,10 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	// daemon gets that far, so it is asked here, while refusing still leaves
 	// everything as it was, and decided as the daemon decides it
 	// (tsnode.Options.RanOnInterface).
-	if opts.RequireIngressFilter && opts.AllowUnfilteredInterface {
-		return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
-			"%s and %s are both asked for: a daemon runs only behind the overlay ingress filter, or is allowed to run without it, and not both. Nothing was installed",
-			requireFilterFlag, allowUnfilteredFlag))
+	if err := opts.interfaceMode(); err != nil {
+		return err
 	}
 	if opts.Interface && opts.GOOS == "linux" {
-		if err := opts.CheckIPv6(); err != nil {
-			_, identityErr := opts.daemons().LoadNodeInPlace()
-			if identityErr != nil && !state.IsNotEnrolled(identityErr) {
-				return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
-					"supervise: the identity in %s cannot be read: %w. Nothing was installed and the head was not asked. "+
-						"Run install again once the identity can be read",
-					terminal.Text(opts.StateDir), identityErr))
-			}
-			if identityErr != nil || opts.ReplaceIdentity {
-				return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf(
-					"%w: %v. Nothing was installed and the head was not asked. "+
-						"The overlay is IPv6 only: make this system's IPv6 usable and install again, "+
-						"or run the node in userspace mode, with `%s serve --userspace`, now and every time after",
-					ErrNoIPv6, err, opts.Product.Name))
-			}
-		}
 		if err := opts.CheckIngress(opts.Product.TunName); err != nil {
 			name := opts.Product.Name
 			store := opts.daemons()
@@ -1210,51 +1117,12 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		}
 	}
 
-	// Read, and nothing written: which enrolment this install puts in the
-	// daemon's state directory, if any, and whether an identity goes first.
-	//
-	// All of it is judged at one instant: an enrollment that has the life it
-	// needs at the first ask has it at the next. It is asked again once the
-	// daemon is stopped, for the time that took.
-	judged, at := opts, opts.Now()
-	judged.Now = func() time.Time { return at }
-	staged, err := settleEnrollment(judged)
-	if err != nil {
+	defer d.close()
+	if err := d.settles(ctx, runner); err != nil {
 		return err
 	}
-	if staged != nil {
-		defer staged.offer.close()
-		if err := staged.joinBegun(opts, opts.daemons()); err != nil {
-			return fmt.Errorf("%w. Nothing was written, and nothing was stopped. %s", err, awaitTheJoin)
-		}
-		if err := staged.inTime(judged); err != nil {
-			return fmt.Errorf("%w. Nothing was written, and nothing was stopped. %s", err, anotherEnrollment(opts))
-		}
-		if opts.GOOS == "linux" {
-			if err := opts.dropInsLeaveCommand(p.unitPath); err != nil {
-				return err
-			}
-		}
-		if hadUnit {
-			if err := unitRunsOn(ctx, opts, runner, p, string(previous)); err != nil {
-				return err
-			}
-		}
-	}
-	if opts.rewrites {
-		if err := judged.toKeep(ctx, staged); err != nil {
-			return err
-		}
-	}
-	// An install that changes what the daemon has in the state directory, or
-	// whose it is, stops the daemon first.
-	stops := staged != nil || goes.stops()
-	if stops && staged == nil && opts.GOOS == "linux" {
-		// The service is stopped, and started by `systemctl enable`.
-		if err := opts.dropInsLeaveEnable(p.unitPath); err != nil {
-			return err
-		}
-	}
+	p, unit, text, previous, hadUnit, changed, goes, staged := d.p, d.unit, d.text, d.previous, d.hadUnit, d.changed, d.goes, d.staged
+	stops := d.stops()
 	if stops {
 		// A daemon that runs on another directory than its unit names is
 		// stopped by an install with nothing to stage, which restarts it.
@@ -2168,7 +2036,7 @@ func (o Options) lockAnswers(ctx context.Context, runner Runner, p platform, had
 	if has {
 		return nil
 	}
-	return o.heldByAnother()
+	return o.heldByAnother(nothingInstalled)
 }
 
 // nothingInstalled is what a refusal made at the lock says was done. The
@@ -2187,8 +2055,8 @@ func (o Options) heldAndUnasked(err error) error {
 
 // heldByAnother is the refusal for a directory that is held while the
 // installed service has no process. It names who the lock table says took the
-// lock, where it names anyone.
-func (o Options) heldByAnother() error {
+// lock, where it names anyone. nothing is what it says was done.
+func (o Options) heldByAnother(nothing string) error {
 	var who []string
 	for _, h := range o.holders(o.StateDir) {
 		who = append(who, holderNamed(h).String())
@@ -2198,7 +2066,7 @@ func (o Options) heldByAnother() error {
 		took = "The system's lock table names " + strings.Join(who, " and ") + " as what took its lock. "
 	}
 	return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. It is not the installed service, which has no process running. %s%s. Run install again once the directory is free",
-		o.StateDir, state.ErrBusy, took, nothingInstalled))
+		o.StateDir, state.ErrBusy, took, nothing))
 }
 
 // asksForDaemon says whether systemd can be asked for the process of the
@@ -2278,10 +2146,10 @@ func (o Options) daemonHasIt(p platform, free bool) error {
 	case pid == 0 && free:
 		return nil
 	case pid == 0:
-		return o.heldByAnother()
+		return o.heldByAnother(nothingInstalled)
 	}
-	elsewhere, onAnother := o.heldElsewhere(unit, pid)
 	if free {
+		elsewhere, onAnother := o.heldElsewhere(unit, pid)
 		if !onAnother {
 			return nil
 		}
@@ -2291,13 +2159,20 @@ func (o Options) daemonHasIt(p platform, free bool) error {
 			"%s. Restart the service (`systemctl restart %s`), so that it runs where its unit says, or stop it, and run the install again",
 			unit, pid, ErrDaemonElsewhere, o.StateDir, elsewhere.PID, o.named(elsewhere), nothingInstalled, service)
 	}
-	holders, fileAlone := o.onTheDirectory(unit, pid)
+	return o.anothersBeside(unit, pid, nothingInstalled)
+}
+
+// anothersBeside is the refusal for a directory that is held while the service has a
+// daemon, main: nil unless every process the lock table names for it is known to be none
+// of the service's. It reads, and takes nothing. nothing is what it says was done.
+func (o Options) anothersBeside(unit string, main int, nothing string) error {
+	holders, fileAlone := o.onTheDirectory(unit, main)
 	if len(holders) == 0 {
 		holders = o.holders(o.StateDir)
 	}
 	var others []string
 	for _, holder := range holders {
-		if !(fileAlone && holder.Ended) && o.belongs(unit, pid, holder.PID) != notTheServices {
+		if !(fileAlone && holder.Ended) && o.belongs(unit, main, holder.PID) != notTheServices {
 			// The service's own, or not known not to be: the install goes
 			// on, and asks the lock again once the service is stopped.
 			return nil
@@ -2320,10 +2195,10 @@ func (o Options) daemonHasIt(p platform, free bool) error {
 		"the service's main process is %d, and what holds the directory was not started by it and is not in its control group. "+
 		"An install takes the directory once it has stopped the service, and stopping the service need not end a process that is not the service's. "+
 		"%s. Stop what holds the directory, or the service if it is the service that runs it, and run install again",
-		strings.Join(others, " and "), pid, nothingInstalled)
-	if onAnother {
+		strings.Join(others, " and "), main, nothing)
+	if elsewhere, onAnother := o.heldElsewhere(unit, main); onAnother {
 		said += fmt.Sprintf(". The service's own daemon holds %s (process %d): restart the service (`systemctl restart %s`) so that it runs where its unit says",
-			o.named(elsewhere), elsewhere.PID, service)
+			o.named(elsewhere), elsewhere.PID, strings.TrimSuffix(unit, ".service"))
 	}
 	return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. %s", o.StateDir, state.ErrBusy, said))
 }

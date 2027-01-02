@@ -47,6 +47,38 @@ func notForIt(t *testing.T, m *changing, err error, before string, other *statet
 	}
 }
 
+// beside has the daemon run beside another program's lock on the state directory: it has
+// the lock file alone. ended has the process that took the lock be gone, and its open
+// directory be another's.
+func (m *changing) beside(t *testing.T, ended bool) *statetest.Running {
+	t.Helper()
+	m.runner.letGo()
+	file, _ := m.lockFileOf(t)
+	must(t, unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+	m.runner.letGo = func() { file.Close() }
+	other := anothersLock(t, m.opts.StateDir)
+	m.opts.Holders = nil
+	m.opts.look.locked = func(dir string) ([]state.LockHolder, error) {
+		all, err := state.LockedBy(dir)
+		for i := range all {
+			if all[i].PID == os.Getpid() {
+				all[i].PID = daemonPID
+			} else if ended {
+				all[i].Ended, all[i].UID, all[i].Command = true, -1, ""
+			}
+		}
+		if len(all) != 2 {
+			t.Errorf("the lock table names %+v, want the daemon and the other", all)
+		}
+		return all, err
+	}
+	m.opts.Kin = processes{daemonPID: {1, "/system.slice/" + keptOutUnit}, other.PID: {1, loginGroup}}.kin
+	if ended {
+		m.opts.Kin = processes{daemonPID: {1, "/system.slice/" + keptOutUnit}}.kin
+	}
+	return other
+}
+
 // An install passes no lock on the directory over. So one that would stop root's daemon,
 // which runs beside one, is refused before it stops anything.
 func TestAnInstallStopsNoDaemonBesideAnothersLock(t *testing.T) {
@@ -71,30 +103,7 @@ func TestAnInstallStopsNoDaemonBesideAnothersLock(t *testing.T) {
 			if c.staged {
 				m.stages(t)
 			}
-			// The daemon has the lock file alone.
-			m.runner.letGo()
-			file, _ := m.lockFileOf(t)
-			must(t, unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB))
-			other := anothersLock(t, m.opts.StateDir)
-			m.opts.Holders = nil
-			m.opts.look.locked = func(dir string) ([]state.LockHolder, error) {
-				all, err := state.LockedBy(dir)
-				for i := range all {
-					if all[i].PID == os.Getpid() {
-						all[i].PID = daemonPID
-					} else if c.ended {
-						all[i].Ended, all[i].UID, all[i].Command = true, -1, ""
-					}
-				}
-				if len(all) != 2 {
-					t.Errorf("the lock table names %+v, want the daemon and the other", all)
-				}
-				return all, err
-			}
-			m.opts.Kin = processes{daemonPID: {1, "/system.slice/" + keptOutUnit}, other.PID: {1, loginGroup}}.kin
-			if c.ended {
-				m.opts.Kin = processes{daemonPID: {1, "/system.slice/" + keptOutUnit}}.kin
-			}
+			other := m.beside(t, c.ended)
 			before := everything(t, m.opts.StateDir)
 			err := Install(t.Context(), m.opts, m.runner)
 			notForIt(t, m, err, before, other)
