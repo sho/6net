@@ -117,6 +117,7 @@ type (
 	OrgStatus           = internal.OrgStatus
 	ServiceStatus       = internal.ServiceStatus
 	EgressStatus        = internal.EgressStatus
+	EnrollmentsStatus   = internal.EnrollmentsStatus
 	UDPProbe            = internal.UDPProbe
 	PeerPath            = internal.PeerPath
 	NetCheck            = internal.NetCheck

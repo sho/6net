@@ -1504,3 +1504,67 @@ func TestSettledAnswers(t *testing.T) {
 		})
 	}
 }
+
+// What keeps a running daemon from taking a handoff is said once for as long as
+// it is the same, and again after it was gone.
+func TestDaemon_WhatItCannotTakeIsSaidOnce(t *testing.T) {
+	store := joined(t)
+	hold(t, store.Dir)
+	taken := filepath.Join(store.Dir, ".attach.taken")
+	block := func() {
+		t.Helper()
+		if err := errors.Join(os.Mkdir(taken, 0o700), os.WriteFile(filepath.Join(taken, "x"), nil, 0o600)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	look, logs := daemon(t, store, newControl(t))
+	said := func() int { return strings.Count(logs.String(), "taking the enrolment") }
+	looks := func(n int) {
+		for range n {
+			look <- time.Now()
+		}
+	}
+
+	block()
+	if err := store.OfferAttach(request()); err != nil {
+		t.Fatal(err)
+	}
+	looks(5)
+	if said() != 1 {
+		t.Fatalf("five looks said it %d times: %s", said(), logs)
+	}
+	// Gone for a look, in which nothing waits.
+	if err := os.RemoveAll(taken); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.WithdrawAttach(); err != nil {
+		t.Fatal(err)
+	}
+	looks(2)
+	block()
+	if err := store.OfferAttach(request()); err != nil {
+		t.Fatal(err)
+	}
+	looks(3)
+	if said() != 2 {
+		t.Fatalf("it came back and was said %d times in all: %s", said(), logs)
+	}
+}
+
+// A daemon that cannot tell whether a handoff waits does not say that none does.
+func TestDaemon_WhatItCannotLookForIsNotGone(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads through a directory's mode")
+	}
+	store := joined(t)
+	if !(Watcher{Store: store}).DiscardWaiting() {
+		t.Fatal("something waits where nothing was left")
+	}
+	if err := os.Chmod(store.Dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(store.Dir, 0o700) })
+	if (Watcher{Store: store}).DiscardWaiting() {
+		t.Error("a directory that cannot be listed was taken for one in which nothing waits")
+	}
+}

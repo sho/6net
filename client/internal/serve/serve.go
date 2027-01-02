@@ -60,6 +60,10 @@ type Options struct {
 	// StateDir is where this node's identity lives, and where tsnet keeps the
 	// node key that brings it back.
 	StateDir string
+	// Enrollments is why this daemon takes no enrolment that a command leaves in
+	// the state directory (internal/attach), and nil where it takes them. With
+	// one it looks for none, and its status says so.
+	Enrollments *state.EnrollmentsStatus
 	// Hostname is the name to join under on a FIRST start. A reconnect ignores
 	// it and uses the name the head already knows this node by.
 	Hostname string
@@ -405,6 +409,9 @@ func (p *placeless) stop() {
 // nothing. Each is taken and answered at once that the device has no place,
 // which spends nothing.
 func (p *placeless) refuseHandoffs() {
+	if p.opts.Enrollments != nil {
+		return
+	}
 	run := p.run
 	if run == nil {
 		run = context.Background()
@@ -439,7 +446,7 @@ func (p *placeless) look(ctx context.Context) bool {
 	}
 	if at := now(); p.marked.IsZero() || at.Sub(p.marked) >= noPlaceMark {
 		p.marked = at
-		if err := p.store.MarkNoPlace(at, version.Connector); err != nil {
+		if err := p.store.MarkWaiting(at, version.Connector, p.opts.Enrollments); err != nil {
 			p.logf("could not write down that this device has no place: %v", err)
 		}
 		// A sign-in whose time passes while the daemon waits is said when it

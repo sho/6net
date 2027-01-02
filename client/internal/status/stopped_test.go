@@ -2,6 +2,8 @@ package status
 
 import (
 	"encoding/json"
+	"errors"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -276,5 +278,87 @@ func TestRenderDoesNotPrintAReasonItDoesNotKnow(t *testing.T) {
 	if !strings.Contains(got, "stopped 3h0m0s ago, failed with exit code 70") ||
 		!strings.Contains(got, "it ended with an error, which its log gives") {
 		t.Fatalf("Render = \n%s", got)
+	}
+}
+
+// Status says that the daemon takes no enrollments while a daemon runs, and not
+// of one that stopped, was revoked or was killed. Where the daemon wrote nothing of
+// them there is no such key.
+func TestEnrollmentsAreSaidOfARunningDaemonAlone(t *testing.T) {
+	none := &state.EnrollmentsStatus{Reason: state.EnrollmentsNotAnnounced}
+	// An install that replaces what a daemon that took none had written.
+	install := func(s *state.Store) error {
+		dir, err := os.Open(s.Dir)
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		return errors.Join(s.SaveStatus(state.Status{WrittenAt: now(), Revision: 7, Enrollments: none}),
+			state.Opened(dir, s.Dir).UpdateAnew(state.UpdateStatus{ManifestURL: "https://releases.example/manifest.json"}))
+	}
+	for name, tc := range map[string]struct {
+		write func(*state.Store) error
+		state State
+		said  bool
+	}{
+		"live": {func(s *state.Store) error {
+			return s.SaveStatus(state.Status{WrittenAt: now(), Revision: 7, Enrollments: none})
+		}, Live, true},
+		"live, and it takes them": {func(s *state.Store) error {
+			return s.SaveStatus(state.Status{WrittenAt: now(), Revision: 7})
+		}, Live, false},
+		"no place":                    {func(s *state.Store) error { return s.MarkWaiting(now(), "0.1.0", none) }, NoPlace, true},
+		"no place, and it takes them": {func(s *state.Store) error { return s.MarkNoPlace(now(), "0.1.0") }, NoPlace, false},
+		"stopped": {func(s *state.Store) error {
+			return errors.Join(s.SaveStatus(state.Status{WrittenAt: now(), Revision: 7, Enrollments: none}),
+				s.MarkStopped("0.1.0", state.Stopped{At: now(), Reason: state.StoppedAsked}))
+		}, Stopped, false},
+		"killed": {func(s *state.Store) error {
+			return s.SaveStatus(state.Status{WrittenAt: now().Add(-StaleAfter), Revision: 7, Enrollments: none})
+		}, Live, false},
+		"killed, with no place": {func(s *state.Store) error {
+			return s.MarkWaiting(now().Add(-StaleAfter), "0.1.0", none)
+		}, NoPlace, false},
+		"revoked": {func(s *state.Store) error {
+			return errors.Join(s.SaveStatus(state.Status{WrittenAt: now(), Revision: 7, Enrollments: none}), s.MarkRevoked(now(), "0.1.0"))
+		}, Revoked, false},
+		"installed": {install, Joined, false},
+		"installed, and no place": {func(s *state.Store) error {
+			return errors.Join(install(s), s.ClearStopped(), s.MarkWaiting(now(), "0.1.0", none))
+		}, NoPlace, true},
+		"installed, and stopped": {func(s *state.Store) error {
+			return errors.Join(install(s), s.MarkStopped("0.1.0", state.Stopped{At: now(), Reason: state.StoppedAsked}))
+		}, Stopped, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &state.Store{Dir: t.TempDir()}
+			if err := store.SaveNode(state.Node{NodeID: "node-1", NodeCredential: "cred"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.write(store); err != nil {
+				t.Fatal(err)
+			}
+			got, err := Load(store, now())
+			if err != nil || got.State != tc.state {
+				t.Fatalf("Load = %+v, %v", got, err)
+			}
+			if last, err := store.LoadStatus(); err != nil && got.State != Joined || (got.State == Stopped || got.State == Revoked) && last.Enrollments != nil {
+				t.Errorf("status.json says %+v of enrollments, %v", last.Enrollments, err)
+			}
+			wire, err := json.Marshal(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if said := strings.Contains(string(wire), `"enrollments":{"taken":false,"reason":"not_announced"}`); said != tc.said {
+				t.Errorf("status --json says it: %t, want %t: %s", said, tc.said, wire)
+			}
+			if there := strings.Contains(string(wire), `"enrollments"`); there != tc.said {
+				t.Errorf("status --json has the key: %t, want %t: %s", there, tc.said, wire)
+			}
+			// What a person can put right is said to them, and this is not that.
+			if strings.Contains(Render(got), "attach.json") {
+				t.Errorf("the block names a file that is not in the way:\n%s", Render(got))
+			}
+		})
 	}
 }
