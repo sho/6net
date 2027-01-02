@@ -221,6 +221,68 @@ defmodule SixnetWeb.OverlayInternalRouterTest do
       assert conn.status == 422
       assert error(conn) == "no_addresses"
     end
+
+    # What a node reads from the gateway in one certificate message
+    # (`maxHandshakeCertificateMsg` in Go's `crypto/tls`), and what one address
+    # is of it: a tag, a length and sixteen octets.
+    @certificate_message 262_144
+    @address_in_certificate 18
+
+    test "as many addresses as a certificate can carry to a node are all named in it" do
+      addresses = longest(div(@certificate_message - 1_024, @address_in_certificate))
+
+      conn = request(body: %{addresses: addresses})
+
+      assert conn.status == 200
+      certificate = der(body(conn)["certificate_pem"])
+      assert named(certificate) == Enum.map(addresses, &octets/1)
+
+      # Another thousand bytes of them would not fit.
+      assert byte_size(certificate) in (@certificate_message - 1_024)..@certificate_message
+    end
+
+    test "a longer body than any such list is refused, and nothing is issued" do
+      addresses = longest(div(524_288, byte_size(hd(longest(1))) + 3) + 1)
+      assert byte_size(Jason.encode!(%{addresses: addresses})) > 524_288
+
+      assert_raise Plug.Parsers.RequestTooLargeError, fn ->
+        request(body: %{addresses: addresses})
+      end
+
+      # What was sent before the error was raised again for the log.
+      assert_received {_ref, {413, _headers, answer}}
+      assert Jason.decode!(answer) == %{"error" => "invalid_request"}
+      assert Repo.aggregate(CAKey, :count) == 0
+    end
+
+    test "a caller with no bearer is refused before its body is read" do
+      conn = request(bearer: nil, body: %{addresses: longest(20_000)})
+
+      assert conn.status == 401
+      assert error(conn) == "invalid_bearer"
+    end
+  end
+
+  # Addresses written the longest way an overlay address can be.
+  defp longest(count) do
+    for host <- 1..count, do: "fd06:6e7:0:ffff:ffff:0:ffff:" <> hextet(0x1000 + host)
+  end
+
+  defp hextet(number), do: number |> Integer.to_string(16) |> String.downcase()
+
+  defp octets(address) do
+    {:ok, tuple} = address |> String.to_charlist() |> :inet.parse_ipv6strict_address()
+    for part <- Tuple.to_list(tuple), into: <<>>, do: <<part::16>>
+  end
+
+  # The addresses a certificate names, in its own order.
+  defp named(der) do
+    {:OTPCertificate, tbs, _algorithm, _signature} = :public_key.pkix_decode_cert(der, :otp)
+
+    {:Extension, _oid, _critical, names} =
+      tbs |> elem(tuple_size(tbs) - 1) |> List.keyfind({2, 5, 29, 17}, 1)
+
+    for {:iPAddress, octets} <- names, do: octets
   end
 
   describe "an issuer that cannot answer" do

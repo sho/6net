@@ -54,14 +54,20 @@ defmodule SixnetWeb.OverlayInternalRouter do
   plug :refuse_overlay_peer
   plug :authenticate
 
-  # The only body this router reads is a short list of addresses. 8 KB is
-  # generous for one, and the parser runs after the bearer rather than before
-  # it: an unauthenticated caller does not get to make this listener buffer.
+  # The only body this router reads is the list of addresses a certificate is to
+  # name, one for each network the gateway is in. What bounds it is the
+  # certificate: a node reads one of at most 256 KB from the gateway (Go's
+  # `crypto/tls`, `maxHandshakeCertificateMsg`), and each address is 18 bytes
+  # of that. 512 KB holds as many addresses as such a certificate does, each
+  # written the longest way one can be, and a longer list would be for a
+  # certificate no node could read. The parser runs after the bearer rather than
+  # before it: an unauthenticated caller does not get to make this listener
+  # buffer.
   plug Plug.Parsers,
     parsers: [:json],
     pass: ["application/json"],
     json_decoder: Jason,
-    length: 8_192
+    length: 524_288
 
   plug :match
   plug :dispatch
