@@ -357,19 +357,26 @@ func (s *Store) WithdrawAttach() (bool, error) {
 	return true, nil
 }
 
-// AttachWaiting reports whether a handoff is there to be taken. It takes nothing.
-func (s *Store) AttachWaiting() (bool, error) {
+// AttachLeft is which of the two names a handoff has are there, whatever is by them:
+// the one it waits by, and the one it is given as it is taken. It takes nothing. A
+// daemon asks as it starts: something by the first would be taken for a handoff that
+// was left for it, and something by the second keeps it from taking any. Where that
+// cannot be told it answers both, with the error.
+func (s *Store) AttachLeft() ([]string, error) {
+	handoff := []string{attachFile, attachTakenFile}
 	names, err := s.names()
 	if err != nil {
-		return false, fmt.Errorf("looking for an enrolment left for the daemon: %w", err)
+		return handoff, fmt.Errorf("looking for an enrolment left for the daemon: %w", err)
 	}
-	return slices.Contains(names, attachFile), nil
+	return slices.DeleteFunc(handoff, func(name string) bool { return !slices.Contains(names, name) }), nil
 }
 
 // TakeAttach is the daemon's: it takes the waiting handoff, if there is one,
 // and deletes it before returning what it held. A handoff is taken once.
 //
-// One that is not a private regular file of this account's is deleted unread.
+// One that is not a private regular file of this account's is deleted unread. What
+// cannot be deleted, as a directory with something in it, stays by the name it was
+// taken by, unread as well, and the error says so.
 func (s *Store) TakeAttach() (AttachRequest, bool, error) {
 	if err := s.writes("taking an enrolment left for the daemon"); err != nil {
 		return AttachRequest{}, false, err
@@ -388,7 +395,11 @@ func (s *Store) TakeAttach() (AttachRequest, bool, error) {
 		return AttachRequest{}, false, fmt.Errorf("inspecting the enrolment: %w", err)
 	}
 	if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&0o077 != 0 || int(stat.Uid) != os.Geteuid() {
-		return AttachRequest{}, false, errors.New("the enrolment left for the daemon was not a private file of this account's; it was deleted unread")
+		const not = "the enrolment left for the daemon was not a private file of this account's"
+		if err := os.Remove(taken); err != nil {
+			return AttachRequest{}, false, fmt.Errorf("%s; it was not read, and could not be deleted: %w", not, err)
+		}
+		return AttachRequest{}, false, errors.New(not + "; it was deleted unread")
 	}
 
 	var request AttachRequest
@@ -446,11 +457,11 @@ func (s *Store) discardOffers(age time.Duration) error {
 //
 // The daemon holds no lock against a command, so it tells a stopped command's
 // offer from a live one's by its age, and leaves any that is new.
+//
+// What was taken and cannot be deleted does not keep the offers: each holds a
+// nonce too.
 func (s *Store) DiscardStaleAttach() error {
-	if err := s.discardTaken(); err != nil {
-		return err
-	}
-	return s.discardOffers(attachOfferStaleAfter)
+	return errors.Join(s.discardTaken(), s.discardOffers(attachOfferStaleAfter))
 }
 
 func (s *Store) discardTaken() error {

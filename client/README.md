@@ -2850,8 +2850,9 @@ that is not running normally. A later client can add one, as this one adds
 
 - `"reason": "left_over"` is a daemon that found an enrollment left from before
   its start and could not take it away. Its log has the error and names the
-  file, and so does `6net status`: remove `attach.json` from the state
-  directory, then restart the daemon.
+  one that is in the way. `6net status` says it too: remove `attach.json` or
+  `.attach.taken` from the state directory, whichever is there, then restart
+  the daemon.
 - `"reason": "not_announced"` is a daemon that could not tell commands that it
   takes enrollments. Its log has the error.
 

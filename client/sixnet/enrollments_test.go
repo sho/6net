@@ -72,8 +72,31 @@ func TestADaemonThatCannotTakeAwayAnEarlierEnrolmentTakesNone(t *testing.T) {
 	if now, err := os.ReadFile(file); err != nil || string(now) != string(was) {
 		t.Errorf("what was left is now %q, %v", now, err)
 	}
-	if !strings.Contains(said.String(), "what was left in "+file) || strings.Contains(said.String(), e.Nonce) {
+	if !strings.Contains(said.String(), "what was left in "+file+" and "+filepath.Join(c.Dir, ".attach.taken")+" before") || strings.Contains(said.String(), e.Nonce) {
 		t.Errorf("the daemon said %q", said)
+	}
+}
+
+// What an enrolment is renamed to as it is taken is in a daemon's way where no
+// enrolment waits: it takes none, and names that one alone. What is in it stays.
+func TestADaemonThatCouldTakeNoEnrolmentSaysSo(t *testing.T) {
+	c, _ := deviceWithANode(t)
+	inTheWay(t, c)
+	said := &logged{}
+	c.Log = said.logf
+	daemonWhoseNodeFails(t, c, func() {
+		if watched, err := c.store().Watched(); err != nil || watched {
+			t.Errorf("the daemon says that it takes enrolments: %t, %v", watched, err)
+		}
+	})
+	if taken := filepath.Join(c.Dir, ".attach.taken"); !strings.Contains(said.String(), "what was left in "+taken+" before") {
+		t.Errorf("the daemon said %q, want that %s is in the way", said, taken)
+	}
+	if !strings.Contains(said.String(), "attach: removing .attach.taken: ") {
+		t.Errorf("the daemon said %q, want the error that kept it there", said)
+	}
+	if _, err := os.Lstat(filepath.Join(c.Dir, ".attach.taken", "x")); err != nil {
+		t.Errorf("what was in the way: %v", err)
 	}
 }
 
