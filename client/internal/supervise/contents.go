@@ -41,7 +41,7 @@ const (
 	// a new one there before anything else (taking.locksAnew).
 	madeAnew
 	// unsaid is removed too, and holds nothing that is worth a word. A program that
-	// needs it makes its own.
+	// needs it makes its own. One of root's own in a directory of root's stays.
 	unsaid
 )
 
@@ -449,7 +449,14 @@ func (t *taking) anew() error {
 		case removed:
 			err = t.remove(name)
 		case unsaid:
-			err = removeIn(t.dir, name)
+			// A command of root's may hold root's own.
+			theirs := t.from
+			if !theirs {
+				theirs, err = t.g.usersBelow(t.dir, name)
+			}
+			if err == nil && theirs {
+				err = removeIn(t.dir, name)
+			}
 		}
 		if err != nil {
 			return err

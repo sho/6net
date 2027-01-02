@@ -100,8 +100,8 @@ var startWait, startLast, startStep = 3 * time.Second, time.Second, 100 * time.M
 //
 // It is nil as soon as a process of the service has the directory, and at the end where
 // one has had the lock file for the last part: a daemon that is refused the directory
-// lets the file go at once. What could not be
-// read is said on Out and is no error.
+// lets the file go at once. The end is put off for one that has just come for the file,
+// by startLast at most. What could not be read is said on Out and is no error.
 func (o Options) keptOut(ctx context.Context, unit string) error {
 	locked := o.looks().locked
 	if locked == nil {
@@ -125,7 +125,7 @@ func (o Options) keptOut(ctx context.Context, unit string) error {
 		now := time.Now()
 		var lasted []KeptOutHolder
 		var unsure error
-		runs := false
+		runs, comes := false, false
 		named := map[int]time.Time{}
 		for _, h := range holders {
 			first, before := since[h.PID]
@@ -140,6 +140,7 @@ func (o Options) keptOut(ctx context.Context, unit string) error {
 			case whose == mayBeTheServices:
 				unsure = err
 			case now.Sub(first) < startLast:
+				comes = comes || whose == theServices
 			case whose == theServices:
 				runs = true
 			default:
@@ -147,7 +148,9 @@ func (o Options) keptOut(ctx context.Context, unit string) error {
 			}
 		}
 		since = named
-		if now.Sub(begun) >= startWait {
+		// One that has come for the file is looked at until it has had it for the last
+		// part, or has let it go.
+		if looked := now.Sub(begun); looked >= startWait && (!comes || looked >= startWait+startLast) {
 			switch {
 			case runs:
 				return nil

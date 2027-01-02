@@ -116,6 +116,15 @@ func TestAnInstallWhoseDaemonIsKeptOutSaysSo(t *testing.T) {
 			}
 			return []state.LockHolder{on(20)}, nil
 		}},
+		"another, and the daemon has the file from late on": {look: func(n int) ([]state.LockHolder, error) {
+			if n == 0 {
+				begun = time.Now()
+			}
+			if time.Since(begun) < startWait-startLast/2 {
+				return []state.LockHolder{on(20)}, nil
+			}
+			return []state.LockHolder{on(20), file(10)}, nil
+		}},
 		"two that share it":                      {look: always(on(20), on(21)), want: append(held(20), held(21)...)},
 		"one that has ended":                     {look: always(ended), want: []KeptOutHolder{{PID: 40, Ended: true, UID: -1}}},
 		"one with a name a terminal acts on":     {look: always(colored), want: []KeptOutHolder{{PID: 20, UID: 998, Command: "a\uFFFD[2Jb"}}},

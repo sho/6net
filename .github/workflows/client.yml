@@ -47,7 +47,7 @@ jobs:
           set -o pipefail
           go test -tags directories_root -exec sudo -count=1 -timeout 5m -v \
             -run '^TestRoot(Gives|Makes|Refuses)' ./internal/supervise | tee "$RUNNER_TEMP/directories.log"
-          for name in GivesTheStateDirectory GivesNothingOfAnotherPrograms GivesNothingThatTookTheDirectorysPlace GivesTheDirectoryAtAnInstall GivesTheRestAfterAnInstallThatWasKilled GivesTheRestAfterADiscardWithNothingStaged GivesTheLockFileBack GivesTheLockFileAfterTheDirectory GivesTheRestOfADirectoryThatIsInPartTheServiceUsers RefusesTheOldDaemonADirectoryThatWasGiven MakesTheDirectoriesThatAreMissing RefusesAThirdAccountsStateFile RefusesALinkForTheEnginesDirectory; do
+          for name in GivesTheStateDirectory GivesNothingOfAnotherPrograms GivesNothingThatTookTheDirectorysPlace GivesTheDirectoryAtAnInstall GivesTheRestAfterAnInstallThatWasKilled GivesTheRestAfterADiscardWithNothingStaged GivesTheLockFileBack GivesTheNewLockFileBack GivesTheLockFileAfterTheDirectory GivesTheRestOfADirectoryThatIsInPartTheServiceUsers RefusesTheOldDaemonADirectoryThatWasGiven MakesTheDirectoriesThatAreMissing RefusesAThirdAccountsStateFile RefusesALinkForTheEnginesDirectory; do
             grep -F -e "--- PASS: TestRoot$name " "$RUNNER_TEMP/directories.log"
           done
       - name: Root's node with an interface starts only where the state is root's

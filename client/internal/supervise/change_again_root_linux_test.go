@@ -259,6 +259,34 @@ func TestRootGivesTheRestAfterADiscardWithNothingStaged(t *testing.T) {
 	}
 }
 
+// Where the new lock file has the name and the install is refused all the same, it is
+// the new one that goes back with the directory: the service user's daemon does not
+// start on one of root's.
+func TestRootGivesTheNewLockFileBack(t *testing.T) {
+	m := rootsChange(t, changes)
+	m.runner.letGo()
+	held, release, err := state.OccupyNamed(m.opts.StateDir)
+	must(t, err)
+	defer release()
+	lock, late := filepath.Join(m.opts.StateDir, state.LockFile), errors.New("the directory could not be synced")
+	was := fileAt(lock)
+	took, err := m.opts.withDefaults().take(t.Context(), m.runner, held.Directory(), func() error {
+		must(t, held.LockAnew())
+		return late
+	})
+	if took != nil || !errors.Is(err, late) {
+		t.Fatalf("take = %v, %v", took, err)
+	}
+	if fileAt(lock) == was {
+		t.Fatal("the lock file is the one that was there: the test set up something else")
+	}
+	for _, name := range []string{".", state.LockFile} {
+		if got := owner(t, filepath.Join(m.opts.StateDir, name)); got != [2]uint32{serviceUID, serviceGID} {
+			t.Errorf("%s is %v's, want the service user's", name, got)
+		}
+	}
+}
+
 // Refused once root has the directory, the lock file is the service user's
 // again: that account's daemon does not start on one of root's. It is so of the
 // file that was there, and of the new one.

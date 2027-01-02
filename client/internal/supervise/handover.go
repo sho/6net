@@ -715,20 +715,21 @@ func (o Options) take(ctx context.Context, runner Runner, held *os.File, anew fu
 }
 
 // locksAnew has anew make the lock file, and has that one go back with the directory
-// where it goes back.
+// where it goes back. The new one may have the name where anew fails too.
 func (t *taking) locksAnew(anew func() error) error {
-	if err := anew(); err != nil || !t.from {
+	err := anew()
+	if !t.from {
 		return err
 	}
-	lock, err := openToGive(t.dir, state.LockFile)
-	if err != nil {
-		return err
+	lock, unopened := openToGive(t.dir, state.LockFile)
+	if unopened != nil {
+		return errors.Join(err, unopened)
 	}
 	if t.lock != nil {
 		t.lock.Close()
 	}
 	t.lock = lock
-	return nil
+	return err
 }
 
 // back gives the directory back to the service user where it was that

@@ -2016,7 +2016,8 @@ says nothing of it. The install ends as soon as the daemon has both locks of its
 directory, and waits the whole of that while for a daemon that does not come up. A
 daemon that holds the lock file alone runs too ([below](#where-the-lock-file-decides)):
 the install waits the whole of that while, and ends with 0 where the same process had
-the file all through the last part of it. It takes no lock itself. macOS
+the file all through the last part of it. For one that has only just come for the
+file it waits up to a second more. It takes no lock itself. macOS
 has no such table, and an install there does not look.
 
 A program that embeds the client gets a `supervise.KeptOutError` from
@@ -2104,7 +2105,7 @@ the device, the program passes the lock over and runs:
 
 | A process that is named | The program |
 | --- | --- |
-| One of its uids (the real, the effective, the saved, the file system's) is not root's | passes it over |
+| One of its uids (the real, the effective, the saved, the file system's) is not root's, and is not the number in the fifth row | passes it over |
 | It has ended | passes it over |
 | All four are root's, and it does not have the directory open | passes it over |
 | All four are root's, and it has the directory open | is busy, 75: it may be a 6net from before the lock was a file |
@@ -2132,7 +2133,7 @@ Two programs of this version never run on one directory: both need `.lock`. So a
 `.lock` that a program has just made itself decides nothing for it. Where the
 directory is held then, the program is busy and removes the file again.
 
-`6net install` for a daemon that runs as root makes `.lock` a new file, so that
+On Linux `6net install` for a daemon that runs as root makes `.lock` a new file, so that
 no handle from before is on the one that decides. It does so only where it holds
 the directory with the service stopped. An install that stops nothing leaves the
 file as it is.

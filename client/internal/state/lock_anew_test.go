@@ -26,9 +26,17 @@ func TestTheLockFileIsMadeAnew(t *testing.T) {
 		must(t, os.WriteFile(path, nil, 0o600))
 	}
 
-	must(t, s.LockAnew())
 	was, err := old.Stat()
 	must(t, err)
+	t.Cleanup(func() { flock = unix.Flock })
+	flock = func(fd, how int) error {
+		if named, err := os.Lstat(file); err != nil || !os.SameFile(was, named) {
+			t.Errorf("the new file had the name before it was locked: %v", err)
+		}
+		return unix.Flock(fd, how)
+	}
+	must(t, s.LockAnew())
+	flock = unix.Flock
 	is, err := os.Lstat(file)
 	must(t, err)
 	if os.SameFile(was, is) || !is.Mode().IsRegular() || is.Mode().Perm() != 0o600 || is.Size() != 0 {

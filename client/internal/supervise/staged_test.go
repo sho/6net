@@ -958,7 +958,7 @@ func TestAnEnrollmentThatRunsOutDuringTheStopDiscardsNothing(t *testing.T) {
 // nothing, and the service is started again on the identity it had.
 func TestADiscardRefusedAtItsFirstRemovalStartsTheServiceAgain(t *testing.T) {
 	if os.Geteuid() == 0 {
-		t.Skip("root removes what a mode forbids; the real-systemd test does this with a read-only mount")
+		t.Skip("root removes what a mode forbids; the real-systemd test does this with files that nobody may change")
 	}
 	opts, runner, node := replacing(t, "linux")
 	tsnet := filepath.Join(opts.StateDir, state.TSNetDir)
