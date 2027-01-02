@@ -151,14 +151,14 @@ func (s *Store) LockAttach() (release func(), err error) {
 		return nil, fmt.Errorf("opening %s: %w", attachLockFile, err)
 	}
 	f := os.NewFile(uintptr(fd), filepath.Join(s.Dir, attachLockFile))
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+	if err := flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		f.Close()
 		if errors.Is(err, unix.EWOULDBLOCK) {
 			return nil, ErrAttachBusy
 		}
 		return nil, fmt.Errorf("locking %s: %w", attachLockFile, err)
 	}
-	return func() { f.Close() }, nil
+	return func() { unlock(f); f.Close() }, nil
 }
 
 // watchLockFile is the lock a program holds for as long as it takes
@@ -201,9 +201,9 @@ func (s *Store) LockWatch() (release func(), err error) {
 	}
 	f := os.NewFile(uintptr(fd), filepath.Join(s.Dir, watchLockFile))
 	for tries := 0; ; tries++ {
-		err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		err := flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
 		if err == nil {
-			return func() { f.Close() }, nil
+			return func() { unlock(f); f.Close() }, nil
 		}
 		if err == unix.EINTR || (err == unix.EWOULDBLOCK && tries < 100) {
 			// A command is looking. Its look is over in a moment.
@@ -230,9 +230,10 @@ func (s *Store) Watched() (bool, error) {
 	for {
 		// Shared, so that two commands looking at once do not each take the
 		// other for a daemon.
-		err := unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB)
+		err := flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB)
 		switch err {
 		case nil:
+			unlock(f)
 			return false, nil
 		case unix.EINTR:
 			continue

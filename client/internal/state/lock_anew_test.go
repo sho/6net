@@ -35,7 +35,12 @@ func TestTheLockFileIsMadeAnew(t *testing.T) {
 			t.Errorf("the new file had the name before it was %s: %v", what, err)
 		}
 	}
-	flock = func(fd, how int) error { before("locked"); return unix.Flock(fd, how) }
+	flock = func(fd, how int) error {
+		if how&unix.LOCK_UN == 0 { // The old one is let go once the new one has the name.
+			before("locked")
+		}
+		return unix.Flock(fd, how)
+	}
 	whose = func(string, uint32) uint32 { before("marked"); return 0 }
 	must(t, s.LockAnew())
 	flock, whose = unix.Flock, func(string, uint32) uint32 { return 0 }

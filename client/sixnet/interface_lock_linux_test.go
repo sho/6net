@@ -63,6 +63,12 @@ func TestRunWithAnInterfaceEndsOnWhatTheInterfaceLockAnswers(t *testing.T) {
 	if (&state.Store{Dir: p.StateDir}).HoldsMachine() {
 		t.Error("Run wrote in the state directory before it had the interface")
 	}
+	// And it is the interface's that Run asks for first, where both are held.
+	letGo := heldByAnother(t, p.StateDir)
+	if err := run(); !errors.Is(err, ErrInterfaceBusy) || errors.Is(err, state.ErrBusy) {
+		t.Errorf("Run where the state directory is held too = %v, want ErrInterfaceBusy", err)
+	}
+	letGo()
 	other()
 
 	// The system refuses the lock.

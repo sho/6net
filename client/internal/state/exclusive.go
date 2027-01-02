@@ -61,13 +61,18 @@ func lock(d *os.File, how int) error {
 		case err == unix.EINTR:
 			continue
 		case err == unix.EWOULDBLOCK:
-			return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("%s: %w", d.Name(), ErrBusy))
+			return inUse(d)
 		case err == unix.ENOLCK, err == unix.ENOTSUP, err == unix.EOPNOTSUPP, err == unix.ENOSYS:
 			return exitcodes.Wrap(exitcodes.Usage, fmt.Errorf("%s: %w (the system said: %v)", d.Name(), ErrNoLocks, err))
 		default:
 			return fmt.Errorf("locking the state directory %s: %w", d.Name(), err)
 		}
 	}
+}
+
+// inUse is the open state directory, or its lock file, held.
+func inUse(d *os.File) error {
+	return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("%s: %w", d.Name(), ErrBusy))
 }
 
 // flock is the system's. A test stands in a file system that answers

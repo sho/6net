@@ -33,6 +33,32 @@ func heldByAnother(t *testing.T, dir string) (letGo func()) {
 	return func() { f.Close() }
 }
 
+// unlocked takes off the lock this program has on the directory itself, as the system
+// knows it, and nothing this program knows of it.
+func unlocked(t *testing.T, dir string) {
+	t.Helper()
+	var is unix.Stat_t
+	if err := unix.Stat(dir, &is); err != nil {
+		t.Fatal(err)
+	}
+	for fd := range 1024 {
+		var st unix.Stat_t
+		if unix.Fstat(fd, &st) == nil && st.Dev == is.Dev && st.Ino == is.Ino {
+			if err := unix.Flock(fd, unix.LOCK_UN); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if err := unix.Flock(int(d.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatalf("the directory has a lock still: %v", err)
+	}
+}
+
 // Run called again in one process is never state.ErrBusy for what that process itself
 // has of the directory, and says so with an error of its own. Once the directory is let
 // go the next Run has it.
@@ -74,6 +100,18 @@ func TestRunBesideWhatItsOwnProgramHoldsIsNotBusy(t *testing.T) {
 		"the engine of the last is closing": func(t *testing.T, c Client) { closing(t, c, func() {}) },
 		"the engine of the last is closing, and the lock file was removed": func(t *testing.T, c Client) {
 			closing(t, c, func() {
+				if err := os.Remove(filepath.Join(c.Dir, ".lock")); err != nil {
+					t.Fatal(err)
+				}
+			})
+		},
+		"the engine of the last is closing, and the system has no lock of it": func(t *testing.T, c Client) {
+			closing(t, c, func() {
+				if err := os.Remove(filepath.Join(c.Dir, ".lock")); err != nil {
+					t.Fatal(err)
+				}
+				unlocked(t, c.Dir)
+				heldByAnother(t, c.Dir)()
 				if err := os.Remove(filepath.Join(c.Dir, ".lock")); err != nil {
 					t.Fatal(err)
 				}

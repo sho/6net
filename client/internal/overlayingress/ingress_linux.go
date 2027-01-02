@@ -457,7 +457,7 @@ func (k *kept) reach(tun string) error {
 	}
 	k.lock, k.barred = lock, nil
 	if err := removeTable(k, probeName(tun)); err != nil {
-		k.lock.Close()
+		letGo(k.lock)
 		k.lock, k.barred = nil, err
 		return err
 	}
@@ -718,6 +718,13 @@ func hold(tun string) (*os.File, error) {
 	return nil, fmt.Errorf("no lock for the filter: %w", first)
 }
 
+// letGo lets go of the lock on the open file lock, and closes it. Closing it alone is not
+// enough: a command that is being started has it open until it runs, and the lock with it.
+func letGo(lock *os.File) {
+	unix.Flock(int(lock.Fd()), unix.LOCK_UN)
+	lock.Close()
+}
+
 // kept is what a process holds while the tables of one interface's name are
 // its to write: the lock and, where the kernel has table owners, the socket
 // the filter's second table belongs to.
@@ -856,7 +863,7 @@ func (k *kept) release() {
 	}
 	k.drop()
 	if k.lock != nil {
-		k.lock.Close()
+		letGo(k.lock)
 		k.lock = nil
 	}
 }

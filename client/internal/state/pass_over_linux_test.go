@@ -98,12 +98,13 @@ func (c *decided) has(t *testing.T, pid int, line string) {
 	must(t, os.WriteFile(filepath.Join(c.proc, strconv.Itoa(pid), "fdinfo", "9"), []byte("pos:\t0\n"+line+"\n"), 0o644))
 }
 
-// taken is the directory taken as a daemon takes it, until the test ends.
+// taken is the directory taken as a daemon takes it, until the test ends. Each stands for
+// a program of its own, and is taken by what does not count this one's.
 func (c *decided) taken(t *testing.T) (*held, error) {
 	t.Helper()
 	d, err := os.Open(c.dir)
 	must(t, err)
-	h, err := take(d, unix.LOCK_EX, true)
+	h, err := takeBoth(d, unix.LOCK_EX, true)
 	t.Cleanup(func() { h.release(); d.Close() })
 	return h, err
 }
@@ -497,7 +498,11 @@ func TestThePassedOverLockIsTakenOnceItIsFree(t *testing.T) {
 	c := decidedDir(t)
 	c.named(t, 7)
 	c.process(t, 7, "1000\t1000\t1000\t1000", sleeping, c.dir)
-	h, err := c.taken(t)
+	d, err := os.Open(c.dir)
+	must(t, err)
+	defer d.Close()
+	// As this program's own: what it has of the directory does not keep it from the rest.
+	h, err := take(d, unix.LOCK_EX, true)
 	must(t, err)
 	select {
 	case err := <-h.over.Ended:
@@ -893,6 +898,35 @@ func TestADaemonWhoseFileWasRemovedEnds(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A daemon that passed the directory's lock over has the directory until its engine is
+// down, and nothing else in its program gets it before: its lock file was removed, and the
+// other has let go, so that no lock of the system's says so.
+func TestADaemonWhoseFileWasRemovedHasTheDirectoryUntilItLetsGo(t *testing.T) {
+	c := decidedDir(t)
+	c.named(t, 7)
+	c.process(t, 7, "1000\t1000\t1000\t1000", sleeping, c.dir)
+	var letGo func()
+	must(t, ExclusiveBeside(c.dir, false, "", func(_ *Store, over *PassedOver) (func(func()), error) {
+		if over == nil {
+			t.Fatal("nothing was passed over: the test set up something else")
+		}
+		must(t, os.Remove(filepath.Join(c.dir, lockFile)))
+		select {
+		case err := <-over.Ended:
+			if !errors.Is(err, ErrBusy) {
+				t.Errorf("Ended = %v, want busy", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the daemon runs on")
+		}
+		return func(release func()) { letGo = release }, nil
+	}))
+	c.letsGo(t)
+	heldByThis(t, c.dir)
+	letGo()
+	must(t, Exclusive(c.dir, func(*Store) error { return nil }))
 }
 
 // A lock file that cannot be looked at is not known to be another one, and that ends no
