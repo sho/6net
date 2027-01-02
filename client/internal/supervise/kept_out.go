@@ -201,15 +201,15 @@ func (o Options) ofService(unit string, h state.LockHolder) (belonging, error) {
 // inGroupOf says whether group is that of the service unit, or one inside it, of the
 // systemd that is in the group first. Another systemd may have a service by any name:
 // a person's own has its groups inside user@<uid>.service, and a container's inside
-// the container's. So the unit is the first service there is on the way down from
-// where this machine's systemd has its groups.
+// the container's, which is a service or a scope. So the unit is the first of either
+// there is on the way down from where this machine's systemd has its groups.
 func inGroupOf(unit, first, group string) bool {
 	below, its := strings.CutPrefix(group, strings.TrimSuffix(strings.TrimSuffix(first, "/init.scope"), "/")+"/")
 	if !its {
 		return false
 	}
 	for _, element := range strings.Split(below, "/") {
-		if strings.HasSuffix(element, ".service") {
+		if strings.HasSuffix(element, ".service") || strings.HasSuffix(element, ".scope") {
 			return element == unit
 		}
 	}

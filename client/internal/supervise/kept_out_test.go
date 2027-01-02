@@ -39,6 +39,8 @@ var lockers = map[int]struct {
 	22: {1, "/user.slice/user-1000.slice/user@1000.service/app.slice/" + keptOutUnit},
 	// A container's.
 	23: {1, "/machine.slice/a.scope/system.slice/other.service/system.slice/" + keptOutUnit},
+	// One whose engine gives it a scope of this machine's systemd.
+	24: {1, "/machine.slice/libpod-abc.scope/container/system.slice/" + keptOutUnit},
 	30: {1, "/"},
 	31: {32, "/user.slice"}, // Its parent cannot be read.
 }
@@ -93,6 +95,7 @@ func TestAnInstallWhoseDaemonIsKeptOutSaysSo(t *testing.T) {
 		"another service":                        {look: always(on(21)), want: held(21)},
 		"a person's service of the name":         {look: always(on(22)), want: held(22)},
 		"a container's":                          {look: always(on(23)), want: held(23)},
+		"a container's, in a scope":              {look: always(on(24)), want: held(24)},
 		"another, with the lock file alone":      {look: always(file(20)), want: held(20)},
 		"another, and the daemon has the file":   {look: always(file(10), on(20)), want: held(20)},
 		"two that share it":                      {look: always(on(20), on(21)), want: append(held(20), held(21)...)},
@@ -276,8 +279,11 @@ func TestInGroupOf(t *testing.T) {
 		{"/init.scope", "/system.slice/another.service", false},
 		{"/init.scope", "/system.slice/another.service/" + unit, false},
 		{"/init.scope", "/system.slice/x" + unit, false},
+		{"/init.scope", "/system.slice/docker-abc.scope/system.slice/" + unit, false},
+		{"/init.scope", "/machine.slice/libpod-abc.scope/container/system.slice/" + unit, false},
 		{"/init.scope", "/", false},
 		// In a container that sees the groups of the machine it is on.
+		{"/system.slice/docker-abc.scope/init.scope", "/system.slice/docker-abc.scope/system.slice/" + unit, true},
 		{"/system.slice/engine.service/abc/init.scope", "/system.slice/engine.service/abc/system.slice/" + unit, true},
 		{"/system.slice/engine.service/abc/init.scope", "/system.slice/" + unit, false},
 		{"/system.slice/engine.service/abc/init.scope", "/system.slice/engine.service/abcd/system.slice/" + unit, false},

@@ -1999,13 +1999,19 @@ The install is done by then, as the lines before that one say. The unit is
 written and the service is enabled and started. Stop the process it names, and the
 daemon comes up within a few seconds. Where that process has ended, another one
 has the directory open still, and the system does not say which: stop whatever
-was started from it.
+was started from it. So it is where the daemon still does not come up once the
+process that was named has ended: what that process started may have the directory
+open as well.
 
 It is what the system's lock table says at the end of that while, and it may have
 changed by the time it is read. An install that ends with 0 has started the
-service, and whether the daemon runs is what `sudo 6net status` says. Where the table cannot be read, or
-whose a process is, a line that begins with `note:` says so, and the exit code is
-0. The install ends as soon as the daemon has its directory, and waits the whole
+service, and whether the daemon runs is what `sudo 6net status` says. Where the
+table cannot be read, or whose a process is, a line that begins with `note:` says
+so, and the exit code is 0. The table does not name everyone: not a process
+outside the container the install runs in, not, in a container, one that has
+ended, and nobody at all on a file system that reports another device for a file
+than the one it is locked by, such as btrfs. An install ends with 0 there too, and
+says nothing of it. The install ends as soon as the daemon has its directory, and waits the whole
 of that while for a daemon that does not come up. It takes no lock itself. macOS
 has no such table, and an install there does not look.
 
