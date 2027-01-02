@@ -451,11 +451,11 @@ func (s *Store) discardOffers(age time.Duration) error {
 //
 // The daemon holds no lock against a command, so it tells a stopped command's
 // offer from a live one's by its age, and leaves any that is new.
+//
+// What was taken and cannot be deleted does not keep the offers: each holds a
+// nonce too.
 func (s *Store) DiscardStaleAttach() error {
-	if err := s.discardTaken(); err != nil {
-		return err
-	}
-	return s.discardOffers(attachOfferStaleAfter)
+	return errors.Join(s.discardTaken(), s.discardOffers(attachOfferStaleAfter))
 }
 
 func (s *Store) discardTaken() error {

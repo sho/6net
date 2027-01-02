@@ -286,3 +286,20 @@ func assertNoSecretOnDisk(t *testing.T, dir string) {
 		}
 	}
 }
+
+// What was taken and cannot be deleted is said, and the offers of stopped commands
+// are deleted all the same.
+func TestWhatWasTakenDoesNotKeepStaleOffers(t *testing.T) {
+	s := &Store{Dir: t.TempDir()}
+	must(t, os.MkdirAll(filepath.Join(s.Dir, attachTakenFile, "x"), 0o700))
+	offer := filepath.Join(s.Dir, attachOfferPrefix+"1")
+	must(t, os.WriteFile(offer, []byte("{}"), 0o600))
+	old := time.Now().Add(-2 * attachOfferStaleAfter)
+	must(t, os.Chtimes(offer, old, old))
+	if err := s.DiscardStaleAttach(); err == nil {
+		t.Error("nothing was said of what was taken and is still there")
+	}
+	if _, err := os.Lstat(offer); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the offer of a command that stopped is still there: %v", err)
+	}
+}
