@@ -375,6 +375,9 @@ func (s *onDisk) Installed() bool {
 }
 func (s *onDisk) Supervises() (bool, error)       { return s.supervises(s.goos, s.root) }
 func (s *onDisk) Uninstall(context.Context) error { s.uninstalled++; return nil }
+func (s *onDisk) CheckTakeable(ctx context.Context) error {
+	return s.checkTakeable(ctx, s.goos, s.root)
+}
 
 // Leave withdraws the device by taking its state directory, which is refused
 // for one that others may write in or that is another account's, as it is

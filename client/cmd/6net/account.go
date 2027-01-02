@@ -45,6 +45,10 @@ type accountDeps struct {
 	// runs the state directory in hand. Nil reads the machine's own unit
 	// (sixnet.Service.Supervises).
 	ServiceSupervises func(sixnet.Service) (bool, error)
+	// ServiceTakeable is an error where another program than the installed service
+	// has the state directory in hand. Nil asks the machine
+	// (sixnet.Service.CheckTakeable).
+	ServiceTakeable func(context.Context, sixnet.Service) error
 	// Euid is who is running the command. Nil is os.Geteuid.
 	Euid func() int
 	// Attach gives this machine, which is on 6net already, to the tenant an
@@ -183,6 +187,7 @@ func (d accountDeps) consent(ctx context.Context, in io.Reader, prompt io.Writer
 var thisMachine = struct {
 	installed  func(sixnet.Service) bool
 	supervises func(sixnet.Service) (bool, error)
+	takeable   func(context.Context, sixnet.Service) error
 	uninstall  func(context.Context, sixnet.Service) error
 	// owner is whether another product's service owns the host, and cleanup
 	// puts the machine's resolver back.
@@ -191,6 +196,7 @@ var thisMachine = struct {
 }{
 	installed:  sixnet.Service.Installed,
 	supervises: sixnet.Service.Supervises,
+	takeable:   func(ctx context.Context, svc sixnet.Service) error { return svc.CheckTakeable(ctx) },
 	uninstall:  func(ctx context.Context, svc sixnet.Service) error { return svc.Uninstall(ctx) },
 	owner:      sixnet.Service.CheckOwner,
 	cleanup:    sixnet.Service.Cleanup,
@@ -226,6 +232,13 @@ func (d accountDeps) serviceSupervises(svc sixnet.Service) (bool, error) {
 	return thisMachine.supervises(svc)
 }
 
+func (d accountDeps) serviceTakeable(ctx context.Context, svc sixnet.Service) error {
+	if d.ServiceTakeable != nil {
+		return d.ServiceTakeable(ctx, svc)
+	}
+	return thisMachine.takeable(ctx, svc)
+}
+
 func (d accountDeps) root() bool {
 	if d.Euid != nil {
 		return d.Euid() == 0
@@ -243,6 +256,9 @@ type installed struct {
 func (i installed) Installed() bool                     { return i.deps.serviceInstalled(i.svc) }
 func (i installed) Supervises() (bool, error)           { return i.deps.serviceSupervises(i.svc) }
 func (i installed) Uninstall(ctx context.Context) error { return i.deps.uninstallService(ctx, i.svc) }
+func (i installed) CheckTakeable(ctx context.Context) error {
+	return i.deps.serviceTakeable(ctx, i.svc)
+}
 
 // defaultAccountDeps is what a person's command runs with. The service it asks
 // is thisMachine's, which is what nothing here means.
@@ -1616,15 +1632,31 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 	// is not taken here where the installed service runs this directory:
 	// the service's daemon is what holds it, and the service is stopped
 	// only once the account has answered, so the lock is taken after that.
-	locked := false
-	if hasLocalNode && !supervised && nodeStore.OnlyLogin(localNodeID) {
-		if err := nodeStore.Lock(); err != nil {
+	// What is asked there is whether another program than the service is
+	// known to have the directory, which stopping the service would not free
+	// (sixnet.Service.CheckTakeable). Where that is not known the logout
+	// goes on, and the lock is asked at the end.
+	locked, asked := false, false
+	if hasLocalNode && nodeStore.OnlyLogin(localNodeID) {
+		if supervised {
+			asked = true
+			if err = deps.serviceTakeable(ctx, svc); !errors.Is(err, state.ErrBusy) {
+				err = nil
+			}
+		} else {
+			err = nodeStore.Lock()
+		}
+		if err != nil {
 			if creds.RemovedNodeID == localNodeID {
-				return fmt.Errorf("%w. Your account removed this device when logout was last run, and nothing was removed on this machine. Run `6net logout` again once nothing is running the device", err)
+				again := "to finish"
+				if errors.Is(err, state.ErrBusy) {
+					again = "once that other program has stopped"
+				}
+				return fmt.Errorf("%w. Your account removed this device when logout was last run, and nothing was removed on this machine. Run `6net logout` again %s", err, again)
 			}
 			return fmt.Errorf("%w. Nothing was removed, here or from your account", err)
 		}
-		locked = true
+		locked = !supervised
 	}
 
 	// Confirm removal with the accounts service BEFORE uninstalling any system
@@ -1742,6 +1774,14 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		return fmt.Errorf("%w\nAnd %w", err, resolver)
 	}
 	if supervised {
+		// A logout that began as one that keeps the key did not ask who has the
+		// directory. The record may have changed since: a daemon takes back what it
+		// wrote down of an enrolment that was then refused (state.Store.DropClaim).
+		if !asked {
+			if err := deps.serviceTakeable(ctx, svc); errors.Is(err, state.ErrBusy) {
+				return fmt.Errorf("%w. Device %s was removed from your account, and nothing was removed on this machine. Run `6net logout` again once that other program has stopped", err, terminal.Text(resp.Removed))
+			}
+		}
 		if err := deps.uninstallService(ctx, svc); err != nil && !errors.As(err, &resolver) {
 			return fmt.Errorf("device %s was removed from your account, but uninstalling the system service failed: %w. Run `6net logout` again to finish", terminal.Text(resp.Removed), err)
 		}

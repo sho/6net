@@ -39,6 +39,9 @@ type machine struct {
 	// as one does whose supervisor will not stop the daemon.
 	removesUnit bool
 	events      *events
+	// another answers whether another program has the directory the command holds
+	// open. Nil is nobody.
+	another func(held os.FileInfo) error
 	// whileStopping is run while the service is being stopped and removed.
 	whileStopping func()
 }
@@ -66,6 +69,12 @@ func (m *machine) deps() accountDeps {
 		ServiceInstalled: func(sixnet.Service) bool { return m.installed },
 		ServiceSupervises: func(sixnet.Service) (bool, error) {
 			return m.supervises, m.unreadable
+		},
+		ServiceTakeable: func(_ context.Context, svc sixnet.Service) error {
+			if m.another == nil {
+				return nil
+			}
+			return m.another(svc.Held())
 		},
 		Euid: func() int {
 			if m.root {

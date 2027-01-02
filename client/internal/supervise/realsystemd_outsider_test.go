@@ -168,7 +168,8 @@ func TestRealSystemdRootsDaemonStartsBesideALockFromBefore(t *testing.T) {
 }
 
 // Root's daemon runs beside another's lock on the directory. An install that would stop
-// it is refused and stops nothing, and one that leaves it running passes.
+// it is refused and stops nothing, and one that leaves it running passes. Who asks
+// whether the directory can be taken is told of the other, and not of the daemon.
 func TestRealSystemdAnInstallStopsNoDaemonBesideAnothersLock(t *testing.T) {
 	// On /run, where the lock table says which file a lock is on.
 	m := machineAt(t, "/run/sixnet-test-outsider")
@@ -186,6 +187,11 @@ func TestRealSystemdAnInstallStopsNoDaemonBesideAnothersLock(t *testing.T) {
 		t.Fatalf("the install that came first: %v", err)
 	}
 	m.record(t, 1)
+	// What holds the directory is the daemon alone, and then another beside it.
+	if all, err := state.LockedBy(m.dir); err != nil || len(all) != 1 || strconv.Itoa(all[0].PID) != mainPID(t) || !all[0].Directory {
+		t.Fatalf("the lock table names %+v, %v, want the daemon, process %s", all, err, mainPID(t))
+	}
+	takeableAs(t, CheckTakeable(t.Context(), m.opts), nil)
 	dir, err := os.Open(m.dir)
 	must(t, err)
 	other := statetest.Start(t, statetest.Other{UID: 52311, Files: []*os.File{dir}, By: statetest.Waits})
@@ -207,6 +213,7 @@ func TestRealSystemdAnInstallStopsNoDaemonBesideAnothersLock(t *testing.T) {
 		}
 	}
 	stays("beside the lock")
+	takeableAs(t, CheckTakeable(t.Context(), m.opts), state.ErrBusy, "process "+strconv.Itoa(other.PID))
 
 	back := *m
 	back.opts.Interface = false
@@ -225,4 +232,11 @@ func TestRealSystemdAnInstallStopsNoDaemonBesideAnothersLock(t *testing.T) {
 		t.Errorf("an install for root: %v", err)
 	}
 	stays("after an install for root")
+
+	if out, err := exec.Command("systemctl", "stop", realUnit).CombinedOutput(); err != nil {
+		t.Fatalf("systemctl stop: %v: %s", err, out)
+	}
+	takeableAs(t, CheckTakeable(t.Context(), m.opts), state.ErrBusy, "process "+strconv.Itoa(other.PID))
+	other.Kill()
+	takeableAs(t, CheckTakeable(t.Context(), m.opts), nil)
 }

@@ -305,7 +305,8 @@ type Options struct {
 	// holding the lock on a state directory, by their numbers, and none
 	// when it names none. Nil is the table itself (state.Holders). It is
 	// asked only on Linux, by an install with an enrollment to stage, of a
-	// directory that is held while the installed service has a daemon.
+	// directory that is held while the installed service has a daemon, and by
+	// CheckTakeable.
 	Holders func(dir string) []int
 	// Holds answers the directories the system's lock table names
 	// processes as holding (state.HeldDirectories), and none where it
@@ -2210,11 +2211,7 @@ func (o Options) onTheDirectory(unit string, main int) (on []state.LockHolder, f
 	if o.Holders != nil {
 		return nil, false // What stands in for the table does not tell the two apart.
 	}
-	locked := o.looks().locked
-	if locked == nil {
-		locked = state.LockedBy
-	}
-	holders, _ := locked(o.StateDir)
+	holders, _ := o.lockedBy(o.StateDir)
 	for _, h := range holders {
 		if h.Directory {
 			on = append(on, h)
@@ -2223,6 +2220,14 @@ func (o Options) onTheDirectory(unit string, main int) (on []state.LockHolder, f
 		}
 	}
 	return on, fileAlone
+}
+
+// lockedBy is state.LockedBy, or what stands in for it.
+func (o Options) lockedBy(dir string) ([]state.LockHolder, error) {
+	if locked := o.looks().locked; locked != nil {
+		return locked(dir)
+	}
+	return state.LockedBy(dir)
 }
 
 // holders are the processes the system's lock table names as holding the
