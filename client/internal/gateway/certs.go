@@ -335,9 +335,7 @@ func (c *Certs) Fetch(ctx context.Context, addresses []netip.Addr) (*Leaf, error
 // minute, rather than one per flap.
 //
 // It expects a leaf to have been fetched already: 6net-gateway fetches one
-// before it serves, and ends on any refusal there but InvalidAddress, because a
-// gateway with no certificate serves nobody and saying so is more use than
-// retrying quietly.
+// before it serves (firstCertificate, there).
 func (c *Certs) Run(ctx context.Context, addresses func(context.Context) ([]netip.Addr, error)) error {
 	var (
 		// Nothing is fetched before retry: it is set by a fetch that failed.
