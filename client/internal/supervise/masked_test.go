@@ -85,6 +85,7 @@ func TestInstallRefusesAMaskedUnitBeforeAnythingIsWritten(t *testing.T) {
 					t.Errorf("the refusal does not say %q: %v", want, err)
 				}
 			}
+			saysNoCommandToRunAgain(t, err)
 			if len(runner.calls) != 0 {
 				t.Errorf("a refused install ran commands: %v", runner.argv())
 			}

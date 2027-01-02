@@ -188,7 +188,13 @@ func unitDirLinksAFile(path string) error {
 	// Of the names clearUnits knows, should this be killed between the two.
 	second := f.Name() + "0"
 	if err := linkUnit(f.Name(), second); err != nil {
-		return fmt.Errorf("a file in %s cannot be given a second name (a hard link), and that is how the service's file is put in place whole where there is none: %w. The file system there has to support hard links", terminal.Text(dir), err)
+		err = fmt.Errorf("a file in %s cannot be given a second name (a hard link), and that is how the service's file is put in place whole where there is none: %w", terminal.Text(dir), err)
+		// What a file system that has no hard links answers, or one link to a file. A
+		// full disk, say, is another matter.
+		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EMLINK) || errors.Is(err, errors.ErrUnsupported) {
+			err = fmt.Errorf("%w. The file system there has to support hard links", err)
+		}
+		return err
 	}
 	os.Remove(second)
 	return nil

@@ -4214,8 +4214,9 @@ writing it.
   a file is.
 - **A directory that takes no file is refused** before anything is written or stopped. So
   is a first install in a directory on a file system without hard links: the new file is
-  linked to its name there. `supervise.PlanInstall` makes no file to ask by, and does not
-  say this one.
+  linked to its name there. A directory that is not there yet is not asked about: an
+  install that cannot link in it fails when it gives the new file its name.
+  `supervise.PlanInstall` makes no file to ask by, and does not say this one.
 - **A file that is itself a mount point is refused** (Linux), before anything is written
   or stopped, and by `supervise.PlanInstall` too: it cannot be replaced whole. The error
   says so, and matches `EBUSY`. Where `/proc` cannot be read, or the mount was made on the
@@ -4454,11 +4455,10 @@ and left empty, and not written over.
 
 Then systemd is asked what it has loaded (`LoadState`). A mask it has that
 the files no longer show is a systemd that has not read its units since they
-changed, and the refusal says to run `systemctl daemon-reload` and install
-again. When systemd cannot be asked, the install is refused with nothing
-written. Under a root that is not the machine's own (`Options.Root`, an
-image being made) there is no systemd to ask about the units in it, and the
-files are the whole of it.
+changed, and the refusal says to run `systemctl daemon-reload`. When systemd
+cannot be asked, the install is refused with nothing written. Under a root that
+is not the machine's own (`Options.Root`, an image being made) there is no
+systemd to ask about the units in it, and the files are the whole of it.
 
 The error names the file that masks the unit and what takes it away:
 `systemctl unmask` with the unit's name for the unit's own name in

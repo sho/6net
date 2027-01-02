@@ -639,6 +639,26 @@ func TestAFirstInstallWhereNoFileCanBeLinkedIsRefused(t *testing.T) {
 	})
 }
 
+// The file system is named as the cause where it can be one, and nowhere else.
+func TestALinkThatFailsSaysOfTheFileSystemOnlyWhatCanBeSo(t *testing.T) {
+	was := linkUnit
+	t.Cleanup(func() { linkUnit = was })
+	for refusal, lacks := range map[error]bool{
+		unix.EPERM: true, unix.EOPNOTSUPP: true, unix.ENOSYS: true, unix.EMLINK: true,
+		unix.ENOSPC: false, unix.EDQUOT: false, unix.EIO: false, unix.EACCES: false,
+	} {
+		linkUnit = func(from, to string) error { return &os.LinkError{Op: "link", Old: from, New: to, Err: refusal} }
+		err := unitDirLinksAFile(filepath.Join(t.TempDir(), "a.service"))
+		if !errors.Is(err, refusal) {
+			t.Fatalf("%v: %v", refusal, err)
+		}
+		says(t, err, "cannot be given a second name (a hard link)", refusal.Error())
+		if strings.Contains(err.Error(), "has to support hard links") != lacks {
+			t.Errorf("says of the file system that it has to support links, or does not where it has to: %v", err)
+		}
+	}
+}
+
 // A directory that links files is left as it was.
 func TestADirectoryThatLinksAFileIsLeftAsItWas(t *testing.T) {
 	dir := t.TempDir()

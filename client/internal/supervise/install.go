@@ -1385,7 +1385,7 @@ func (o Options) notMasked(unitPath string) error {
 		if !errors.Is(nowhere, fs.ErrNotExist) {
 			why = "it cannot be followed (" + errorOf(nowhere) + ")"
 		}
-		return fmt.Errorf("%w: %s is a link to %q, and %s. It is the first file by the name %s that systemd finds, and systemd enables no unit by that name while it is there: an install would stop what runs, and fail at the start. Nothing was written, and nothing was stopped. Remove %s and run `systemctl daemon-reload`, then run the install again",
+		return fmt.Errorf("%w: %s is a link to %q, and %s. It is the first file by the name %s that systemd finds, and systemd enables no unit by that name while it is there: an install would stop what runs, and fail at the start. Nothing was written, and nothing was stopped. Remove %s and run `systemctl daemon-reload`",
 			ErrUnitLeadsNowhere, mask, target, why, unit, mask)
 	}
 	if mask == "" {
@@ -1396,10 +1396,10 @@ func (o Options) notMasked(unitPath string) error {
 		is = "a link to " + os.DevNull
 	}
 	if mask == unitPath {
-		return fmt.Errorf("%w: %s is %s, which tells systemd never to start %s. Nothing was written, and nothing was stopped. `systemctl unmask %s` unmasks it; run the install again after that",
+		return fmt.Errorf("%w: %s is %s, which tells systemd never to start %s. Nothing was written, and nothing was stopped. `systemctl unmask %s` unmasks it",
 			ErrUnitMasked, mask, is, unit, unit)
 	}
-	return fmt.Errorf("%w: %s is %s, and it is the first file by that name systemd finds, which tells it never to start %s. Nothing was written, and nothing was stopped. `systemctl unmask %s` does not reach a mask there on every systemd: remove %s and run `systemctl daemon-reload`, then run the install again",
+	return fmt.Errorf("%w: %s is %s, and it is the first file by that name systemd finds, which tells it never to start %s. Nothing was written, and nothing was stopped. `systemctl unmask %s` does not reach a mask there on every systemd: remove %s and run `systemctl daemon-reload`",
 		ErrUnitMasked, mask, is, unit, unit, mask)
 }
 
@@ -1522,7 +1522,7 @@ func (o Options) notLoadedMasked(unitPath string) error {
 	if mask := values["FragmentPath"]; mask != "" && mask != os.DevNull {
 		by = ", by " + mask
 	}
-	return fmt.Errorf("%w: systemd has %s as masked%s, which is how it is told never to start the service, and the files do not say so now: systemd has not read its units since they changed. Nothing was written, and nothing was stopped. Run `systemctl daemon-reload`, and run the install again",
+	return fmt.Errorf("%w: systemd has %s as masked%s, which is how it is told never to start the service, and the files do not say so now: systemd has not read its units since they changed. Nothing was written, and nothing was stopped. Run `systemctl daemon-reload`",
 		ErrUnitMasked, unit, by)
 }
 

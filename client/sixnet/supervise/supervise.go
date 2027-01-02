@@ -499,8 +499,9 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 //
 // A plan is as of the moment it is made, and Install decides again. Install may still
 // refuse after one, for what it finds only by doing it: whether a first install can link
-// a file in the directory the service's file goes in, whether the kernel takes the overlay ingress filter, whether the state directory can be locked and is free, whether
-// the service's daemon has another one (ErrDaemonElsewhere), and whether the copy of the
+// a file in the directory the service's file goes in, whether the kernel takes the overlay
+// ingress filter, whether the state directory can be locked and is free, whether the
+// service's daemon has another one (ErrDaemonElsewhere), and whether the copy of the
 // binary is the program that runs. What a daemon was started with is not asked either.
 // The plan, like Install, goes by the unit's file: not by a User that a drop-in sets, and
 // not by a unit that was written and never loaded.
