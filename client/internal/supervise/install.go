@@ -955,7 +955,7 @@ func UnitIsInterface(goos, root, label string) bool {
 	if err != nil {
 		return false
 	}
-	text, err := os.ReadFile(p.unitPath)
+	text, err := readUnitLed(p.unitPath)
 	return err == nil && strings.Contains(string(text), "--interface")
 }
 
@@ -1168,12 +1168,13 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		}
 		// 0644: launchd refuses a plist anyone but root can write, and systemd
 		// expects the same of a unit.
-		write := os.WriteFile
-		if stops {
-			write = replaceUnit
+		err := placeUnit(p.unitPath, []byte(text), 0o644, hadUnit)
+		if late := (unsynced{}); errors.As(err, &late) {
+			fmt.Fprintf(opts.Out, "note: %s is written, and its directory could not be put on disk: %v. A machine that loses its power now may come back with the unit it had\n", p.unitPath, late.error)
+			return nil
 		}
-		if err := write(p.unitPath, []byte(text), 0o644); err != nil {
-			return fmt.Errorf("supervise: writing %s: %w", p.unitPath, err)
+		if err != nil {
+			return fmt.Errorf("supervise: writing %s: %w", p.unitPath, opts.meanwhile(p.unitPath, err))
 		}
 		return nil
 	}
@@ -1228,7 +1229,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		return fmt.Errorf("%w. %s was not touched, and its unit was not written. Run install again: it does this step again.%s", err, opts.Label, wrote.stays(untouched))
 	}
 	if err := writeUnit(); err != nil {
-		return err
+		return fmt.Errorf("%w. %s was not touched.%s", err, opts.Label, wrote.stays(untouched))
 	}
 	wrote.later = nil
 	if isLink(opts.StateDir) {
@@ -1265,33 +1266,27 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	return opts.keptOut(ctx, filepath.Base(p.unitPath))
 }
 
-// replaceUnit writes a unit whole or not at all. The service is stopped by then,
-// and a unit that was emptied and not written is one systemd takes for a mask,
-// which the next install refuses. A unit that is a link is written through it,
-// as os.WriteFile does.
-func replaceUnit(path string, text []byte, mode os.FileMode) error {
-	if isLink(path) {
-		return os.WriteFile(path, text, mode)
+// meanwhile is err, of writing the service's file at unitPath, with what has come to be
+// at the path since the install looked, which was left as it is.
+func (o Options) meanwhile(unitPath string, err error) error {
+	const since = "It came to be there while this install ran, and was left as it is"
+	if o.GOOS == "linux" {
+		unit := filepath.Base(unitPath)
+		switch at, link, nowhere := o.maskOnDisk(unit); {
+		case at != unitPath:
+		case nowhere != nil:
+			return fmt.Errorf("%w: %s. %s. Remove it and run `systemctl daemon-reload`, then run the install again", ErrUnitLeadsNowhere, at, since)
+		case link:
+			return fmt.Errorf("%w: %s is a link to %s. %s. `systemctl unmask %s` unmasks it; run the install again after that", ErrUnitMasked, at, os.DevNull, since, unit)
+		}
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".")
-	if err != nil {
-		return err
+	if other := o.unitIsAFile(unitPath); other != nil {
+		return fmt.Errorf("%w. %s", other, since)
 	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(text)
-	if err == nil {
-		err = f.Chmod(mode)
+	if errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("%w. %s. Run the install again", err, since)
 	}
-	if err == nil {
-		err = f.Sync()
-	}
-	if closed := f.Close(); err == nil {
-		err = closed
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
+	return err
 }
 
 // noDaemonWithoutUnit is nil unless there is no unit file at unitPath and
@@ -2375,6 +2370,7 @@ func Uninstall(ctx context.Context, opts Options, runner Runner) error {
 		fmt.Fprintf(opts.Out, "note: %s\n", note)
 	}
 
+	clearUnits(p.unitPath)
 	if err := os.Remove(p.unitPath); err != nil {
 		if !os.IsNotExist(err) {
 			return fmt.Errorf("supervise: removing %s: %w", p.unitPath, err)
@@ -2448,6 +2444,7 @@ func uninstallSystemd(ctx context.Context, opts Options, p platform, runner Runn
 		}
 	}
 
+	clearUnits(p.unitPath)
 	if err := os.Remove(p.unitPath); err != nil {
 		if !os.IsNotExist(err) {
 			return fmt.Errorf("supervise: removing %s: %w", p.unitPath, err)
@@ -2580,6 +2577,7 @@ func unloadedByNobody(ctx context.Context, opts Options, p platform, runner Runn
 		stop := strings.Join(p.deactivate[0], " ")
 		return fmt.Errorf("no plist was found at %s, and launchd has a job loaded by this label all the same (%s). Nothing says which state directory that job runs, so it was not stopped, and nothing was removed. If it is this connector's, stop it with `sudo %s`", p.unitPath, opts.Label, stop)
 	}
+	clearUnits(p.unitPath)
 	fmt.Fprintf(opts.Out, "%s is left in place — this stops supervising the connector, it does not un-enrol this machine\n", opts.StateDir)
 	return nil
 }

@@ -41,7 +41,7 @@ func UnitStateDir(opts Options) (string, error) {
 	}
 	var dir string
 	if o.GOOS == "darwin" {
-		content, err := os.ReadFile(p.unitPath)
+		content, err := readUnitLed(p.unitPath)
 		if err != nil {
 			return "", fmt.Errorf("the installed service's unit, %s, cannot be read: %w", p.unitPath, err)
 		}
@@ -176,12 +176,13 @@ func systemdUnitFile(o Options, unitPath string) (command, []string, error) {
 		return command{}, nil, fmt.Errorf("the installed service's unit, %s, cannot be read: %w", unitPath, err)
 	}
 	if info.Mode()&fs.ModeSymlink != 0 {
-		return command{}, nil, notOurs(unitPath, errors.New("it is a symbolic link, and systemd then also knows the unit by the name of the file the link leads to"))
+		to, _ := os.Readlink(unitPath)
+		return command{}, nil, notOurs(unitPath, fmt.Errorf("%w: it is a symbolic link, to %q, and systemd then also knows the unit by the name of the file the link leads to. %s, run `systemctl daemon-reload`, and run this again", ErrUnitNotAFile, to, o.instead(unitPath, info)))
 	}
-	if !info.Mode().IsRegular() {
-		return command{}, nil, notOurs(unitPath, errors.New("it is not a regular file"))
+	content, err := readUnit(unitPath)
+	if errors.Is(err, ErrUnitNotAFile) {
+		return command{}, nil, notOurs(unitPath, err)
 	}
-	content, err := os.ReadFile(unitPath)
 	if err != nil {
 		return command{}, nil, fmt.Errorf("the installed service's unit, %s, cannot be read: %w", unitPath, err)
 	}

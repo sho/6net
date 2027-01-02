@@ -943,6 +943,8 @@ The file:
 - The unit is a regular file at `/etc/systemd/system/6net-connector.service`.
   One that is a symbolic link is a refusal: systemd then also knows the unit
   by the name of the file the link leads to, and reads that name's drop-ins.
+  The refusal says what to do about the link. Anything else
+  that is no file, a pipe among them, is refused without waiting for it.
 - It has no carriage return, no NUL byte, and no byte-order mark anywhere but
   at its very start. systemd 252 ends a line at the first two and passes over
   the third at the start of a line, so a file with one in it can be read two
@@ -4184,6 +4186,42 @@ for a file than the one it is locked by, such as btrfs, and, asked inside a cont
 a lock whose taker has ended and handed on what it opened. A program that only waits
 for the lock is not named either, and has it as soon as the service lets go. A program
 that must be sure still has to take the directory.
+
+### The service's file
+
+The service's file is the unit on Linux, and the property list in
+`/Library/LaunchDaemons` on macOS. It is a regular file at its own path, and it is
+either the earlier one or the new one, whole.
+
+`6net install` writes the new one beside it and puts it on disk before it has the
+service's name. An install that fails at this, or is killed, leaves the earlier file. The
+name it writes under begins with a dot and ends in digits
+(`.6net-connector.service.123456`), which is no name of a unit. What a killed install
+left by such a name goes with the next install or uninstall, unless another install is
+writing it.
+
+- **Anything but a regular file at that path is refused**, before anything is written or
+  stopped: `supervise.ErrUnitNotAFile`. A link there is refused wherever it leads, so a
+  unit that is kept elsewhere and linked to has to be copied to the path itself. A link to
+  another service's unit is only to be removed: a copy would start that one's program
+  under this name. The error says what is there, and which of these to do. `supervise.PlanInstall` answers the same.
+  On Linux a link to `/dev/null` is a mask (`supervise.ErrUnitMasked`), and one that
+  leads nowhere is `supervise.ErrUnitLeadsNowhere`.
+- **What comes to be there while an install runs stays there**, and ends the install. A
+  first install never replaces a name, so a service that is masked meanwhile stays
+  masked. An install over a file looks again just before the new one takes its name: a
+  link made by hand in the moment between is replaced. `systemctl mask` makes none where
+  a file is.
+- **A directory that takes no file is refused** before anything is written or stopped.
+
+`6net uninstall`, `leave` and `logout` read the file without waiting for a pipe. On macOS
+they read it through a link, and the uninstall removes the link and not what it leads to.
+On Linux they refuse a link.
+
+On NixOS the units in `/etc/systemd/system` are links into the store, which is read-only.
+An install there is refused, with nothing written and nothing stopped: the service has to
+be declared in the system's own configuration, to run `6net serve`. This has been
+reasoned, and run only on a made-up directory of that shape.
 
 ### An install that stages an enrollment
 

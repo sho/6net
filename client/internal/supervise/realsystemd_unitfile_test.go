@@ -1,0 +1,129 @@
+//go:build linux
+
+package supervise
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// A unit that is still being written is one systemd neither lists nor loads, and a mask
+// made while a first install writes its unit stays one. The next install is refused by
+// it, and the one after `systemctl unmask` goes through.
+func TestRealSystemdAMaskMadeWhileTheUnitIsWrittenStays(t *testing.T) {
+	m := machine(t)
+	systemctl := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command("systemctl", args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("systemctl %v: %v: %s", args, err, out)
+		}
+		return string(out)
+	}
+	write, name := writeUnitText, ""
+	writer(t, func(f *os.File, text []byte) error {
+		name = filepath.Base(f.Name())
+		must(t, write(f, text))
+		reload(t)
+		if listed := systemctl("list-unit-files", "--all", "--no-pager"); strings.Contains(listed, realUnit) {
+			t.Errorf("systemd lists the unit before it has its name: %s", listed)
+		}
+		if listed := systemctl("list-units", "--all", "--no-pager"); strings.Contains(listed, name) {
+			t.Errorf("systemd has loaded %s: %s", name, listed)
+		}
+		systemctl("mask", realUnit)
+		return nil
+	})
+	err := m.install(t, &between{})
+	if name == "" || !errors.Is(err, ErrUnitMasked) {
+		t.Fatalf("Install = %v (written as %q), want ErrUnitMasked", err, name)
+	}
+	says(t, err, m.unitPath+" is a link to /dev/null", "`systemctl unmask "+realUnit+"`")
+	if to, err := os.Readlink(m.unitPath); err != nil || to != os.DevNull {
+		t.Errorf("the mask is a link to %q, %v", to, err)
+	}
+	writeUnitText = write
+	if err := m.install(t, &between{}); !errors.Is(err, ErrUnitMasked) {
+		t.Fatalf("the next install = %v, want ErrUnitMasked", err)
+	}
+	systemctl("unmask", realUnit)
+	if err := m.install(t, &between{}); err != nil {
+		t.Fatalf("the install after unmask: %v", err)
+	}
+	if state := is(t, "active"); state != "active" {
+		t.Errorf("the service is %s: %s", state, systemdSays(t))
+	}
+}
+
+// Over a service that runs, a link or a pipe at the unit's path is refused with the
+// daemon running on.
+func TestRealSystemdAnInstallOverWhatIsNotTheUnitsFileStopsNothing(t *testing.T) {
+	m := machine(t).served(t, false)
+	was := is(t, "active")
+	pid := mainPID(t)
+	kept := filepath.Join(t.TempDir(), "kept.service")
+	must(t, os.Rename(m.unitPath, kept))
+	t.Cleanup(func() {
+		os.Remove(m.unitPath)
+		os.Rename(kept, m.unitPath)
+		reload(t)
+	})
+	text := read(t, kept)
+	for what, put := range map[string]func(){
+		"a link to the unit": func() { must(t, os.Symlink(kept, m.unitPath)) },
+		"a pipe":             func() { must(t, unix.Mkfifo(m.unitPath, 0o644)) },
+	} {
+		put()
+		began := time.Now()
+		runner := &between{}
+		err := m.install(t, runner)
+		if !errors.Is(err, ErrUnitNotAFile) || time.Since(began) > 10*time.Second {
+			t.Errorf("%s: Install = %v after %v, want ErrUnitNotAFile at once", what, err, time.Since(began))
+		}
+		if now := mainPID(t); is(t, "active") != was || now != pid || len(runner.lines) != 0 {
+			t.Errorf("%s: the daemon was %s and is %s, and %q were run", what, pid, now, runner.lines)
+		}
+		must(t, os.Remove(m.unitPath))
+	}
+	if read(t, kept) != text {
+		t.Error("the file the link led to was written")
+	}
+}
+
+// systemctl itself takes away a unit that is a link when it disables it. An uninstall of
+// one ends well, with the daemon gone, nothing left that starts it, and the file the link
+// led to as it was.
+func TestRealSystemdUninstallRemovesALinkAndNotWhatItLeadsTo(t *testing.T) {
+	m := machine(t).served(t, false)
+	kept := filepath.Join(t.TempDir(), "kept.service")
+	must(t, os.Rename(m.unitPath, kept))
+	must(t, os.Symlink(kept, m.unitPath))
+	t.Cleanup(func() { os.Remove(m.unitPath); reload(t) })
+	reload(t)
+	text := read(t, kept)
+	if !UnitInstalled("linux", "/", m.opts.withDefaults().Label) {
+		t.Error("UnitInstalled is false for a link to the unit")
+	}
+	said := &strings.Builder{}
+	m.opts.Out = said
+	must(t, Uninstall(t.Context(), m.opts, &between{}))
+	t.Logf("%s", said)
+	if state := is(t, "inactive"); state != "inactive" {
+		t.Errorf("the service is %s", state)
+	}
+	for _, path := range []string{m.unitPath, filepath.Join(filepath.Dir(m.unitPath), "multi-user.target.wants", realUnit)} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s is still there: %v", path, err)
+		}
+	}
+	if read(t, kept) != text {
+		t.Error("the file the link led to was changed")
+	}
+}

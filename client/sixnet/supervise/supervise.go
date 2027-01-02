@@ -148,6 +148,19 @@ var (
 	// would read is a link that leads nowhere: systemd enables no unit by
 	// that name while the link is there. The error names the link.
 	ErrUnitLeadsNowhere = internal.ErrUnitLeadsNowhere
+	// ErrUnitNotAFile is an Install or a PlanInstall refused, before anything is
+	// written or stopped, because something other than a regular file is at the
+	// path of the service's file: a link, whatever it leads to, a pipe, a
+	// directory, a device or a socket. The error names what is there, where a
+	// link leads, and what puts it right. On Linux a link to /dev/null is
+	// ErrUnitMasked and one that leads nowhere ErrUnitLeadsNowhere. Any of the
+	// three is also an Install that found at its write what came to be there
+	// while it ran. That is left as it is, and the error says what was done by
+	// then.
+	//
+	// It is the error of UnitStateDir, RunsStateDir and OwnsState as well, where
+	// what is there cannot be read as a file. None of them waits for it.
+	ErrUnitNotAFile = internal.ErrUnitNotAFile
 	// ErrUnitElsewhere is an Install with an enrollment to stage refused,
 	// before anything is written or stopped, because the service that is
 	// installed runs the daemon on another state directory than the one the
