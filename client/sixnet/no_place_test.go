@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,6 +36,13 @@ func waitingDaemon(t *testing.T) (Client, state.Node, Enrollment) {
 		t.Fatal(err)
 	}
 
+	waitForAPlace(t, c)
+	return c, node, e
+}
+
+// waitForAPlace runs the daemon of waitingDaemon on a device's directory.
+func waitForAPlace(t *testing.T, c Client) (stopped func()) {
+	t.Helper()
 	ctx, stop := context.WithCancel(t.Context())
 	ended := make(chan error, 1)
 	go func() {
@@ -53,7 +61,7 @@ func waitingDaemon(t *testing.T) (Client, state.Node, Enrollment) {
 			},
 		})
 	}()
-	t.Cleanup(func() {
+	stopped = sync.OnceFunc(func() {
 		stop()
 		select {
 		case err := <-ended:
@@ -64,10 +72,11 @@ func waitingDaemon(t *testing.T) (Client, state.Node, Enrollment) {
 			t.Error("the waiting daemon did not stop")
 		}
 	})
+	t.Cleanup(stopped)
 
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		if last, err := c.store().LoadStatus(); err == nil && last.State == state.StateNoPlace {
-			return c, node, e
+		if last, err := c.store().LoadStatus(); err == nil && last.State == state.StateNoPlace && last.Stopped == nil {
+			return stopped
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("the daemon did not write down that it waits for a place")

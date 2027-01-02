@@ -188,3 +188,67 @@ func TestDaemonPresentsAnEnrolmentLeftForItAndStaysTheSameNode(t *testing.T) {
 		}
 	}
 }
+
+// A daemon that takes no enrolments looks for none once it is up, and writes that
+// down with each status.
+func TestADaemonThatTakesNoEnrolmentsLooksForNoneAndSaysSo(t *testing.T) {
+	const gatewayAddr, own = "fd06:6e7:0:1::1", "fd06:6e7:0:1::a"
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	node := tsnodetest.GatewayNode(t, ctx, []string{own}, []string{gatewayAddr})
+	defer node.Close()
+	if _, err := node.AdoptAddresses(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var gateway config.Gateway
+	gateway, server := testGateway(t, gatewayAddr, 443, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != config.Path {
+			w.WriteHeader(204)
+			return
+		}
+		if r.URL.Query().Get("since") == "" {
+			json.NewEncoder(w).Encode(config.Document{RendererVersion: config.RendererVersion, Revision: 1, Gateway: gateway,
+				Grants: []tsnode.ConfigGrant{{Org: "first", Address: own}}})
+			return
+		}
+		<-r.Context().Done()
+	})
+	store := &state.Store{Dir: t.TempDir()}
+	identity := state.Node{NodeID: "6f1c2d3e-4a5b-4c6d-8e7f-a1b2c3d4e5f6", NodeCredential: "cred", HeadURL: "https://head.example", Hostname: "box",
+		GatewayAddr: gatewayAddr, GatewayPort: 443, CAPEM: gateway.CAPEM}
+	if err := store.SaveNode(identity); err != nil {
+		t.Fatal(err)
+	}
+	dial := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+	}
+	look := make(chan time.Time)
+	attendance := Attendance{Session: Session{Node: node}, Store: store, Identity: identity,
+		Env: enroll.Env{GatewayAddr: netip.MustParseAddrPort("[" + gatewayAddr + "]:443")}}
+	done := make(chan error, 1)
+	none := &state.EnrollmentsStatus{Reason: state.EnrollmentsNotAnnounced}
+	go func() {
+		done <- runDaemon(ctx, Options{Interface: true, Enrollments: none}, attendance, func(string, ...any) {}, always(dial), reportTicks{attach: look})
+	}()
+	for {
+		if last, err := store.LoadStatus(); err == nil {
+			if last.Enrollments == nil || *last.Enrollments != *none {
+				t.Errorf("status.json says %+v of enrolments, want %+v", last.Enrollments, none)
+			}
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("the daemon ended with %v before it wrote a status", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	// It is up, and its watcher would be there to be told to look.
+	select {
+	case look <- time.Now():
+		t.Error("the daemon looks for enrolments")
+	case <-time.After(200 * time.Millisecond):
+	}
+	cancel()
+	<-done
+}

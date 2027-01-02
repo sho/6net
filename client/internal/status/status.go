@@ -129,6 +129,12 @@ type Snapshot struct {
 	// reach this one either. It travels as unheard_seconds, as Age does.
 	Unheard time.Duration `json:"-"`
 
+	// Enrollments is there while the daemon takes no enrollments that a command
+	// here leaves for it, and only the states Live and NoPlace have it, where they
+	// are not Stale. That it is absent does not say that the daemon takes them, and
+	// it is not about EnrollmentID (state.EnrollmentsStatus).
+	Enrollments *state.EnrollmentsStatus `json:"enrollments,omitempty"`
+
 	// Name is this machine's 6net name, as the daemon last wrote it:
 	// cedar.morgan.northwind.6net.io.
 	Name string `json:"name,omitempty"`
@@ -305,6 +311,10 @@ func load(store *state.Store, now time.Time) (Snapshot, error) {
 		return snapshot, nil
 	}
 	snapshot.Stale = snapshot.Age >= StaleAfter
+	if !snapshot.Stale {
+		// It is of a daemon that runs, and one that was killed leaves it there.
+		snapshot.Enrollments = last.Enrollments
+	}
 	if last.State == state.StateNoPlace {
 		snapshot.State = NoPlace
 		snapshot.Name = last.Name
@@ -443,6 +453,7 @@ the daemon has not written a status yet. On a server, start it:
 			field(&b, "interface", snapshot.Interface)
 		}
 		ingress(&b, snapshot)
+		enrollments(&b, snapshot)
 		if len(snapshot.PeerPaths) > 0 {
 			rows := make([][]string, 0, len(snapshot.PeerPaths))
 			for _, peer := range snapshot.PeerPaths {
@@ -474,6 +485,7 @@ on this device renews the organizations of the account that signs in:
 			field(&b, "name", snapshot.Name)
 		}
 		identity(&b, snapshot)
+		enrollments(&b, snapshot)
 		if len(snapshot.SignInExpired) > 0 {
 			section(&b, "sign-in expired", signIns(snapshot), "")
 			fmt.Fprintf(&b, `
@@ -756,6 +768,15 @@ const fieldWidth = 11
 // has a space after it: the value never runs on from the label.
 func field(b *strings.Builder, label, value string) {
 	fmt.Fprintf(b, "%-*s %s\n", fieldWidth-1, label, terminal.Text(value))
+}
+
+// enrollments is the line for a daemon that takes none until somebody removes a
+// file. That one could not say it takes them is for its log: there is nothing in
+// the state directory to put right.
+func enrollments(b *strings.Builder, snapshot Snapshot) {
+	if e := snapshot.Enrollments; e != nil && !e.Taken && e.Reason == state.EnrollmentsLeftOver {
+		field(b, "enrollment", "none taken: an old attach.json could not be removed from the state directory. Remove it, then restart the daemon")
+	}
 }
 
 // section writes one titled block, or the sentence that says it is empty. An

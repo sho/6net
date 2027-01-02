@@ -136,7 +136,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 
 	// What `6net status` will read. The config loop fills in the document
 	// half; the heartbeat is what keeps the whole of it fresh.
-	documents := newLastDocument()
+	documents := newLastDocument(opts.Enrollments)
 
 	presence := &report.Reporter{
 		BaseURL:    base,
@@ -177,7 +177,9 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 	// accord. The new addresses arrive the way any others do: the head's next
 	// netmap and the document that follows it.
 	handoffs := attach.Watcher{Store: a.Store, HTTP: g, BaseURL: base, Log: logf, Ticks: ticks.attach}
-	reporters.Go(func() { handoffs.Run(ctx) })
+	if opts.Enrollments == nil {
+		reporters.Go(func() { handoffs.Run(ctx) })
+	}
 
 	admit := egress.NewAdmitClient(g, base, a.Identity.NodeCredential)
 

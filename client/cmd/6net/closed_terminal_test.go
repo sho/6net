@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -178,6 +179,19 @@ func TestWhatWasTypedOnATerminalThatIsGoneIsNotAnAnswer(t *testing.T) {
 	}
 }
 
+// A terminal that is given by name does not become the terminal of a program that
+// leads a session and has none: the read says that it is gone, and the program goes on.
+func TestATerminalGivenByNameIsNotTheProgramsOwn(t *testing.T) {
+	program := exec.Command(os.Args[0], "-test.run=^TestWhatWasTypedOnATerminalThatIsGoneIsNotAnAnswer$", "-test.v", "-test.timeout=30s")
+	program.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	out := &said{}
+	program.Stdout, program.Stderr = out, out
+	mustDo(t, startToldOfHangups(program))
+	if err := program.Wait(); err != nil || !strings.Contains(out.String(), "--- PASS: TestWhatWasTypedOnATerminalThatIsGoneIsNotAnAnswer") {
+		t.Errorf("in a session of its own: %v\n%s", err, out)
+	}
+}
+
 // justCalledOff is a command called off at the moment a read of its ends, which
 // saw the read first.
 type justCalledOff struct{ context.Context }
@@ -280,11 +294,17 @@ type callsOffAt struct {
 	answered bool
 	callOff  context.CancelFunc
 	off      *atomic.Bool
+	// sent is for a request that is on its way as the command is called off.
+	sent bool
 }
 
 func (c callsOffAt) RoundTrip(r *http.Request) (*http.Response, error) {
 	if c.off.Load() {
-		if at, limited := r.Context().Deadline(); !limited || time.Until(at) > 10*time.Second {
+		// One that is asked for a caller that gave up is not sent.
+		if err := r.Context().Err(); err != nil {
+			return nil, err
+		}
+		if at, limited := r.Context().Deadline(); !limited || time.Until(at) > 10*time.Second-accountscli.PollSettles {
 			c.t.Errorf("%s %s was asked after the command was called off, and may take until %v", r.Method, r.URL.Path, at)
 		}
 		return http.DefaultTransport.RoundTrip(r)
@@ -295,6 +315,9 @@ func (c callsOffAt) RoundTrip(r *http.Request) (*http.Response, error) {
 	c.off.Store(true)
 	if !c.answered {
 		c.callOff()
+		if c.sent && r.Context().Err() == nil {
+			return http.DefaultTransport.RoundTrip(r)
+		}
 		return nil, r.Context().Err()
 	}
 	answer, err := http.DefaultTransport.RoundTrip(r)
@@ -324,6 +347,7 @@ func TestALoginCalledOffAfterItsApprovalLeavesALoginThatWorks(t *testing.T) {
 	for name, tc := range map[string]struct {
 		at                    string
 		answered, fresh, mute bool
+		sent                  bool
 		bound                 string
 		none                  bool // with no login saved before
 		saved, says           string
@@ -335,6 +359,9 @@ func TestALoginCalledOffAfterItsApprovalLeavesALoginThatWorks(t *testing.T) {
 		"told, and the account has it":             {at: me, answered: true, bound: joinedNode, saved: "6nc_tok", says: "Logged in as"},
 		"the account does not end it":              {at: me, mute: true, saved: "6nc_before", says: "end it from the account's page", ends: true},
 		"nor is there another":                     {at: me, mute: true, none: true, saved: "6nc_tok", says: "run `6net logout` to end it", ends: true},
+		"as its approval is on its way":            {at: token, sent: true, saved: "6nc_before", says: "the new login was ended", ends: true},
+		"and the account has the machine":          {at: token, sent: true, bound: joinedNode, saved: "6nc_tok", says: "Logged in as"},
+		"on its way, and not on 6net":              {at: token, sent: true, fresh: true, saved: "6nc_before", says: "the new login was ended", ends: true},
 		"on a machine that is not on 6net":         {at: token, answered: true, fresh: true, saved: "6nc_before", says: "the new login was ended", ends: true},
 		"on one that is not, with no login before": {at: token, answered: true, fresh: true, none: true, says: "the new login was ended", ends: true},
 	} {
@@ -353,7 +380,7 @@ func TestALoginCalledOffAfterItsApprovalLeavesALoginThatWorks(t *testing.T) {
 			defer callOff()
 			spy := &attachSpy{}
 			deps := loginDeps(t, spy, true)
-			deps.HTTPClient = &http.Client{Transport: callsOffAt{t, tc.at, tc.answered, callOff, new(atomic.Bool)}}
+			deps.HTTPClient = &http.Client{Transport: callsOffAt{t, tc.at, tc.answered, callOff, new(atomic.Bool), tc.sent}}
 			var out bytes.Buffer
 			code := runWithDeps(ctx, []string{"login", "--no-browser", "--yes", "--state-dir", dir, "--accounts-origin", a.URL}, strings.NewReader(""), &out, &out,
 				func(sixnet.Service) error { return nil }, deps)
@@ -415,7 +442,7 @@ func TestALoginCalledOffSaysWhatItDoesNotKnow(t *testing.T) {
 			ctx, callOff := context.WithCancel(t.Context())
 			defer callOff()
 			deps := loginDeps(t, &attachSpy{}, true)
-			at := callsOffAt{t, "/cli/v1/me", false, callOff, new(atomic.Bool)}
+			at := callsOffAt{t, "/cli/v1/me", false, callOff, new(atomic.Bool), false}
 			deps.HTTPClient = &http.Client{Transport: at}
 			if tc.mute {
 				deps.HTTPClient.Transport = mutePart{at}
@@ -431,6 +458,41 @@ func TestALoginCalledOffSaysWhatItDoesNotKnow(t *testing.T) {
 			}
 			if (a.ended != "") != tc.end {
 				t.Errorf("the new login was ended: %q", a.ended)
+			}
+		})
+	}
+}
+
+// unanswered calls a command off at its first poll, whose answer never comes.
+type unanswered struct{ callOff context.CancelFunc }
+
+func (u unanswered) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path != "/oauth/token" {
+		return http.DefaultTransport.RoundTrip(r)
+	}
+	u.callOff()
+	return nil, io.ErrUnexpectedEOF
+}
+
+// A poll that got no answer may have given a token, and ended the login saved here:
+// the command says so. One that was not sent gave none, and there is nothing to say.
+func TestALoginCalledOffSaysThatItsPollGotNoAnswer(t *testing.T) {
+	for name, sent := range map[string]bool{"sent": true, "not sent": false} {
+		t.Run(name, func(t *testing.T) {
+			a := newAccounts(t)
+			dir, _, _ := onSixnet(t)
+			ctx, callOff := context.WithCancel(t.Context())
+			defer callOff()
+			deps := loginDeps(t, &attachSpy{}, true)
+			deps.HTTPClient = &http.Client{Transport: unanswered{callOff}}
+			if !sent {
+				deps.Sleep = func(ctx context.Context, _ time.Duration) error { callOff(); return ctx.Err() }
+			}
+			var out bytes.Buffer
+			code := runWithDeps(ctx, []string{"login", "--no-browser", "--state-dir", dir, "--accounts-origin", a.URL}, strings.NewReader(""), &out, &out,
+				func(sixnet.Service) error { return nil }, deps)
+			if code == 0 || strings.Contains(out.String(), "run `6net login` again") != sent {
+				t.Errorf("exit %d, want it to say that it got no answer: %t: %s", code, sent, &out)
 			}
 		})
 	}
@@ -552,6 +614,9 @@ const (
 	// installAsks is the file that an install writes a line to, with the control
 	// server it was told to expect. Told of none it is refused, so that it asks.
 	installAsks = "SIXNET_TEST_INSTALL_ASKS"
+	// signalAtEnd is the number of a signal that comes once the command has ended
+	// and before the program has.
+	signalAtEnd = "SIXNET_TEST_SIGNAL_AT_END"
 )
 
 // TestTheProgramItself is main, for startProgram. By itself it is nothing.
@@ -581,8 +646,27 @@ func TestTheProgramItself(t *testing.T) {
 			return &supervise.UnconfirmedHeadError{StateDir: svc.Product.StateDir, NodeID: joinedNode, HeadURL: "https://head.example"}
 		}
 	}
+	if number, err := strconv.Atoi(os.Getenv(signalAtEnd)); err == nil {
+		exit = func(code int) {
+			if err := syscall.Kill(os.Getpid(), syscall.Signal(number)); err != nil {
+				code = 99
+			}
+			time.Sleep(100 * time.Millisecond)
+			os.Exit(code)
+		}
+	}
 	os.Args = append([]string{"6net"}, strings.Split(args, "\n")...)
 	main()
+}
+
+// startToldOfHangups starts a program that a hangup ends, unless it says otherwise.
+// A program ignores what the one that starts it ignores, and this one may: a
+// removal ignores a hangup from there on, and other tests here run one. A signal
+// that is waited for is not ignored.
+func startToldOfHangups(c *exec.Cmd) error {
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGHUP)
+	defer signal.Reset(syscall.SIGHUP)
+	return c.Start()
 }
 
 func startProgram(t *testing.T, under []string, set func(*exec.Cmd), args ...string) *program {
@@ -594,14 +678,7 @@ func startProgram(t *testing.T, under []string, set func(*exec.Cmd), args ...str
 	if set != nil {
 		set(p.Cmd)
 	}
-	// A program ignores what the one that starts it ignores, and this one may:
-	// a removal ignores a hangup from there on, and other tests here run one. A
-	// signal that is waited for is not ignored.
-	hangups := make(chan os.Signal, 1)
-	signal.Notify(hangups, syscall.SIGHUP)
-	err := p.Start()
-	signal.Reset(syscall.SIGHUP)
-	mustDo(t, err)
+	mustDo(t, startToldOfHangups(p.Cmd))
 	go func() { _ = p.Wait(); close(p.ended) }()
 	t.Cleanup(func() { _ = p.Process.Kill(); <-p.ended })
 	return p
@@ -683,6 +760,21 @@ func TestAHangupClosesADaemonThatNohupDidNotStart(t *testing.T) {
 				t.Errorf("exit %d, and it came to its end: %v: %s", code, there(mark+".closed"), p.says)
 			}
 		})
+	}
+}
+
+// A command that has ended gives the program its exit code, whichever signal that
+// calls a command off comes before the program is gone.
+func TestASignalAsACommandEndsLeavesItsExitCode(t *testing.T) {
+	for _, comes := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		for command, want := range map[string]int{"version": 0, "no-such-command": 2} {
+			t.Run(command+", "+comes.String(), func(t *testing.T) {
+				p := startProgram(t, nil, func(c *exec.Cmd) { c.Env = append(c.Env, signalAtEnd+"="+strconv.Itoa(int(comes))) }, command)
+				if code := p.ends(t); code != want {
+					t.Errorf("exit %d, want the command's own %d: %v: %s", code, want, p.ProcessState, p.says)
+				}
+			})
+		}
 	}
 }
 

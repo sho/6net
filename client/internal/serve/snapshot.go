@@ -35,14 +35,19 @@ import (
 // never mutated after, so the copy is a copy in every sense that matters here.
 //
 // It also holds since when the mothership has taken no heartbeat, which no
-// document decides and a new document must not forget.
+// document decides and a new document must not forget, and why this daemon takes no
+// enrolments, which is settled before it runs (Options.Enrollments).
 type lastDocument struct {
 	mu      sync.Mutex
 	half    state.Status
 	unheard time.Time
+
+	enrollments *state.EnrollmentsStatus
 }
 
-func newLastDocument() *lastDocument { return &lastDocument{half: nothingApplied()} }
+func newLastDocument(enrollments *state.EnrollmentsStatus) *lastDocument {
+	return &lastDocument{half: nothingApplied(), enrollments: enrollments}
+}
 
 func (l *lastDocument) set(half state.Status) {
 	l.mu.Lock()
@@ -55,6 +60,7 @@ func (l *lastDocument) get() state.Status {
 	defer l.mu.Unlock()
 	half := l.half
 	half.UnheardSince = l.unheard
+	half.Enrollments = l.enrollments
 	return half
 }
 

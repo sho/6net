@@ -75,6 +75,32 @@ const (
 	StoppedFilterLost = "ingress_filter_lost"
 )
 
+// EnrollmentsStatus is whether a daemon takes the enrollments that a command
+// here leaves for it, to add this device to another organization (Store.LockWatch).
+// It is written only while the daemon takes none, and for as long as it runs.
+//
+// That there is none does not say that the daemon takes them: it may be one from
+// before this was written, or one that has not written a status yet. Nor is it
+// about the enrollment a join or an install stages for a first start
+// (enrollment.json), which a daemon uses or refuses whatever this says.
+type EnrollmentsStatus struct {
+	Taken bool `json:"taken"`
+	// Reason is EnrollmentsLeftOver or EnrollmentsNotAnnounced. A reader takes
+	// one it does not know for a reason all the same.
+	Reason string `json:"reason"`
+}
+
+const (
+	// EnrollmentsLeftOver is a daemon that found an enrollment left from before
+	// its start (attach.json) and could not take it away. It would otherwise
+	// present one that was not left for it. Somebody removes the file and
+	// starts the daemon again.
+	EnrollmentsLeftOver = "left_over"
+	// EnrollmentsNotAnnounced is a daemon that could not take the lock that
+	// tells a command that it takes enrollments. Its log has the error.
+	EnrollmentsNotAnnounced = "not_announced"
+)
+
 // Status is what the daemon was doing the last time it said so: the document it
 // holds, the path it holds it over, and the instant it wrote that down.
 //
@@ -104,6 +130,10 @@ type Status struct {
 	// this file on every beat whether or not the beat lands, so WrittenAt
 	// alone reads the same on a node nothing can reach as on one that is well.
 	UnheardSince time.Time `json:"unheard_since,omitzero"`
+
+	// Enrollments is there while the daemon takes no enrollments, and nil
+	// otherwise (EnrollmentsStatus), under a last word (Stopped) too.
+	Enrollments *EnrollmentsStatus `json:"enrollments,omitempty"`
 
 	// Connector is the version of the connector that wrote this, so a reader
 	// of the file alone — Desk — can say which one is running.
@@ -378,10 +408,16 @@ func (s *Store) MarkRevoked(now time.Time, connector string) error {
 //
 // Without an identity it writes nothing, as MarkRevoked does not.
 func (s *Store) MarkNoPlace(now time.Time, connector string) error {
+	return s.MarkWaiting(now, connector, nil)
+}
+
+// MarkWaiting is MarkNoPlace for a daemon that says what it does with
+// enrollments as well (Status.Enrollments): nil where it takes them.
+func (s *Store) MarkWaiting(now time.Time, connector string, enrollments *EnrollmentsStatus) error {
 	if _, err := s.LoadNode(); IsNotEnrolled(err) {
 		return nil
 	}
-	marked := Status{Revision: NoRevision, State: StateNoPlace, WrittenAt: now, Connector: connector}
+	marked := Status{Revision: NoRevision, State: StateNoPlace, WrittenAt: now, Connector: connector, Enrollments: enrollments}
 	if last, err := s.LoadStatus(); err == nil {
 		marked.Revision, marked.Name = last.Revision, last.Name
 		marked.Had = last.had()
@@ -398,6 +434,8 @@ func (s *Store) MarkNoPlace(now time.Time, connector string) error {
 // connector that wrote it and no instant of a snapshot. Only a program that
 // holds the directory calls it (Exclusive): the file is then nobody else's to
 // be writing.
+//
+// Enrollments alone goes: it is said of a daemon that runs.
 //
 // A device that was revoked keeps the word it has: that says more, and the
 // daemon that wrote it has ended too. Without an identity it writes nothing,
@@ -416,18 +454,19 @@ func (s *Store) MarkStopped(connector string, word Stopped) error {
 		// An install kept it (UpdateAnew), and no daemon has written since.
 		marked.Update = update
 	}
-	marked.Stopped = &word
+	marked.Stopped, marked.Enrollments = &word, nil
 	return s.SaveStatus(marked)
 }
 
 // ClearStopped takes the last word out of the snapshot, for a daemon that is
-// starting, and changes nothing else in it: the file is again the snapshot
-// the daemon before it last wrote. Where the word was all there was, the
-// file goes with it, and where an install had kept where a release is told of,
-// that stays (UpdateAnew).
+// starting, and with it that the daemon before took no enrollments
+// (Status.Enrollments), which one that was killed leaves with no last word. It
+// changes nothing else: the file is again the snapshot that daemon last wrote.
+// Where the word was all there was, the file goes with it, and where an install
+// had kept where a release is told of, that stays (UpdateAnew).
 func (s *Store) ClearStopped() error {
 	last, err := s.LoadStatus()
-	if err != nil || last.Stopped == nil {
+	if err != nil || last.Stopped == nil && last.Enrollments == nil {
 		return nil
 	}
 	if last.WrittenAt.IsZero() && last.Update != nil {
@@ -439,7 +478,7 @@ func (s *Store) ClearStopped() error {
 		}
 		return nil
 	}
-	last.Stopped = nil
+	last.Stopped, last.Enrollments = nil, nil
 	return s.SaveStatus(last)
 }
 

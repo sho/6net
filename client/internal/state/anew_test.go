@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -251,6 +252,67 @@ func TestAnInstallsStatusFileIsNoDaemonsWord(t *testing.T) {
 		t.Fatal(err)
 	}
 	kept("with that taken back")
+}
+
+// What a daemon says of enrollments is the same on a status file that an install
+// wrote as where there is none: an install writes nothing of them, a start and a last
+// word add nothing, and a daemon that waits for a place says it until its last word.
+func TestAnInstallsStatusFileSaysNothingOfEnrollments(t *testing.T) {
+	const address = "https://releases.example/manifest.json"
+	now := time.Date(2026, 9, 6, 11, 0, 0, 0, time.UTC)
+	none := &EnrollmentsStatus{Reason: EnrollmentsLeftOver}
+
+	s, dir := opened(t)
+	installed, fresh := &Store{Dir: dir.Name()}, &Store{Dir: t.TempDir()}
+	node := Node{NodeID: "node-1", NodeCredential: "cred"}
+	// Over what a daemon that took none had written.
+	if err := errors.Join(
+		installed.SaveNode(node), fresh.SaveNode(node),
+		installed.SaveStatus(Status{WrittenAt: now, Revision: 7, Enrollments: none}),
+		s.UpdateAnew(UpdateStatus{ManifestURL: address}),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	start := func(s *Store) error { return s.ClearStopped() }
+	lastWord := func(s *Store) error { return s.MarkStopped("0.3.5", Stopped{At: now, Reason: StoppedAsked}) }
+	for _, step := range []struct {
+		what      string
+		do        func(*Store) error
+		says      bool
+		addressed bool
+	}{
+		{"a start", start, false, true},
+		{"a last word with nothing before it", lastWord, false, true},
+		{"the start after it", start, false, true},
+		{"waiting for a place", func(s *Store) error { return s.MarkWaiting(now, "0.3.5", none) }, true, false},
+		{"the last word after it", lastWord, false, false},
+	} {
+		if err := errors.Join(step.do(installed), step.do(fresh)); err != nil {
+			t.Fatalf("%s: %v", step.what, err)
+		}
+		got, gotErr := installed.LoadStatus()
+		want, wantErr := fresh.LoadStatus()
+		if errors.Is(gotErr, ErrNoStatus) != errors.Is(wantErr, ErrNoStatus) {
+			t.Errorf("%s: %v after an install, and %v with no file", step.what, gotErr, wantErr)
+		}
+		if said := got.Enrollments != nil; said != step.says {
+			t.Errorf("%s: enrollments are %+v", step.what, got.Enrollments)
+		}
+		// And in the file, which a program may read for itself.
+		file, err := os.ReadFile(filepath.Join(installed.Dir, statusFile))
+		if err != nil || bytes.Contains(file, []byte(`"enrollments"`)) != step.says {
+			t.Errorf("%s: the file is %s, %v", step.what, file, err)
+		}
+		// The address is the one thing the install kept.
+		update, err := installed.LoadUpdate()
+		if addressed := err == nil && update != nil && update.ManifestURL == address; addressed != step.addressed {
+			t.Errorf("%s: a release is told of at %+v, %v", step.what, update, err)
+		}
+		if got.Update = nil; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %+v after an install, and %+v with no file", step.what, got, want)
+		}
+	}
 }
 
 // An install removes the client's own names and no other, and no more than what is

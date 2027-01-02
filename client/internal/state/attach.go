@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -354,6 +355,15 @@ func (s *Store) WithdrawAttach() (bool, error) {
 		return false, fmt.Errorf("withdrawing the enrolment: %w", err)
 	}
 	return true, nil
+}
+
+// AttachWaiting reports whether a handoff is there to be taken. It takes nothing.
+func (s *Store) AttachWaiting() (bool, error) {
+	names, err := s.names()
+	if err != nil {
+		return false, fmt.Errorf("looking for an enrolment left for the daemon: %w", err)
+	}
+	return slices.Contains(names, attachFile), nil
 }
 
 // TakeAttach is the daemon's: it takes the waiting handoff, if there is one,

@@ -88,11 +88,16 @@ State defaults to /var/lib/6net. Override with SIXNET_STATE_DIR.
 Accounts origin defaults to https://login.6net.io. Override with SIXNET_ACCOUNTS_ORIGIN.
 `
 
+// exit is how the program ends, in a variable so a test can have a signal come
+// between a command's end and its own.
+var exit = os.Exit
+
+// main ends with the code of the command it ran. The signals that call a command
+// off stay taken until the process is gone, so one that comes as a command ends,
+// as the hangup of a terminal that it saw close, does not end it in its place.
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), callsOff(os.Args[1:])...)
-	code := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
-	stop()
-	os.Exit(code)
+	ctx, _ := signal.NotifyContext(context.Background(), callsOff(os.Args[1:])...)
+	exit(run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
 // callsOff is what calls a command off: Ctrl-C, a SIGTERM, and the hangup its

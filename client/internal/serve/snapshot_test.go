@@ -353,7 +353,7 @@ func TestNamedOrganizationsSkipsAGrantWithNoLabel(t *testing.T) {
 // on a node nothing can reach as on one that is well.
 func TestRecordWritesDownSinceWhenNoHeartbeatWasTaken(t *testing.T) {
 	store := &state.Store{Dir: t.TempDir()}
-	documents := newLastDocument()
+	documents := newLastDocument(nil)
 	documents.set(fromDocument(applied()))
 
 	first := time.Date(2026, 11, 21, 9, 55, 0, 0, time.UTC)
@@ -386,7 +386,7 @@ func TestRecordWritesDownSinceWhenNoHeartbeatWasTaken(t *testing.T) {
 
 // A new document must not forget that the heartbeats are failing.
 func TestANewDocumentKeepsSinceWhenNoHeartbeatWasTaken(t *testing.T) {
-	documents := newLastDocument()
+	documents := newLastDocument(nil)
 	since := time.Date(2026, 11, 21, 9, 55, 0, 0, time.UTC)
 	documents.beaten(errors.New("refused"), since)
 	documents.set(fromDocument(applied()))

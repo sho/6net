@@ -17,6 +17,12 @@ import (
 
 var update = flag.Bool("update", false, "rewrite the golden files from what Render produces")
 
+// leftOver is a snapshot of a daemon that an old enrollment is in the way of.
+func leftOver(s Snapshot) Snapshot {
+	s.Enrollments = &state.EnrollmentsStatus{Reason: state.EnrollmentsLeftOver}
+	return s
+}
+
 // The four blocks a person reads. They are byte-exact on purpose: this is the
 // one surface of the connector whose whole job is to be read, and a column that
 // silently stops lining up is a regression nothing else would catch.
@@ -45,6 +51,8 @@ func TestRenderGoldens(t *testing.T) {
 		{"no_place", noPlace()},
 		{"no_place_sign_in_expired", noPlaceSignInExpired()},
 		{"no_place_stale", noPlaceStale()},
+		{"enrollments_left_over", leftOver(onInterface())},
+		{"no_place_enrollments_left_over", leftOver(noPlace())},
 		{"stopped_asked", stoppedAsked()},
 		{"stopped_failed", stoppedFailed()},
 		{"stopped_no_snapshot", stoppedNoSnapshot()},

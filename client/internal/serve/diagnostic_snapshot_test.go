@@ -23,7 +23,7 @@ func TestSnapshotWritersSavePrivatePeers(t *testing.T) {
 		t.Run(writer, func(t *testing.T) {
 			store := &state.Store{Dir: t.TempDir()}
 			a := Attendance{Store: store, Session: Session{Node: node}}
-			documents := newLastDocument()
+			documents := newLastDocument(nil)
 			documents.set(fromDocument(applied()))
 			advertised := &advertisement{}
 			if writer == "heartbeat" {
