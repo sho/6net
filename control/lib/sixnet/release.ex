@@ -5,6 +5,7 @@ defmodule Sixnet.Release do
   """
   alias Sixnet.Import.Gentility
   alias Sixnet.Overlay.CARotation
+  alias Sixnet.Overlay.ComputerRunners
   alias Sixnet.Overlay.ConfigFloor
   alias Sixnet.Overlay.DerpConvergence
   alias Sixnet.Overlay.GatewayBootstrap
@@ -289,7 +290,11 @@ defmodule Sixnet.Release do
       "#{hd(networks).id} (#{hd(networks).slug}) among them."
   end
 
-  defp kept_node(:was_gateway), do: "it was the gateway before, and a move came from it."
+  defp kept_node(:was_gateway),
+    do:
+      "it was the gateway before, and a move came from it. gateway_move_end/2 ends such a " <>
+        "node, once another is the gateway."
+
   defp kept_node(reason), do: refusal(reason)
 
   @doc """
@@ -421,7 +426,8 @@ defmodule Sixnet.Release do
   those, and once the node is revoked it changes nothing and says so.
 
   It refuses the installation's gateway, a node that is the gateway of any
-  network still, each of which it names, and a node that never was a gateway.
+  network still, each of which it names, a node that never was a gateway, and
+  any node while the installation has no gateway.
   """
   def gateway_move_end(node_id, opts \\ []) when is_binary(node_id) do
     case with_services(fn -> GatewayMove.finish(node_id, opts) end) do
@@ -432,7 +438,9 @@ defmodule Sixnet.Release do
               "would end the place of node #{node.id} (#{node.name}, head node " <>
                 "#{node.head_node_id}, joined #{DateTime.to_iso8601(node.inserted_at)}) in " <>
                 places_ended(ended) <> ", and revoke it:"
-            ] ++ Enum.map(ended.networks, &place_line/1) ++ ["Nothing was changed."],
+            ] ++
+              Enum.map(ended.networks, &place_line/1) ++
+              runner_lines(node) ++ ["Nothing was changed."],
             "\n"
           )
         )
@@ -451,6 +459,12 @@ defmodule Sixnet.Release do
 
       {:ok, {:already_revoked, node}} ->
         IO.puts("node #{node.id} (#{node.name}) is revoked already. Nothing was changed.")
+
+      {:error, {:part_way, error, ended}} when is_exception(error) ->
+        raise "The database failed while node #{node_id} was being ended. Its place was ended " <>
+                "in #{places_ended(ended)}, which stays so, and then this stopped. Run it " <>
+                "again: it ends what is left, or says that the node is revoked. " <>
+                "The error: " <> Exception.message(error)
 
       {:error, {:part_way, reason, ended}} ->
         raise "Node #{node_id} was not revoked. Its place was ended in " <>
@@ -483,7 +497,25 @@ defmodule Sixnet.Release do
       "it never was a gateway, so no move came from it. gateway_move_discard/1 ends a node " <>
         "that joined for a move and is not the one you started."
 
+  defp not_over(:no_gateway),
+    do:
+      "the installation has no gateway. A move is ended only once another node is the " <>
+        "installation's gateway: gateway_move_begin/1 names the one that joined for it, and " <>
+        "says so where none has."
+
+  defp not_over(:placement_busy),
+    do:
+      "another placement of the gateway held the lock of the network this had come to for " <>
+        "five seconds. Run it again."
+
   defp not_over(reason), do: kept_node(reason)
+
+  # What goes with the node and is no network's place.
+  defp runner_lines(node) do
+    for %{id: id, node_id: host} <- ComputerRunners.runners(), host == node.id do
+      "It is the host of the computer runner #{id} too, whose door ends with it."
+    end
+  end
 
   defp place_line(network), do: "  network #{network.id} (#{network.slug})"
 

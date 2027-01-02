@@ -25,6 +25,7 @@ defmodule SixnetWeb.GatewayMoveTest do
   alias Sixnet.Actor
   alias Sixnet.Overlay
   alias Sixnet.Overlay.Change
+  alias Sixnet.Overlay.ComputerRunners
   alias Sixnet.Overlay.Enrollment
   alias Sixnet.Overlay.GatewayBootstrap
   alias Sixnet.Overlay.GatewayMove
@@ -696,7 +697,7 @@ defmodule SixnetWeb.GatewayMoveTest do
       out_of(one)
       refused.(old, "it is the gateway of 1 network(s), #{two} (")
       out_of(two)
-      refused.(old, "it was the gateway before, and a move came from it")
+      refused.(old, "it was the gateway before, and a move came from it. gateway_move_end/2")
 
       # A device the gateway was never on is a tenant's still.
       assert {201, _material} = enrol(credential, one)
@@ -1425,40 +1426,122 @@ defmodule SixnetWeb.GatewayMoveTest do
       assert Enum.all?(whole.told, &({:node_events, "revoked"} in &1))
     end
 
-    # The database refusing what is asked stands for whatever ends a run.
-    test "stopped after some places leaves the others, and the next run ends those",
+    # The database refusing what is asked in the second network, once, stands for
+    # whatever ends a run. The network after it would not be refused.
+    test "stops at the first place that fails, and the next run ends the others",
          %{old: old} = context do
       {_new, [first, second, third]} = begun!(context)
       out_of(:all)
       run_jobs()
 
-      stop = fn _query ->
-        if Process.get(:stopped) != true and Repo.in_transaction?() and not placed?(old, second) do
-          Process.put(:stopped, true)
-          {:error, %Postgrex.Error{}} = Repo.query("SELECT 1/0")
-        end
-      end
-
-      stepped(fn -> assert_raise Postgrex.Error, fn -> finish(old) end end, stop)
-      assert Process.get(:stopped)
-
       platform = Network.platform_id()
 
-      places = fn ->
-        for network <- [first, second, third, platform], do: placed?(old, network)
+      # Once the place in `network` is ended, and before that is committed.
+      stopped = fn network ->
+        fails = fn _query ->
+          if Process.get(:failed) != network and Repo.in_transaction?() and
+               not placed?(old, network) do
+            Process.put(:failed, network)
+            {:error, %Postgrex.Error{}} = Repo.query("SELECT 1/0")
+          end
+        end
+
+        {"", said} = stepped(fn -> failed(fn -> Release.gateway_move_end(old) end) end, fails)
+        assert said =~ "The database failed while node #{old} was being ended. "
+        assert said =~ "The error: ERROR "
+        assert Repo.get!(Node, old).status == :active
+
+        places = for place <- [first, second, third, platform], do: placed?(old, place)
+        {said, places}
       end
 
-      assert places.() == [false, true, true, true]
-      assert Repo.get!(Node, old).status == :active
+      {said, places} = stopped.(second)
+      assert said =~ "Its place was ended in 1 network(s), which stays so"
+      assert places == [false, true, true, true]
 
       assert finish(old, dry_run: true) =~
                "in 3 network(s), beside 1 where it had ended before, and revoke it:"
 
-      assert finish(old) =~
-               "in 3 network(s), beside 1 where it had ended before, and revoked it."
+      # The same inside the last step.
+      {said, places} = stopped.(platform)
+      assert said =~ "in 2 network(s), beside 1 where it had ended before, which stays so"
+      assert places == [false, false, false, true]
 
-      assert places.() == [false, false, false, false]
+      assert finish(old) =~
+               "in 1 network(s), beside 3 where it had ended before, and revoked it."
+
+      refute placed?(old, platform)
       assert Repo.get!(Node, old).status == :revoked
+    end
+
+    test "is refused while the installation has no gateway, which a revocation would not " <>
+           "give back",
+         %{path: path, old: old, one: one, two: two} do
+      platform = Network.platform_id()
+
+      refused = fn node ->
+        for opts <- [[], [dry_run: true]] do
+          before = everything()
+          {"", said} = failed(fn -> Release.gateway_move_end(node, opts) end)
+          assert said =~ "Node #{node} was not revoked, and nothing was changed: "
+          assert said =~ "the installation has no gateway."
+          assert everything() == before
+        end
+      end
+
+      # A new node that is named, and the old one that serves still.
+      new = joined!(path)
+      begin()
+      :ok = remove!(platform, new)
+      refused.(new)
+      refused.(old)
+
+      # The only gateway, whose listeners are all removed.
+      for network <- [one, two], do: :ok = remove!(network, old)
+      refused.(old)
+      stands!(new, platform)
+      assert finish(old) =~ "and revoked it. The move is over."
+    end
+
+    for {inside, places} <- [{"a place", 1}, {"the last step", 3}] do
+      test "stops in #{inside} when the installation's gateway is gone by then",
+           %{old: old} = context do
+        {new, networks} = begun!(context)
+        out_of(:all)
+        run_jobs()
+        platform = Network.platform_id()
+        last? = unquote(inside) == "the last step"
+        from = if last?, do: platform, else: Enum.at(networks, 1)
+
+        gone = fn
+          %{query: "SELECT pg_try_advisory_xact_lock" <> _rest, params: [_class, ^from]} ->
+            :ok = remove!(platform, new)
+
+          _query ->
+            :ok
+        end
+
+        {"", said} = stepped(fn -> failed(fn -> Release.gateway_move_end(old) end) end, gone)
+        assert said =~ "Its place was ended in #{unquote(places)} network(s), which stays so"
+        assert said =~ "the installation has no gateway."
+        assert Repo.get!(Node, old).status == :active
+        assert Enum.count(networks, &placed?(old, &1)) == 3 - unquote(places)
+        assert placed?(old, platform)
+      end
+    end
+
+    test "names the computer runner whose door goes with the node, before it goes",
+         %{old: old} = context do
+      previous = Application.get_env(:sixnet, ComputerRunners)
+      on_exit(fn -> Application.put_env(:sixnet, ComputerRunners, previous) end)
+      {new, _networks} = begun!(context)
+      out_of(:all)
+      listed = Jason.encode!([%{id: "here", node_id: old}, %{id: "elsewhere", node_id: new}])
+      Application.put_env(:sixnet, ComputerRunners, runners: listed)
+
+      would = finish(old, dry_run: true)
+      assert would =~ "It is the host of the computer runner here too, whose door ends with it."
+      refute would =~ "elsewhere"
     end
 
     test "stops at a node that is made a gateway part way, and says what it ended",

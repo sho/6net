@@ -16,8 +16,8 @@ defmodule Sixnet.Overlay.GatewayMove do
        listener there, revokes the ways the old node had to services there as
        the gateway, and places the new node, which is given them. The old
        node keeps its place there, with its address;
-    4. `finish/2` ends the old node's places, once it is the gateway nowhere,
-       and revokes it. The move is over.
+    4. `finish/2` ends the old node's places, once it is the gateway nowhere
+       and another node is the installation's, and revokes it. The move is over.
 
   In each network, the platform's own among them, the removal, the
   revocations and the placement are one transaction. So no network is committed without a
@@ -244,8 +244,9 @@ defmodule Sixnet.Overlay.GatewayMove do
 
   @doc """
   Ends a move: the node the gateway was moved from leaves every network and is
-  revoked, once it is the gateway of none. The revocation is final, and the
-  node's addresses are not given out again. It needs nothing of the node's own,
+  revoked, once it is the gateway of none and another node is the installation's
+  gateway. The revocation is final, and the node's addresses are not given out
+  again. It needs nothing of the node's own,
   so it is the way where its state directory is lost.
 
   The node's place in each network but the platform's own is ended first, each
@@ -265,12 +266,14 @@ defmodule Sixnet.Overlay.GatewayMove do
       these networks, which `out_of/2` has not moved.
     * `{:error, :never_gateway}`: it has had the listener nowhere, so no move
       came from it. `discard/1` ends one that joined for a move.
+    * `{:error, :no_gateway}`: the installation has no gateway. A listener that
+      was removed can be put back, and a node that was revoked cannot.
     * `{:error, {:part_way, reason, ended}}`: it stopped for `reason`, any of
-      these or another, and `ended` are the places it had ended by then.
+      these or another, and `ended` are the places it had ended by then. A
+      `reason` the database raised is its exception, and is always told so.
 
-  That the node is the gateway nowhere is asked before the first place, under
-  the locks of each place that is ended, and under `discard/1`'s for the
-  revocation.
+  All of it is asked before the first place, under the locks of each place that
+  is ended, and under `discard/1`'s for the revocation.
   """
   @spec finish(Ecto.UUID.t(), dry_run: boolean()) ::
           {:ok,
@@ -281,6 +284,7 @@ defmodule Sixnet.Overlay.GatewayMove do
              | :gateway
              | {:gateway_of, [Network.t()]}
              | :never_gateway
+             | :no_gateway
              | {:part_way, term(), ended()}
              | term()}
   def finish(node_id, opts \\ []) when is_binary(node_id) do
@@ -306,7 +310,8 @@ defmodule Sixnet.Overlay.GatewayMove do
     told = fn networks -> %{networks: networks, before: before} end
 
     with nil <- stopped,
-         {:ok, {done, revoked}} <- revoke(node, @finished, &finishable/1) do
+         {:ok, {done, revoked}} <-
+           answered(fn -> revoke(node, @finished, &finishable/1) end) do
       cond do
         done == :revoked ->
           {:ok, {:revoked, revoked, told.(Enum.sort_by(networks(last) ++ ended, & &1.id))}}
@@ -318,9 +323,16 @@ defmodule Sixnet.Overlay.GatewayMove do
           {:ok, {:already_revoked, revoked, told.(ended)}}
       end
     else
-      {:error, reason} when ended == [] -> {:error, reason}
+      {:error, reason} when ended == [] and not is_exception(reason) -> {:error, reason}
       {:error, reason} -> {:error, {:part_way, reason, told.(ended)}}
     end
+  end
+
+  # What the database raised, as an error, so that a run says what it had ended.
+  defp answered(step) do
+    step.()
+  rescue
+    error in [Postgrex.Error, DBConnection.ConnectionError] -> {:error, error}
   end
 
   # The networks whose place this ended, and the error it stopped at or nil. A
@@ -328,7 +340,7 @@ defmodule Sixnet.Overlay.GatewayMove do
   defp end_each(node, places) do
     {ended, stopped} =
       Enum.reduce_while(places, {[], nil}, fn {place, network}, {ended, nil} ->
-        case end_place(node, place) do
+        case answered(fn -> end_place(node, place) end) do
           {:ok, :ended} -> {:cont, {[network | ended], nil}}
           {:ok, :gone} -> {:cont, {ended, nil}}
           {:error, reason} -> {:halt, {ended, {:error, reason}}}
@@ -342,7 +354,7 @@ defmodule Sixnet.Overlay.GatewayMove do
   defp end_place(%Node{id: node_id} = node, %NodeGrant{id: id, organization_id: network_id}) do
     together(network_id, fn ->
       with %NodeGrant{status: :active} = place <- Repo.get!(NodeGrant, id),
-           :ok <- if(gateway_anywhere?(node), do: finishable(node), else: :ok),
+           :ok <- if(may_be_refused?(node), do: finishable(node), else: :ok),
            {:ok, _ended} <-
              Grants.deactivate(
                actor(network_id),
@@ -358,16 +370,25 @@ defmodule Sixnet.Overlay.GatewayMove do
     end)
   end
 
-  defp gateway_anywhere?(%Node{id: id}),
-    do: Repo.exists?(from(service in standing(), where: service.node_id == ^id))
+  # `finishable/1` reads every network the node was the gateway of, which is too
+  # much to ask again at each of them. This asks no more than whether it would
+  # refuse now.
+  defp may_be_refused?(%Node{id: id}) do
+    is_nil(Overlay.platform_gateway_node()) or
+      Repo.exists?(from(service in standing(), where: service.node_id == ^id))
+  end
 
+  # That the installation's gateway is this node is `listened/1`'s to say.
   defp finishable(%Node{} = node) do
     case listened(node) do
-      :was_gateway -> :ok
       :never -> {:error, :never_gateway}
-      {:error, reason} -> {:error, reason}
+      {:error, :gateway} -> {:error, :gateway}
+      heard -> if Overlay.platform_gateway_node(), do: over(heard), else: {:error, :no_gateway}
     end
   end
+
+  defp over(:was_gateway), do: :ok
+  defp over({:error, reason}), do: {:error, reason}
 
   # The node's places that stand, each with its network.
   defp places(%Node{id: id}) do

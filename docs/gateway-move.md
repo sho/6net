@@ -215,8 +215,14 @@ The id is the one steps 2 and 4 print for the old node. The dry run names the
 node, when it joined, and each network its place would end in. The command
 needs nothing of the old gateway's host, so it is the same where that
 gateway's state directory is lost. It refuses the installation's gateway, a
-node that is the gateway of any network still, each of which it names, and a
-node that never was a gateway.
+node that is the gateway of any network still, each of which it names, a node
+that never was a gateway, and any node while the installation has no gateway: a
+listener that was removed can be put back, and a node that was revoked cannot.
+A move is ended only once another node is the installation's gateway.
+
+Where the node is also the host of a computer runner that `COMPUTER_RUNNERS`
+names, the runner's door ends with it, and the dry run says so. Give the runner
+another host first.
 
 It ends the node's place in one network after another, and then revokes the
 node. Stopped part way, it leaves the node active with the places that are
@@ -275,7 +281,13 @@ removed before, by somebody's act, and a placement does not put it back. The
 old node's listener is left, since removing it would leave the network with
 no gateway.
 
-**The command is stopped part way.** Each network is either moved or as it
+**`gateway_move_end/2` ends with an error.** It says in how many networks the
+node's place had ended by then, which stays so, and why it stopped. Another
+placement in a network that held the lock for five seconds, and an error of the
+database's, are put right by running it again. It stops at the first network it
+is refused in, and the next run goes on from there.
+
+**`gateway_move_out_of/2` is stopped part way.** Each network is either moved or as it
 was. Run it again: it moves the ones that are left.
 
 ## Going back
