@@ -188,6 +188,8 @@ defmodule SixnetWeb.Api.GatewayCertificateTest do
   # network that was reopened, and a network made since the last certificate.
   # The request is the gateway's own: its map's addresses in the map's order,
   # in this body and with these headers.
+  # `client/v0.3.3`, `65674b6`, `10e505477fe3` and `47ab7b3f` all build it so, and
+  # from the same list, by their source.
   test "names every address a gateway asks for while its map is current", ctx do
     end_place!(ctx.two, ctx.gateway.id)
     place_again!(ctx, ctx.two)
