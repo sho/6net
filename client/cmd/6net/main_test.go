@@ -17,6 +17,7 @@ import (
 
 	"github.com/sho/6net/client/internal/exitcodes"
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/sysenv"
 	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
 	"github.com/sho/6net/client/sixnet"
 )
@@ -249,7 +250,7 @@ func TestADaemonInInterfaceModeRunsInAnEnvironmentOfItsOwn(t *testing.T) {
 	}
 	system := []string{
 		"HTTPS_PROXY=http://proxy.example:3128", "LC_ALL=C", "OVERLAY_LEAVE_WITHDRAWN_OPEN=0",
-		"PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin", "SIXNET_NET_DEBUG=0", "SIXNET_REQUIRE_INGRESS_FILTER=0",
+		"PATH=" + strings.Join(sysenv.Dirs, ":"), "SIXNET_NET_DEBUG=0", "SIXNET_REQUIRE_INGRESS_FILTER=0",
 	}
 	const named = `Not kept: ["IPTABLES_ANY" "OVERLAY_OTHER" "SIXNET_OTHER" "TS_DEBUG_USE_IP_COMMAND"]`
 	putBackTheEnvironment(t)

@@ -124,9 +124,8 @@ var (
 )
 
 // UseSystemPath makes the process's PATH the system's own directories: /usr/bin,
-// /bin, /usr/sbin, /sbin, and /run/current-system/sw/bin, which is where NixOS
-// has its commands. On Linux only root can put a program in any of them, and on
-// macOS in any of the first four, which is where the system's own are there.
+// /bin, /usr/sbin and /sbin, and on Linux /run/current-system/sw/bin, which is
+// where NixOS has its commands. Only root can put a program in any of them.
 //
 // In interface mode the node runs the system's commands as root, and finds them
 // through the process's PATH. So a program whose Client has Interface set, or

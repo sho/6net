@@ -8,8 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/sho/6net/client/internal/sysenv"
 )
 
 // system is a supervisor that is asked only by absolute path. It hands each
@@ -231,9 +234,7 @@ func TestToolIsAnAbsolutePathInASystemDirectory(t *testing.T) {
 		if !filepath.IsAbs(path) || filepath.Base(path) != name {
 			t.Errorf("tool(%q) = %q", name, path)
 		}
-		switch filepath.Dir(path) {
-		case "/usr/bin", "/bin", "/usr/sbin", "/sbin", "/run/current-system/sw/bin":
-		default:
+		if !slices.Contains(sysenv.Dirs, filepath.Dir(path)) {
 			t.Errorf("tool(%q) = %q, outside the system's directories", name, path)
 		}
 	}

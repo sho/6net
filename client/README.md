@@ -362,19 +362,19 @@ way: what they ask the supervisor decides what is stopped and removed, and a
 program of that name in a directory earlier in `PATH` is never the one asked.
 A command that is in none of those directories is an error that names them.
 
-There is a fifth directory, looked in last: `/run/current-system/sw/bin`,
-which is where NixOS has these commands and has no `/usr/bin` to speak of.
-On Linux it is one only root can put a program in, as the other four are:
+On Linux there is a fifth directory, looked in last:
+`/run/current-system/sw/bin`, which is where NixOS has these commands and has
+no `/usr/bin` to speak of. Only root can put a program in it, as in the others:
 `/run/current-system` is a link the system's activation makes as root, in
 `/run`, where nobody else can write, and it leads into `/nix/store`, which
 is mounted read-only and written only by the Nix daemon. On any other Linux
 the path is not there, and only root could make it. This has been reasoned
-and not run: no command here has been run on NixOS. On macOS the system's own
-commands are in the first four.
+and not run: no command here has been run on NixOS. On macOS there are the
+four, which have all of the system's own commands.
 
 `systemctl`, `busctl` and `launchctl`, and whatever else `install` runs, are
 given an environment of the client's own and nothing of the one the command
-was started in: `PATH` is those five directories and `LC_ALL` is `C`. So no
+was started in: `PATH` is those directories and `LC_ALL` is `C`. So no
 `DBUS_SYSTEM_BUS_ADDRESS` and no `SYSTEMD_*` variable in root's shell reaches
 them, and neither can be had to ask another manager than the machine's. (The
 updater's two questions of the package manager, `dpkg-query` and `rpm`, are
@@ -1274,14 +1274,14 @@ environment root may not have chosen (`sudo -E`, a sudo with no
 So none of them runs the cleanup itself. Each starts `cleanup --interface`
 as a process of its own, with an environment of two variables and nothing of
 the caller's: `PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin`
-and `LC_ALL=C`. `cleanup --interface` run by hand makes its own environment
-that one before it looks for anything. The daemon does not come through
-this: at its start it runs the same restoring itself, and its stop is the
-engine closing.
+(without the last on macOS) and `LC_ALL=C`. `cleanup --interface` run by hand
+makes its own environment that one before it looks for anything. The daemon
+does not come through this: at its start it runs the same restoring itself,
+and its stop is the engine closing.
 
 In interface mode `6net serve`, `6net daemon` and a `6net join` that goes on to
 run settle their own environment before the node starts, whatever the supervisor
-or a shell gave them. `PATH` is those same five directories, and every command
+or a shell gave them. `PATH` is those same directories, and every command
 they run is found there. `LC_ALL` is `C`. Of the rest they keep these. The
 commands are given no others but two the daemon sets itself:
 `TS_NO_LOGS_NO_SUPPORT`, which keeps the engine's logs on the machine, and, until
