@@ -18,7 +18,9 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
+	"slices"
 
 	"github.com/sho/6net/client/internal/origin"
 	"github.com/sho/6net/client/internal/state"
@@ -100,6 +102,10 @@ func (d *Document) AdoptGrants(node *tsnode.Node) ([]tsnode.Grant, error) {
 // and a document that names none leaves the ones it has
 // (state.Store.RecordGateway).
 //
+// A document that names one of this node's own addresses as its gateway is refused
+// (tsnode.ErrOwnAddress): the gateway is another machine. A gateway's own document
+// may name the gateway itself, and it is not adopted here.
+//
 // Every node that reaches 6net through a gateway adopts the whole of it:
 // `join`, `egress`, `proxy`, `serve` and an embedded node. `proxy` once took
 // only the grants, and so came back from a restart with the roots it had
@@ -120,8 +126,12 @@ func (d *Document) Adopt(node *tsnode.Node, store *state.Store) error {
 	if err != nil {
 		return err
 	}
-	if _, err := tsnode.SourceFor(grants, netip.MustParseAddr(d.Gateway.Address)); err != nil {
+	gateway := netip.MustParseAddr(d.Gateway.Address)
+	if _, err := tsnode.SourceFor(grants, gateway); err != nil {
 		return err
+	}
+	if slices.ContainsFunc(grants, func(g tsnode.Grant) bool { return g.Address == gateway }) {
+		return fmt.Errorf("config: the gateway of this document, %s: %w", gateway, tsnode.ErrOwnAddress)
 	}
 	if d.Origin != "" {
 		origin, err := origin.Normalize(d.Origin)

@@ -108,6 +108,9 @@ type Node struct {
 	// nil until one of the two is first wanted (dialsLocked).
 	dials    context.Context
 	endDials context.CancelFunc
+	// asked is the question to the engine that DialGateway waits for, and nil while
+	// there is none (askSelf).
+	asked *selfAsk
 }
 
 // New wraps a started tsnet.Server, asserting the netstack escape hatch is
@@ -512,7 +515,18 @@ func (n *Node) DialInOrg(ctx context.Context, dst netip.AddrPort) (net.Conn, err
 // place yet, has no rule for its gateway either; closing the channel then
 // would leave it to find out by a timeout. Nothing is given away by keeping
 // it: what the node may ask of the gateway is decided at the gateway.
+//
+// A node's gateway is another machine, so one of this node's own addresses is
+// refused (ErrOwnAddress). That is asked of the grants, and then of the engine,
+// which is given ownWait to answer. One that does not is no reason to refuse: this
+// is the connection that a node whose grants are wrong learns the right ones by.
 func (n *Node) DialGateway(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+	if n.surelyHolds(ctx, dst.Addr()) {
+		return nil, fmt.Errorf("tsnode: dial the gateway at %s: %w, and a node's gateway is another machine. "+
+			"If this goes on, correct the gateway's address that this node was given, or "+
+			"enroll this node again", dst, ErrOwnAddress)
+	}
+
 	n.mu.Lock()
 	grants := n.grants
 	n.mu.Unlock()
@@ -525,7 +539,85 @@ func (n *Node) DialGateway(ctx context.Context, dst netip.AddrPort) (net.Conn, e
 	return n.dialBound(ctx, src.Address, dst)
 }
 
-// ErrOwnAddress is DialPeer's refusal of one of this node's own addresses.
+// ownWait is how long DialGateway waits for the engine to say whether an address is
+// the node's own.
+const ownWait = 2 * time.Second
+
+// surelyHolds is Holds with a yes alone for a yes, and no more than ownWait for the
+// engine's answer. The engine is asked beside the caller, because in interface mode
+// its status waits for a lock that it holds while it sets routes and firewall rules,
+// whatever becomes of the context. Close ends the wait as it ends a dial, and the
+// engine of a closed node is not asked.
+func (n *Node) surelyHolds(ctx context.Context, addr netip.Addr) bool {
+	addr = addr.WithZone("").Unmap()
+	if n.granted(addr) == nil {
+		return true
+	}
+	n.mu.Lock()
+	dials := n.dialsLocked()
+	n.mu.Unlock()
+	if dials.Err() != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, ownWait)
+	defer cancel()
+	for {
+		asked, mine := n.askSelf()
+		select {
+		case <-asked.done:
+		case <-ctx.Done():
+			return false
+		case <-dials.Done():
+			return false
+		}
+		if asked.err == nil {
+			return holds(asked.status, addr)
+		}
+		// One that another caller began had less time than this one has: it is asked
+		// again.
+		if mine {
+			return false
+		}
+	}
+}
+
+// selfAsk is a question to the engine for its status. The other two are set once
+// done is closed.
+type selfAsk struct {
+	done   chan struct{}
+	status *ipnstate.Status
+	err    error
+}
+
+// askSelf asks the engine for its status, or gives the question that is not answered
+// yet: however many wait, a node has one. It is no caller's own, so that none that
+// gives up takes it from the others. mine is whether this call began it.
+//
+// In interface mode that is one for as long as the engine is stuck. In userspace
+// mode the question ends after ownWait and the next dial asks another, while the
+// engine's side of the first (the LocalAPI's handler) stays until it is stuck no more.
+func (n *Node) askSelf() (asked *selfAsk, mine bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.asked != nil {
+		return n.asked, false
+	}
+	asked = &selfAsk{done: make(chan struct{})}
+	n.asked = asked
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), ownWait)
+		defer cancel()
+		asked.status, asked.err = n.selfStatus(ctx)
+		n.mu.Lock()
+		n.asked = nil
+		n.mu.Unlock()
+		close(asked.done)
+	}()
+	return asked, true
+}
+
+// ErrOwnAddress is the refusal of one of this node's own addresses, by DialPeer and
+// by DialGateway.
 var ErrOwnAddress = errors.New("it is one of this node's own addresses")
 
 // DialPeer is DialInOrg for a destination somebody else chose: a program on
@@ -567,12 +659,15 @@ func (n *Node) Holds(ctx context.Context, addr netip.Addr) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	for _, held := range status.Self.TailscaleIPs {
-		if held.WithZone("").Unmap() == addr {
-			return true, nil
-		}
-	}
-	return false, nil
+	return holds(status, addr), nil
+}
+
+// holds is whether the engine whose status this is has addr, which has no zone and
+// is not mapped.
+func holds(status *ipnstate.Status, addr netip.Addr) bool {
+	return slices.ContainsFunc(status.Self.TailscaleIPs, func(held netip.Addr) bool {
+		return held.WithZone("").Unmap() == addr
+	})
 }
 
 // WhoIs attributes a peer by its overlay address and holds the node's own

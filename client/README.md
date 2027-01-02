@@ -3181,6 +3181,12 @@ leases", below).
   it, and none is asked for it: the node carries it itself. The SOCKS5 proxy,
   a gateway's leases and `embedded.Node.DialInOrg` make no such connection:
   each refuses the node's own addresses.
+  Nor does a node to its gateway, which is another machine: it refuses a
+  config document that names one of its own addresses as its gateway, and
+  dials none. `6net serve` that has kept such an address finds its gateway by
+  the network's names, if the certificate it has kept is its gateway's. If
+  not, and for an embedded node in either case, the node has to be enrolled
+  again. A gateway is its own, and its document may say so.
 - **Rules that cannot be read.** A node counts nothing and closes nothing
   while it cannot read the rules its engine has in force. After five
   readings that fail running it says so, and says when they can be read

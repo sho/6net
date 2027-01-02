@@ -15,6 +15,12 @@ import (
 	"tailscale.com/wgengine/filter"
 )
 
+// errNoEngine is what a seamed node that was given no engine says.
+var errNoEngine = errors.New("tsnode: a node with no engine")
+
+// noEngine is the status of such a node: it does not know it.
+func noEngine(context.Context) (*ipnstate.Status, error) { return nil, errNoEngine }
+
 // Seamed is a Node whose engine is the two functions given, as Up would have
 // left it: holding its connections to its rules unless opts says not to. It
 // is for the tests of the packages that are handed a Node and cannot make one
@@ -24,7 +30,7 @@ func Seamed(
 	listen func(network, addr string) (net.Listener, error),
 	opts Options,
 ) *Node {
-	n := &Node{dial: dial, listen: listen, listeners: map[netip.Addr]net.Listener{}}
+	n := &Node{dial: dial, listen: listen, status: noEngine, listeners: map[netip.Addr]net.Listener{}}
 	n.holdToRules(opts)
 	return n
 }
@@ -33,11 +39,10 @@ func Seamed(
 // whose Close waits no longer than within for that. It reaches nobody, and does
 // not know its status.
 func SeamedClosing(closeEngine func(), within time.Duration) *Node {
-	nowhere := errors.New("tsnode: a node with no engine")
 	n := &Node{
-		dial:      func(context.Context, netip.Addr, netip.AddrPort) (net.Conn, error) { return nil, nowhere },
-		listen:    func(string, string) (net.Listener, error) { return nil, nowhere },
-		status:    func(context.Context) (*ipnstate.Status, error) { return nil, nowhere },
+		dial:      func(context.Context, netip.Addr, netip.AddrPort) (net.Conn, error) { return nil, errNoEngine },
+		listen:    func(string, string) (net.Listener, error) { return nil, errNoEngine },
+		status:    noEngine,
 		listeners: map[netip.Addr]net.Listener{},
 		close:     closeEngine, closeWithin: within,
 	}
@@ -77,6 +82,7 @@ func SeamedRuled(
 	n := &Node{
 		dial:      dial,
 		listen:    listen,
+		status:    noEngine,
 		listeners: map[netip.Addr]net.Listener{},
 		peerMap: func(context.Context) (*netmap.NetworkMap, error) {
 			mu.Lock()

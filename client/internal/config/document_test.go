@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -70,6 +71,37 @@ func TestAdoptRefusesTheWholeDocumentWhenItsRootsCannotBeRead(t *testing.T) {
 	after, err := os.ReadFile(filepath.Join(directory, "node.json"))
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("a refused document changed the node's state (%v):\n%s", err, after)
+	}
+}
+
+// A node's gateway is another machine. A document that names one of the node's own
+// addresses as its gateway, in any organization, is refused before anything of it
+// is written.
+func TestAdoptRefusesADocumentWhoseGatewayIsTheNodeItself(t *testing.T) {
+	directory := t.TempDir()
+	store := &state.Store{Dir: directory}
+	if err := store.SaveNode(state.Node{NodeID: "node", NodeCredential: "secret", LastRevision: 12, GatewayAddr: "fd06:6e7:0:1::1", GatewayPort: 443}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(directory, "node.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, own := range []string{"fd06:6e7:0:1::a", "fd06:6e7:0:2::b", "fd06:6e7:0:2:0:0:0:b"} {
+		document := &Document{
+			Grants:   []tsnode.ConfigGrant{{Org: "acme", Address: "fd06:6e7:0:1::a"}, {Org: "beta", Address: "fd06:6e7:0:2::b"}},
+			Origin:   "https://mcp.example",
+			Revision: 13,
+			Gateway:  Gateway{Address: own, Port: 443},
+		}
+		// A nil tsnode panics if the refusal permits any grant application.
+		if err := document.Adopt(nil, store); !errors.Is(err, tsnode.ErrOwnAddress) {
+			t.Errorf("a document whose gateway is the node's own %s: %v, want ErrOwnAddress", own, err)
+		}
+	}
+	after, err := os.ReadFile(filepath.Join(directory, "node.json"))
+	if err != nil || !bytes.Equal(before, after) {
+		t.Errorf("a refused document changed the node's state (%v):\n%s", err, after)
 	}
 }
 

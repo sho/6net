@@ -1362,6 +1362,7 @@ func heldNode(t *testing.T, opts Options) (*Node, *[]netip.AddrPort) {
 			return net.Dial("tcp", target.Addr().String())
 		},
 		listeners: map[netip.Addr]net.Listener{},
+		status:    noEngine,
 	}
 	n.SetGrants([]Grant{{Address: netip.MustParseAddr(device)}})
 	n.holdToRules(opts)
