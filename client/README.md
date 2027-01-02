@@ -3950,7 +3950,8 @@ thirty seconds at most. That goes for the certificate, and for the exchange of t
 enrollment that a first start makes before it. A wrong address in `OVERLAY_UPSTREAM`
 is therefore waited for, and not refused: the log names the address that is asked, and
 what it met there. A head that cannot be reached at a start is not waited for in this
-way.
+way. Neither is a control plane that does not answer the head, which records a first
+start's join with it: that start ends with exit code 75.
 
 The gateway logs each of the two waits as it begins, a line every five minutes, and the
 certificate. Told to stop while it waits, it exits 75. Any other answer ends it with
@@ -3971,12 +3972,18 @@ again.
 
 Exit code 2 is fatal. It means a variable is missing or malformed, the
 control plane refused the boot-time certificate fetch with a 401 because the two
-do not hold the same `OVERLAY_INGRESS_SECRET`, or the volume is on a file
+do not hold the same `OVERLAY_INGRESS_SECRET`, it could not read the exchange
+of the enrollment (400 or 422), or the volume is on a file
 system that does not take locks
 ([one program on a state directory](#one-program-on-a-state-directory)). Exit code 3 is fatal too. It
 includes a gateway that was revoked, which is learned as
 [above](#when-a-device-is-revoked): its volume is kept, and a new enrollment
-needs an empty one. Exit code 75 is retryable. Use a bounded `on-failure`
+needs an empty one. So is exit code 4: the control plane answered the exchange of
+this enrollment more than an hour ago and does not answer it again, and the volume
+holds no identity from it. Another node then takes the gateway's place, with a key of
+its own and an empty volume ([moving the gateway](../docs/gateway-move.md)). Exit code
+5 is a gateway older than the control plane admits, and needs a newer one. Exit code 1
+is an exchange whose answer names no credential. Exit code 75 is retryable. Use a bounded `on-failure`
 restart policy.
 
 The gateway holds its state directory for as long as it runs

@@ -285,6 +285,26 @@ func TestAControlPlaneThatIsNotUpIsSaidNowAndThen(t *testing.T) {
 	}
 }
 
+// However often it asks, it says so once in each interval, and for how long it has waited.
+func TestAWaitIsSaidOnceInEachInterval(t *testing.T) {
+	waits(t, time.Millisecond, time.Hour)
+	pauses(t)
+	var lines []string
+	a := &asking{say: func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }}
+	for _, want := range []string{"does not answer yet: ", "still no certificate after 2h0m0s: "} {
+		lines = nil
+		for range 3 {
+			if err := a.wait(t.Context(), true, errors.New("not now")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(lines) != 1 || !strings.Contains(lines[0], want) {
+			t.Errorf("said %q over three waits, want %q once", lines, want)
+		}
+		a.began, a.said = a.began.Add(-2*time.Hour), a.said.Add(-2*time.Hour)
+	}
+}
+
 // Told to stop while it asks, it ends there, and does not say that it asks again.
 func TestAStopEndsTheWaitForTheControlPlane(t *testing.T) {
 	waits(t, time.Hour, time.Hour)
@@ -675,11 +695,68 @@ func TestAFirstStartWaitsForTheControlPlane(t *testing.T) {
 		t.Fatalf("exit %d:\n%s%s", code, stdout.String(), stderr.String())
 	}
 	stop()
-	if code := <-done; code != exitcodes.OK || exchanged.Load() != 1 || strings.Count(stdout.String(), "does not answer yet") != 2 {
+	// Each of the two waits names the control plane.
+	says := "the control plane at " + control.Listener.Addr().String() + " does not answer yet"
+	if code := <-done; code != exitcodes.OK || exchanged.Load() != 1 || strings.Count(stdout.String(), says) != 2 {
 		t.Errorf("exit %d after %d exchanges:\n%s%s", code, exchanged.Load(), stdout.String(), stderr.String())
 	}
 	if kept, err := store.LoadNode(); err != nil || kept.NodeID != "the-node" {
 		t.Errorf("kept %+v: %v", kept, err)
+	}
+}
+
+// A stop and a revocation end a first start that waits for its exchange, in the middle
+// of a request too, each with its own code, and no identity is kept.
+func TestWhatEndsAGatewayEndsItsWaitForTheExchange(t *testing.T) {
+	for what, c := range map[string]struct {
+		code int
+		says string
+	}{
+		"a stop":       {exitcodes.Temporary, context.Canceled.Error()},
+		"a revocation": {exitcodes.EnrollRefused, tsnode.ErrNodeRevoked.Error()},
+	} {
+		t.Run(what, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+			defer cancel()
+			asked := make(chan struct{}, 1)
+			control := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				var body map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || r.URL.Path != enroll.Path {
+					t.Errorf("%s: %v", r.URL.Path, err)
+				}
+				asked <- struct{}{}
+				<-r.Context().Done()
+			}))
+			defer control.Close()
+			store := &state.Store{Dir: t.TempDir()}
+			head := tsnodetest.NewHead(t)
+			firstBootEnvironment(t, store.Dir)
+			t.Setenv(enroll.VarHeadURL, head.URL)
+			t.Setenv(gateway.VarUpstream, control.URL)
+
+			running, stop := context.WithCancel(ctx)
+			defer stop()
+			var stdout, stderr lockedBuffer
+			done := make(chan int, 1)
+			go func() { done <- run(running, nil, &stdout, &stderr) }()
+			select {
+			case <-asked:
+			case code := <-done:
+				t.Fatalf("exit %d before it asked:\n%s", code, stderr.String())
+			}
+			began := time.Now()
+			if what == "a stop" {
+				stop()
+			} else {
+				head.Answer(tsnodetest.NodeNotFound)
+			}
+			if code := <-done; code != c.code || !strings.Contains(stderr.String(), c.says) || time.Since(began) > 15*time.Second {
+				t.Errorf("exit %d after %s, want %d and %q:\n%s", code, time.Since(began), c.code, c.says, stderr.String())
+			}
+			if _, err := store.LoadNode(); !state.IsNotEnrolled(err) {
+				t.Errorf("an identity is kept: %v", err)
+			}
+		})
 	}
 }
 
