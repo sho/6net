@@ -105,7 +105,8 @@ make another and give it to the control plane.
 that only its user can read, with the two files in it, and start it with the
 settings it had and no key. It is the same node at the same address. If they
 are lost as well, no copy brings that node back: stand another gateway up, and
-[move to it](gateway-move.md).
+[move to it](gateway-move.md). The last step of that move revokes the node that
+was lost, and needs nothing of its state directory.
 
 If the control plane was restored and the gateway was not, restart the gateway
 now. A device takes its configuration again when its daemon restarts.

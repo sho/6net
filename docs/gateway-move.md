@@ -3,10 +3,10 @@
 The gateway is one node with a listener in every network it serves. The
 listener in the platform's own network says which node it is. A move stands a
 second gateway up beside the first, names it the installation's gateway, and
-then moves the networks to it, one or all at a time. Devices keep their
-addresses and do not join again.
+then moves the networks to it, one or all at a time. The move ends when the old
+node is revoked. Devices keep their addresses and do not join again.
 
-Five commands do the work. Each is run by an operator of the platform, from
+Six commands do the work. Each is run by an operator of the platform, from
 the service's own image with the service's settings, and writes what no
 tenant's call can:
 
@@ -17,8 +17,9 @@ tenant's call can:
 | `Sixnet.Release.gateway_move_discard/1` | Ends a node that joined and is not the one you started, before it is named |
 | `Sixnet.Release.gateway_move_begin/1` | Names the node that joined the installation's gateway |
 | `Sixnet.Release.gateway_move_out_of/2` | Moves one network to the new gateway, or every network |
+| `Sixnet.Release.gateway_move_end/2` | Ends the old node's places and revokes it, once it is the gateway of no network |
 
-The last two take `dry_run: true`, which says what they would do and writes
+The last three take `dry_run: true`, which says what they would do and writes
 nothing. Each can be run again: a second run finds nothing to do and says so.
 
 ## What a move changes for a tenant
@@ -196,6 +197,45 @@ when it comes back. The client then looks for another gateway in the names
 its network map gives it. Try that on one such device before the old gateway
 is taken away for good.
 
+**7. Revoke the old node.** Until then it keeps its place, its address and its
+name in each network it served. Do it after step 6, when step 5 answers as
+above with no network `kept` or `FAILED`, and when a device that was off for
+the whole of the move has come back and been given the new gateway. It is
+final. Run it at a quiet time: an enrolment waits while its last step runs.
+
+The old node's credential is good until the command's last step. Where the
+move is made because of that credential, do not wait for such a device or for a
+quiet time: stop the old gateway and run this step as soon as step 5 answers as
+above.
+
+    bin/sixnet eval 'Sixnet.Release.gateway_move_end("<old node id>", dry_run: true)'
+    bin/sixnet eval 'Sixnet.Release.gateway_move_end("<old node id>")'
+
+The id is the one steps 2 and 4 print for the old node. The dry run names the
+node, when it joined, and each network its place would end in. The command
+needs nothing of the old gateway's host, so it is the same where that
+gateway's state directory is lost. It refuses the installation's gateway, a
+node that is the gateway of any network still, each of which it names, a node
+that never was a gateway, and any node while the installation has no gateway: a
+listener that was removed can be put back, and a node that was revoked cannot.
+A move is ended only once another node is the installation's gateway.
+
+Where the node is also the host of a computer runner that `COMPUTER_RUNNERS`
+names, the runner's door ends with it, and the dry run says so. Give the runner
+another host first.
+
+It ends the node's place in one network after another, and then revokes the
+node. Stopped part way, it leaves the node active with the places that are
+left: run it again, and it ends those. It says how many places it ended and how
+many had ended before. Once the node is revoked, it says so and changes
+nothing.
+
+The node's place ends in every network, and its addresses are not given out
+again. The gateway each network has, its devices, its services and its paths
+stay as they are. A policy that names the old node is still accepted and, as
+before, opens nothing by it. Delete the old gateway's state directory
+afterwards, where there is one.
+
 ## When a command does not finish
 
 **`gateway_move_begin/1` ends with an error.** It removes the old listener and
@@ -241,11 +281,18 @@ removed before, by somebody's act, and a placement does not put it back. The
 old node's listener is left, since removing it would leave the network with
 no gateway.
 
-**The command is stopped part way.** Each network is either moved or as it
-was. Run it again: it moves the ones that are left.
+**`gateway_move_end/2` ends with an error.** It stops at the first network it
+is refused in or fails in. Where it stopped part way, it says in how many
+networks the node's place had ended by then, which stays so, and why it stopped.
+Otherwise nothing was changed. Run it again where another placement held a
+network's lock for five seconds, and after an error of the database's: it goes
+on from there. Where the same error comes back, put right what it names first.
+
+**`gateway_move_out_of/2` is stopped part way.** Each network is either moved or
+as it was. Run it again: it moves the ones that are left.
 
 ## Going back
 
 There is no command that undoes a move. The way back is another move: mint a
 key, start a gateway with it on whatever host, name it, and move the networks
-to it. The node a move came from is not gone back to.
+to it. The node a move came from is not gone back to, revoked or not.
