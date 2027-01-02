@@ -157,13 +157,20 @@ func (h *held) release() {
 		h.over = nil
 	}
 	if h.dir != nil {
-		for flock(int(h.dir.Fd()), unix.LOCK_UN) == unix.EINTR {
-		}
+		unlock(h.dir)
 		h.dir = nil
 	}
 	if h.file != nil {
+		unlock(h.file)
 		h.file.Close()
 		h.file = nil
+	}
+}
+
+// unlock lets go of the lock on the open file f. Closing f is not enough: a command that
+// this program is starting has all its open files until it runs, and the lock with them.
+func unlock(f *os.File) {
+	for flock(int(f.Fd()), unix.LOCK_UN) == unix.EINTR {
 	}
 }
 
@@ -264,6 +271,7 @@ func takeBoth(d *os.File, how int, beside bool) (*held, error) {
 			took.over, err = passOver(d, f)
 		}
 		if err != nil {
+			unlock(f)
 			f.Close()
 			return nil, err
 		}

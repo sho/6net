@@ -386,6 +386,44 @@ func TestTwoCallsOfThisProgramThatArriveTogetherSayWhoHoldsIt(t *testing.T) {
 	}
 }
 
+// What this program let go is free also while it starts a command, which has the files
+// this program had open until it runs: so after a hold, and after a try that had the lock
+// file and was refused the directory.
+func TestWhatWasLetGoIsFreeWhileACommandIsStarted(t *testing.T) {
+	_, dir := stateDir(t)
+	flock = func(fd, how int) error {
+		err := unix.Flock(fd, how)
+		if err == nil && how&unix.LOCK_UN == 0 {
+			// The same open file again, as a command has it.
+			if again, err := unix.Dup(fd); err != nil {
+				t.Error(err)
+			} else {
+				t.Cleanup(func() { unix.Close(again) })
+			}
+		}
+		return err
+	}
+	t.Cleanup(func() { flock = unix.Flock })
+	free := func(after string) {
+		t.Helper()
+		release, err := Occupy(dir)
+		if err != nil {
+			t.Fatalf("Occupy after %s = %v", after, err)
+		}
+		release()
+	}
+	free("nothing")
+	free("a hold that was let go")
+	another, err := os.Open(dir)
+	must(t, err)
+	must(t, unix.Flock(int(another.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+	if _, err := Occupy(dir); !busy(err) {
+		t.Errorf("Occupy on a directory another has = %v, want busy", err)
+	}
+	another.Close()
+	free("a try that was refused")
+}
+
 // What the system answers a lock with is read as busy only when it says the
 // lock is held. A file system that takes no locks is its own error, and
 // anything else is the system's, so that nothing waits on, or retries, a

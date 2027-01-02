@@ -2021,6 +2021,10 @@ Until then another `Run` in that process ends with `state.ErrHeldHere`. So does
 one beside a `Run` that has not returned, beside a node of `embedded` that has not
 been closed, and beside a call that is changing the directory.
 
+With an interface, `Run` takes the interface's lock before the directory's. Where a
+daemon has that one, this program's or another's, `Run` ends with
+`sixnet.ErrInterfaceBusy`, 75, and with neither of these.
+
 Nothing tells an engine that will be down late from one that never will. One that
 never is keeps the directory until the process ends, and only a new process is
 past it. When to start one is the program's to decide.

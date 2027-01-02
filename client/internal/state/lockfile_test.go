@@ -237,7 +237,7 @@ func TestTheLockFileIsTakenFirstAndLetGoLast(t *testing.T) {
 		flock = func(fd, how int) error {
 			what := kind(fd)
 			if how&unix.LOCK_UN != 0 {
-				// The directory is let go while the file is still held.
+				// Each is let go while the file is still held.
 				order = append(order, fmt.Sprintf("let go of the %s, the file free: %v", what, fileFree()))
 			} else {
 				order = append(order, "took the "+what)
@@ -246,7 +246,7 @@ func TestTheLockFileIsTakenFirstAndLetGoLast(t *testing.T) {
 		}
 		must(t, Exclusive(dir, func(*Store) error { return nil }))
 		flock = was
-		want := []string{"took the file", "took the directory", "let go of the directory, the file free: false"}
+		want := []string{"took the file", "took the directory", "let go of the directory, the file free: false", "let go of the file, the file free: false"}
 		if strings.Join(order, "; ") != strings.Join(want, "; ") {
 			t.Errorf("the lock was taken and let go as\n  %s\nwant\n  %s", strings.Join(order, "; "), strings.Join(want, "; "))
 		}

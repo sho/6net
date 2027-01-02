@@ -377,6 +377,10 @@ func (c Client) attach(ctx context.Context, nodeID string, e Enrollment, deps at
 //     is down. Nothing tells one that will be down late from one that never will, and a
 //     new process is the only way past that one.
 //
+// With an interface the lock on that is taken first. Where a daemon has it, this
+// program's or another's, the error is ErrInterfaceBusy, with the same exit code, and
+// neither of these.
+//
 // So a program may call Run again and again. `6net serve` calls it once.
 //
 // As it ends, Run writes the daemon's last word into the status
