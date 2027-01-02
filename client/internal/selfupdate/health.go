@@ -45,10 +45,12 @@ const DefaultSustain = 20 * time.Second
 // waits (state.StateNoPlace) when it starts and every 30 seconds after, as
 // the other writes its status, and the same rule is put to those writes. It
 // runs want and goes on running it, the update did not take the device's
-// place away, and going back to the binary before would not give it one. A
-// status that says the device was revoked is never counted, and neither is
-// one that carries a daemon's last word (state.Stopped): the daemon that
-// wrote either has ended, and does not go on.
+// place away, and going back to the binary before would not give it one. So
+// does a daemon whose gateway is not confirmed (state.StateGatewayUnconfirmed),
+// which writes as often: no binary names the gateway, or vouches for its
+// certificate. A status that says the device was revoked is never counted, and
+// neither is one that carries a daemon's last word (state.Stopped): the daemon
+// that wrote either has ended, and does not go on.
 //
 // A last word is said to be this daemon's only where that can be known. The
 // daemon before writes one too, as the restart stops it, and that is dated

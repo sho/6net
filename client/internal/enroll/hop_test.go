@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/sho/6net/client/internal/state"
+	"github.com/sho/6net/client/internal/tsnode"
 )
 
 // Mothership is the one place four commands resolve the hop to Gentility, so
@@ -32,6 +33,10 @@ func TestMothershipResolvesTheHop(t *testing.T) {
 		netip.MustParseAddr("fd06:6e7:0:1::b"),
 	}
 	caPEM := selfSignedCA(t)
+
+	// The network names the gateway that each of these was given.
+	node, _ := reached(t)
+	node = tsnode.SeamedNaming(node, addresses, func() []netip.Addr { return []netip.Addr{gateway.Addr()} })
 
 	for _, c := range []struct {
 		name      string
@@ -83,7 +88,7 @@ func TestMothershipResolvesTheHop(t *testing.T) {
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			base, client, err := Mothership(c.env, c.identity, nil, c.addresses)
+			base, client, err := Mothership(t.Context(), &c.env, c.identity, node, c.addresses)
 			if c.wantErr {
 				if err == nil {
 					t.Fatalf("Mothership accepted %+v", c.env)

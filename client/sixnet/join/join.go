@@ -211,8 +211,12 @@ func Run(ctx context.Context, opts Options) error {
 	runCtx, unwatch := untilIngressLost(runCtx, node, env.RequireIngressFilter)
 	defer unwatch()
 
-	stored, base, client, err := reach(runCtx, env, store, node, addresses)
+	waiting := enroll.WithGatewayWait(runCtx, enroll.GatewayWait{Say: say})
+	stored, base, client, err := reach(waiting, env, store, node, addresses)
 	if err != nil {
+		if lost := enroll.LostIngress(runCtx, err); lost != nil {
+			return lost
+		}
 		if revoked := enroll.Revoked(runCtx, err); revoked != nil {
 			return revoked
 		}
@@ -285,7 +289,7 @@ func Run(ctx context.Context, opts Options) error {
 		say("config rev %d applied", document.Revision)
 		return nil
 	})
-	if lost := enroll.LostIngress(runCtx); lost != nil {
+	if lost := enroll.LostIngress(runCtx, err); lost != nil {
 		return lost
 	}
 	if revoked := enroll.Revoked(runCtx, err); revoked != nil {
@@ -305,7 +309,7 @@ func resolveIdentity(ctx context.Context, env enroll.Env, store *state.Store, no
 		return state.Node{}, "", nil, err
 	}
 
-	base, client, err := enroll.Mothership(env, stored, node, addresses)
+	base, client, err := enroll.Mothership(ctx, &env, stored, node, addresses)
 	if err != nil {
 		return state.Node{}, "", nil, err
 	}

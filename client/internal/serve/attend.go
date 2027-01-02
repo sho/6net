@@ -50,7 +50,7 @@ func Default(log func(format string, args ...any)) Deps {
 
 			// state.Node{} rather than the identity: there is none yet, so the
 			// CA this first exchange pins is the one the enrollment carried.
-			base, client, err := enroll.Mothership(env, state.Node{}, session.Node, session.Addresses)
+			base, client, err := enroll.Mothership(ctx, &env, state.Node{}, session.Node, session.Addresses)
 			if err != nil {
 				return state.Node{}, err
 			}
@@ -87,7 +87,15 @@ func overlay(logf func(string, ...any)) func(string, ...any) {
 // the config channel saying what it may serve, and the relay that serves it.
 //
 // It returns when ctx is cancelled or the config channel is refused fatally.
+//
+// A node that has applied no document speaks to no gateway that the network does
+// not name, and waits for it to name one (enroll.ConfirmGateway).
 func attend(ctx context.Context, opts Options, a Attendance, logf func(string, ...any)) error {
+	confirmed, err := enroll.ConfirmGateway(ctx, a.Env, a.Identity, a.Session.Node)
+	if err != nil {
+		return err
+	}
+	a.Env.GatewayAddr = confirmed
 	return runDaemon(ctx, opts, a, logf, gatewayDial(a.Session.Node), reportTicks{})
 }
 
@@ -113,6 +121,12 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 		return exitcodes.Wrap(exitcodes.Usage, err)
 	}
 	g.publish(initial)
+	if enroll.Unproven(a.Identity) {
+		g.doubt = &doubt{mark: func() *enroll.UnconfirmedMark {
+			return enroll.MarkUnconfirmed(a.Store, state.GatewayUntrustedCertificate, enroll.GatewayWaitOf(ctx))
+		}}
+		defer g.doubt.settle()
+	}
 	defer func() { g.current.Load().client.CloseIdleConnections() }()
 	base := initial.base.String()
 
@@ -209,6 +223,7 @@ func runDaemon(ctx context.Context, opts Options, a Attendance, logf func(string
 			return err
 		}
 
+		g.doubt.settle()
 		g.publish(next)
 		carryOut(ctx, forwarder, document, exits, advertised, logf)
 

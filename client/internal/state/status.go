@@ -44,6 +44,33 @@ const StateRevoked = "revoked"
 // daemon is still waiting.
 const StateNoPlace = "no_place"
 
+// StateGatewayUnconfirmed is Status.State while a program holds the state
+// directory, has joined the network, and has sent nothing to 6net yet, because
+// no gateway it may speak to answers: the network has not named one, or the one
+// it names shows a certificate this machine was not told to trust
+// (Status.GatewayReason). It is the only word a program writes here for a
+// machine that has no identity yet.
+//
+// What a reader of the file may count on, whatever program waits: the file is
+// written again at least every 30 seconds for as long as it does, and is stale,
+// which is that no program is known to wait any longer, once WrittenAt is 90
+// seconds old. Both are by the wall clock, so a machine that was paused and goes
+// on reads as stale until the next write. When the wait ends the file is again
+// what it was before, or is gone where there was none. A program that is killed
+// leaves it, and it goes stale.
+//
+// WrittenAt, State, Connector and Revision are always there, and Revision is
+// NoRevision. Enrollments, GatewayReason and Update are there where they have
+// something to say. Every other field is absent, but for Relayed, which is false,
+// and PeerPaths, which is null: both are always written, and here mean nothing.
+const StateGatewayUnconfirmed = "gateway_unconfirmed"
+
+// GatewayUntrustedCertificate is Status.GatewayReason where the gateway that the
+// network names shows a certificate that the roots this machine was given do not
+// vouch for. Nothing was sent to it. The program goes on trying, and that alone
+// does not mend it: this machine has to be enrolled again.
+const GatewayUntrustedCertificate = "untrusted_certificate"
+
 // Stopped is the last word of a daemon that ended and knew it: when it
 // ended, why, and the code its process ended with. A Status carries one only
 // while no daemon runs on it (Store.MarkStopped); a daemon that starts takes
@@ -115,9 +142,17 @@ type Status struct {
 	Revision  int64     `json:"revision"`
 
 	// State is StateRevoked in the last snapshot a revoked device writes,
-	// StateNoPlace in those of a daemon that waits for a place, and empty in
-	// every snapshot of one that has a place.
+	// StateNoPlace in those of a daemon that waits for a place,
+	// StateGatewayUnconfirmed while 6net's gateway is not confirmed, and empty in
+	// every snapshot of one that has a place. A reader takes a word it does not
+	// know for a daemon that runs and is not usable yet.
 	State string `json:"state,omitempty"`
+
+	// GatewayReason is there only beside StateGatewayUnconfirmed, and absent
+	// where the network has not named a gateway, which ends by itself when it
+	// does. GatewayUntrustedCertificate does not end by itself, and a reader
+	// takes a reason it does not know for another that does not.
+	GatewayReason string `json:"gateway_reason,omitempty"`
 
 	// Stopped is the daemon's last word, and nil in everything a running
 	// daemon writes. Everything else is then the last snapshot the daemon

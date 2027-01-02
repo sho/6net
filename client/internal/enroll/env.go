@@ -20,6 +20,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/sho/6net/client/internal/product"
 
@@ -72,6 +73,15 @@ type Env struct {
 	// first document is applied, the recorded ca_pem takes precedence and
 	// this variable is only read, never required, again.
 	GatewayCA string
+	// ExpiresAt is when the pre-auth key and the nonce run out, where that is
+	// known, and zero where it is not. It matters only before the exchange of an
+	// enrollment, and only to a wait for the network to name its gateway
+	// (ConfirmGateway), which ends then with exitcodes.MaterialExpired. A
+	// gateway that is named already is used whatever this says, and a node that
+	// has its identity never ends for it, so it may be left set at every start.
+	// It is not asked before the node joins: that the daemon refuses a staged
+	// enrollment that has run out is another check.
+	ExpiresAt time.Time
 	// Interface puts the overlay on a real network interface (tsnode.Options).
 	// No variable sets it: it is `serve --interface`'s, and every other node
 	// joins in userspace.
@@ -139,14 +149,13 @@ const (
 	VarHostname        = "OVERLAY_HOSTNAME"
 	VarGatewayInsecure = "OVERLAY_GATEWAY_INSECURE"
 	VarGatewayCA       = "OVERLAY_GATEWAY_CA"
-	// VarExpiresAt is install-specific and read only by `6net install`
-	// (see internal/supervise), not part of the join Env every node parses — a
-	// node presents its material and the head decides whether it is still
-	// good. But it is a name in the same namespace, and this is the one home
-	// for OVERLAY_* names, so it cannot be spelled two ways. It carries the
-	// mint's own `expires_at` (RFC 3339) through to the staged enrollment;
+	// VarExpiresAt is the mint's own `expires_at` (RFC 3339). `6net install`
+	// carries it through to the staged enrollment (see internal/supervise);
 	// unset, the install dates the material ten minutes out, which is the
-	// window the mint gives it.
+	// window the mint gives it. Every other node reads it into Env.ExpiresAt
+	// where it is set, and only on a first join. One it cannot read is as if it
+	// were unset: a node presents its material and the head decides whether it
+	// is still good.
 	VarExpiresAt = "OVERLAY_EXPIRES_AT"
 	// VarProxyPort is proxy-specific and read only by `connector proxy` (see
 	// cmd/connector/egress.go), not part of the shared join Env every node
@@ -373,7 +382,19 @@ func readEnrollment(lookup func(string) (string, bool), env *Env) error {
 	if env.Nonce, err = required(lookup, VarNonce); err != nil {
 		return err
 	}
+	value, _ := lookup(VarExpiresAt)
+	env.ExpiresAt = expiry(value)
 	return nil
+}
+
+// expiry is an enrollment's `expires_at`, and zero where that is nothing this
+// connector can read.
+func expiry(value string) time.Time {
+	at, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return time.Time{}
+	}
+	return at.UTC()
 }
 
 // EnrollmentOptions are the two inputs an enrollment cannot carry, because
@@ -428,6 +449,7 @@ func EnvFromEnrollment(e state.Enrollment, opts EnrollmentOptions) (Env, error) 
 		StateDir:     opts.StateDir,
 		Hostname:     opts.Hostname,
 		GatewayCA:    e.GatewayCA,
+		ExpiresAt:    expiry(e.ExpiresAt),
 	}
 
 	for _, field := range []struct {

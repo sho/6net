@@ -35,6 +35,24 @@ func Seamed(
 	return n
 }
 
+// SeamedNaming has n, a seamed node, read a network map in which its own addresses
+// are own and 6net's gateway is named at each address that named answers.
+func SeamedNaming(n *Node, own []netip.Addr, named func() []netip.Addr) *Node {
+	n.peerMap = func(context.Context) (*netmap.NetworkMap, error) {
+		self := &tailcfg.Node{}
+		for _, a := range own {
+			self.Addresses = append(self.Addresses, netip.PrefixFrom(a, a.BitLen()))
+		}
+		nm := &netmap.NetworkMap{SelfNode: self.View()}
+		nm.DNS.Domains = []string{"acme.mesh.example"}
+		for _, a := range named() {
+			nm.DNS.ExtraRecords = append(nm.DNS.ExtraRecords, tailcfg.DNSRecord{Name: "control.example", Value: a.String()})
+		}
+		return nm, nil
+	}
+	return n
+}
+
 // SeamedClosing is a Seamed node whose engine takes closeEngine to close, and
 // whose Close waits no longer than within for that. It reaches nobody, and does
 // not know its status.

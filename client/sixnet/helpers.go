@@ -97,6 +97,15 @@ var (
 	// ErrNodeRevoked reports that this device was revoked. Run returns it with
 	// exitcodes.EnrollRefused; do not restart on it.
 	ErrNodeRevoked = tsnode.ErrNodeRevoked
+	// ErrGatewayUnconfirmed reports a wait for the network to name its gateway that
+	// ended before it did. Nothing was sent to the gateway that was given, and
+	// the enrollment is not spent. A node that has applied no config document
+	// waits so after it has joined, and the call that waits ends with this when
+	// its context does: errors.Is then finds the context's error in it too.
+	// Where the time the enrollment runs out is known and comes first it has
+	// exitcodes.MaterialExpired, and a new enrollment is what is needed. Client.Run
+	// returns nil where it was told to stop, as it does wherever a stop finds it.
+	ErrGatewayUnconfirmed = enroll.ErrGatewayUnconfirmed
 	// ErrWithdrawn is what reading from or writing to a connection over the
 	// overlay gives once the node has closed it because access to it was
 	// withdrawn. The connection does not come back; open a new one.

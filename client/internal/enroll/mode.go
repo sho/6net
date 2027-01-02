@@ -114,8 +114,13 @@ func UntilIngressLost(ctx context.Context, node IngressWatched, require bool) (c
 	}
 }
 
-// LostIngress is the ErrIngressFilterLost that ended ctx, or nil.
-func LostIngress(ctx context.Context) error {
+// LostIngress is the ErrIngressFilterLost that ended what ran on ctx and answered err,
+// or nil where something else did. An err that says it already is answered as it is, with
+// what else it says (ErrGatewayUnconfirmed).
+func LostIngress(ctx context.Context, err error) error {
+	if errors.Is(err, ErrIngressFilterLost) {
+		return err
+	}
 	if cause := context.Cause(ctx); errors.Is(cause, ErrIngressFilterLost) {
 		return cause
 	}

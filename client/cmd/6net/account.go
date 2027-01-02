@@ -711,6 +711,7 @@ func loginAttach(
 		NodeID:     nodeID,
 		Enrollment: enrolResp.Enrollment,
 		Via:        state.ViaLogin,
+		Say:        sayTo(stderr),
 	})
 	if err != nil {
 		return fmt.Errorf("logged in, but this machine was not added to the account: %w", err)
@@ -1865,6 +1866,14 @@ func exclusiveStateDir(dir string, fn func(*state.Store) error) error {
 	return state.Exclusive(dir, fn)
 }
 
+// sayTo prints each thing it is told on a line of its own.
+func sayTo(w io.Writer) func(string, ...any) {
+	return func(format string, args ...any) { fmt.Fprintln(w, terminal.Text(fmt.Sprintf(format, args...))) }
+}
+
+// joinOnce is enroll.Join, where a test can stand in for it.
+var joinOnce = enroll.Join
+
 func defaultJoinAndExchange(ctx context.Context, env enroll.Env, store *state.Store, stderr io.Writer) (state.Node, error) {
 	debug := os.Getenv(env.Product.Resolve().NetDebugEnv) == "1"
 	logger := log.New(stderr, "6net: ", log.LstdFlags)
@@ -1874,13 +1883,17 @@ func defaultJoinAndExchange(ctx context.Context, env enroll.Env, store *state.St
 		}
 	}
 
-	tsNode, addresses, err := enroll.Join(ctx, env, logf)
+	tsNode, addresses, err := joinOnce(ctx, env, logf)
 	if err != nil {
 		return state.Node{}, err
 	}
 	defer tsNode.Close()
 
-	base, httpClient, err := enroll.Mothership(env, state.Node{}, tsNode, addresses)
+	// A wait for the network to name its gateway is said to the person, who sees
+	// nothing else meanwhile. It ends when the gateway is named, when they stop
+	// the command, or when the enrollment runs out.
+	ctx = enroll.WithGatewayWait(ctx, enroll.GatewayWait{Say: sayTo(stderr)})
+	base, httpClient, err := enroll.Mothership(ctx, &env, state.Node{}, tsNode, addresses)
 	if err != nil {
 		return state.Node{}, err
 	}

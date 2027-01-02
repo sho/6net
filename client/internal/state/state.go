@@ -133,6 +133,18 @@ func (s *Store) write(name string, value any, mode os.FileMode, durable bool) er
 	if s.writeJSONOverride != nil {
 		return s.writeJSONOverride(name, value, mode)
 	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return fmt.Errorf("encoding %s: %w", name, err)
+	}
+	return s.writeBytes(name, data, mode, durable)
+}
+
+// writeBytes is write for what is to be in the file byte for byte.
+func (s *Store) writeBytes(name string, data []byte, mode os.FileMode, durable bool) error {
+	if err := s.writes("writing " + name); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(s.Dir, dirPerm); err != nil {
 		return fmt.Errorf("creating %s: %w", s.Dir, err)
 	}
@@ -142,11 +154,6 @@ func (s *Store) write(name string, value any, mode os.FileMode, durable bool) er
 	// no-op syscall.
 	if err := os.Chmod(s.Dir, dirPerm); err != nil {
 		return fmt.Errorf("securing %s: %w", s.Dir, err)
-	}
-
-	data, err := json.Marshal(value)
-	if err != nil {
-		return fmt.Errorf("encoding %s: %w", name, err)
 	}
 
 	tmp, err := os.CreateTemp(s.Dir, "."+name+".*")

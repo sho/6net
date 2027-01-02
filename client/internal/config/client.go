@@ -140,6 +140,8 @@ type Client struct {
 	// Failover probes other live organizations after a transport failure or
 	// unknown_peer. A successful probe always asks for a complete document.
 	Failover func(context.Context, error) (*Document, error)
+	// unproven is a node that had applied no document when this was made.
+	unproven bool
 	full     bool // Run must fetch and apply even a previously seen revision
 
 	base       string
@@ -206,6 +208,7 @@ func New(baseURL string, node state.Node, store *state.Store, hop overlayhttp.Ho
 	return &Client{
 		base:       baseURL,
 		credential: node.NodeCredential,
+		unproven:   node.LastRevision == state.NoRevision,
 		store:      store,
 		http:       hop,
 		MinPoll:    defaultMinPoll,
@@ -312,6 +315,9 @@ func (c *Client) pull(ctx context.Context, revision int64) (*Document, error) {
 		return nil, ErrAbandoned
 	}
 
+	if c.unproven && !c.Ready() && overlayhttp.Untrusted(err) {
+		return nil, fmt.Errorf("config: %s (pulling: %w)", overlayhttp.UntrustedGateway, err)
+	}
 	if err != nil {
 		// A transport failure is the overlay being unreachable, which is the
 		// thing the backoff exists for.

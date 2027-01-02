@@ -1,0 +1,7 @@
+6net 0.1.0 (node_capver 1)
+state      gateway not confirmed, as of 12s ago
+node       node-1  (relay-1)
+head       https://head.example
+
+waiting for the network to name its gateway; nothing has been sent to the one written here.
+It goes on by itself once the network does.
