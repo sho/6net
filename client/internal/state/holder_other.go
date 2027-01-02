@@ -4,6 +4,7 @@ package state
 
 import (
 	"errors"
+	"fmt"
 	"os"
 )
 
@@ -14,9 +15,9 @@ func holderOf(*os.File) LockHolder { return LockHolder{UID: -1} }
 // holdersOf is every process that holds a lock on d: none here, as holderOf.
 func holdersOf(*os.File) []LockHolder { return nil }
 
-// lockedBy is LockedBy, which has nothing to read here.
-func lockedBy(string) ([]LockHolder, error) {
-	return nil, errors.New("this system keeps no table of locks that can be read")
+// locksOn is LocksOn, which has nothing to read here.
+func locksOn(string) ([]LockHolder, error) {
+	return nil, fmt.Errorf("%w: %w", ErrNoLockTable, errors.ErrUnsupported)
 }
 
 // holderStands is asked on Linux alone.

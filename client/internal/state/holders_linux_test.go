@@ -3,6 +3,7 @@
 package state
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -157,6 +158,12 @@ func TestLockedBySaysWhatIsKnownOfEach(t *testing.T) {
 		t.Errorf("LockedBy = %+v, %v, want %+v", got, err, want)
 	}
 
+	// LocksOn has the one that the table names nobody for as well.
+	unnamed := LockHolder{UID: -1, Directory: true, Shared: true}
+	if got, err := LocksOn(dir); err != nil || !slices.Equal(got, slices.Insert(slices.Clone(want), 3, unnamed)) {
+		t.Errorf("LocksOn = %+v, %v", got, err)
+	}
+
 	// A file by a link's name is not the directory's.
 	elsewhere := filepath.Join(t.TempDir(), "elsewhere")
 	must(t, os.Rename(file, elsewhere))
@@ -167,12 +174,12 @@ func TestLockedBySaysWhatIsKnownOfEach(t *testing.T) {
 	link := filepath.Join(t.TempDir(), "link")
 	must(t, os.Symlink(dir, link))
 	for name, at := range map[string]string{"a link": link, "nothing": dir + "-not"} {
-		if got, err := LockedBy(at); err == nil {
+		if got, err := LockedBy(at); err == nil || errors.Is(err, ErrNoLockTable) {
 			t.Errorf("for %s, LockedBy = %+v", name, got)
 		}
 	}
 	procLocks += "-not"
-	if got, err := LockedBy(dir); err == nil {
+	if got, err := LockedBy(dir); !errors.Is(err, ErrNoLockTable) || errors.Is(err, os.ErrNotExist) {
 		t.Errorf("with no table, LockedBy = %+v", got)
 	}
 }
