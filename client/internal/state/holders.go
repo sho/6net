@@ -23,10 +23,11 @@ type LockHolder struct {
 	UID   int
 	Ended bool
 	// Directory says that it is named for the directory itself, and not for the lock
-	// file alone. LockedBy alone answers it.
+	// file alone. LockedBy and LocksOn answer it, and Holders does not.
 	Directory bool
 	// Shared says that every lock it is named for is a shared one, which keeps out
-	// nobody that only asks (Unoccupied). LockedBy alone answers it.
+	// nobody that only asks (Unoccupied). LockedBy and LocksOn answer it, and Holders
+	// does not.
 	Shared bool
 }
 

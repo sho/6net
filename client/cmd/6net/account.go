@@ -1636,9 +1636,10 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 	// known to have the directory, which stopping the service would not free
 	// (sixnet.Service.CheckTakeable). Where that is not known the logout
 	// goes on, and the lock is asked at the end.
-	locked := false
+	locked, asked := false, false
 	if hasLocalNode && nodeStore.OnlyLogin(localNodeID) {
 		if supervised {
+			asked = true
 			if err = deps.serviceTakeable(ctx, svc); !errors.Is(err, state.ErrBusy) {
 				err = nil
 			}
@@ -1647,7 +1648,11 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		}
 		if err != nil {
 			if creds.RemovedNodeID == localNodeID {
-				return fmt.Errorf("%w. Your account removed this device when logout was last run, and nothing was removed on this machine. Run `6net logout` again once nothing is running the device", err)
+				again := "to finish"
+				if errors.Is(err, state.ErrBusy) {
+					again = "once that other program has stopped"
+				}
+				return fmt.Errorf("%w. Your account removed this device when logout was last run, and nothing was removed on this machine. Run `6net logout` again %s", err, again)
 			}
 			return fmt.Errorf("%w. Nothing was removed, here or from your account", err)
 		}
@@ -1769,6 +1774,14 @@ func cmdLogout(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag s
 		return fmt.Errorf("%w\nAnd %w", err, resolver)
 	}
 	if supervised {
+		// A logout that began as one that keeps the key did not ask who has the
+		// directory. The record may have changed since: a daemon takes back what it
+		// wrote down of an enrolment that was then refused (state.Store.DropClaim).
+		if !asked {
+			if err := deps.serviceTakeable(ctx, svc); errors.Is(err, state.ErrBusy) {
+				return fmt.Errorf("%w. Device %s was removed from your account, and nothing was removed on this machine. Run `6net logout` again once that other program has stopped", err, terminal.Text(resp.Removed))
+			}
+		}
 		if err := deps.uninstallService(ctx, svc); err != nil && !errors.As(err, &resolver) {
 			return fmt.Errorf("device %s was removed from your account, but uninstalling the system service failed: %w. Run `6net logout` again to finish", terminal.Text(resp.Removed), err)
 		}

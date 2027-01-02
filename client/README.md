@@ -1631,6 +1631,11 @@ Where that is another program the command ends with 75 and names it: the service
 on, and the command has withdrawn and removed nothing, here or from the account. Stop
 that program and run the command again.
 
+A `logout` that keeps the device's key stops no service, and does not ask. Where the
+machine's own record shows only after the account has answered that the key is to go, it
+asks then: the service runs on and nothing is removed here, and the device is off the
+account.
+
 Where it is not known, the command goes on and finds out when it takes the directory,
 with the service gone by then. So it is on macOS, which has no table of locks to
 read. With another program on the directory there:

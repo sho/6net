@@ -108,6 +108,52 @@ func TestLogoutThatHasOnlyToFinishStopsNoServiceBesideAnother(t *testing.T) {
 	if !strings.Contains(stderr, "Your account removed this device when logout was last run, and nothing was removed on this machine") {
 		t.Errorf("logout did not say what the account did: %s", stderr)
 	}
+	if !strings.Contains(stderr, "Run `6net logout` again once that other program has stopped") {
+		t.Errorf("logout did not say what has to stop: %s", stderr)
+	}
+}
+
+// One that began as one that keeps the key, and finds after the account has answered that
+// the device is the account's alone, asks before it stops the service.
+func TestLogoutThatComesToDeleteTheKeyAsksWhoHasTheDirectory(t *testing.T) {
+	for name, tc := range map[string]struct {
+		another error
+		does    string
+		code    int
+	}{
+		"another has it":  {exitcodes.Wrap(exitcodes.Temporary, state.ErrBusy), "DELETE /cli/v1/device", 75},
+		"nobody has it":   {nil, "DELETE /cli/v1/device, uninstall", 0},
+		"it is not known": {supervise.ErrTakeableUnknown, "DELETE /cli/v1/device, uninstall", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			seen := &events{}
+			var node *state.Store
+			answers := &account{seen: seen, removes: joinedNode, during: func() { mustDo(t, node.DropClaim(joinedNode, "enr-2")) }}
+			dir, store, auth := signedIn(t, answers.server(t).URL)
+			node = store
+			_, err := node.RecordClaim(joinedNode, state.Claim{Via: state.ViaEnrollment, EnrollmentID: "enr-2"})
+			mustDo(t, err)
+			m, asked := thisDirectory, 0
+			m.events, m.another = seen, func(os.FileInfo) error { asked++; return tc.another }
+			code, _, stderr := run6net(t, m, "logout", "--state-dir", dir)
+			if code != tc.code || seen.all() != tc.does || asked != 1 || node.HoldsMachine() != (code != 0) || loggedIn(auth) != (code != 0) {
+				t.Fatalf("logout = %d, did %q, asked %d times: %s", code, seen.all(), asked, stderr)
+			}
+			if code == 0 {
+				return
+			}
+			for _, want := range []string{"Device " + joinedNode + " was removed from your account, and nothing was removed on this machine", "once that other program has stopped"} {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("logout did not say %q: %s", want, stderr)
+				}
+			}
+			// Run again with that program gone, it finishes.
+			m.another = nil
+			if code, _, stderr := run6net(t, m, "logout", "--state-dir", dir); code != 0 || node.HoldsMachine() || loggedIn(auth) {
+				t.Errorf("the next logout = %d: %s", code, stderr)
+			}
+		})
+	}
 }
 
 // One that keeps the key stops no service, and has nothing to ask.
