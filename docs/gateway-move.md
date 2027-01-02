@@ -203,6 +203,11 @@ above with no network `kept` or `FAILED`, and when a device that was off for
 the whole of the move has come back and been given the new gateway. It is
 final. Run it at a quiet time: an enrolment waits while its last step runs.
 
+The old node's credential is good until the command's last step. Where the
+move is made because of that credential, do not wait for such a device or for a
+quiet time: stop the old gateway and run this step as soon as step 5 answers as
+above.
+
     bin/sixnet eval 'Sixnet.Release.gateway_move_end("<old node id>", dry_run: true)'
     bin/sixnet eval 'Sixnet.Release.gateway_move_end("<old node id>")'
 
