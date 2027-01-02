@@ -129,6 +129,7 @@ later one:
 
     createdb --template=template0 control_restored
     pg_restore --no-owner --no-acl --exit-on-error --dbname control_restored control.dump
+    psql --dbname control_restored --command ANALYZE
 
 The head's SQLite database is copied while the head runs with SQLite's own
 backup, and never as a file, because part of it is in the file beside it:
