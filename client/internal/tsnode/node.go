@@ -54,10 +54,13 @@ type Node struct {
 	listen func(network, addr string) (net.Listener, error)
 	// under is the gVisor stack that listen's connections are in, and nil where
 	// they are the kernel's.
-	under   func() (*stack.Stack, error)
-	dial    func(ctx context.Context, src netip.Addr, dst netip.AddrPort) (net.Conn, error)
-	whois   func(ctx context.Context, remoteAddr string) (*apitype.WhoIsResponse, error)
-	status  func(ctx context.Context) (*ipnstate.Status, error)
+	under  func() (*stack.Stack, error)
+	dial   func(ctx context.Context, src netip.Addr, dst netip.AddrPort) (net.Conn, error)
+	whois  func(ctx context.Context, remoteAddr string) (*apitype.WhoIsResponse, error)
+	status func(ctx context.Context) (*ipnstate.Status, error)
+	// self is status with nothing of the peers in it, which an engine of many is slow
+	// to say. Where it is nil status is asked.
+	self    func(ctx context.Context) (*ipnstate.Status, error)
 	probe   func(context.Context) *netcheck.Report
 	peerMap func(context.Context) (*netmap.NetworkMap, error)
 	// stamp is a value that is another one whenever the engine's rules may
@@ -166,6 +169,13 @@ func New(srv *tsnet.Server) (*Node, error) {
 				return nil, fmt.Errorf("local client: %w", err)
 			}
 			return client.Status(ctx)
+		},
+		self: func(ctx context.Context) (*ipnstate.Status, error) {
+			client, err := srv.LocalClient()
+			if err != nil {
+				return nil, fmt.Errorf("local client: %w", err)
+			}
+			return client.StatusWithoutPeers(ctx)
 		},
 		peerMap: func(ctx context.Context) (*netmap.NetworkMap, error) {
 			ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -592,7 +602,7 @@ type selfAsk struct {
 	err    error
 }
 
-// askSelf asks the engine for its status, or gives the question that is not answered
+// askSelf asks the engine for its status without its peers, or gives the question that is not answered
 // yet: however many wait, a node has one. It is no caller's own, so that none that
 // gives up takes it from the others. mine is whether this call began it.
 //
@@ -610,7 +620,11 @@ func (n *Node) askSelf() (asked *selfAsk, mine bool) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), ownWait)
 		defer cancel()
-		asked.status, asked.err = n.selfStatus(ctx)
+		ask := n.self
+		if ask == nil {
+			ask = n.status
+		}
+		asked.status, asked.err = withSelf(ask(ctx))
 		n.mu.Lock()
 		n.asked = nil
 		n.mu.Unlock()
@@ -725,7 +739,10 @@ func (n *Node) WhoIs(ctx context.Context, remote netip.AddrPort, local netip.Add
 // selfStatus is the status seam's answer, refused when it has no self — a node
 // that is not up has no addresses to report.
 func (n *Node) selfStatus(ctx context.Context) (*ipnstate.Status, error) {
-	status, err := n.status(ctx)
+	return withSelf(n.status(ctx))
+}
+
+func withSelf(status *ipnstate.Status, err error) (*ipnstate.Status, error) {
 	if err != nil {
 		return nil, fmt.Errorf("tsnode: status: %w", err)
 	}

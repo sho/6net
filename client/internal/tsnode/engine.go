@@ -573,6 +573,9 @@ func interfaceNode(lb *ipnlocal.LocalBackend, iface string, closeEngine func()) 
 		status: func(context.Context) (*ipnstate.Status, error) {
 			return lb.Status(), nil
 		},
+		self: func(context.Context) (*ipnstate.Status, error) {
+			return lb.StatusWithoutPeers(), nil
+		},
 		peerMap: func(context.Context) (*netmap.NetworkMap, error) {
 			return lb.NetMapWithPeers(), nil
 		},
