@@ -266,7 +266,10 @@ defmodule Sixnet.Overlay.Ingress do
     end
   end
 
-  # `granted/2` for a list, by the place asked for.
+  # `granted/2` for a list, by the place asked for. Its plan goes by the
+  # statistics of `networks` and `node_grants`: with none, as in a database just
+  # restored, PostgreSQL may compare every place asked for with every other of
+  # the same host index. `docs/restore.md` has them made before a start.
   defp granted_at(asked) do
     {prefixes, host_indexes} = asked |> Enum.map(&elem(&1, 1)) |> Enum.uniq() |> Enum.unzip()
 
