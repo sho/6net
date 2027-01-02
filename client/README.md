@@ -2955,6 +2955,10 @@ directory is add its last word to `status.json`:
   overlay ingress filter (`--require-ingress-filter`) that lost it. `exit_code`
   is 1. Its service starts it again, and `6net status` says so, as it does
   after an exit code of 75.
+- `"reason": "no_overlay_address"` is a daemon with an interface that ended its
+  start because the interface had not got the device's address. `exit_code` is 1.
+  Its service starts it again, and `6net status` says so, as for a lost filter.
+  It comes up once the interface can have the address.
 
 `6net status` then says `stopped 3m0s ago, asked to stop`, or `failed with
 exit code 75`, with the organizations the device is in as the daemon last

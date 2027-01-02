@@ -1078,9 +1078,16 @@ func TestAnErrorThatCanPassIsLeftToTheService(t *testing.T) {
 			t.Errorf("exit code %d: a command to start it by, want %v:\n%s", code, command, got)
 		}
 	}
-	// So does one that lost the filter it has to run behind, whatever its code.
-	got := Render(Snapshot{State: Stopped, Stopped: &state.Stopped{Reason: state.StoppedFilterLost, ExitCode: exitcodes.Failure}})
-	if strings.Contains(got, "6net serve") || !strings.Contains(got, "the service starts it again by itself") || !strings.Contains(got, "failed with exit code 1") {
-		t.Errorf("a lost filter reads:\n%s", got)
+	// So does one that lost the filter it has to run behind, or that had not its address
+	// on the interface, whatever its code.
+	for _, reason := range []string{state.StoppedFilterLost, state.StoppedNoOverlayAddress} {
+		got := Render(Snapshot{State: Stopped, Stopped: &state.Stopped{Reason: reason, ExitCode: exitcodes.Failure}})
+		if strings.Contains(got, "6net serve") || !strings.Contains(got, "the service starts it again by itself") || !strings.Contains(got, "failed with exit code 1") {
+			t.Errorf("%s reads:\n%s", reason, got)
+		}
+		// The words about it start a line of their own, and start with these.
+		if strings.Count(got, "the daemon is not running") != 1 || !strings.Contains(got, "\nthe daemon is not running: ") {
+			t.Errorf("%s has no line that starts with \"the daemon is not running\":\n%s", reason, got)
+		}
 	}
 }

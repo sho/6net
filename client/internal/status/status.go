@@ -530,7 +530,7 @@ with a new enrollment:
 		if len(snapshot.SignInExpired) > 0 {
 			section(&b, "sign-in expired", signIns(snapshot), "")
 		}
-		if failed, code := stopReason(snapshot); failed && (code == exitcodes.Temporary || lostFilter(snapshot)) {
+		if failed, code := stopReason(snapshot); failed && (code == exitcodes.Temporary || startMends(snapshot)) {
 			// No command to start it by: one without the flags the daemon had
 			// would start it as something else.
 			b.WriteString(`
@@ -601,10 +601,12 @@ func stopReason(snapshot Snapshot) (failed bool, code int) {
 	return snapshot.Stopped.Reason != state.StoppedAsked, snapshot.Stopped.ExitCode
 }
 
-// lostFilter is whether the daemon ended because it lost the overlay ingress
-// filter it was set to run behind, which a start can mend.
-func lostFilter(snapshot Snapshot) bool {
-	return snapshot.Stopped != nil && snapshot.Stopped.Reason == state.StoppedFilterLost
+// startMends is whether the daemon ended for a reason that a later start can mend: it
+// lost the overlay ingress filter it was set to run behind, or the overlay interface had
+// not got the node's address.
+func startMends(snapshot Snapshot) bool {
+	return snapshot.Stopped != nil &&
+		(snapshot.Stopped.Reason == state.StoppedFilterLost || snapshot.Stopped.Reason == state.StoppedNoOverlayAddress)
 }
 
 // stopped is the daemon's last word as a person reads it.
