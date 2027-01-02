@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -269,44 +270,158 @@ func TestEveryLockAnswersAHeldDirectoryWithBusyAndTheCodeTemporary(t *testing.T)
 	}
 }
 
-// A directory this program holds for a node is busy like any other, and
-// the error says who holds it: an application that brings a node up again
-// without closing the one it had is told to close its own node, and not to
-// stop another program. Held by anything else, the error does not say that.
-func TestADirectoryThisProgramHoldsForANodeSaysSo(t *testing.T) {
+// A directory this same program holds is busy like any other, and the error says who
+// holds it (ErrHeldHere), whatever it is held for and by whatever name it is asked for:
+// an application that brings a node up again without closing the one it had is told to
+// close its own node, and not to stop another program. Held by anything else, the error
+// does not say that.
+func TestADirectoryThisProgramHoldsSaysSo(t *testing.T) {
 	const own = "The holder is this same program"
 	_, dir := stateDir(t)
-	release, err := Occupy(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Occupy(dir); !busy(err) || !strings.Contains(err.Error(), own) {
-		t.Errorf("Occupy on a directory this program holds = %v, want busy, saying that this program holds it", err)
-	}
-	// The same directory by another name is the same directory.
 	link := filepath.Join(filepath.Dir(dir), "link")
 	if err := os.Symlink(dir, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Occupy(link); !busy(err) || !strings.Contains(err.Error(), own) {
-		t.Errorf("Occupy through a link = %v, want busy, saying that this program holds it", err)
+	asks := func(t *testing.T, here bool) {
+		t.Helper()
+		store, err := Hold(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		_, byName := Occupy(dir)
+		_, byLink := Occupy(link)
+		for name, err := range map[string]error{
+			"Occupy": byName, "Occupy through a link": byLink,
+			"Exclusive": Exclusive(dir, func(*Store) error { return nil }), "Lock": store.Lock(),
+		} {
+			if !busy(err) || errors.Is(err, ErrHeldHere) != here || strings.Contains(err.Error(), own) != here {
+				t.Errorf("%s = %v, want busy, and that this program holds it: %t", name, err, here)
+			}
+		}
 	}
-	// Let go twice, as a node closed twice does: the second does nothing.
-	release()
-	release()
+	another := func(name string) func(*testing.T) func() {
+		return func(t *testing.T) func() {
+			f, err := os.OpenFile(filepath.Join(dir, name), os.O_RDONLY|os.O_CREATE, 0o600)
+			if name == "." {
+				f, err = os.Open(dir)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+				t.Fatal(err)
+			}
+			return func() { f.Close() }
+		}
+	}
+	for _, c := range []struct {
+		name string
+		hold func(*testing.T) (letGo func())
+		here bool
+	}{
+		{"for a node", func(t *testing.T) func() {
+			release, err := Occupy(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Let go twice, as a node closed twice does: the second does nothing.
+			return func() { release(); release() }
+		}, true},
+		{"by a store", func(t *testing.T) func() {
+			store, err := Hold(dir)
+			if err == nil {
+				err = store.Lock()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			return func() { store.Close() }
+		}, true},
+		{"by a call that has not returned", func(t *testing.T) func() {
+			in, end, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			go func() { done <- Exclusive(dir, func(*Store) error { close(in); <-end; return nil }) }()
+			select {
+			case <-in:
+			case err := <-done:
+				t.Fatal(err)
+			}
+			return func() { close(end); <-done }
+		}, true},
+		// Last: what was let go above is this program's no longer.
+		{"the lock file, by another", another(lockFile), false},
+		{"the directory, by another", another("."), false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			letGo := c.hold(t)
+			asks(t, c.here)
+			letGo()
+			release, err := Occupy(dir)
+			if err != nil {
+				t.Fatalf("Occupy on a directory that was let go = %v", err)
+			}
+			release()
+		})
+	}
+}
 
-	err = Exclusive(dir, func(*Store) error {
-		_, err := Occupy(dir)
+// Of two calls in this program that arrive together one has the directory, and the other
+// is told that this program does: there is no moment at which it is not known whose the
+// lock is.
+func TestTwoCallsOfThisProgramThatArriveTogetherSayWhoHoldsIt(t *testing.T) {
+	_, dir := stateDir(t)
+	for range 200 {
+		var all sync.WaitGroup
+		for range 8 {
+			all.Go(func() {
+				release, err := Occupy(dir)
+				if err == nil {
+					release()
+				} else if !errors.Is(err, ErrHeldHere) {
+					t.Errorf("Occupy = %v, want ErrHeldHere: nothing else asks for the directory", err)
+				}
+			})
+		}
+		all.Wait()
+	}
+}
+
+// What this program let go is free also while it starts a command, which has the files
+// this program had open until it runs: so after a hold, and after a try that had the lock
+// file and was refused the directory.
+func TestWhatWasLetGoIsFreeWhileACommandIsStarted(t *testing.T) {
+	_, dir := stateDir(t)
+	flock = func(fd, how int) error {
+		err := unix.Flock(fd, how)
+		if err == nil && how&unix.LOCK_UN == 0 {
+			// The same open file again, as a command has it.
+			if again, err := unix.Dup(fd); err != nil {
+				t.Error(err)
+			} else {
+				t.Cleanup(func() { unix.Close(again) })
+			}
+		}
 		return err
-	})
-	if !busy(err) || strings.Contains(err.Error(), own) {
-		t.Errorf("Occupy on a directory a command holds = %v, want busy, and not that this program's node holds it", err)
 	}
-	again, err := Occupy(dir)
-	if err != nil {
-		t.Fatalf("Occupy on a directory that was let go = %v", err)
+	t.Cleanup(func() { flock = unix.Flock })
+	free := func(after string) {
+		t.Helper()
+		release, err := Occupy(dir)
+		if err != nil {
+			t.Fatalf("Occupy after %s = %v", after, err)
+		}
+		release()
 	}
-	again()
+	free("nothing")
+	free("a hold that was let go")
+	another, err := os.Open(dir)
+	must(t, err)
+	must(t, unix.Flock(int(another.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+	if _, err := Occupy(dir); !busy(err) {
+		t.Errorf("Occupy on a directory another has = %v, want busy", err)
+	}
+	another.Close()
+	free("a try that was refused")
 }
 
 // What the system answers a lock with is read as busy only when it says the

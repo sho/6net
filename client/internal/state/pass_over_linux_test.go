@@ -702,6 +702,9 @@ func TestTheRefusalNamesWhoWasNamedLast(t *testing.T) {
 	tries := 0
 	t.Cleanup(func() { flock = unix.Flock })
 	flock = func(fd, how int) error {
+		if how&unix.LOCK_UN != 0 {
+			return unix.Flock(fd, how)
+		}
 		if tries++; tries == 3 { // The file, the directory, and the directory after the first look.
 			c.named(t)
 		}

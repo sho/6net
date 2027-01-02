@@ -363,16 +363,32 @@ func (c Client) attach(ctx context.Context, nodeID string, e Enrollment, deps at
 // EnrollRefused, its status becomes StateRevoked, and its state directory
 // is kept.
 //
-// An error that is state.ErrBusy (errors.Is) says that another program has the
-// state directory, or may have it: at the start, or while the daemon ran, where it
-// had passed over another's lock on the directory (state.HeldDirError). Its exit code
-// is Temporary: start again. No other error of Run's is state.ErrBusy.
+// Two errors say that the state directory is held (errors.Is), and no error of Run's is
+// both. The exit code of each is Temporary.
+//
+//   - state.ErrBusy: another program has the directory, or may have it. So it was at
+//     the start, or while the daemon ran, where that had passed over another's lock on
+//     the directory (state.HeldDirError). Leave the device to that program, or start
+//     again once it has ended.
+//   - state.ErrHeldHere: this same program has it. An earlier Run has
+//     returned and its engine is still closing, or a Run, an embedded node or another
+//     call on the directory has not ended. Call Run again after a while, in this same
+//     program, and for longer each time. An engine lets the directory go as soon as it
+//     is down. Nothing tells one that will be down late from one that never will, and a
+//     new process is the only way past that one.
+//
+// With an interface the lock on that is taken first. Where a daemon has it, this
+// program's or another's, the error is ErrInterfaceBusy, with the same exit code, and
+// neither of these.
+//
+// So a program may call Run again and again. `6net serve` calls it once.
 //
 // As it ends, Run writes the daemon's last word into the status
 // (state.Stopped), which `6net status` then reads. The exit code in it is
 // the one `6net serve` ends with for the error Run returns
 // (exitcodes.Of), and not what the calling program goes on to exit with. It writes
-// none where the error is state.ErrBusy: the directory is the other program's to write.
+// none where the directory is held, by another program or by this one: it is the holder's
+// to write.
 func (c Client) Run(ctx context.Context) error {
 	return c.run(ctx, serve.Default(c.Log))
 }
@@ -386,8 +402,8 @@ func (c Client) Run(ctx context.Context) error {
 // that ended before it had the directory (its flags do not go together, the
 // interface is another daemon's) is the last start all the same: it takes
 // the directory to say so, and says nothing where it cannot. A daemon that
-// was refused the directory because another program holds it never says
-// anything, then or after: the file is that program's.
+// was refused the directory because it is held, by another program or by this
+// one, never says anything, then or after: the file is the holder's.
 //
 // A daemon that is killed, or that crashes, writes nothing. Its last
 // snapshot stays as it was and is stale once it is StaleAfter old.
@@ -426,7 +442,7 @@ func (c Client) lastWord(store *state.Store, ended error) {
 // directory makes one that is not there, and a start that failed is no
 // reason to make it.
 func (c Client) failedStart(ended error) {
-	if errors.Is(ended, state.ErrBusy) {
+	if errors.Is(ended, state.ErrBusy) || errors.Is(ended, state.ErrHeldHere) {
 		return
 	}
 	// A directory that a start in interface mode is refused is left as it is.
@@ -584,6 +600,10 @@ func (c Client) hold(fn func(*state.Store, *state.PassedOver) (func(func()), err
 	})
 	if held {
 		return err
+	}
+	// Not state.ErrBusy, by which a caller ends for another program to run here.
+	if errors.Is(err, state.ErrHeldHere) {
+		return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("%s: %w. Close that node, or wait for that call, and try again in this same program. If nothing of it is left there and this lasts, only a new process can have the directory", dir, state.ErrHeldHere))
 	}
 	return state.ForSupervisor(err, c.Interface)
 }

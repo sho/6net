@@ -133,6 +133,8 @@ type held struct {
 	file *os.File
 	// over is the directory's own lock, where that was passed over.
 	over *PassedOver
+	// here counts it among what this program holds.
+	here *hereHeld
 }
 
 // release lets the lock go, in the reverse of the order it was taken in: the
@@ -144,18 +146,31 @@ func (h *held) release() {
 	if h == nil {
 		return
 	}
+	if h.here != nil {
+		h.here.Lock()
+		defer h.here.Unlock()
+		h.here.locks--
+		h.here = nil
+	}
 	if h.over != nil {
 		h.over.end()
 		h.over = nil
 	}
 	if h.dir != nil {
-		for flock(int(h.dir.Fd()), unix.LOCK_UN) == unix.EINTR {
-		}
+		unlock(h.dir)
 		h.dir = nil
 	}
 	if h.file != nil {
+		unlock(h.file)
 		h.file.Close()
 		h.file = nil
+	}
+}
+
+// unlock lets go of the lock on the open file f. Closing f is not enough: a command that
+// this program is starting has all its open files until it runs, and the lock with them.
+func unlock(f *os.File) {
+	for flock(int(f.Fd()), unix.LOCK_UN) == unix.EINTR {
 	}
 }
 
@@ -194,8 +209,26 @@ func (h *held) release() {
 // Root's lock file says that it decides once one that has both has said so in it
 // (mark).
 //
-// A file that is not one this program made is a LockFileError.
+// A file that is not one this program made is a LockFileError. A directory that this
+// same program holds is ErrHeldHere beside what it is (heldHere).
 func take(d *os.File, how int, beside bool) (*held, error) {
+	here, err := hereOf(d)
+	if err != nil {
+		return nil, err
+	}
+	here.Lock()
+	defer here.Unlock()
+	h, err := takeBoth(d, how, beside)
+	if err != nil {
+		return nil, here.holder(err)
+	}
+	here.locks++
+	h.here = here
+	return h, nil
+}
+
+// takeBoth is take, for one that says nothing of this program.
+func takeBoth(d *os.File, how int, beside bool) (*held, error) {
 	for tries := 0; ; tries++ {
 		f, err := openLockFile(d, how == unix.LOCK_EX)
 		if err != nil {
@@ -238,6 +271,7 @@ func take(d *os.File, how int, beside bool) (*held, error) {
 			took.over, err = passOver(d, f)
 		}
 		if err != nil {
+			unlock(f)
 			f.Close()
 			return nil, err
 		}

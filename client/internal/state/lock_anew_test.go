@@ -125,7 +125,8 @@ func TestAProgramThatOpenedTheOldLockFileTakesTheNewOne(t *testing.T) {
 	d, err := os.Open(dir)
 	must(t, err)
 	defer d.Close()
-	h, err := take(d, unix.LOCK_EX, false)
+	// Another program's: two calls of this one take the lock one after the other.
+	h, err := takeBoth(d, unix.LOCK_EX, false)
 	must(t, err)
 	defer h.release()
 	if !made || !sameFileAt(d, h.file) {

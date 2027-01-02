@@ -112,8 +112,8 @@ func TestAWaitingDaemonHoldsTheStateDirectory(t *testing.T) {
 			return serve.Session{}, nil
 		},
 	})
-	if !errors.Is(second, state.ErrBusy) {
-		t.Fatalf("a second daemon = %v, want %v", second, state.ErrBusy)
+	if !errors.Is(second, state.ErrHeldHere) {
+		t.Fatalf("a second daemon = %v, want %v", second, state.ErrHeldHere)
 	}
 	if code, _ := exitcodes.Of(second); code != exitcodes.Temporary {
 		t.Fatalf("a second daemon exits %d, want %d as on a directory a running daemon holds", code, exitcodes.Temporary)

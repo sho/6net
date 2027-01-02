@@ -46,9 +46,23 @@ var (
 	//
 	// An application that holds the directory itself, for an embedded node
 	// it has not closed, gets the same error from a second Join or Rejoin,
-	// and the error says that the holder is this same program: a node that
-	// ended holds its directory until Close.
+	// and that one is ErrHeldHere as well: a node that ended holds its
+	// directory until Close. From sixnet.Client.Run ErrBusy is another
+	// program's hold alone.
 	ErrBusy = internal.ErrBusy
+
+	// ErrHeldHere is a state directory that this same program holds: for a
+	// node it has not closed, for one that is closed and whose engine is not
+	// down yet, or for a call on the directory that has not returned. No
+	// other program has to be stopped. Close the node, and try again in this
+	// same program: the directory is let go as soon as the engine is down. An
+	// engine that never is keeps it until the program ends.
+	//
+	// From sixnet.Client.Run it is not ErrBusy, so a program that ends where
+	// another one has its directory does not end for itself. From everything
+	// else that takes a directory it is ErrBusy too. Its exit code is
+	// exitcodes.Temporary either way.
+	ErrHeldHere = internal.ErrHeldHere
 
 	// ErrNoLocks is a state directory on a file system that does not take
 	// the lock, so that whether it is held cannot be told. It is not
