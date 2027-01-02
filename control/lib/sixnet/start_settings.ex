@@ -10,14 +10,16 @@ defmodule Sixnet.StartSettings do
   All but one stop a start. The platform's name (`Sixnet.Overlay.PlatformName`)
   is logged there as an error and refused by `refusals/0` alone.
 
-  Two more things can stop a start by a setting, and both are asked where they
-  are used: the encryption key by `Sixnet.Vault` and the node listener's address
-  by `Sixnet.Overlay.Listener`. `refusals/0` asks them too, by the same code.
+  Two more settings of this service's own can stop a start, and both are asked
+  where they are used: the encryption key by `Sixnet.Vault` and the node
+  listener's address by `Sixnet.Overlay.Listener`. `refusals/0` asks them too,
+  by the same code.
 
   What is not here needs more than settings: whether a tenant's kind of service
   bears one of this release's names is asked of the database
   (`Sixnet.Overlay.ServiceKinds.NameCheck`), and whether a port is free of the
-  machine.
+  machine. Nor is what a library alone refuses as it starts: a database address
+  with no host, a port past the last one, a pool of none.
   """
 
   alias Sixnet.Overlay.ComputerRunners

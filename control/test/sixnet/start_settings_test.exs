@@ -74,6 +74,25 @@ defmodule Sixnet.StartSettingsTest do
     end
   end
 
+  # By a setting no other of the checks reads, so each is missed if it is gone.
+  for {key, settings, said} <- [
+        {Sixnet.Overlay.ComputerRunners, [runners: "nope"], "COMPUTER_RUNNERS"},
+        {Sixnet.Overlay, [derp_relay_regions: "nope"], "OVERLAY_DERP_RELAY_REGIONS"},
+        {Sixnet.Overlay.DerpMetricsWorker, [token: "a", tokens: "900=b"],
+         "OVERLAY_DERP_OPERATIONS_TOKENS"}
+      ] do
+    test "a start stops on #{said}, and the command names it" do
+      before = Application.fetch_env!(:sixnet, unquote(key))
+      put_setting(unquote(key), Keyword.merge(before, unquote(settings)))
+
+      error = assert_raise ArgumentError, fn -> Sixnet.Application.start(:normal, []) end
+      assert error.message =~ unquote(said)
+
+      error = assert_raise RuntimeError, fn -> Release.check_settings() end
+      assert error.message =~ unquote(said)
+    end
+  end
+
   test "the command names every setting that is refused" do
     put_overlay(@under)
     put_setting(:overlay, enabled: true, ip: "nowhere")

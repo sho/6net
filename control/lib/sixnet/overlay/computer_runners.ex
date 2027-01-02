@@ -80,7 +80,13 @@ defmodule Sixnet.Overlay.ComputerRunners do
   def valid_id?(_id), do: false
 
   defp parse_runners(""), do: []
-  defp parse_runners(json) when is_binary(json), do: Jason.decode!(json)
+
+  defp parse_runners(json) when is_binary(json) do
+    case Jason.decode(json) do
+      {:ok, entries} -> entries
+      {:error, _reason} -> raise ArgumentError, "COMPUTER_RUNNERS is not JSON"
+    end
+  end
 
   defp parse_retired(ids) when is_binary(ids) do
     ids |> String.split(",", trim: true) |> Enum.map(&String.trim/1) |> MapSet.new()
