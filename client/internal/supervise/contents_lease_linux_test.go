@@ -318,3 +318,26 @@ func TestTheWaitsWithTheServiceStoppedHaveOneLimit(t *testing.T) {
 		})
 	}
 }
+
+// The lock files of the two other locks are removed by their names, and not opened: a
+// lease on one is nothing to wait for.
+func TestALeaseOnALockFileThatGoesIsNotWaitedFor(t *testing.T) {
+	patience(t, 10*time.Second)
+	m := changes(t)
+	for _, name := range []string{".attach.lock", ".watch.lock"} {
+		at := filepath.Join(m.opts.StateDir, name)
+		must(t, os.WriteFile(at, nil, 0o600))
+		belongs(serviceUID, at)
+		lease(t, at)
+	}
+	must(t, Install(t.Context(), m.opts, m.runner))
+	m.finished(t)
+	if strings.Contains(m.said.String(), leased) {
+		t.Errorf("it said\n%s", m.said)
+	}
+	for _, name := range []string{".attach.lock", ".watch.lock"} {
+		if _, err := os.Lstat(filepath.Join(m.opts.StateDir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s is there: %v", name, err)
+		}
+	}
+}

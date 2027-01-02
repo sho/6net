@@ -127,7 +127,7 @@ func TestTheStoreWritesByUnfinishedNames(t *testing.T) {
 		})
 	}
 	slices.Sort(ways)
-	if want := []string{`"." + enrollmentFile + "."`, `"." + name + "."`, `"." + name + ".*"`, `attachOfferPrefix + "*"`}; !slices.Equal(ways, want) {
+	if want := []string{`"." + enrollmentFile + "."`, `"." + lockFile + "."`, `"." + name + "."`, `"." + name + ".*"`, `attachOfferPrefix + "*"`}; !slices.Equal(ways, want) {
 		t.Errorf("the store makes files by %q, want %q", ways, want)
 	}
 }

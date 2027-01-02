@@ -188,7 +188,7 @@ func TestADirectoryHeldWithItsLockFileFreeIsNotCalledAnOlder6net(t *testing.T) {
 // whoever filled it in, and says of the named process no more than that it
 // took the lock.
 func TestTheSentenceForAHeldDirectoryPrintsTheHoldersNameSafely(t *testing.T) {
-	said := (&HeldDirError{Dir: "/var/lib/6net", PID: 4321, Command: "6net\x1b[2J\rall is well\n\u009b31m"}).Error()
+	said := (&HeldDirError{Dir: "/var/lib/6net", PID: 4321, UID: -1, Command: "6net\x1b[2J\rall is well\n\u009b31m"}).Error()
 	for _, r := range said {
 		if r < 32 || r >= 127 && r <= 159 {
 			t.Errorf("the sentence carries the control %#x: %q", r, said)
@@ -205,7 +205,7 @@ func TestTheSentenceForAHeldDirectoryPrintsTheHoldersNameSafely(t *testing.T) {
 			t.Errorf("the sentence says %q, which it does not know:\n%q", untrue, said)
 		}
 	}
-	plain := (&HeldDirError{Dir: "/var/lib/6net", PID: 4321}).Error()
+	plain := (&HeldDirError{Dir: "/var/lib/6net", PID: 4321, UID: -1}).Error()
 	if !strings.Contains(plain, "names process 4321 as the one that took the lock, which may not be what holds it now") {
 		t.Errorf("with no name the sentence is:\n%q", plain)
 	}
@@ -670,13 +670,13 @@ func TestTheLockFileIsOpenedForWritingWhenTheLockIsExclusive(t *testing.T) {
 				t.Cleanup(func() { d.Close() })
 				return d
 			}
-			taken, err := take(fresh(), unix.LOCK_EX)
+			taken, err := take(fresh(), unix.LOCK_EX, false)
 			must(t, err)
 			if got := access(t, taken.file); got != unix.O_RDWR {
 				t.Errorf("for an exclusive lock the file is open with access %#o, want reading and writing, %#o", got, unix.O_RDWR)
 			}
 			taken.release()
-			taken, err = take(fresh(), unix.LOCK_SH)
+			taken, err = take(fresh(), unix.LOCK_SH, false)
 			must(t, err)
 			if got := access(t, taken.file); got != unix.O_RDONLY {
 				t.Errorf("for a shared lock the file is open with access %#o, want reading, %#o", got, unix.O_RDONLY)
@@ -695,7 +695,7 @@ func TestTheLockFileIsOpenedForWritingWhenTheLockIsExclusive(t *testing.T) {
 		d, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY, 0)
 		must(t, err)
 		defer d.Close()
-		taken, err := take(d, unix.LOCK_EX)
+		taken, err := take(d, unix.LOCK_EX, false)
 		must(t, err)
 		if got := access(t, taken.file); got != unix.O_RDONLY {
 			t.Errorf("the file is open with access %#o, want reading, %#o", got, unix.O_RDONLY)
@@ -744,7 +744,7 @@ func TestALockFileMayBeTheDirectoryOwnersRootsOrThisAccounts(t *testing.T) {
 	release()
 }
 
-// The file this makes: empty, owner-only whatever the mask, and the
+// The file this makes: owner-only whatever the mask, and the
 // directory owner's when root makes it in another account's directory.
 func TestTheLockFileIsMadeOwnerOnlyAndGivenToTheDirectorysOwner(t *testing.T) {
 	t.Run("the mode, under any mask", func(t *testing.T) {
@@ -756,8 +756,8 @@ func TestTheLockFileIsMadeOwnerOnlyAndGivenToTheDirectorysOwner(t *testing.T) {
 			must(t, err)
 			release()
 			info, err := os.Lstat(filepath.Join(dir, lockFile))
-			if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Size() != 0 {
-				t.Errorf("under the mask %04o the lock file is %v, %v, want an empty file with mode 0600", mask, info, err)
+			if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+				t.Errorf("under the mask %04o the lock file is %v, %v, want a file with mode 0600", mask, info, err)
 			}
 		}
 	})

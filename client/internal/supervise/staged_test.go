@@ -236,13 +236,13 @@ func everything(t *testing.T, dir string) string {
 	return strings.Join(kept, "\n")
 }
 
-// emptyLockFile fails unless dir holds the lock file as state makes it: an
-// empty file only its owner can open.
-func emptyLockFile(t *testing.T, dir, when string) {
+// lockFileIs fails unless dir holds the lock file as state makes it, a file that only
+// its owner can open: one that says that it decides, or one that says nothing.
+func lockFileIs(t *testing.T, marked bool, dir, when string) {
 	t.Helper()
 	info, err := os.Lstat(filepath.Join(dir, lockFile))
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Size() != 0 {
-		t.Errorf("%s the lock file is %v, %v, want an empty file with mode 0600", when, info, err)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Size() != 0 != marked {
+		t.Errorf("%s the lock file is %v, %v, want a file with mode 0600 that says it decides: %t", when, info, err, marked)
 	}
 }
 
@@ -288,7 +288,7 @@ func TestAnInstallLeavesTheLockFileAndNothingElse(t *testing.T) {
 		if got, want := all(t, opts.StateDir), before+"\n"+filepath.Join(opts.StateDir, lockFile); got != want {
 			t.Errorf("after the refusal the directory holds:\n%s\nwant what it held and the lock file:\n%s", got, want)
 		}
-		emptyLockFile(t, opts.StateDir, "after the refusal")
+		lockFileIs(t, false, opts.StateDir, "after the refusal")
 	})
 	t.Run("an identity discarded", func(t *testing.T) {
 		opts, runner, _ := replacing(t, "linux")
@@ -306,7 +306,7 @@ func TestAnInstallLeavesTheLockFileAndNothingElse(t *testing.T) {
 		if got := strings.Join(names, " "); got != ".lock enrollment.json" {
 			t.Errorf("after the install the directory holds %q, want the lock file and the enrollment", got)
 		}
-		emptyLockFile(t, opts.StateDir, "after the install")
+		lockFileIs(t, false, opts.StateDir, "after the install")
 	})
 }
 
@@ -712,7 +712,7 @@ func TestADirectoryStillHeldAfterTheStopIsBusyAndNothingIsDiscarded(t *testing.T
 			}
 			says(t, err, "It is not the installed service, which had been stopped by then",
 				"Nothing in "+opts.StateDir+" was changed: the identity of node node_01 is whole",
-				"which this install had stopped, was told to start again. Its daemon cannot take the directory while that program holds it: it ends, and the supervisor starts it again, until the directory is free",
+				"which this install had stopped, was told to start again. Where its daemon cannot take the directory while that program holds it, it ends, and the supervisor starts it again, until the directory is free",
 				"Run install again once the directory is free")
 			// The daemon that was started cannot take the directory, and
 			// the refusal does not say it is back on anything.
@@ -960,7 +960,7 @@ func TestAnEnrollmentThatRunsOutDuringTheStopDiscardsNothing(t *testing.T) {
 // nothing, and the service is started again on the identity it had.
 func TestADiscardRefusedAtItsFirstRemovalStartsTheServiceAgain(t *testing.T) {
 	if os.Geteuid() == 0 {
-		t.Skip("root removes what a mode forbids; the real-systemd test does this with a read-only mount")
+		t.Skip("root removes what a mode forbids; the real-systemd test does this with files that nobody may change")
 	}
 	opts, runner, node := replacing(t, "linux")
 	tsnet := filepath.Join(opts.StateDir, state.TSNetDir)

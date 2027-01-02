@@ -45,7 +45,7 @@ func handsOver(ctx context.Context, opts Options, runner Runner) error {
 	if err := opts.makeStateDir(ctx, runner, p, true); err != nil {
 		return err
 	}
-	taking, err := opts.take(ctx, runner, nil)
+	taking, err := opts.take(ctx, runner, nil, nil)
 	if err != nil || taking == nil {
 		return err
 	}
@@ -217,7 +217,7 @@ func TestTheStateDirectoryOnLinuxIsOneTheDaemonsAccountMayHave(t *testing.T) {
 			return claims(o)
 		}},
 		"the service user's, with a lock file with a second name": {refused{root: secondLock}, func(t *testing.T, o *Options, top string) string {
-			at := filepath.Join(o.StateDir, ".watch.lock")
+			at := filepath.Join(o.StateDir, state.LockFile)
 			must(t, os.WriteFile(at, nil, 0o600))
 			must(t, os.Link(at, filepath.Join(top, "second")))
 			belongs(serviceUID, o.StateDir, at)
@@ -1116,8 +1116,8 @@ func TestWhatTheServiceUserDidLastIsRefusedEveryTime(t *testing.T) {
 			replace(t, filepath.Join(o.StateDir, "node.json"), top)
 		}, "it is a symbolic link, where there has to be a file or nothing"},
 		"a lock file with a second name": {func(t *testing.T, o Options, top string) {
-			must(t, os.WriteFile(filepath.Join(o.StateDir, ".watch.lock"), nil, 0o600))
-			must(t, os.Link(filepath.Join(o.StateDir, ".watch.lock"), filepath.Join(top, "second")))
+			must(t, os.WriteFile(filepath.Join(o.StateDir, state.LockFile), nil, 0o600))
+			must(t, os.Link(filepath.Join(o.StateDir, state.LockFile), filepath.Join(top, "second")))
 		}, "the file has another name as well"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1250,8 +1250,9 @@ func TestAServiceUserThatCannotBeMadeIsNoRefusalOfADirectory(t *testing.T) {
 	}
 }
 
-// A daemon that runs keeps files in its directory open, and locked. They are
-// given all the same, and nothing waits for the lock.
+// A daemon that runs keeps files in its directory open, and locked. The service
+// user is given them all the same, and of root's they are gone. Nothing waits for
+// the lock.
 func TestAFileThatIsOpenAndLockedIsGiven(t *testing.T) {
 	for _, iface := range []bool{true, false} {
 		opts, _ := onLinux(t, iface)
@@ -1260,16 +1261,18 @@ func TestAFileThatIsOpenAndLockedIsGiven(t *testing.T) {
 		must(t, err)
 		defer f.Close()
 		must(t, unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB))
-		want := uint32(serviceUID)
 		if iface {
-			want = 0
 			belongs(serviceUID, opts.StateDir, held)
 		}
 		if err := handsOver(t.Context(), opts, &fakeRunner{}); err != nil {
 			t.Fatalf("interface %t: handsOver = %v", iface, err)
 		}
-		if got := whose(t, opts, held); got != want {
-			t.Errorf("interface %t: the file is uid %d's, want %d", iface, got, want)
+		if iface {
+			if _, err := os.Lstat(held); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the file: %v, want it gone", err)
+			}
+		} else if got := whose(t, opts, held); got != serviceUID {
+			t.Errorf("the file is uid %d's, want the service user's", got)
 		}
 	}
 }
@@ -1338,9 +1341,8 @@ func TestWhatCouldNotBeGivenIsAnError(t *testing.T) {
 		opts.handing = nil
 		some := "some"
 		if iface {
-			// The lock files are all that root is given of what is in it.
-			some = ".watch.lock"
-			must(t, os.WriteFile(filepath.Join(opts.StateDir, some), nil, 0o600))
+			// The engine's directory is what root is given of what is in it.
+			opts, some = changes(t).opts, state.TSNetDir
 			belongs(serviceUID, append(strings.Split(everything(t, opts.StateDir), "\n"), opts.StateDir)...)
 		}
 		names := gives(t, &opts)
@@ -1377,6 +1379,7 @@ func TestWhatCouldNotBeGivenIsAnError(t *testing.T) {
 // directory could not be given back do not: to run install again is no answer
 // to those.
 func TestAGivingThatFailsPartWaySaysSo(t *testing.T) {
+	top := func(name string) bool { return name == "6net" || name == "state" }
 	const partWay = ". Part of the directory may have been given by then: run install again"
 	fails := func(at func(name string, uid int) bool) func(*testing.T, *Options) {
 		return func(t *testing.T, o *Options) {
@@ -1389,8 +1392,8 @@ func TestAGivingThatFailsPartWaySaysSo(t *testing.T) {
 			}
 		}
 	}
-	// Of what is in it root is given the lock files alone.
-	inside := fails(func(name string, _ int) bool { return name == ".watch.lock" })
+	// Of what is in it root is given the engine's directory.
+	inside := fails(func(name string, _ int) bool { return name == state.TSNetDir })
 	refuses := func(t *testing.T, o *Options) {
 		o.handing = func(context.Context, Runner, string, string) error {
 			belongs(person, filepath.Join(o.StateDir, "status.json"))
@@ -1407,23 +1410,22 @@ func TestAGivingThatFailsPartWaySaysSo(t *testing.T) {
 		want, refused bool
 	}{
 		"to the service user, the second thing":           {how: nth(2), want: true},
-		"to the service user, the directory itself":       {how: fails(func(name string, _ int) bool { return name == "6net" }), want: true},
+		"to the service user, the directory itself":       {how: fails(func(name string, _ int) bool { return top(name) }), want: true},
 		"to the service user, the first thing":            {how: nth(1)},
 		"to root, something in it":                        {iface: true, how: inside, want: true},
 		"to root, something in a directory that is its":   {iface: true, roots: true, how: inside, want: true},
-		"to root, the directory itself":                   {iface: true, how: fails(func(name string, _ int) bool { return name == "6net" })},
-		"to root, and the directory cannot be given back": {iface: true, how: fails(func(name string, uid int) bool { return name == ".watch.lock" || name == "6net" && uid != 0 })},
+		"to root, the directory itself":                   {iface: true, how: fails(func(name string, _ int) bool { return top(name) })},
+		"to root, and the directory cannot be given back": {iface: true, how: fails(func(name string, uid int) bool { return name == state.TSNetDir || top(name) && uid != 0 })},
 		"to root, and a path in it is refused":            {iface: true, refused: true, how: refuses},
 		"to root, a path in it is refused, and the directory cannot be given back": {iface: true, refused: true, how: func(t *testing.T, o *Options) {
 			refuses(t, o)
-			fails(func(name string, uid int) bool { return name == "6net" && uid != 0 })(t, o)
+			fails(func(name string, uid int) bool { return top(name) && uid != 0 })(t, o)
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			opts, _ := onLinux(t, c.iface)
 			if c.iface {
-				must(t, os.WriteFile(filepath.Join(opts.StateDir, ".watch.lock"), nil, 0o600))
-				belongs(serviceUID, strings.Split(everything(t, opts.StateDir), "\n")...)
+				opts = changes(t).opts
 				if c.roots {
 					belongs(0, opts.StateDir)
 				}

@@ -26,8 +26,10 @@ import (
 // install that changed nothing.
 //
 // It is what the system's lock table said at the end of a short check. The same
-// process was named at every look of its last part, and no process of the service had
-// the directory at any look. So it may be out of date when it is read. It is not made
+// process was named at every look of its last part. No process of the service had the
+// directory at any look, nor its lock file at every look of that part: a daemon that
+// runs as root has the lock file alone where it passes the directory's lock over
+// (state.PassedOver). So it may be out of date when it is read. It is not made
 // where nobody is named, as for a daemon that is slow to start, one that takes no
 // lock, and one that ended for a reason of its own, nor where the table, or whose a
 // process is, could not be read, which is said on Out. macOS has no such table, and
@@ -59,17 +61,7 @@ func holderNamed(h state.LockHolder) KeptOutHolder {
 }
 
 func (h KeptOutHolder) String() string {
-	who := fmt.Sprintf("process %d", h.PID)
-	if h.Command != "" {
-		who += " (" + terminal.Name(h.Command) + ")"
-	}
-	switch {
-	case h.Ended:
-		who += ", which has ended since,"
-	case h.UID >= 0:
-		who += fmt.Sprintf(", of uid %d,", h.UID)
-	}
-	return who
+	return state.LockHolder{PID: h.PID, Ended: h.Ended, UID: h.UID, Command: h.Command}.String()
 }
 
 func (e *KeptOutError) Error() string {
@@ -106,8 +98,10 @@ var startWait, startLast, startStep = 3 * time.Second, time.Second, 100 * time.M
 // service that was just started as unit, and nil otherwise. It reads the lock table
 // and takes no lock, so no daemon finds the directory held by this install.
 //
-// It is nil as soon as a process of the service has the directory. What could not be
-// read is said on Out and is no error.
+// It is nil as soon as a process of the service has the directory, and at the end where
+// one has had the lock file for the last part: a daemon that is refused the directory
+// lets the file go at once. The end is put off for one that has just come for the file,
+// by startLast at most. What could not be read is said on Out and is no error.
 func (o Options) keptOut(ctx context.Context, unit string) error {
 	locked := o.looks().locked
 	if locked == nil {
@@ -122,7 +116,9 @@ func (o Options) keptOut(ctx context.Context, unit string) error {
 		return nil
 	}
 	begun := time.Now()
-	since := map[int]time.Time{} // since when each other process was named at every look
+	// until is when the check ends at the latest, once startWait is over.
+	var until time.Time
+	since := map[int]time.Time{} // since when each process was named at every look
 	for {
 		holders, err := locked(o.StateDir)
 		if err != nil {
@@ -131,28 +127,39 @@ func (o Options) keptOut(ctx context.Context, unit string) error {
 		now := time.Now()
 		var lasted []KeptOutHolder
 		var unsure error
+		runs, comes := false, false
 		named := map[int]time.Time{}
 		for _, h := range holders {
+			first, before := since[h.PID]
+			if !before {
+				first = now
+			}
+			named[h.PID] = first
 			whose, err := o.ofService(unit, h)
 			switch {
 			case whose == theServices && h.Directory:
 				return nil
 			case whose == mayBeTheServices:
 				unsure = err
-			case whose == notTheServices:
-				first, before := since[h.PID]
-				if !before {
-					first = now
-				}
-				named[h.PID] = first
-				if now.Sub(first) >= startLast {
-					lasted = append(lasted, holderNamed(h))
-				}
+			case now.Sub(first) < startLast:
+				comes = comes || whose == theServices
+			case whose == theServices:
+				runs = true
+			default:
+				lasted = append(lasted, holderNamed(h))
 			}
 		}
 		since = named
-		if now.Sub(begun) >= startWait {
+		// One that has come for the file is looked at until it has had it for the last
+		// part, or has let it go.
+		past := now.Sub(begun) >= startWait
+		if past && until.IsZero() {
+			until = now.Add(startLast)
+		}
+		if past && (!comes || !now.Before(until)) {
 			switch {
+			case runs:
+				return nil
 			case unsure != nil:
 				return unknown(unsure)
 			case len(lasted) > 0:

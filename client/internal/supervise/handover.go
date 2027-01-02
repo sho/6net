@@ -94,7 +94,7 @@ func (o Options) leftToTheInstall(c change) (line string, letGo func(), err erro
 		case !errors.Is(err, state.ErrBusy):
 			return "", letGo, fmt.Errorf("supervise: taking the state directory before it is given: %w", err)
 		}
-		held = ", a program is running on it"
+		held = ", a program has its lock"
 	}
 	whose, from := "what is in it is in part", rootsName
 	if top {
@@ -284,8 +284,7 @@ func (e *untrustedState) Unwrap() error { return e.not }
 //
 // The service user could have given a file another name, or another file a name
 // in its directory. So a file that has a second name is refused where its owner
-// would change. Root's daemon is given the lock files alone: it runs on no other
-// file of that account's (treatments).
+// would change. Root's daemon runs on no file of that account's (treatments).
 func (o Options) stateDirectory(ctx context.Context, held *os.File) error {
 	l, d := o.looks(), o.daemonsAccount(ctx)
 	dir, err := l.daemonsDir(o.StateDir, d, held)
@@ -454,8 +453,8 @@ func (l *rootsLook) usersNames(dir *os.File, d *daemonsAccount) error {
 // rootsNames looks at the same of a daemon that runs as root. Each has to be
 // root's or the service user's. Where the directory comes from the service user
 // (gives), each has to be besides what the install does with it asks for
-// (treatments): a file it reads is a plain file, or is missing, and so is one it
-// gives, which has no other name. What it removes may be anything, and so may an
+// (treatments): a file it reads is a plain file, or is missing, and so is the lock
+// file, which has no other name. What it removes may be anything, and so may an
 // enrollment that it does not read (readsEnrollment). Where nothing of it is the
 // service user's the daemon's own start says the rest (starts).
 func (l *rootsLook) rootsNames(dir *os.File, d *daemonsAccount, gives, enrollment bool) error {
@@ -470,7 +469,7 @@ func (l *rootsLook) rootsNames(dir *os.File, d *daemonsAccount, gives, enrollmen
 			if name == "enrollment.json" && !enrollment {
 				does = removed
 			}
-			if top := at == path.Join(dir.Name(), name); !top || !gives || does != writtenAnew && does != handed {
+			if top := at == path.Join(dir.Name(), name); !top || !gives || does != writtenAnew && does != madeAnew {
 				return nil
 			}
 			kind, wants := uint32(unix.S_IFREG), "file"
@@ -484,7 +483,7 @@ func (l *rootsLook) rootsNames(dir *os.File, d *daemonsAccount, gives, enrollmen
 				return &notRoots{at, "it is not a directory, where there has to be one or nothing"}
 			case is != kind:
 				return &notRoots{at, "it is not a regular file, where there has to be one or nothing"}
-			case does == handed && st.Nlink > 1:
+			case does == madeAnew && st.Nlink > 1:
 				return &notRoots{at, secondName + ". Remove it with no program running on the directory: each makes its own"}
 			}
 			return writableByOthers(at, st)
@@ -547,10 +546,10 @@ func namesInside(dir *os.File) ([]string, error) {
 }
 
 // handOver gives the state directory, and what is this program's in it
-// (giving.clients), to the service user from root. To root it gives the
-// directory and the lock files, and the rest of what is this program's there is
-// made anew or removed (taking.anew). Any other name in the directory is another
-// program's: nothing by it is looked at, opened, changed or spoken of.
+// (giving.clients), to the service user from root. To root it gives the directory,
+// and what is this program's there is made anew or removed (taking.anew). Any other
+// name in the directory is another program's: nothing by it is looked at, opened,
+// changed or spoken of.
 //
 // Of what is given, what is a third account's is left, and so are links,
 // devices, and a file with a second name. Each that is not the daemon's
@@ -572,7 +571,7 @@ func (o Options) handOver(ctx context.Context, runner Runner, p platform, held *
 	if o.Interface {
 		// Of a directory that changes hands root takes what an install has read,
 		// with the daemon stopped (stagedRun.take).
-		t, err := o.take(ctx, runner, held)
+		t, err := o.take(ctx, runner, held, nil)
 		if err != nil || t == nil {
 			return false, err
 		}
@@ -653,8 +652,8 @@ type taking struct {
 	keeps *whatIsKept
 	// from says the directory was the service user's until it was taken.
 	from bool
-	// lock is the directory's lock file, open, where that was the service user's
-	// too and was taken with it.
+	// lock is the directory's lock file, open, where it is the service user's again
+	// with the directory (back).
 	lock *os.File
 	// had is what was removed by the client's own names.
 	had []string
@@ -669,9 +668,14 @@ type taking struct {
 // the lock before anything: stopped between the two, this one would leave a
 // directory that no install takes.
 //
+// Once the directory is root's, and before anything else in it is written, anew makes
+// the lock file a new one (state.Store.LockAnew): the service user may have the old
+// one open. It is nil where the directory is not held with the service stopped, and
+// then the lock file stays as it is, which a daemon may hold.
+//
 // An error leaves the directory whose it was, or says that it does not
 // (notGivenBack).
-func (o Options) take(ctx context.Context, runner Runner, held *os.File) (*taking, error) {
+func (o Options) take(ctx context.Context, runner Runner, held *os.File, anew func() error) (*taking, error) {
 	g, dir, err := o.toGive(ctx, runner, held)
 	if err != nil || dir == nil {
 		return nil, err
@@ -697,6 +701,9 @@ func (o Options) take(ctx context.Context, runner Runner, held *os.File) (*takin
 	if err == nil {
 		err = t.looksAgain()
 	}
+	if err == nil && anew != nil {
+		err = t.locksAnew(anew)
+	}
 	if err != nil {
 		if undone := t.back(); undone != nil {
 			err = fmt.Errorf("%w. %w", g.d.sortedGiving(err), undone)
@@ -707,14 +714,36 @@ func (o Options) take(ctx context.Context, runner Runner, held *os.File) (*takin
 	return t, nil
 }
 
+// locksAnew has anew make the lock file, and has that one go back with the directory
+// where it goes back. The new one may have the name where anew fails too.
+func (t *taking) locksAnew(anew func() error) error {
+	err := anew()
+	if !t.from {
+		return err
+	}
+	lock, unopened := openToGive(t.dir, state.LockFile)
+	if unopened != nil {
+		return errors.Join(err, unopened)
+	}
+	if t.lock != nil {
+		t.lock.Close()
+	}
+	t.lock = lock
+	return err
+}
+
 // back gives the directory back to the service user where it was that
 // account's, so that the next look is told whose it was and asks the same of
-// what is in it.
+// what is in it. The lock file says no more that it decides there (state.Unmark).
 func (t *taking) back() error {
 	back := t.g
 	back.uid, back.gid = t.g.d.uid, t.g.d.gid
 	if t.from {
-		if err := back.give(t.dir); err != nil {
+		err := state.Unmark(t.dir)
+		if err == nil {
+			err = back.give(t.dir)
+		}
+		if err != nil {
 			return &notGivenBack{err}
 		}
 	}
@@ -864,7 +893,9 @@ func (l leftThere) says() string {
 //
 // But for the lock file, which goes after it: stopped between the two the other
 // way about, this would leave one of the service user's in root's directory, and
-// no install takes that (take).
+// no install takes that (take). Before anything is given, that file says no more that
+// it decides who runs the device (state.Unmark), which it does in root's directory
+// alone.
 func (g giving) toTheUser(dir *os.File) error {
 	if err := g.l.usersNames(dir, g.d); err != nil {
 		return err
@@ -876,10 +907,13 @@ func (g giving) toTheUser(dir *os.File) error {
 	if lock != nil {
 		defer lock.Close()
 	}
-	if err := g.clients(dir, lock != nil); err != nil {
-		return g.partWay(err)
-	}
 	changes, err := g.changes(dir)
+	if err == nil && changes {
+		err = state.Unmark(dir)
+	}
+	if err == nil {
+		err = g.clients(dir, lock != nil)
+	}
 	if err == nil && changes {
 		err = g.give(dir)
 	}

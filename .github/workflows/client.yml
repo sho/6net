@@ -26,7 +26,7 @@ jobs:
           cache-dependency-path: client/go.sum
       - run: go vet ./...
       - run: go test ./...
-      - run: go test -race ./cmd/6net ./cmd/6net-gateway ./sixnet/... ./internal/accountscli ./internal/enroll ./internal/carry ./internal/undelivered ./internal/forward ./internal/gateway ./internal/serve ./internal/config ./internal/report ./internal/refusal ./internal/traffic ./internal/egress ./internal/selfupdate ./internal/socks ./internal/supervise ./internal/attach ./internal/parting
+      - run: go test -race ./cmd/6net ./cmd/6net-gateway ./sixnet/... ./internal/accountscli ./internal/enroll ./internal/carry ./internal/undelivered ./internal/forward ./internal/gateway ./internal/serve ./internal/config ./internal/report ./internal/refusal ./internal/traffic ./internal/egress ./internal/selfupdate ./internal/socks ./internal/supervise ./internal/state ./internal/attach ./internal/parting
         env:
           CGO_ENABLED: '1'
       - run: go test -race -timeout 10m ./internal/tsnode
@@ -46,8 +46,8 @@ jobs:
         run: |
           set -o pipefail
           go test -tags directories_root -exec sudo -count=1 -timeout 5m -v \
-            -run '^TestRoot(Gives|Makes|Refuses)' ./internal/supervise | tee "$RUNNER_TEMP/directories.log"
-          for name in GivesTheStateDirectory GivesNothingOfAnotherPrograms GivesNothingThatTookTheDirectorysPlace GivesTheDirectoryAtAnInstall GivesTheRestAfterAnInstallThatWasKilled GivesTheRestAfterADiscardWithNothingStaged GivesTheLockFileBack GivesTheLockFileAfterTheDirectory GivesTheRestOfADirectoryThatIsInPartTheServiceUsers RefusesTheOldDaemonADirectoryThatWasGiven MakesTheDirectoriesThatAreMissing RefusesAThirdAccountsStateFile RefusesALinkForTheEnginesDirectory; do
+            -run '^TestRoot' ./internal/supervise | tee "$RUNNER_TEMP/directories.log"
+          for name in sDaemonStartsOnWhatTheInstallLeaves FinishesAKilledInstallBesideAnOldEnrollment MakesWhatItKeepsAnew RefusesItsDaemonADirectoryThatWasGivenInPart GivesTheStateDirectory GivesNothingOfAnotherPrograms GivesNothingThatTookTheDirectorysPlace GivesTheDirectoryAtAnInstall GivesTheRestAfterAnInstallThatWasKilled GivesTheRestAfterADiscardWithNothingStaged GivesTheLockFileBack GivesTheNewLockFileBack GivesTheLockFileAfterTheDirectory GivesTheRestOfADirectoryThatIsInPartTheServiceUsers RefusesTheOldDaemonADirectoryThatWasGiven MakesTheDirectoriesThatAreMissing RefusesAThirdAccountsStateFile RefusesALinkForTheEnginesDirectory; do
             grep -F -e "--- PASS: TestRoot$name " "$RUNNER_TEMP/directories.log"
           done
       - name: Root's node with an interface starts only where the state is root's, and joins only with IPv6
@@ -55,8 +55,16 @@ jobs:
           set -o pipefail
           go test -tags directories_root -exec sudo -count=1 -timeout 5m -v \
             -run '^TestRootStarts' ./sixnet ./sixnet/join ./sixnet/egress | tee "$RUNNER_TEMP/starts.log"
-          for name in WithAnInterfaceOnlyWhereTheStateIsRoots NoFirstJoinWithoutIPv6 JoinRunOnlyWhereTheStateIsRoots EgressOnlyWhereTheStateIsRoots; do
+          for name in WithAnInterfaceOnlyWhereTheStateIsRoots NoFirstJoinWithoutIPv6 BesideAnothersLock NoOtherUntilItsEngineIsDown NothingButTheDaemonBesideAnothersLock JoinRunOnlyWhereTheStateIsRoots EgressOnlyWhereTheStateIsRoots; do
             grep -F -e "--- PASS: TestRootStarts$name " "$RUNNER_TEMP/starts.log"
+          done
+      - name: Root's daemon passes a lock over where it is no daemon's
+        run: |
+          set -o pipefail
+          go test -tags directories_root -exec sudo -count=1 -timeout 5m -v \
+            -run '^TestRoot' ./internal/state | tee "$RUNNER_TEMP/locks.log"
+          for name in PassesOverWhoIsNoDaemon OfANamespaceIsRefusedByAnAccountItHasNoNumberFor TakesWhatItPassedOver StartsBesideALockThatComesAndGoes IsBusyBesideADaemonFromBeforeTheDirectoryWasRoots TwoCurrentDaemons TwoStartsAtOnceBesideOneWhoseFileWasRemoved WhoAsksMarksNothing AStartThatIsKilledMarksNothing ACopyOfTheLockFileIsNotMarked OnlyTheDaemonPassesOver ADaemonWhoseFileWasRemovedEnds WaitsForNoFileOfAnother; do
+            grep -F -e "--- PASS: TestRoot$name " "$RUNNER_TEMP/locks.log"
           done
       - run: go build ./cmd/6net
       - run: go build ./cmd/6net-gateway

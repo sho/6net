@@ -9,7 +9,6 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/sho/6net/client/internal/exitcodes"
-	"github.com/sho/6net/client/internal/terminal"
 )
 
 // lockFile is the file in a state directory whose lock is the directory's.
@@ -22,10 +21,9 @@ import (
 // running. A file made owner-only is opened by its owner and by root and by
 // nobody else at any time in its life, so nobody else can hold its lock.
 //
-// Every program before this one locks the directory and knows no file. So
-// this one takes both, and needs both: the file first and then the directory
-// (take). A later release, when no program from before this one is still
-// run, takes the file alone, and the hole is closed then.
+// A 6net that knows no lock file locks the directory alone. So this one takes
+// both, the file first and then the directory (take), and needs both, but for a
+// daemon where the file decides (passOver).
 //
 // `leave`, `logout` and a discard keep the file: it holds nothing, and a
 // program that is holding its lock must go on holding the same file.
@@ -45,7 +43,7 @@ type LockFileError struct {
 
 func (e *LockFileError) Error() string {
 	return fmt.Sprintf("the state directory's lock file, %s, %s, so a lock on it would not say who holds the directory. "+
-		"6net makes that file itself, as an empty file only its owner can open. Look at what is there, remove it, and run this again", e.Path, e.Why)
+		"6net makes that file itself, as a file only its owner can open. Look at what is there, remove it, and run this again", e.Path, e.Why)
 }
 
 // HeldDirError is a state directory that is itself locked while its lock
@@ -59,6 +57,10 @@ func (e *LockFileError) Error() string {
 // It is busy like any other held directory (errors.Is ErrBusy), and what
 // answers with it carries the exit code Temporary: the directory is free
 // once that program is gone.
+//
+// A daemon that passed the directory's own lock over (PassedOver) ends with it too,
+// where such a 6net has that lock by then or the daemon's lock file is not the
+// directory's any more.
 type HeldDirError struct {
 	// Dir is the state directory.
 	Dir string
@@ -74,16 +76,46 @@ type HeldDirError struct {
 	// program's by now, so the name is a place to look and not a holder.
 	PID     int
 	Command string
+	// UID is the account that process was started by, and -1 where that is not
+	// known.
+	UID int
+
+	// of is what the lock file had to do with it.
+	of heldOf
 }
+
+// heldOf is why a directory is held to one who would pass over its own lock.
+type heldOf int
+
+const (
+	// notAsked is one who passes nothing over, or a directory whose lock file never
+	// decides.
+	notAsked heldOf = iota
+	// unmarked is a lock file that does not say that it decides (marked).
+	unmarked
+	// notPassable is a lock file that decides, and a holder that is not passed over.
+	notPassable
+	// replaced is a daemon that passed the lock over, and whose lock file is no
+	// longer the one in the directory.
+	replaced
+)
 
 func (e *HeldDirError) Error() string {
 	who := ""
-	switch {
-	case e.PID != 0 && e.Command != "":
-		// Taken out again here, for a name that was not read by holderOf.
-		who = fmt.Sprintf(" The system's lock table names process %d (%s) as the one that took the lock, which may not be what holds it now.", e.PID, terminal.Text(e.Command))
-	case e.PID != 0:
-		who = fmt.Sprintf(" The system's lock table names process %d as the one that took the lock, which may not be what holds it now.", e.PID)
+	if e.PID != 0 {
+		who = fmt.Sprintf(" The system's lock table names %s as the one that took the lock, which may not be what holds it now.", LockHolder{PID: e.PID, UID: e.UID, Command: e.Command})
+	}
+	switch e.of {
+	case replaced:
+		return fmt.Sprintf("the lock file (%s) in the state directory %s is not the one that this daemon holds: it was removed, or another was put in its place. "+
+			"The daemon ran while another process had a lock on the directory itself, and its lock file no longer keeps another 6net from starting, so it has ended.%s "+
+			"Once nothing has a lock on the directory, the next start puts this right", lockFile, e.Dir, who)
+	case unmarked:
+		who += " The lock file does not say that it alone decides who runs here, so no lock on the directory is passed over. The next start with the directory free writes that into it."
+	case notPassable:
+		if e.PID == 0 {
+			who = " The system's lock table names no process for it, so whether it is an older 6net is not known."
+		}
 	}
 	return fmt.Sprintf("the state directory %s is locked while its lock file (%s) is free, and a current 6net holds that file first. "+
 		"What holds the directory is a 6net from before the lock was a file, a current 6net whose lock file was removed while it ran, or another program that has the directory open and has locked it.%s Stop whatever holds the directory, and run this again",
@@ -99,6 +131,8 @@ func (e *HeldDirError) Is(target error) bool { return target == ErrBusy }
 type held struct {
 	dir  *os.File
 	file *os.File
+	// over is the directory's own lock, where that was passed over.
+	over *PassedOver
 }
 
 // release lets the lock go, in the reverse of the order it was taken in: the
@@ -109,6 +143,10 @@ type held struct {
 func (h *held) release() {
 	if h == nil {
 		return
+	}
+	if h.over != nil {
+		h.over.end()
+		h.over = nil
 	}
 	if h.dir != nil {
 		for flock(int(h.dir.Fd()), unix.LOCK_UN) == unix.EINTR {
@@ -148,9 +186,16 @@ func (h *held) release() {
 // not write in), it asks the directory alone, since nothing that could make
 // the file there has made it.
 //
-// A directory held while the file is free is a HeldDirError. A file that is
-// not one this program made is a LockFileError.
-func take(d *os.File, how int) (*held, error) {
+// A directory held while the file is free is a HeldDirError. One that runs the
+// daemon (beside) passes that lock over where the file decides and what holds the
+// directory is no 6net (passOver): it has the file, and tries on for the directory.
+// Everything else needs both.
+//
+// Root's lock file says that it decides once one that has both has said so in it
+// (mark).
+//
+// A file that is not one this program made is a LockFileError.
+func take(d *os.File, how int, beside bool) (*held, error) {
 	for tries := 0; ; tries++ {
 		f, err := openLockFile(d, how == unix.LOCK_EX)
 		if err != nil {
@@ -179,16 +224,35 @@ func take(d *os.File, how int) (*held, error) {
 			}
 			return nil, fmt.Errorf("the state directory's lock file, %s, is being replaced as fast as it is opened", filepath.Join(d.Name(), lockFile))
 		}
-		if err := lock(d, how); err != nil {
+		took := &held{dir: d, file: f}
+		err = lock(d, how)
+		switch {
+		case err == nil && rootsOwn(d, f):
+			mark(f)
+		case !errors.Is(err, ErrBusy):
+		case !beside || !rootsOwn(d, f):
+			err = heldBy(d, holderOf(d), notAsked)
+		case !marked(f):
+			err = heldBy(d, holderOf(d), unmarked)
+		default:
+			took.over, err = passOver(d, f)
+		}
+		if err != nil {
 			f.Close()
-			if errors.Is(err, ErrBusy) {
-				pid, command := holderOf(d)
-				return nil, exitcodes.Wrap(exitcodes.Temporary, &HeldDirError{Dir: d.Name(), PID: pid, Command: command})
-			}
 			return nil, err
 		}
-		return &held{dir: d, file: f}, nil
+		return took, nil
 	}
+}
+
+// heldBy is a HeldDirError for the open directory d. who is the process the lock
+// table names, and one with no number where it names none.
+func heldBy(d *os.File, who LockHolder, of heldOf) error {
+	e := &HeldDirError{Dir: d.Name(), PID: who.PID, UID: who.UID, Command: who.Command, of: of}
+	if who.PID == 0 {
+		e.UID = -1
+	}
+	return exitcodes.Wrap(exitcodes.Temporary, e)
 }
 
 // cannotMake reports whether err is the lock file not being there and not

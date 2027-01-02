@@ -2173,7 +2173,8 @@ func (o Options) lockAnswers(ctx context.Context, runner Runner, p platform, had
 
 // nothingInstalled is what a refusal made at the lock says was done. The
 // question itself leaves a lock file in a state directory that had none
-// (state.Unoccupied), empty and the daemon's to use, so "nothing was
+// (state.Unoccupied), empty, since who only asks writes nothing in it, and the
+// daemon's to use. So "nothing was
 // written" is said of the installation and not of the machine.
 const nothingInstalled = "Nothing of the installation was written, and nothing was stopped: the one thing this may have left is the state directory's empty lock file (.lock), where it had none"
 
@@ -2240,6 +2241,11 @@ func (o Options) asksForDaemon(hadUnit bool) bool {
 //     to be no process of the service, the directory is another program's:
 //     refused as busy, where the install used to stop the daemon and find
 //     the directory held after.
+//   - The same, where root's daemon runs beside a lock on the directory itself
+//     (state.PassedOver). An install passes no lock over, so it is refused as
+//     busy where no process of the service has that lock (onTheDirectory). One that
+//     took it and has ended, and handed its open directory on, is none either: the
+//     daemon takes both locks itself, and has the lock file alone.
 //   - The service has no daemon: free goes on, and held is another
 //     program's, as before.
 //
@@ -2285,9 +2291,13 @@ func (o Options) daemonHasIt(p platform, free bool) error {
 			"%s. Restart the service (`systemctl restart %s`), so that it runs where its unit says, or stop it, and run the install again",
 			unit, pid, ErrDaemonElsewhere, o.StateDir, elsewhere.PID, o.named(elsewhere), nothingInstalled, service)
 	}
+	holders, fileAlone := o.onTheDirectory(unit, pid)
+	if len(holders) == 0 {
+		holders = o.holders(o.StateDir)
+	}
 	var others []string
-	for _, holder := range o.holders(o.StateDir) {
-		if o.belongs(unit, pid, holder.PID) != notTheServices {
+	for _, holder := range holders {
+		if !(fileAlone && holder.Ended) && o.belongs(unit, pid, holder.PID) != notTheServices {
 			// The service's own, or not known not to be: the install goes
 			// on, and asks the lock again once the service is stopped.
 			return nil
@@ -2295,6 +2305,9 @@ func (o Options) daemonHasIt(p platform, free bool) error {
 		who := fmt.Sprintf("process %d", holder.PID)
 		if holder.Command != "" {
 			who += " (" + holder.Command + ")"
+		}
+		if holder.Ended {
+			who += ", which has ended since,"
 		}
 		others = append(others, who)
 	}
@@ -2313,6 +2326,28 @@ func (o Options) daemonHasIt(p platform, free bool) error {
 			o.named(elsewhere), elsewhere.PID, service)
 	}
 	return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. %s", o.StateDir, state.ErrBusy, said))
+}
+
+// onTheDirectory are the processes the system's lock table names for the lock on the
+// state directory itself, and not for its lock file alone. fileAlone says that a process
+// of the service, whose main process is main, has the file and not the directory.
+func (o Options) onTheDirectory(unit string, main int) (on []state.LockHolder, fileAlone bool) {
+	if o.Holders != nil {
+		return nil, false // What stands in for the table does not tell the two apart.
+	}
+	locked := o.looks().locked
+	if locked == nil {
+		locked = state.LockedBy
+	}
+	holders, _ := locked(o.StateDir)
+	for _, h := range holders {
+		if h.Directory {
+			on = append(on, h)
+		} else if o.belongs(unit, main, h.PID) == theServices {
+			fileAlone = true
+		}
+	}
+	return on, fileAlone
 }
 
 // holders are the processes the system's lock table names as holding the

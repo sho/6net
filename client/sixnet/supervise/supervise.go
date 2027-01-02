@@ -263,9 +263,10 @@ type (
 	//
 	// It is what the system's lock table said at the end of a short check. The same
 	// process was named at every look of its last part, and no process of the service
-	// had the directory at any look. It may be out of date when it is read. It is not
-	// made where nobody is named, as for a daemon that is slow to start, one that
-	// takes no lock, and one that ended for a reason of its own. Where the table, or
+	// had the directory at any look, or its lock file at every look of that part. It
+	// may be out of date when it is read. It is not made where nobody is named, as for
+	// a daemon that is slow to start, one that takes no lock, and one that ended for a
+	// reason of its own. Where the table, or
 	// whose a process is, could not be read, Options.Out says so. So no error is not
 	// a daemon that runs.
 	KeptOutError = internal.KeptOutError

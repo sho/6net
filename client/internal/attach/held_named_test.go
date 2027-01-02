@@ -16,7 +16,7 @@ import (
 // Every other command passes that on. This one replaced it with "a program
 // that does not take enrolments" and named nobody.
 func TestTheRefusalForAHeldDirectoryKeepsTheHolderTheTableNames(t *testing.T) {
-	held := &state.HeldDirError{Dir: "/var/lib/6net", PID: 4711, Command: "6net-v0.3.2\x1b[2J\a"}
+	held := &state.HeldDirError{Dir: "/var/lib/6net", PID: 4711, UID: -1, Command: "6net-v0.3.2\x1b[2J\a"}
 	for name, busy := range map[string]error{
 		"as it is":                 held,
 		"with its exit code":       exitcodes.Wrap(exitcodes.Temporary, held),
@@ -46,7 +46,7 @@ func TestTheRefusalForAHeldDirectoryKeepsTheHolderTheTableNames(t *testing.T) {
 	}
 
 	t.Run("a name that is not known", func(t *testing.T) {
-		err := noWatcher(&state.HeldDirError{Dir: "/var/lib/6net", PID: 4711})
+		err := noWatcher(&state.HeldDirError{Dir: "/var/lib/6net", PID: 4711, UID: -1})
 		if text := err.Error(); !strings.Contains(text, "names process 4711 as the one that took") {
 			t.Errorf("the refusal names the process otherwise than by its number:\n%s", text)
 		}
@@ -54,7 +54,7 @@ func TestTheRefusalForAHeldDirectoryKeepsTheHolderTheTableNames(t *testing.T) {
 
 	for name, busy := range map[string]error{
 		"a directory whose lock file is held": exitcodes.Wrap(exitcodes.Temporary, state.ErrBusy),
-		"a holder the table does not name":    exitcodes.Wrap(exitcodes.Temporary, &state.HeldDirError{Dir: "/var/lib/6net"}),
+		"a holder the table does not name":    exitcodes.Wrap(exitcodes.Temporary, &state.HeldDirError{Dir: "/var/lib/6net", UID: -1}),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := noWatcher(busy); err != ErrNoWatcher {

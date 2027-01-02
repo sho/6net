@@ -37,8 +37,12 @@ const (
 	replaced
 	// removed is what the daemon does without until it has written it.
 	removed
-	// handed is a lock file, which a program may hold: it is given as it is.
-	handed
+	// madeAnew is the directory's lock file. An install that holds the directory has
+	// a new one there before anything else (taking.locksAnew).
+	madeAnew
+	// unsaid is removed too, and holds nothing that is worth a word. A program that
+	// needs it makes its own. One of root's own in a directory of root's stays.
+	unsaid
 )
 
 // treatments is every name the client has in the state directory, by what an
@@ -56,9 +60,9 @@ var treatments = map[string]treatment{
 	".attach.taken":       removed,
 	"attach-outcome.json": removed,
 	state.LoginDir:        removed,
-	state.LockFile:        handed,
-	".attach.lock":        handed,
-	".watch.lock":         handed,
+	state.LockFile:        madeAnew,
+	".attach.lock":        unsaid,
+	".watch.lock":         unsaid,
 }
 
 // ErrUnfitIdentity is an install refused because the identity, or the enrollment,
@@ -440,10 +444,22 @@ func (t *taking) anew() error {
 		return err
 	}
 	for _, name := range state.Names() {
-		if treatments[name] == removed {
-			if err := t.remove(name); err != nil {
-				return err
+		var err error
+		switch treatments[name] {
+		case removed:
+			err = t.remove(name)
+		case unsaid:
+			// A command of root's may hold root's own.
+			theirs := t.from
+			if !theirs {
+				theirs, err = t.g.usersBelow(t.dir, name)
 			}
+			if err == nil && theirs {
+				err = removeIn(t.dir, name)
+			}
+		}
+		if err != nil {
+			return err
 		}
 	}
 	if err := t.spare(true); err != nil {
@@ -458,15 +474,6 @@ func (t *taking) anew() error {
 		if err := write("enrollment.json", c.enrollment != nil, func() error { return own.EnrollmentAnew(*c.enrollment) }); err != nil {
 			return err
 		}
-	}
-	var locks []toBeGiven
-	for _, name := range state.Names() {
-		if treatments[name] == handed {
-			locks = append(locks, toBeGiven{name: name})
-		}
-	}
-	if err := t.g.these(t.dir, locks); err != nil {
-		return err
 	}
 	if err := write("node.json", c.node != nil, func() error { return own.NodeAnew(*c.node) }); err != nil {
 		return err

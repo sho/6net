@@ -68,8 +68,8 @@ func kept(t *testing.T) string {
 // question beforehand. ran reports that it got as far as having it.
 func starts(dir string) map[string]func() (ran bool, err error) {
 	return map[string]func() (bool, error){
-		"ExclusiveForRoot": func() (ran bool, err error) {
-			err = ExclusiveForRoot(dir, remedy, func(*Store) (func(func()), error) { ran = true; return nil, nil })
+		"ExclusiveBeside": func() (ran bool, err error) {
+			err = ExclusiveBeside(dir, true, remedy, func(*Store, *PassedOver) (func(func()), error) { ran = true; return nil, nil })
 			return ran, err
 		},
 		"OccupyForRoot": func() (bool, error) {
@@ -469,7 +469,7 @@ func TestAStartWithAnInterfaceLocksWhatItLookedAt(t *testing.T) {
 		return 0
 	})()
 	ran := false
-	err := ExclusiveForRoot(dir, remedy, func(store *Store) (func(func()), error) {
+	err := ExclusiveBeside(dir, true, remedy, func(store *Store, _ *PassedOver) (func(func()), error) {
 		ran = true
 		if err := store.Held(); !errors.Is(err, ErrReplaced) {
 			t.Errorf("Held = %v, want ErrReplaced", err)
@@ -556,7 +556,7 @@ func TestAStartWithAnInterfaceOnADirectoryThatIsMissingOrALink(t *testing.T) {
 		}
 	}
 	for _, name := range []string{link, nowhere} {
-		for _, how := range []string{"CheckRootsStart", "ExclusiveForRoot"} {
+		for _, how := range []string{"CheckRootsStart", "ExclusiveBeside"} {
 			if ran, err := starts(name)[how](); ran || !errors.Is(err, ErrLinkedDir) {
 				t.Errorf("%s by a link to %s = %t, %v, want ErrLinkedDir", how, name, ran, err)
 			}
@@ -640,7 +640,7 @@ func TestAStartWithAnInterfaceOnWhatCannotBeLookedAt(t *testing.T) {
 // reason to refuse: a directory between the look at it and its opening, and a
 // name between its being read and the look at it.
 func TestTheQuestionTakesWhatHasJustGoneForMissing(t *testing.T) {
-	for _, how := range []string{"CheckRootsStart", "ExclusiveForRoot", "OccupyForRoot"} {
+	for _, how := range []string{"CheckRootsStart", "ExclusiveBeside", "OccupyForRoot"} {
 		dir := kept(t)
 		engine := filepath.Join(dir, TSNetDir)
 		for _, name := range []string{"first", "second"} {
@@ -675,7 +675,7 @@ func TestTheQuestionTakesWhatHasJustGoneForMissing(t *testing.T) {
 func TestTheQuestionIsAskedBesideARunningDaemon(t *testing.T) {
 	dir := kept(t)
 	defer AsRootOnLinux(func(string, uint32) uint32 { return 0 })()
-	err := ExclusiveForRoot(dir, remedy, func(store *Store) (func(func()), error) {
+	err := ExclusiveBeside(dir, true, remedy, func(store *Store, _ *PassedOver) (func(func()), error) {
 		stop, stopped := make(chan struct{}), make(chan error, 2)
 		write := func(one func(n int) error) {
 			for n := 0; ; n++ {

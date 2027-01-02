@@ -317,7 +317,7 @@ func TestRealSystemdInstallIsBusyWhenTheStopDoesNotFreeTheDirectory(t *testing.T
 	}
 	says(t, err, "It is not the installed service, which had been stopped by then",
 		"Nothing in "+installDir+" was changed: the identity of node node_01 is whole",
-		"which this install had stopped, was told to start again. Its daemon cannot take the directory while that program holds it: it ends, and the supervisor starts it again, until the directory is free",
+		"which this install had stopped, was told to start again. Where its daemon cannot take the directory while that program holds it, it ends, and the supervisor starts it again, until the directory is free",
 		"Run install again once the directory is free")
 	if strings.Contains(err.Error(), "was started again by") {
 		t.Errorf("the refusal says the service is back on something, and its daemon cannot take the directory:\n%v", err)
@@ -444,24 +444,27 @@ func TestRealSystemdInstallLeavesTheOldDaemonUnderItsUnitWhenTheStopIsRefused(t 
 	whole(t, m.dir, m.node)
 }
 
-// The discard is refused at the first thing it would remove: the directory
-// is read-only by the time the daemon has stopped. Nothing is gone, and the
-// service is started again on the identity it had.
+// The discard is refused at the first thing it would remove: nothing in the
+// directory can be changed by then. Nothing is gone, and the service is
+// started again on the identity it had. It needs a machine, or a virtual one: a
+// container without the capability (CAP_LINUX_IMMUTABLE) refuses the chattr.
 func TestRealSystemdInstallStartsTheServiceAgainWhenTheDiscardIsRefused(t *testing.T) {
 	m := machine(t).served(t, false)
 	before := everything(t, m.dir)
-	runner := &between{after: func(line string) {
-		if line == m.c.stop {
-			for _, argv := range [][]string{{"mount", "--bind", m.dir, m.dir}, {"mount", "-o", "remount,ro,bind", m.dir}} {
-				if out, err := exec.Command(argv[0], argv[1:]...).CombinedOutput(); err != nil {
-					t.Fatalf("%v: %v: %s", argv, err, out)
-				}
-			}
+	immutable := func(flag string) {
+		if out, err := exec.Command("chattr", "-R", flag, m.dir).CombinedOutput(); err != nil {
+			t.Errorf("chattr -R %s %s: %v: %s", flag, m.dir, err, out)
 		}
-	}}
-	err := m.install(t, runner)
+	}
+	beforeDiscard = func() { immutable("+i") }
+	discardFailed = func() { immutable("-i") }
+	t.Cleanup(func() {
+		beforeDiscard, discardFailed = nil, nil
+		immutable("-i")
+	})
+	err := m.install(t, &between{})
 	plainFailure(t, err)
-	says(t, err, "discarding the identity in "+installDir, "read-only file system",
+	says(t, err, "discarding the identity in "+installDir, "operation not permitted",
 		"Nothing in "+installDir+" was changed: the identity of node node_01 is whole",
 		"which this install had stopped, was started again by the unit it had",
 		"Run install again once the directory can be written")

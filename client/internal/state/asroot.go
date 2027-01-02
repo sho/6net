@@ -241,10 +241,10 @@ func ForSupervisor(err error, iface bool) error {
 	return exitcodes.Wrap(exitcodes.Usage, err)
 }
 
-// CheckRootsStart is the error that ExclusiveForRoot would refuse the
-// directory with, lock aside, found by the same look. It takes no lock and
-// makes and writes nothing, so it may be asked while a daemon runs on the
-// directory. A directory that is not there is nil, since ExclusiveForRoot makes
+// CheckRootsStart is the error that ExclusiveBeside would refuse the directory of a
+// daemon with an interface with, lock aside, found by the same look. It takes no lock
+// and makes and writes nothing, so it may be asked while a daemon runs on the
+// directory. A directory that is not there is nil, since ExclusiveBeside makes
 // it, and so is every directory where the rule does not apply (rootsStart).
 func CheckRootsStart(dir, remedy string) error {
 	if !rootsStart() {
@@ -258,15 +258,6 @@ func CheckRootsStart(dir, remedy string) error {
 		return err
 	}
 	return d.Close()
-}
-
-// ExclusiveForRoot is ExclusiveUntil for a daemon with an interface. By root on
-// Linux it also refuses, with ErrStateNotRoots, a directory in which something
-// the client keeps is not as that says, before the lock file is made and before
-// anything there is written. remedy is the sentence that says what to do about a
-// thing of another account's.
-func ExclusiveForRoot(dir, remedy string, fn func(*Store) (after func(letGo func()), err error)) error {
-	return exclusiveUntil(dir, func(dir string) (*os.File, error) { return openForRoot(dir, remedy) }, fn)
 }
 
 // OccupyForRoot is Occupy for a node with an interface. By root on Linux it

@@ -86,6 +86,7 @@ func TestAnInstallWhoseDaemonIsKeptOutSaysSo(t *testing.T) {
 	always := func(all ...state.LockHolder) func(int) ([]state.LockHolder, error) {
 		return func(int) ([]state.LockHolder, error) { return all, nil }
 	}
+	var begun time.Time
 	held := func(pid int) []KeptOutHolder { return []KeptOutHolder{{PID: pid, UID: 998, Command: "other"}} }
 	for name, c := range map[string]struct {
 		look  func(n int) ([]state.LockHolder, error)
@@ -93,13 +94,37 @@ func TestAnInstallWhoseDaemonIsKeptOutSaysSo(t *testing.T) {
 		note  string
 		looks int // how many there are, where the first answer ends them
 	}{
-		"another process":                        {look: always(on(20)), want: held(20)},
-		"another service":                        {look: always(on(21)), want: held(21)},
-		"a person's service of the name":         {look: always(on(22)), want: held(22)},
-		"a container's":                          {look: always(on(23)), want: held(23)},
-		"a container's, in a scope":              {look: always(on(24)), want: held(24)},
-		"another, with the lock file alone":      {look: always(file(20)), want: held(20)},
-		"another, and the daemon has the file":   {look: always(file(10), on(20)), want: held(20)},
+		"another process":                      {look: always(on(20)), want: held(20)},
+		"another service":                      {look: always(on(21)), want: held(21)},
+		"a person's service of the name":       {look: always(on(22)), want: held(22)},
+		"a container's":                        {look: always(on(23)), want: held(23)},
+		"a container's, in a scope":            {look: always(on(24)), want: held(24)},
+		"another, with the lock file alone":    {look: always(file(20)), want: held(20)},
+		"another, and the daemon has the file": {look: always(file(10), on(20))},
+		"another, and the daemon comes for the file": {want: held(20), look: func(n int) ([]state.LockHolder, error) {
+			return []state.LockHolder{on(20), file(10)}[:1+n%2], nil
+		}},
+		"another, and each daemon has the file once": {want: held(20), look: func(n int) ([]state.LockHolder, error) {
+			return []state.LockHolder{on(20), file(10 + n%3)}, nil
+		}},
+		"another, and the daemon had the file before the last part": {want: held(20), look: func(n int) ([]state.LockHolder, error) {
+			if n == 0 {
+				begun = time.Now()
+			}
+			if time.Since(begun) < startWait-startLast-5*time.Millisecond {
+				return []state.LockHolder{on(20), file(10)}, nil
+			}
+			return []state.LockHolder{on(20)}, nil
+		}},
+		"another, and the daemon has the file from late on": {look: func(n int) ([]state.LockHolder, error) {
+			if n == 0 {
+				begun = time.Now()
+			}
+			if time.Since(begun) < startWait-startLast/2 {
+				return []state.LockHolder{on(20)}, nil
+			}
+			return []state.LockHolder{on(20), file(10)}, nil
+		}},
 		"two that share it":                      {look: always(on(20), on(21)), want: append(held(20), held(21)...)},
 		"one that has ended":                     {look: always(ended), want: []KeptOutHolder{{PID: 40, Ended: true, UID: -1}}},
 		"one with a name a terminal acts on":     {look: always(colored), want: []KeptOutHolder{{PID: 20, UID: 998, Command: "a\uFFFD[2Jb"}}},
@@ -138,7 +163,10 @@ func TestAnInstallWhoseDaemonIsKeptOutSaysSo(t *testing.T) {
 					m.stages(t)
 				}
 				looks := table(m, c.look)
-				err := Install(t.Context(), m.opts, m.runner)
+				// A check that did not end by itself would end here, and say so.
+				ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+				defer stop()
+				err := Install(ctx, m.opts, m.runner)
 				var kept *KeptOutError
 				if errors.As(err, &kept) != (c.want != nil) || (err != nil) != (c.want != nil) {
 					t.Fatalf("Install = %v", err)
@@ -172,6 +200,42 @@ func TestAnInstallWhoseDaemonIsKeptOutSaysSo(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The end of the check is put off for a process of the service that has just come for
+// the lock file, and for no other.
+func TestTheCheckIsNotPutOffForAnother(t *testing.T) {
+	shortly(t)
+	startLast = 20 * time.Second
+	m := changesBack(t)
+	m.opts.Interface = true
+	table(m, func(n int) ([]state.LockHolder, error) {
+		return []state.LockHolder{{PID: 20 + n%2, UID: 998, Command: "other", Directory: true}}, nil
+	})
+	began := time.Now()
+	must(t, Install(t.Context(), m.opts, m.runner))
+	if took := time.Since(began); took >= startLast {
+		t.Errorf("it took %v", took)
+	}
+}
+
+// One that is there from the look at which the check would have ended is looked at for
+// the whole of the last part, however long a look takes.
+func TestADaemonThatComesAtTheEndOfTheCheckIsLookedAtInFull(t *testing.T) {
+	shortly(t)
+	startWait, startLast = 200*time.Millisecond, 200*time.Millisecond
+	m := changesBack(t)
+	m.opts.Interface = true
+	table(m, func(n int) ([]state.LockHolder, error) {
+		// The second look, the first that finds it, ends after startWait, and the third
+		// less than startLast after that.
+		time.Sleep([]time.Duration{0, 260 * time.Millisecond, 150 * time.Millisecond, 0}[min(n, 3)])
+		return []state.LockHolder{
+			{PID: 20, UID: 998, Command: "other", Directory: true},
+			{PID: 10, UID: 0, Command: "6net"},
+		}[:min(n+1, 2)], nil
+	})
+	must(t, Install(t.Context(), m.opts, m.runner))
 }
 
 // An install that is called off while it looks has done all there is to do.

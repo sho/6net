@@ -33,7 +33,7 @@ func engineState(t *testing.T) []byte {
 func TestEveryNameHasATreatment(t *testing.T) {
 	names := append(state.Names(), state.TSNetDir, state.LoginDir)
 	for _, name := range names {
-		if does := treatments[name]; does < writtenAnew || does > handed {
+		if does := treatments[name]; does < writtenAnew || does > unsaid {
 			t.Errorf("%s has no treatment", name)
 		}
 	}
@@ -77,19 +77,20 @@ func TestRootsDaemonRunsOnNoFileOfTheServiceUsers(t *testing.T) {
 	m := changes(t)
 	in := func(name string) string { return filepath.Join(m.opts.StateDir, name) }
 	top := filepath.Dir(m.opts.StateDir)
-	handed := []string{in(state.LockFile), in(".attach.lock"), in(".watch.lock")}
 	var held []*os.File
 	was := map[uint64]string{}
 	for i, path := range m.lived(t) {
 		info, err := os.Lstat(path)
 		must(t, err)
-		if !info.Mode().IsRegular() || slices.Contains(handed, path) {
+		if !info.Mode().IsRegular() {
 			continue
 		}
 		f, err := os.OpenFile(path, os.O_RDWR, 0)
 		must(t, err)
 		defer f.Close()
-		must(t, os.Link(path, filepath.Join(top, "second-"+string(rune('a'+i)))))
+		if path != in(state.LockFile) { // One with two names is refused.
+			must(t, os.Link(path, filepath.Join(top, "second-"+string(rune('a'+i)))))
+		}
 		held, was[fileAt(path).ino] = append(held, f), path
 	}
 	if len(held) < 12 {
@@ -118,7 +119,7 @@ func TestRootsDaemonRunsOnNoFileOfTheServiceUsers(t *testing.T) {
 		}
 	}
 	slices.Sort(names)
-	if want := []string{".attach.lock", ".lock", ".watch.lock", "claims.json", "mode.json", "node.json", "status.json", "tailscale", "tailscale/tailscaled.state"}; !slices.Equal(names, want) {
+	if want := []string{".lock", "claims.json", "mode.json", "node.json", "status.json", "tailscale", "tailscale/tailscaled.state"}; !slices.Equal(names, want) {
 		t.Errorf("there is %q\nwant %q", names, want)
 	}
 	if info, err := os.Lstat(in(state.TSNetDir)); err != nil || info.Mode().Perm() != 0o700 {
@@ -1070,10 +1071,10 @@ func TestARefusalShowsNoControls(t *testing.T) {
 	}
 }
 
-// What an install to root reads, or gives as it is, is the service user's alone to
+// What an install to root reads is the service user's alone to
 // have written: a file that others may write is refused before anything is stopped.
 func TestWhatOthersMayWriteIsNotRead(t *testing.T) {
-	for _, name := range []string{"node.json", "claims.json", "enrollment.json", ".watch.lock"} {
+	for _, name := range []string{"node.json", "claims.json", "enrollment.json"} {
 		m := changes(t)
 		at := filepath.Join(m.opts.StateDir, name)
 		if name != "node.json" {

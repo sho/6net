@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/sho/6net/client/internal/state"
 )
 
 // realSystemd is the machine's own systemd, for a test that writes units
@@ -910,7 +912,9 @@ func TestMain(m *testing.M) {
 // find taken. There it also ends as the daemon does on a directory something
 // else holds: with status 75, which systemd starts again.
 //
-// Two files beside the record change what kind of daemon it is. With
+// Files beside the record change what kind of daemon it is. It locks the
+// directory alone, as a 6net does that knows no lock file, and with `current`
+// it takes the directory as this one does (state.ExclusiveBeside). With
 // `nolock` it takes no lock at all, as a daemon by sixnet/join, the egress
 // modes, sixnet/embedded or 6net-gateway took none at client/v0.3.3. With
 // `wrapper` it is a wrapper that stays: it starts the daemon as a process
@@ -972,7 +976,33 @@ func daemonStandIn(args []string) {
 		if _, err := os.Stat(filepath.Join(dir, "late")); err == nil {
 			time.Sleep(time.Second)
 		}
-		if _, err := os.Stat(filepath.Join(beside, "nolock")); err != nil {
+		if _, err := os.Stat(filepath.Join(beside, "current")); err == nil {
+			ended := make(chan error, 1)
+			took := make(chan struct{})
+			go func() {
+				ended <- state.ExclusiveBeside(dir, false, "", func(_ *state.Store, over *state.PassedOver) (func(func()), error) {
+					close(took)
+					if over == nil {
+						select {}
+					}
+					if err := <-over.Ended; err != nil {
+						return nil, err
+					}
+					select {}
+				})
+			}()
+			busy := func(err error) {
+				os.Stderr.WriteString(err.Error() + "\n")
+				recordStandIn("busy", dir)
+				os.Exit(75)
+			}
+			select {
+			case err := <-ended:
+				busy(err)
+			case <-took:
+				go func() { busy(<-ended) }()
+			}
+		} else if _, err := os.Stat(filepath.Join(beside, "nolock")); err != nil {
 			if held, err := os.Open(dir); err == nil {
 				if err := unix.Flock(int(held.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil && recording {
 					recordStandIn("busy", dir)

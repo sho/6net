@@ -126,9 +126,9 @@ func TestLockedBySaysWhatIsKnownOfEach(t *testing.T) {
 		must(t, unix.Lstat(path, &st))
 		return fmt.Sprintf("%02x:%02x:%d", unix.Major(uint64(st.Dev)), unix.Minor(uint64(st.Dev)), st.Ino)
 	}
-	wasLocks, wasDir := procLocks, procDir
-	defer func() { procLocks, procDir = wasLocks, wasDir }()
-	procDir = t.TempDir()
+	wasLocks, wasDir, wasAsk := procLocks, procDir, askFor
+	defer func() { procLocks, procDir, askFor = wasLocks, wasDir, wasAsk }()
+	procDir, askFor = t.TempDir(), func(int) error { return unix.ESRCH }
 	for pid, uids := range map[string]string{"21": "998\t0\t0\t0", "22": "0\t0\t0\t0"} {
 		must(t, os.Mkdir(filepath.Join(procDir, pid), 0o755))
 		must(t, os.WriteFile(filepath.Join(procDir, pid, "comm"), []byte("a\x1bb\u202e\n"), 0o644))
@@ -141,6 +141,7 @@ func TestLockedBySaysWhatIsKnownOfEach(t *testing.T) {
 		"3: FLOCK  ADVISORY  WRITE 22 " + place(file) + " 0 EOF",
 		"4: POSIX  ADVISORY  WRITE 24 " + place(file) + " 0 EOF",
 		"5: FLOCK  ADVISORY  READ 23 " + place(dir) + " 0 EOF",
+		"6: FLOCK  ADVISORY  READ 0 " + place(dir) + " 0 EOF",
 		"5: -> FLOCK  ADVISORY  WRITE 25 " + place(dir) + " 0 EOF",
 	}, "\n")+"\n"), 0o644))
 	want := []LockHolder{

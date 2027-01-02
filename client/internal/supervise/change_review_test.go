@@ -14,46 +14,43 @@ import (
 	"github.com/sho/6net/client/internal/state"
 )
 
-// A lock file that has a second name for just as long as it is being given is
-// left, and is the service user's still. An install that went on would start
-// root's daemon on it. Of any other name nothing is given (treatments).
+// A lock file that is given a second name once it was looked at is left behind, and
+// root's daemon has a new one: nothing the service user has of the old one reaches
+// it, neither the name nor a handle with the lock on it.
 func TestAChangeDoesNotEndWithAFileOfTheServiceUsers(t *testing.T) {
 	for _, staged := range []bool{false, true} {
-		for _, name := range []string{".attach.lock", ".watch.lock"} {
-			t.Run(name+map[bool]string{true: ", with an enrollment"}[staged], func(t *testing.T) {
-				m := changes(t)
-				if staged {
-					m.stages(t)
+		t.Run(map[bool]string{true: "with an enrollment"}[staged], func(t *testing.T) {
+			m := changes(t)
+			if staged {
+				m.stages(t)
+			}
+			file, second := filepath.Join(m.opts.StateDir, state.LockFile), filepath.Join(filepath.Dir(m.opts.StateDir), "second")
+			must(t, os.WriteFile(file, nil, 0o600))
+			belongs(serviceUID, file)
+			theirs, err := os.OpenFile(file, os.O_RDWR, 0)
+			must(t, err)
+			defer theirs.Close()
+			was := fileAt(file).ino
+			looked, seen := m.opts.look.owner, false
+			m.opts.look.owner = func(at string, uid uint32) uint32 {
+				if at == file && !seen && looked(m.opts.StateDir, uid) == 0 {
+					seen = true
+					must(t, os.Link(file, second))
 				}
-				must(t, os.WriteFile(filepath.Join(m.opts.StateDir, name), nil, 0o600))
-				belongs(serviceUID, filepath.Join(m.opts.StateDir, name))
-				file, second := filepath.Join(m.opts.StateDir, name), filepath.Join(filepath.Dir(m.opts.StateDir), "second")
-				was, seen := m.opts.look.owner, 0
-				m.opts.look.owner = func(at string, uid uint32) uint32 {
-					if at == file && was(m.opts.StateDir, uid) == 0 {
-						switch seen++; seen {
-						case 1: // Looked at, with one name.
-							must(t, os.Link(file, second))
-						case 2: // Left, for its second name.
-							must(t, os.Remove(second))
-						}
-					}
-					return was(at, uid)
-				}
-				err := Install(t.Context(), m.opts, m.runner)
-				m.opts.look.owner = was
-				at := m.notGiven(t)
-				if seen < 2 {
-					t.Fatalf("the file was asked about %d times: the test set up something else", seen)
-				}
-				if err == nil && at != "" {
-					t.Errorf("the install finished, and %s is not root's", at)
-				}
-				if err != nil && (!errors.Is(err, ErrUntrustedDirectory) || wasRun(m.runner, m.c.start)) {
-					t.Errorf("Install = %v, and ran %q", err, m.runner.argv())
-				}
-			})
-		}
+				return looked(at, uid)
+			}
+			err = Install(t.Context(), m.opts, m.runner)
+			m.opts.look.owner = looked
+			if err != nil || !seen {
+				t.Fatalf("Install = %v; the file was looked at in root's directory: %t", err, seen)
+			}
+			m.finished(t)
+			if is := fileAt(file).ino; is == was || fileAt(second).ino != was {
+				t.Errorf("the lock file is %d, and the second name leads to %d, want another than %d and that one", is, fileAt(second).ino, was)
+			}
+			must(t, unix.Flock(int(theirs.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+			must(t, state.ExclusiveBeside(m.opts.StateDir, true, "", func(*state.Store, *state.PassedOver) (func(func()), error) { return nil, nil }))
+		})
 	}
 }
 

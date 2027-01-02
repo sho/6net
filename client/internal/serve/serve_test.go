@@ -1477,6 +1477,50 @@ func TestTheFiltersStatusGoesWhenRunEnds(t *testing.T) {
 	}
 }
 
+// A daemon that ends because another 6net may run on its directory leaves the filter's
+// status to that one, and writes none of its own after that.
+func TestTheFiltersStatusIsLeftToAnother6net(t *testing.T) {
+	was := watchIngress
+	t.Cleanup(func() { watchIngress = was })
+	var say func(tsnode.Ingress)
+	watchIngress = func(_ enroll.IngressWatched, fn func(tsnode.Ingress)) { say = fn }
+	for name, c := range map[string]struct {
+		cause error
+		stays bool
+	}{
+		"for another 6net": {ForAnother{Err: &state.HeldDirError{Dir: "/var/lib/6net", PID: 4711}}, true},
+		"for a caller's":   {exitcodes.Wrap(exitcodes.Temporary, &state.HeldDirError{Dir: "/var/lib/another", PID: 4711}), false},
+		"asked to":         {nil, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := enrolledStore(t)
+			theirs := state.IngressStatus{WrittenAt: time.Now(), Installed: true, Tables: "another's"}
+			ctx, end := context.WithCancelCause(t.Context())
+			defer end(nil)
+			deps := (&spy{}).deps()
+			deps.Attend = func(ctx context.Context, _ Options, _ Attendance) error {
+				end(c.cause)
+				<-ctx.Done()
+				if err := store.SaveIngress(theirs); err != nil {
+					t.Error(err)
+				}
+				say(tsnode.Ingress{Applies: true, Installed: true, Tables: "both"})
+				if in, err := store.LoadIngress(); err != nil || (in.Tables == theirs.Tables) != c.stays {
+					t.Errorf("as it ends the filter's status is %+v, %v", in, err)
+				}
+				return ctx.Err()
+			}
+			if err := Run(ctx, Options{StateDir: store.Dir, Interface: true}, deps); err != nil {
+				t.Errorf("Run = %v", err)
+			}
+			in, err := store.LoadIngress()
+			if c.stays && (err != nil || in.Tables != theirs.Tables) || !c.stays && !errors.Is(err, state.ErrNoIngress) {
+				t.Errorf("after Run the filter's status is %+v, %v", in, err)
+			}
+		})
+	}
+}
+
 // changing is a filter that is lost between the first question asked of it
 // and the second, and tells its watcher, if it has one by then.
 type changing struct {

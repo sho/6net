@@ -34,7 +34,7 @@ func rootsChange(t *testing.T, changes func(*testing.T) *changing) *changing {
 }
 
 // watched is a lock file of the account's the directory comes from, which is given
-// to either.
+// to the service user and removed for root.
 func (m *changing) watched(t *testing.T) string {
 	t.Helper()
 	lock := filepath.Join(m.opts.StateDir, ".watch.lock")
@@ -113,7 +113,7 @@ func TestRootGivesTheLockFileAfterTheDirectory(t *testing.T) {
 }
 
 // takes is what a daemon that runs as the account is answered as it takes its
-// directory: root's, which has an interface, by state.ExclusiveForRoot, and the
+// directory: root's, which has an interface, by state.ExclusiveBeside, and the
 // service user's by state.Exclusive.
 func takes(t *testing.T, uid int, dir string) error {
 	t.Helper()
@@ -128,7 +128,7 @@ func takes(t *testing.T, uid int, dir string) error {
 			return
 		}
 		if uid == 0 {
-			answer <- state.ExclusiveForRoot(dir, "", func(*state.Store) (func(func()), error) { return nil, nil })
+			answer <- state.ExclusiveBeside(dir, true, "", func(*state.Store, *state.PassedOver) (func(func()), error) { return nil, nil })
 			return
 		}
 		answer <- state.Exclusive(dir, func(*state.Store) error { return nil })
@@ -259,23 +259,71 @@ func TestRootGivesTheRestAfterADiscardWithNothingStaged(t *testing.T) {
 	}
 }
 
-// Refused once root has the directory, the lock file is the service user's
-// again: that account's daemon does not start on one of root's.
-func TestRootGivesTheLockFileBack(t *testing.T) {
+// Where the new lock file has the name and the install is refused all the same, it is
+// the new one that goes back with the directory, and it says no more that it decides:
+// the service user's daemon does not start on one of root's.
+func TestRootGivesTheNewLockFileBack(t *testing.T) {
 	m := rootsChange(t, changes)
-	lock, n := m.watched(t), 0
-	m.opts.look.give = func(f *os.File, uid, gid int) error {
-		if n++; n == 2 {
-			must(t, os.Link(lock, filepath.Join(filepath.Dir(m.opts.StateDir), "second")))
+	m.runner.letGo()
+	held, release, err := state.OccupyNamed(m.opts.StateDir)
+	must(t, err)
+	defer release()
+	lock, late := filepath.Join(m.opts.StateDir, state.LockFile), errors.New("the directory could not be synced")
+	was := fileAt(lock)
+	took, err := m.opts.withDefaults().take(t.Context(), m.runner, held.Directory(), func() error {
+		must(t, held.LockAnew())
+		if has, err := os.ReadFile(lock); err != nil || len(has) == 0 {
+			t.Errorf("the new lock file holds %q, %v: the test set up something else", has, err)
 		}
-		return giveOpen(f, uid, gid)
+		return late
+	})
+	if took != nil || !errors.Is(err, late) {
+		t.Fatalf("take = %v, %v", took, err)
 	}
-	if err := Install(t.Context(), m.opts, m.runner); err == nil {
-		t.Fatal("Install passed: the test set up something else")
+	if fileAt(lock) == was {
+		t.Fatal("the lock file is the one that was there: the test set up something else")
 	}
 	for _, name := range []string{".", state.LockFile} {
 		if got := owner(t, filepath.Join(m.opts.StateDir, name)); got != [2]uint32{serviceUID, serviceGID} {
-			t.Errorf("%s is %v's", name, got)
+			t.Errorf("%s is %v's, want the service user's", name, got)
 		}
+	}
+	if has, err := os.ReadFile(lock); err != nil || len(has) != 0 {
+		t.Errorf("the lock file holds %q, %v, want nothing", has, err)
+	}
+}
+
+// Refused once root has the directory, the lock file is the service user's
+// again: that account's daemon does not start on one of root's. It is so of the
+// file that was there, and of the new one.
+func TestRootGivesTheLockFileBack(t *testing.T) {
+	for _, anew := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a new one %t", anew), func(t *testing.T) {
+			m := rootsChange(t, changes)
+			lock, n := filepath.Join(m.opts.StateDir, state.LockFile), 0
+			var was ownedFile
+			m.opts.look.give = func(f *os.File, uid, gid int) error {
+				switch n++; {
+				case n == 1:
+					was = fileAt(lock)
+				case n == 2 && !anew:
+					must(t, os.Link(lock, filepath.Join(filepath.Dir(m.opts.StateDir), "second")))
+				case filepath.Base(f.Name()) == state.TSNetDir:
+					return &os.PathError{Op: "chown", Path: f.Name(), Err: unix.EIO}
+				}
+				return giveOpen(f, uid, gid)
+			}
+			if err := Install(t.Context(), m.opts, m.runner); err == nil {
+				t.Fatal("Install passed: the test set up something else")
+			}
+			if is := fileAt(lock) != was; is != anew {
+				t.Errorf("the lock file is another: %t, want %t", is, anew)
+			}
+			for _, name := range []string{".", state.LockFile} {
+				if got := owner(t, filepath.Join(m.opts.StateDir, name)); got != [2]uint32{serviceUID, serviceGID} {
+					t.Errorf("%s is %v's", name, got)
+				}
+			}
+		})
 	}
 }

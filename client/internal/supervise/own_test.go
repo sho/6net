@@ -29,6 +29,7 @@ var makesFiles = map[string]struct {
 	"internal/state/exclusive.go":                   {"the state directory: itself", 2},
 	"internal/state/hold.go":                        {"the state directory: the store", 2},
 	"internal/state/lockfile.go":                    {"the state directory: the store", 1},
+	"internal/state/pass_over.go":                   {"the state directory: the store", 1},
 	"internal/state/state.go":                       {"the state directory: the store", 3},
 	"internal/tsnode/engine.go":                     {"the state directory: the engine's directory", 1},
 	"internal/tsnode/engine_state.go":               {"the state directory: the engine's directory", 2},
