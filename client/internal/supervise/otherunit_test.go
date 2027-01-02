@@ -162,6 +162,22 @@ func TestUninstallGoesByWhatIsAtTheUnitsPath(t *testing.T) {
 		"kept elsewhere, and read by way of a link": {put: then(keptAs("kept.service"), func(t *testing.T, _, aside string) {
 			must(t, os.Symlink(aside, filepath.Join(aside, "by")))
 		}), id: "Id=kept.service\nFragmentPath=ASIDE/by/kept.service\n", ran: ours},
+		"kept elsewhere by a relative link in a linked directory": {put: then(keptAs("kept.service"), func(t *testing.T, path, aside string) {
+			must(t, os.MkdirAll(filepath.Join(aside, "in", "deep"), 0o755))
+			must(t, os.Symlink("in/deep", filepath.Join(aside, "by")))
+			must(t, os.Rename(filepath.Join(aside, "kept.service"), filepath.Join(aside, "in", "kept.service")))
+			must(t, os.Symlink("../kept.service", filepath.Join(aside, "by", "one.service")))
+			replace(t, path, filepath.Join(aside, "by", "one.service"))
+		}), id: "Id=kept.service\nFragmentPath=ASIDE/by/../kept.service\n", ran: ours},
+		"kept elsewhere through a link by an installed unit's name": {put: then(keptAs("kept.service"), func(t *testing.T, path, aside string) {
+			must(t, os.Symlink("kept.service", filepath.Join(aside, "another.service")))
+			replace(t, path, filepath.Join(aside, "another.service"))
+		}), id: own, ran: []string{stops, rereads}},
+		// Whether a disable would be another unit's too is not known, so none is run.
+		"a link by way of a directory that leads round": {put: func(t *testing.T, path, aside string) {
+			must(t, os.Symlink("round", filepath.Join(aside, "round")))
+			replace(t, path, filepath.Join(aside, "round", "another.service"))
+		}, id: own, ran: []string{stops, rereads}},
 		"kept elsewhere, and the directory is gone": {put: then(keptAs("kept.service"), func(t *testing.T, path, aside string) {
 			must(t, os.Rename(filepath.Join(aside, "kept.service"), filepath.Join(filepath.Dir(path), "..", "kept")))
 			must(t, os.Remove(aside))

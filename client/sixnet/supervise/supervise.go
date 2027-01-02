@@ -234,7 +234,9 @@ type (
 	// name there. Its text says which it found. It is returned last, when the rest was
 	// done: what was at the path is removed, and a systemd that runs has read its units
 	// again. Unit, which is never empty, names the other unit, which was neither stopped
-	// nor disabled. It is no StopError, and a caller tells it with errors.As.
+	// nor disabled. Where systemd's answer does not tell this service from another, Unit is
+	// the name it has, which may be that of this service's own file, kept elsewhere. It is
+	// no StopError, and a caller tells it with errors.As.
 	//
 	// What it says of this service depends on Unconfirmed:
 	//
@@ -596,7 +598,8 @@ func CheckTakeable(ctx context.Context, opts Options) error {
 //     is removed, and systemd reads its units again. A stop that is refused is a
 //     *StopError. A disable that fails after it is a line in Options.Out.
 //     Where that file has the name of an installed unit, no disable is run, which would
-//     be one of that unit too: the link that enabled the service is removed.
+//     be one of that unit too: the link that enabled the service is removed from
+//     multi-user.target.wants, and one a person made for another target is not.
 //   - A directory: the same. One that is not empty cannot be removed, which is the error
 //     once the service is stopped and disabled.
 //   - A link to another unit, also one that is itself a link: the link is removed and

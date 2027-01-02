@@ -164,8 +164,10 @@ func (o Options) readHere(path, id, fragment string) bool {
 	if err != nil || len(all) == 0 {
 		return false
 	}
-	dir, err := directory(filepath.Dir(fragment))
-	return err == nil && !o.readsServicesFrom(path, dir) && all[len(all)-1] == step{dir, filepath.Base(fragment)}
+	// Not cleaned: a `..` in it is the one above what a link before it leads to.
+	in, name := filepath.Split(fragment)
+	dir, err := directory(in)
+	return err == nil && !o.readsServicesFrom(path, dir) && all[len(all)-1] == step{dir, name}
 }
 
 // unitRead is the name systemd itself has for a unit that is asked about by the name unit,

@@ -4380,7 +4380,7 @@ the state directory where the system's lock table does. Otherwise it goes by the
 | --- | --- |
 | a regular file, a link to a file kept elsewhere, or a link that leads nowhere | stops the service, disables it, removes the path, and has systemd read its units again |
 | a directory | does the same; one that is not empty cannot be removed, and the error says so once the service is stopped and disabled |
-| a link to a file kept elsewhere that has the name of an installed unit | does the same, and runs no `systemctl disable`, which would be one of that unit too; the link that enabled the service is removed |
+| a link to a file kept elsewhere that has the name of an installed unit | does the same, and runs no `systemctl disable`, which would be one of that unit too; the link that enabled the service is removed from `multi-user.target.wants`, and one made for another target is not |
 | a link to another unit | removes the link and has systemd read its units again; the other unit is neither stopped nor disabled, and the error is a `*supervise.OtherUnitError` that names it |
 | a link to another unit, where systemd still has the service under its own name | stops the service, removes the link, and has systemd read its units again; the other unit is left as it is |
 | a file that is itself a mount point | is refused, with nothing stopped and nothing removed: the file cannot be removed. The error matches `EBUSY`. Where `/proc` cannot be read, or the mount was made on the file by another path to its directory (a bind mount of it), it is not found, and the removal fails once the service is stopped and disabled |
