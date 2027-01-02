@@ -632,6 +632,18 @@ func TestAFirstInstallWhereNoFileCanBeLinkedIsRefused(t *testing.T) {
 	})
 }
 
+// A directory that links files is left as it was.
+func TestADirectoryThatLinksAFileIsLeftAsItWas(t *testing.T) {
+	dir := t.TempDir()
+	was, linked := linkUnit, 0
+	t.Cleanup(func() { linkUnit = was })
+	linkUnit = func(from, to string) error { linked++; return was(from, to) }
+	must(t, unitDirLinksAFile(filepath.Join(dir, "a.service")))
+	if all := names(t, dir); all != "" || linked != 1 {
+		t.Errorf("%d files were linked, and there is %s", linked, all)
+	}
+}
+
 // A directory that is not there is not asked about, and nothing is made above it.
 func TestADirectoryThatIsNotThereIsNotAskedForALink(t *testing.T) {
 	top := t.TempDir()
@@ -648,7 +660,10 @@ func TestADirectoryThatIsNotThereIsNotAskedForALink(t *testing.T) {
 
 // A link into any directory the supervisor reads services from leads to another's file.
 func TestALinkToAnotherServiceIsOnlyToBeRemoved(t *testing.T) {
-	for goos, dirs := range map[string][]string{"linux": unitLoadPath, "darwin": launchdReads} {
+	for goos, dirs := range map[string][]string{
+		"linux":  {"/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system"},
+		"darwin": {"/Library/LaunchDaemons", "/System/Library/LaunchDaemons", "/Library/LaunchAgents", "/System/Library/LaunchAgents"},
+	} {
 		for _, dir := range append(dirs, "/srv/kept") {
 			t.Run(goos+", "+dir, func(t *testing.T) {
 				s := again(t, goos, true, false)
