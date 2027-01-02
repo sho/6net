@@ -418,7 +418,7 @@ func TestWhatAKilledInstallLeftIsCleared(t *testing.T) {
 				base := "." + filepath.Base(s.unit)
 				at := func(name string) string { return filepath.Join(filepath.Dir(s.unit), name) }
 				left, busy := at(base+".1234567"), at(base+".7654321")
-				stays := []string{busy, at(base + ".12d"), at(base + ".bak"), at(base), at(base[1:] + ".123"), at("." + "x" + base[1:] + ".12")}
+				stays := []string{busy, at(base + ".12d"), at(base + ".bak"), at(base), at(base[1:] + ".123"), at("." + "x" + base[1:] + ".12"), at("x" + base + ".12")}
 				for _, path := range append(stays, left) {
 					must(t, os.WriteFile(path, []byte("half"), 0o644))
 				}
@@ -456,6 +456,63 @@ func TestTheServicesFileIsHeldWhileItIsWritten(t *testing.T) {
 		return write(f, text)
 	})
 	must(t, placeUnit(path, []byte("new"), 0o644, false))
+}
+
+// Nor does another install take it away between its making and its lock.
+func TestTheServicesFileIsNotClearedAsItIsMade(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.service")
+	was := syncUnit
+	t.Cleanup(func() { syncUnit = was })
+	syncUnit = func(*os.File) error { return nil }
+	over, done := make(chan struct{}), make(chan struct{})
+	for range 2 {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			for {
+				select {
+				case <-over:
+					return
+				default:
+					clearUnits(path)
+				}
+			}
+		}()
+	}
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); {
+		if err := placeUnit(path, []byte("new"), 0o644, true); err != nil {
+			t.Errorf("placeUnit = %v", err)
+			break
+		}
+	}
+	close(over)
+	<-done
+	<-done
+}
+
+// What takes the file's place between the look and the open is not waited for, not
+// followed, and not read as an empty file.
+func TestWhatTakesTheServicesFilesPlaceIsNotRead(t *testing.T) {
+	for what, put := range map[string]func(path string) error{
+		"a pipe": func(path string) error { return unix.Mkfifo(path, 0o644) },
+		"a link": func(path string) error { return os.Symlink(filepath.Base(path)+".kept", path) },
+	} {
+		t.Run(what, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "a.service")
+			must(t, os.WriteFile(path, []byte("text"), 0o644))
+			look := func(string) (fs.FileInfo, error) {
+				info, err := os.Lstat(path)
+				must(t, err)
+				must(t, os.Rename(path, path+".kept"))
+				must(t, put(path))
+				return info, nil
+			}
+			atOnce(t, func() {
+				if text, err := readUnitBy(path, look, unix.O_NOFOLLOW); err == nil {
+					t.Errorf("read as %q", text)
+				}
+			})
+		})
+	}
 }
 
 // A directory no file can be put in is found before anything is stopped. So is a link in

@@ -68,14 +68,15 @@ func TestRealSystemdAnInstallOverWhatIsNotTheUnitsFileStopsNothing(t *testing.T)
 	m := machine(t).served(t, false)
 	was := is(t, "active")
 	pid := mainPID(t)
-	kept := filepath.Join(t.TempDir(), "kept.service")
-	must(t, os.Rename(m.unitPath, kept))
+	// Not renamed: /tmp may be another file system.
+	text, kept := read(t, m.unitPath), filepath.Join(t.TempDir(), "kept.service")
+	write(t, kept, text)
+	must(t, os.Remove(m.unitPath))
 	t.Cleanup(func() {
 		os.Remove(m.unitPath)
-		os.Rename(kept, m.unitPath)
+		write(t, m.unitPath, text)
 		reload(t)
 	})
-	text := read(t, kept)
 	for what, put := range map[string]func(){
 		"a link to the unit": func() { must(t, os.Symlink(kept, m.unitPath)) },
 		"a pipe":             func() { must(t, unix.Mkfifo(m.unitPath, 0o644)) },
@@ -102,12 +103,12 @@ func TestRealSystemdAnInstallOverWhatIsNotTheUnitsFileStopsNothing(t *testing.T)
 // led to as it was.
 func TestRealSystemdUninstallRemovesALinkAndNotWhatItLeadsTo(t *testing.T) {
 	m := machine(t).served(t, false)
-	kept := filepath.Join(t.TempDir(), "kept.service")
-	must(t, os.Rename(m.unitPath, kept))
+	text, kept := read(t, m.unitPath), filepath.Join(t.TempDir(), "kept.service")
+	write(t, kept, text)
+	must(t, os.Remove(m.unitPath))
 	must(t, os.Symlink(kept, m.unitPath))
 	t.Cleanup(func() { os.Remove(m.unitPath); reload(t) })
 	reload(t)
-	text := read(t, kept)
 	if !UnitInstalled("linux", "/", m.opts.withDefaults().Label) {
 		t.Error("UnitInstalled is false for a link to the unit")
 	}

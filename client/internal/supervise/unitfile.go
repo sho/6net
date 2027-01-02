@@ -179,15 +179,12 @@ type unsynced struct{ error }
 func placeUnit(path string, text []byte, mode os.FileMode, replaces bool) error {
 	dir := filepath.Dir(path)
 	clearUnits(path)
-	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".")
+	f, err := newUnit(path)
 	if err != nil {
 		return err
 	}
-	// Held until it has its name, and then closed: clearUnits leaves it alone. Where the
-	// file system has no locks it may be cleared, and is then not there to be named.
 	defer f.Close()
 	defer os.Remove(f.Name())
-	_ = flockUnit(f)
 	if err := writeUnitText(f, text); err != nil {
 		return err
 	}
@@ -227,6 +224,29 @@ func placeUnit(path string, text []byte, mode os.FileMode, replaces bool) error 
 		return unsynced{err}
 	}
 	return nil
+}
+
+// newUnit makes the file placeUnit writes in. It is held until it has the service's name,
+// and then closed: clearUnits leaves it alone. Another install may clear it between its
+// making and its lock, so one that is not there once it is held, or that another holds, is
+// made again. Where the file system has no locks nothing clears it.
+func newUnit(path string) (*os.File, error) {
+	for try := 0; ; try++ {
+		f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".")
+		if err != nil {
+			return nil, err
+		}
+		if err = flockUnit(f); err != unix.EWOULDBLOCK {
+			if _, err = os.Lstat(f.Name()); err == nil {
+				return f, nil
+			}
+		}
+		os.Remove(f.Name())
+		f.Close()
+		if try == 100 {
+			return nil, err
+		}
+	}
 }
 
 // ours matches the names placeUnit writes under for the service's file base. It begins
