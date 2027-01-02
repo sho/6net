@@ -230,6 +230,36 @@ func TestAPanicThatPassesThroughUpLeavesWordOfAnEngineThatDoesNotEnd(t *testing.
 	}
 }
 
+// AfterClosing waits for every engine that is closing in the directory, also where the
+// node panics as it says that its engine is not waited for any longer.
+func TestAfterClosingWaitsForEveryEngineOfTheDirectory(t *testing.T) {
+	dir := t.TempDir()
+	engines := []chan struct{}{make(chan struct{}), make(chan struct{})}
+	for _, ending := range engines {
+		node := tsnode.SeamedClosing(func() { <-ending }, time.Millisecond)
+		node.SayClosed(func(string, ...any) { panic("as it is told") })
+		func() {
+			defer func() { recover() }()
+			node.CloseInPanic(dir)
+		}()
+	}
+	free := make(chan struct{})
+	tsnode.AfterClosing(dir, func() { close(free) })
+	for i, ending := range engines {
+		select {
+		case <-free:
+			t.Fatalf("let go after %d of %d engines", i, len(engines))
+		case <-time.After(50 * time.Millisecond):
+		}
+		close(ending)
+	}
+	select {
+	case <-free:
+	case <-time.After(10 * time.Second):
+		t.Fatal("never told that the engines were down")
+	}
+}
+
 // So does one of the caller's own Logf while the engine is being started, with nothing
 // of it made yet or with its backend starting: the panic is the caller's to recover, and
 // the close of what there is brings no other.

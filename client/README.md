@@ -2053,6 +2053,8 @@ been closed, and beside a call that is changing the directory. A `Run` that pani
 as from a `Log` of the program's own, in a program that recovers, keeps the directory
 until its engine is down too, whether its node had joined or not. `Log` is also called
 on goroutines that the client starts, and no program recovers from a panic there.
+A panic that comes while the engine is being made may leave goroutines of it, which
+nothing waits for.
 
 A node of `embedded` that the program lets go of without closing it keeps the
 directory for as long as the process runs.

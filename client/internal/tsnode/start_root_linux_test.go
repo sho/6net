@@ -243,3 +243,41 @@ func TestAFailedStartHasPutTheStoredPrefsRight(t *testing.T) {
 		t.Errorf("the state file has %s, want %s", after.Pretty(), want.Pretty())
 	}
 }
+
+// An undo that panics, as one that says something to the caller's own Logf or Warnf may,
+// leaves what nobody closes, and never counts as an engine that is down.
+func TestAFailedStartWhoseUndoPanicsKeepsItsDirectory(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("a start with an interface is root's")
+	}
+	wasInstall, wasClose := installIngress, closeIngress
+	t.Cleanup(func() { installIngress, closeIngress = wasInstall, wasClose })
+	installIngress = func(string, netip.Prefix, func(string, ...any)) (*overlayingress.Filter, error) {
+		return new(overlayingress.Filter), nil
+	}
+	closeIngress = func(*overlayingress.Filter) error { panic("as it is undone") }
+	// It fails at its directory, before it has made anything.
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(file, "state")
+	func() {
+		defer func() {
+			if got := recover(); got != "as it is undone" {
+				t.Errorf("what came through the start was %v, want the panic as it was", got)
+			}
+		}()
+		_, err := Up(t.Context(), Options{
+			ControlURL: "http://127.0.0.1:1", AuthKey: "test", Hostname: "node", Dir: dir, Interface: true, RanOnInterface: true, Warnf: t.Logf,
+		})
+		t.Errorf("the start returned (%v)", err)
+	}()
+	free := make(chan struct{})
+	AfterClosing(dir, func() { close(free) })
+	select {
+	case <-free:
+		t.Error("the directory is let go with the start not undone")
+	case <-time.After(50 * time.Millisecond):
+	}
+}

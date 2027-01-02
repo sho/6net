@@ -145,3 +145,45 @@ func TestRunWithAnInterfaceKeepsItUntilTheEngineOfAJoinThatPanickedIsDown(t *tes
 	}
 	t.Errorf("once the engine was down the interface was not let go: %v", err)
 }
+
+// A daemon with an interface that is refused the state directory lets the interface go
+// as it ends: the engine that is closing there has no interface.
+func TestRunWithAnInterfaceThatIsRefusedTheDirectoryLetsTheInterfaceGo(t *testing.T) {
+	if os.Getenv("SIXNET_TEST_REAL_SYSTEMD") != "throwaway" {
+		t.Skip("set SIXNET_TEST_REAL_SYSTEMD=throwaway, on a machine that is nobody's, to run this: it locks " + interfaceLockPath)
+	}
+	if os.Geteuid() != 0 {
+		t.Skip("a daemon with an interface is root's")
+	}
+	if _, err := os.Lstat(interfaceLockPath); errors.Is(err, os.ErrNotExist) {
+		t.Cleanup(func() { os.Remove(interfaceLockPath) })
+	}
+	c := aDevice(t)
+	if err := os.Chmod(c.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	deps := attending(t, func(context.Context, *state.Store) error { return nil })
+	tsnodetest.HeldAfterPanicking(t, c.Dir, "in the join", func(panics func()) {
+		defer func() {
+			withOne := c
+			withOne.Interface = true
+			for range 2 {
+				if err := withOne.run(t.Context(), deps); !errors.Is(err, state.ErrHeldHere) {
+					t.Errorf("Run with an interface beside the engine that is closing = %v, want state.ErrHeldHere", err)
+				}
+			}
+			release, err := holdInterface(interfaceLockPath)
+			if err != nil {
+				t.Errorf("the interface after a Run that was refused the directory: %v", err)
+				return
+			}
+			release()
+		}()
+		joins := deps
+		joins.Join = func(context.Context, enroll.Env, func(context.Context) bool) (serve.Session, error) {
+			panics()
+			return serve.Session{}, nil
+		}
+		c.run(t.Context(), joins)
+	})
+}

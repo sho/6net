@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -298,4 +299,27 @@ func TestTheDaemonHoldsItsStateDirectoryUntilTheEngineOfAFailedJoinIsDown(t *tes
 			})
 		})
 	}
+}
+
+// So it does where the join failed, and what the daemon says of that panics.
+func TestTheDaemonThatPanicsAfterAFailedJoinHoldsItsStateDirectoryUntilTheEngineIsDown(t *testing.T) {
+	c := aDevice(t)
+	c.Log = func(string, ...any) { panic("the caller's own") }
+	deps := attending(t, func(context.Context, *state.Store) error { return nil })
+	tsnodetest.HeldAfterFailing(t, c.Dir, errors.New("the node did not come up"), func(failed error) {
+		deps.Join = func(context.Context, enroll.Env, func(context.Context) bool) (serve.Session, error) {
+			// Its last word cannot be written, and is said instead.
+			if err := os.MkdirAll(filepath.Join(c.Dir, "status.json", "in the way"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return serve.Session{}, failed
+		}
+		defer func() {
+			if got := recover(); got != "the caller's own" {
+				t.Errorf("what came through was %v, want the panic as it was", got)
+			}
+		}()
+		err := c.run(t.Context(), deps)
+		t.Errorf("run returned (%v)", err)
+	})
 }

@@ -247,7 +247,11 @@ func upInterface(ctx context.Context, opts Options) (made *Node, reterr error) {
 			ingress.close()
 		}
 		if reterr != nil {
+			// One of its steps may panic, as it says something to opts.Logf. What is
+			// left of the engine then is closed by nobody, and never counts as down.
+			gone := closingUnheld(opts.Dir)
 			undoAll()
+			gone()
 			return
 		}
 		// A panic is passing.

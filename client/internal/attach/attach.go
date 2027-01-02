@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"os/user"
+	"path/filepath"
 	"strconv"
 	"time"
 
@@ -167,11 +168,17 @@ func Default(logf func(string, ...any)) Deps {
 		logf = func(string, ...any) {}
 	}
 	return Deps{
-		Session: func(ctx context.Context, env enroll.Env, identity state.Node) (Session, error) {
+		Session: func(ctx context.Context, env enroll.Env, identity state.Node) (made Session, reterr error) {
 			node, addresses, err := join(ctx, env, logf)
 			if err != nil {
 				return Session{}, err
 			}
+			defer func() {
+				if made.Close == nil && reterr == nil {
+					// A panic is passing, as of GatewayWait.Say, and nobody else has the node.
+					node.CloseInPanic(filepath.Join(env.StateDir, state.TSNetDir))
+				}
+			}()
 			base, client, err := enroll.Mothership(ctx, &env, identity, node, addresses)
 			if err != nil {
 				node.Close()

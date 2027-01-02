@@ -294,3 +294,28 @@ func TestAnAttachWhoseJoinPanicsHoldsTheDirectoryUntilItsEngineIsDown(t *testing
 			}})
 	})
 }
+
+// So it does where it is the caller's own Log that panics, as the node that came up
+// says that the network names its gateway at another address.
+func TestAnAttachWhoseLogPanicsOnTheWayToTheGatewayHoldsTheDirectoryUntilItsEngineIsDown(t *testing.T) {
+	store := joined(t)
+	real := join
+	t.Cleanup(func() { join = real })
+	tsnodetest.HeldWhileClosing(t, store.Dir, func(node *tsnode.Node) {
+		own := []netip.Addr{netip.MustParseAddr("fd06:6e7:0:1::2")}
+		tsnode.SeamedNaming(node, own, func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("fd06:6e7:0:1::9")} })
+		join = func(context.Context, enroll.Env, func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+			return node, own, nil
+		}
+		defer func() {
+			if got := recover(); got != "the caller's own" {
+				t.Errorf("what came through was %v, want the panic as it was", got)
+			}
+		}()
+		_, err := Run(t.Context(), Options{
+			Dir: store.Dir, NodeID: nodeID, Enrollment: enrollment(), Via: state.ViaEnrollment,
+			Log: func(string, ...any) { panic("the caller's own") },
+		}, Default(nil))
+		t.Errorf("Run returned (%v)", err)
+	})
+}
