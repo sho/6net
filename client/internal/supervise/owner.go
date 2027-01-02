@@ -2,7 +2,6 @@ package supervise
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 )
@@ -33,7 +32,7 @@ func OwnsState(opts Options) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	content, err := os.ReadFile(p.unitPath)
+	content, err := readUnitLed(p.unitPath)
 	if err != nil {
 		return false, err
 	}

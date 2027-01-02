@@ -944,6 +944,8 @@ The file:
 - The unit is a regular file at `/etc/systemd/system/6net-connector.service`.
   One that is a symbolic link is a refusal: systemd then also knows the unit
   by the name of the file the link leads to, and reads that name's drop-ins.
+  The refusal says what to do about the link. Anything else
+  that is no file, a pipe among them, is refused without waiting for it.
 - It has no carriage return, no NUL byte, and no byte-order mark anywhere but
   at its very start. systemd 252 ends a line at the first two and passes over
   the third at the start of a line, so a file with one in it can be read two
@@ -4301,6 +4303,52 @@ a lock whose taker has ended and handed on what it opened. A program that only w
 for the lock is not named either, and has it as soon as the service lets go. A program
 that must be sure still has to take the directory.
 
+### The service's file
+
+The service's file is the unit on Linux, and the property list in
+`/Library/LaunchDaemons` on macOS. It is a regular file at its own path, and it is
+either the earlier one or the new one, whole.
+
+`6net install` writes the new one beside it and puts it on disk before it has the
+service's name. An install that fails at this, or is killed, leaves the earlier file. The
+name it writes under begins with a dot and ends in digits
+(`.6net-connector.service.123456`), which is no name of a unit. What a killed install
+left by such a name goes with the next install or uninstall, unless another install is
+writing it.
+
+- **Anything but a regular file at that path is refused**, before anything is written or
+  stopped: `supervise.ErrUnitNotAFile`. A link there is refused wherever it leads, so a
+  unit that is kept elsewhere and linked to has to be copied to the path itself. A link to
+  another service's unit is only to be removed: a copy would start that one's program
+  under this name. The error says what is there, and which of these to do. `supervise.PlanInstall` answers the same.
+  On Linux a link to `/dev/null` is a mask (`supervise.ErrUnitMasked`), and one that
+  leads nowhere is `supervise.ErrUnitLeadsNowhere`.
+- **What comes to be there while an install runs stays there**, and ends the install. A
+  first install never replaces a name, so a service that is masked meanwhile stays
+  masked. An install over a file looks again just before the new one takes its name: a
+  link made by hand in the moment between is replaced. `systemctl mask` makes none where
+  a file is.
+- **A directory that takes no file is refused** before anything is written or stopped. So
+  is a first install in a directory on a file system without hard links: the new file is
+  linked to its name there. A directory that is not there yet is not asked about: an
+  install that cannot link in it fails when it gives the new file its name.
+  `supervise.PlanInstall` makes no file to ask by, and does not say this one.
+- **A file that is itself a mount point is refused** (Linux), before anything is written
+  or stopped, and by `supervise.PlanInstall` too: it cannot be replaced whole. The error
+  says so, and matches `EBUSY`. Where `/proc` cannot be read, or the mount was made on the
+  file by another path to its directory (a bind mount of it), it is not found, and the
+  install fails when it gives the new file its name. On macOS, which mounts on
+  directories alone, it is not checked.
+
+`6net uninstall`, `leave` and `logout` read the file without waiting for a pipe. On macOS
+they read it through a link, and the uninstall removes the link and not what it leads to.
+On Linux they refuse a link.
+
+On NixOS the units in `/etc/systemd/system` are links into the store, which is read-only.
+An install there is refused, with nothing written and nothing stopped: the service has to
+be declared in the system's own configuration, to run `6net serve`. This has been
+reasoned, and run only on a made-up directory of that shape.
+
 ### An install that stages an enrollment
 
 `6net install` puts nothing in the state directory: it starts the daemon on
@@ -4523,11 +4571,10 @@ and left empty, and not written over.
 
 Then systemd is asked what it has loaded (`LoadState`). A mask it has that
 the files no longer show is a systemd that has not read its units since they
-changed, and the refusal says to run `systemctl daemon-reload` and install
-again. When systemd cannot be asked, the install is refused with nothing
-written. Under a root that is not the machine's own (`Options.Root`, an
-image being made) there is no systemd to ask about the units in it, and the
-files are the whole of it.
+changed, and the refusal says to run `systemctl daemon-reload`. When systemd
+cannot be asked, the install is refused with nothing written. Under a root that
+is not the machine's own (`Options.Root`, an image being made) there is no
+systemd to ask about the units in it, and the files are the whole of it.
 
 The error names the file that masks the unit and what takes it away:
 `systemctl unmask` with the unit's name for the unit's own name in

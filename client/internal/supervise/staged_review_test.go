@@ -345,6 +345,7 @@ func TestInstallRefusesAMaskOnDiskThatSystemdHasNotRead(t *testing.T) {
 				t.Fatalf("Install = %v, want ErrUnitMasked", err)
 			}
 			says(t, err, append([]string{path, "Nothing was written, and nothing was stopped"}, tc.wants...)...)
+			saysNoCommandToRunAgain(t, err)
 			if len(runner.calls) != 0 {
 				t.Errorf("commands were run, and the daemon was running:\n%v", runner.argv())
 			}
@@ -456,7 +457,8 @@ func TestInstallRefusesAUnitSystemdHasAsMaskedWhenTheFilesDoNotSaySo(t *testing.
 				t.Fatalf("Install = %v, want ErrUnitMasked", err)
 			}
 			says(t, err, append([]string{"systemd has " + unit + " as masked", "the files do not say so now",
-				"Nothing was written, and nothing was stopped", "Run `systemctl daemon-reload`, and run the install again"}, tc.wants...)...)
+				"Nothing was written, and nothing was stopped", "Run `systemctl daemon-reload`"}, tc.wants...)...)
+			saysNoCommandToRunAgain(t, err)
 			if strings.Contains(err.Error(), "systemctl unmask") {
 				t.Errorf("the refusal speaks of an unmask, and no mask is on disk:\n%v", err)
 			}

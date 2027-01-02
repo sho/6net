@@ -85,6 +85,7 @@ func TestInstallRefusesAMaskedUnitBeforeAnythingIsWritten(t *testing.T) {
 					t.Errorf("the refusal does not say %q: %v", want, err)
 				}
 			}
+			saysNoCommandToRunAgain(t, err)
 			if len(runner.calls) != 0 {
 				t.Errorf("a refused install ran commands: %v", runner.argv())
 			}
@@ -118,10 +119,10 @@ func TestInstallRefusesAMaskedUnitBeforeAnythingIsWritten(t *testing.T) {
 	}
 }
 
-// What is refused is a mask and nothing wider. A unit file that is a link to
-// a file somebody keeps elsewhere is written as it always was; and launchd
-// has no such thing as a mask, so a link or an empty file there is not asked
-// about.
+// What is refused as a mask is a mask and nothing wider. A unit file that is a
+// link to a file somebody keeps elsewhere is refused as what it is
+// (ErrUnitNotAFile); and launchd has no such thing as a mask, so a link there is
+// refused as a link, and an empty file is written over.
 func TestInstallOverAUnitThatIsNotMaskedIsNotRefusedAsOne(t *testing.T) {
 	t.Run("a link to a unit kept elsewhere", func(t *testing.T) {
 		opts := options(t, "linux")

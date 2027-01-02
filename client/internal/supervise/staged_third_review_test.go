@@ -108,7 +108,8 @@ func TestInstallRefusesALinkThatLeadsNowhereAtTheUnitsName(t *testing.T) {
 				t.Errorf("a link that leads nowhere was called a mask: %v", err)
 			}
 			says(t, err, append([]string{link + " is a link to", "It is the first file by the name " + unit + " that systemd finds",
-				"Nothing was written, and nothing was stopped", "Remove " + link + " and run `systemctl daemon-reload`, then run the install again"}, tc.wants...)...)
+				"Nothing was written, and nothing was stopped", "Remove " + link + " and run `systemctl daemon-reload`"}, tc.wants...)...)
+			saysNoCommandToRunAgain(t, err)
 			if strings.Contains(err.Error(), "unmask") {
 				t.Errorf("the refusal speaks of unmasking, and there is no mask: %v", err)
 			}

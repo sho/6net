@@ -266,7 +266,7 @@ func UnitRuns(goos, root, label, path string) bool {
 	if err != nil {
 		return false
 	}
-	text, err := os.ReadFile(p.unitPath)
+	text, err := readUnitLed(p.unitPath)
 	if err != nil {
 		return false
 	}
