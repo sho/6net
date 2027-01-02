@@ -506,7 +506,7 @@ func (c Client) daemon(ctx context.Context, deps serve.Deps, said *bool) error {
 // besideAnother ends the daemon's context as what was passed over when the daemon took
 // its state directory says (state.PassedOver): another 6net may run there by then. over
 // is nil where nothing was. taken is asked once the daemon has ended, and answers what
-// it was ended for then, which is state.ErrBusy and the context's cause.
+// it was ended for then, which is state.ErrBusy.
 func (c Client) besideAnother(ctx context.Context, over *state.PassedOver) (_ context.Context, taken func() error) {
 	if over == nil {
 		return ctx, func() error { return nil }
@@ -529,7 +529,7 @@ func (c Client) besideAnother(ctx context.Context, over *state.PassedOver) (_ co
 		}
 		ended <- err
 		if err != nil {
-			end(err)
+			end(serve.ForAnother{Err: err})
 		}
 	}()
 	return ctx, func() error {

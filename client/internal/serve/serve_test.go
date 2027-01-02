@@ -1488,7 +1488,8 @@ func TestTheFiltersStatusIsLeftToAnother6net(t *testing.T) {
 		cause error
 		stays bool
 	}{
-		"for another 6net": {exitcodes.Wrap(exitcodes.Temporary, &state.HeldDirError{Dir: "/var/lib/6net", PID: 4711}), true},
+		"for another 6net": {ForAnother{Err: &state.HeldDirError{Dir: "/var/lib/6net", PID: 4711}}, true},
+		"for a caller's":   {exitcodes.Wrap(exitcodes.Temporary, &state.HeldDirError{Dir: "/var/lib/another", PID: 4711}), false},
 		"asked to":         {nil, false},
 	} {
 		t.Run(name, func(t *testing.T) {

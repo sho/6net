@@ -2200,7 +2200,9 @@ func (o Options) asksForDaemon(hadUnit bool) bool {
 //     the directory held after.
 //   - The same, where root's daemon runs beside a lock on the directory itself
 //     (state.PassedOver). An install passes no lock over, so it is refused as
-//     busy where no process of the service has that lock (onTheDirectory).
+//     busy where no process of the service has that lock (onTheDirectory). One that
+//     took it and has ended, and handed its open directory on, is none either: the
+//     daemon takes both locks itself, and has the lock file alone.
 //   - The service has no daemon: free goes on, and held is another
 //     program's, as before.
 //
@@ -2246,13 +2248,13 @@ func (o Options) daemonHasIt(p platform, free bool) error {
 			"%s. Restart the service (`systemctl restart %s`), so that it runs where its unit says, or stop it, and run the install again",
 			unit, pid, ErrDaemonElsewhere, o.StateDir, elsewhere.PID, o.named(elsewhere), nothingInstalled, service)
 	}
-	holders := o.onTheDirectory()
+	holders, fileAlone := o.onTheDirectory(unit, pid)
 	if len(holders) == 0 {
 		holders = o.holders(o.StateDir)
 	}
 	var others []string
 	for _, holder := range holders {
-		if o.belongs(unit, pid, holder.PID) != notTheServices {
+		if !(fileAlone && holder.Ended) && o.belongs(unit, pid, holder.PID) != notTheServices {
 			// The service's own, or not known not to be: the install goes
 			// on, and asks the lock again once the service is stopped.
 			return nil
@@ -2260,6 +2262,9 @@ func (o Options) daemonHasIt(p platform, free bool) error {
 		who := fmt.Sprintf("process %d", holder.PID)
 		if holder.Command != "" {
 			who += " (" + holder.Command + ")"
+		}
+		if holder.Ended {
+			who += ", which has ended since,"
 		}
 		others = append(others, who)
 	}
@@ -2281,10 +2286,11 @@ func (o Options) daemonHasIt(p platform, free bool) error {
 }
 
 // onTheDirectory are the processes the system's lock table names for the lock on the
-// state directory itself, and not for its lock file alone.
-func (o Options) onTheDirectory() (on []state.LockHolder) {
+// state directory itself, and not for its lock file alone. fileAlone says that a process
+// of the service, whose main process is main, has the file and not the directory.
+func (o Options) onTheDirectory(unit string, main int) (on []state.LockHolder, fileAlone bool) {
 	if o.Holders != nil {
-		return nil // What stands in for the table does not tell the two apart.
+		return nil, false // What stands in for the table does not tell the two apart.
 	}
 	locked := o.looks().locked
 	if locked == nil {
@@ -2294,9 +2300,11 @@ func (o Options) onTheDirectory() (on []state.LockHolder) {
 	for _, h := range holders {
 		if h.Directory {
 			on = append(on, h)
+		} else if o.belongs(unit, main, h.PID) == theServices {
+			fileAlone = true
 		}
 	}
-	return on
+	return on, fileAlone
 }
 
 // holders are the processes the system's lock table names as holding the

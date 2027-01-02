@@ -259,7 +259,7 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	defer lost(nil)
 	// What is in the directory is another 6net's to write where this daemon ends for
 	// one (state.PassedOver).
-	anothers := func() bool { return errors.Is(context.Cause(told), state.ErrBusy) }
+	anothers := func() bool { return errors.As(context.Cause(told), new(ForAnother)) }
 	publish := func(in tsnode.Ingress) {
 		if anothers() {
 			return
@@ -348,6 +348,13 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	}
 	return err
 }
+
+// ForAnother is the cause of a context that ends this daemon because another 6net may run
+// on its directory. It has a type of its own because a caller that stops a daemon may do
+// so with any error as the cause, and with state.ErrBusy of another directory.
+type ForAnother struct{ Err error }
+
+func (e ForAnother) Error() string { return e.Err.Error() }
 
 // toldToStop reports a start that ended because the daemon was told to stop
 // before it had joined: the context it was started on is done, and the error

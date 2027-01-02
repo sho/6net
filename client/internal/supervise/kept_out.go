@@ -116,6 +116,8 @@ func (o Options) keptOut(ctx context.Context, unit string) error {
 		return nil
 	}
 	begun := time.Now()
+	// until is when the check ends at the latest, once startWait is over.
+	var until time.Time
 	since := map[int]time.Time{} // since when each process was named at every look
 	for {
 		holders, err := locked(o.StateDir)
@@ -150,7 +152,11 @@ func (o Options) keptOut(ctx context.Context, unit string) error {
 		since = named
 		// One that has come for the file is looked at until it has had it for the last
 		// part, or has let it go.
-		if looked := now.Sub(begun); looked >= startWait && (!comes || looked >= startWait+startLast) {
+		past := now.Sub(begun) >= startWait
+		if past && until.IsZero() {
+			until = now.Add(startLast)
+		}
+		if past && (!comes || !now.Before(until)) {
 			switch {
 			case runs:
 				return nil

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -122,6 +123,27 @@ func TestOnlyAHeldStateDirectoryIsBusy(t *testing.T) {
 				t.Errorf("its code is (%d, %t), want %d", code, typed, c.code)
 			}
 		})
+	}
+}
+
+// A program that runs two devices may stop one because the other's directory is held, and
+// say so as it does (errgroup does). That is a stop like any other.
+func TestAStopForAnotherDirectoryIsAStop(t *testing.T) {
+	c := aDevice(t)
+	ctx, stop := context.WithCancelCause(t.Context())
+	err := c.run(ctx, attending(t, func(ctx context.Context, store *state.Store) error {
+		if err := store.SaveIngress(state.IngressStatus{WrittenAt: time.Now(), Installed: true}); err != nil {
+			t.Error(err)
+		}
+		stop(exitcodes.Wrap(exitcodes.Temporary, &state.HeldDirError{Dir: "/var/lib/another", PID: 4711}))
+		<-ctx.Done()
+		return ctx.Err()
+	}))
+	if err != nil {
+		t.Errorf("Run = %v", err)
+	}
+	if in, err := c.store().LoadIngress(); !errors.Is(err, state.ErrNoIngress) {
+		t.Errorf("once it was stopped the filter's status is %+v, %v", in, err)
 	}
 }
 

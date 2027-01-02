@@ -53,8 +53,12 @@ func TestAnInstallStopsNoDaemonBesideAnothersLock(t *testing.T) {
 	for name, c := range map[string]struct {
 		how    func(*testing.T) *changing
 		staged bool
+		// ended has the process that took the lock be gone, and its open directory be
+		// another's.
+		ended bool
 	}{
 		"for the service user":                     {how: changesBack},
+		"for the service user, and the taker gone": {how: changesBack, ended: true},
 		"for the service user, with an enrollment": {how: changesBack, staged: true},
 		"for root, with an enrollment": {staged: true, how: func(t *testing.T) *changing {
 			m := changesBack(t)
@@ -78,6 +82,8 @@ func TestAnInstallStopsNoDaemonBesideAnothersLock(t *testing.T) {
 				for i := range all {
 					if all[i].PID == os.Getpid() {
 						all[i].PID = daemonPID
+					} else if c.ended {
+						all[i].Ended, all[i].UID, all[i].Command = true, -1, ""
 					}
 				}
 				if len(all) != 2 {
@@ -86,6 +92,9 @@ func TestAnInstallStopsNoDaemonBesideAnothersLock(t *testing.T) {
 				return all, err
 			}
 			m.opts.Kin = processes{daemonPID: {1, "/system.slice/" + keptOutUnit}, other.PID: {1, loginGroup}}.kin
+			if c.ended {
+				m.opts.Kin = processes{daemonPID: {1, "/system.slice/" + keptOutUnit}}.kin
+			}
 			before := everything(t, m.opts.StateDir)
 			notForIt(t, m, Install(t.Context(), m.opts, m.runner), before, other)
 			if wasRun(m.runner, m.c.stop) {

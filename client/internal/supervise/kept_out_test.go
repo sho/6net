@@ -216,6 +216,25 @@ func TestTheCheckIsNotPutOffForAnother(t *testing.T) {
 	}
 }
 
+// One that is there from the look at which the check would have ended is looked at for
+// the whole of the last part, however long a look takes.
+func TestADaemonThatComesAtTheEndOfTheCheckIsLookedAtInFull(t *testing.T) {
+	shortly(t)
+	startWait, startLast = 200*time.Millisecond, 200*time.Millisecond
+	m := changesBack(t)
+	m.opts.Interface = true
+	table(m, func(n int) ([]state.LockHolder, error) {
+		// The second look, the first that finds it, ends after startWait, and the third
+		// less than startLast after that.
+		time.Sleep([]time.Duration{0, 260 * time.Millisecond, 150 * time.Millisecond, 0}[min(n, 3)])
+		return []state.LockHolder{
+			{PID: 20, UID: 998, Command: "other", Directory: true},
+			{PID: 10, UID: 0, Command: "6net"},
+		}[:min(n+1, 2)], nil
+	})
+	must(t, Install(t.Context(), m.opts, m.runner))
+}
+
 // An install that is called off while it looks has done all there is to do.
 func TestAnInstallCalledOffWhileItLooksIsDone(t *testing.T) {
 	shortly(t)
