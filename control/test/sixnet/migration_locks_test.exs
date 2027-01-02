@@ -275,7 +275,7 @@ defmodule Sixnet.MigrationLocksTest do
 
   # A server that refuses each connection with `message`, over TLS where it has
   # `tls`, and keeps what the last one asked for as it opened.
-  defp server(message \\ "starting up", port \\ 0, options \\ [], tls \\ nil) do
+  defp server(message, port \\ 0, options \\ [], tls \\ nil) do
     {:ok, listener} = :gen_tcp.listen(port, [:binary, active: false] ++ options)
     asked = start_supervised!({Agent, fn -> nil end}, id: make_ref())
     fields = "SFATAL\0VFATAL\0C08P01\0M#{message}\0\0"
