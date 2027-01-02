@@ -213,7 +213,7 @@ defmodule SixnetWeb.Api.ServiceKindsSweepTest do
                |> Jason.decode!()
     end
 
-    assert length(@routes) == 72
+    assert length(@routes) == 73
   end
 
   for {verb, path} = route <- @routes do

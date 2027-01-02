@@ -157,6 +157,7 @@ defmodule SixnetWeb.Router do
     get "/networks/:network_id/timeline", InspectionController, :timeline
     get "/networks/:network_id/check", InspectionController, :check
 
+    get "/node-settings", NodeController, :settings
     get "/nodes/:node_id", NodeController, :show
     delete "/nodes/:node_id", NodeController, :release
     put "/nodes/:node_id/claim-expiry", NodeController, :set_claim_expiry
