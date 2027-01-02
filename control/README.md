@@ -461,6 +461,43 @@ whose slug has the form, closed ones included, and counts them:
 
 There is no migration.
 
+### A slug that is not one DNS label
+
+A network's slug is one DNS label: not empty, without a dot, 63 bytes at most.
+A new network's always is, and an import refuses an organization whose slug is
+not. A row that is here already keeps the slug it has, and three things say so:
+
+- the log, once a minute and at error level while an open network has one:
+  `<n> open networks have a slug that is not one DNS label:` and the first ten
+  ids;
+- [`health`](#the-control-api) of that network, where `slug.status` is
+  `not_one_label`;
+- a report, which has closed networks too. It writes nothing:
+
+      bin/sixnet eval 'Sixnet.Release.slugs_not_one_label_report()'
+
+The same by SQL, which only reads:
+
+```sql
+SELECT id, closed_at IS NOT NULL AS closed
+FROM networks
+WHERE slug = '' OR strpos(slug, '.') > 0 OR octet_length(slug) > 63;
+```
+
+No rows, and `0 networks` in the report, is the answer to hope for. **Where a
+network is listed, report it, and do not edit the slug by hand:** it is stored in
+more places than that row. How urgent it is:
+
+- **What goes on working.** The network is read, renamed, closed and reopened as
+  any other, and its devices are still rendered. A device that has applied a
+  config document is unaffected.
+- **What may not.** A device that has applied none yet, which is one that is
+  joining, may wait and not finish, once its client is one that takes the
+  gateway's address from the network map. So settle it before such a client is
+  given to anybody who is to join that network, or before the next device joins.
+
+It does not hold up a deploy. There is no migration.
+
 ### A person's device is its owner's where they are a member, at the deploy that first has that rule
 
 A person's device is in a network in its own right while the person is a member
@@ -2136,7 +2173,7 @@ How a network is doing, under the same path:
 | `GET /map` | The nodes and the connections policy permits |
 | `GET /check?from=&to=&port=` | Whether one node may reach another, and by which path or why not. In a closed network nothing may: between two of its nodes it is `allowed: false` with `reason` `network_closed`, until the network is reopened |
 | `GET /nodes/:node_id/world?revision=` | The documents the head and the node were last given, or an earlier revision. The tenant's own nodes, and only under a network the node has a place in now: 404 `not_found`, as `GET /nodes/:node_id` is, once the tenant has let the node go or the node's place in this network has ended |
-| `GET /health` | Whether the head answers and is keeping up, which nodes need attention, and whether the network has its gateway |
+| `GET /health` | Whether the head answers and is keeping up, which nodes need attention, whether the network has its gateway, and whether its slug is one DNS label |
 | `GET /traffic?machine=&peer=&window=&top=` | Bytes for a node, or between two, over `15m`, `1h`, `24h`, `7d` or `30d`. `top` is 1 to 50 |
 | `GET /traffic/live` | [The same as it is measured](#live-traffic), until the caller leaves |
 | `GET /timeline?limit=&before=&node_id=` | What was done in the network and by whom, newest first: `events`, 50 of them or `limit`, up to 200. For the next page send the last one's `at` as `before`, which leaves out any other event of that same instant. `node_id` is a node the tenant has, or had, in this network, and letting one go is `revoked` whether or not another tenant still has it. Of what happens to the device itself, and not in any network, this one tells [what was while it had a place here](#what-the-timeline-tells-of-a-device). An event's `subject` is a `kind`, an `id`, and the `node_id` and `name` of the device it is about, as the tenant calls that device now: for a path, the device it leads to. An enrolment no device has joined with has a null `node_id`, and a label for a `name`: a person's has the one it was made with, and a machine's or a runtime's has the label the machine or runtime has now, also once it has been removed. The exit and the policy have a null `node_id` and the network's name |
@@ -2163,6 +2200,10 @@ four words:
 `approved` is the same question a render asks, so a network whose nodes wait
 for a gateway never says it. The list may grow: read a word that is not here
 as "not `approved`". Nothing in `gateway` names a node.
+
+It answers `slug`, an object with one key, `status`: `ok`, or `not_one_label`
+where the network's slug is [not one DNS label](#a-slug-that-is-not-one-dns-label).
+Read any word but `ok` as not ok.
 
 `world` is read under a network the node has a place in now. A device whose
 person is in two networks and leaves one (`DELETE /members/:person_id`) stays

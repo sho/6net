@@ -81,6 +81,42 @@ defmodule Sixnet.Overlay.Network do
     |> Enum.filter(&slug_of_id_form?(&1.slug))
   end
 
+  # The most bytes a DNS label may have.
+  @label_bytes 63
+
+  @doc """
+  Whether a slug is one DNS label: not empty, without a dot, 63 bytes at most.
+
+  A network's search domain and its devices' names are its slug before the
+  installation's base domain, so a slug has to be one label of them. Each slug
+  of `slug_format/0` is. `Sixnet.Import.Gentility` refuses one that is not,
+  and `slug_not_one_label/0` is the same rule for the rows that are here.
+  """
+  @spec one_label?(String.t()) :: boolean()
+  def one_label?(slug) when is_binary(slug),
+    do: slug != "" and byte_size(slug) <= @label_bytes and not String.contains?(slug, ".")
+
+  @doc """
+  The networks whose slug is not one DNS label, closed ones included: those
+  `one_label?/1` is false for.
+  """
+  @spec slug_not_one_label() :: Ecto.Query.t()
+  def slug_not_one_label do
+    from(n in __MODULE__,
+      where:
+        n.slug == "" or fragment("strpos(?, '.') > 0", n.slug) or
+          fragment("octet_length(?) > ?", n.slug, @label_bytes)
+    )
+  end
+
+  @doc """
+  Those networks, in the order of the tenant and then the id. For
+  `Sixnet.Release.slugs_not_one_label_report/0`. Reads only, in one statement.
+  """
+  @spec with_slugs_not_one_label() :: [%__MODULE__{}]
+  def with_slugs_not_one_label,
+    do: slug_not_one_label() |> order_by([n], [n.tenant_id, n.id]) |> Sixnet.Repo.all()
+
   @doc "Narrows a query rooted at networks to the open ones."
   @spec open(Ecto.Queryable.t()) :: Ecto.Query.t()
   def open(queryable \\ __MODULE__) do
