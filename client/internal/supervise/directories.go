@@ -142,7 +142,8 @@ type rootsLook struct {
 	// give stands in for changing the owner of what is open (giveOpen), which
 	// only root can do. Nil changes it.
 	give func(f *os.File, uid, gid int) error
-	// locked stands in for the system's lock table (state.LockedBy, keptOut).
+	// locked stands in for the system's lock table (state.LockedBy, keptOut, and
+	// state.LocksOn, CheckTakeable).
 	locked func(dir string) ([]state.LockHolder, error)
 	// unread is the first thing that could not be looked at.
 	unread error

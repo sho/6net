@@ -193,6 +193,10 @@ var (
 	// ErrPlanNeedsRoot is a PlanInstall by another account than root, with the exit
 	// code exitcodes.Usage. Another account's Install does not do what root's does.
 	ErrPlanNeedsRoot = internal.ErrPlanNeedsRoot
+	// ErrTakeableUnknown is a CheckTakeable that could not tell whether another program
+	// has the state directory. On a system that has no table of locks, as macOS, it is
+	// errors.ErrUnsupported as well.
+	ErrTakeableUnknown = internal.ErrTakeableUnknown
 )
 
 type (
@@ -478,6 +482,41 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 // not by a unit that was written and never loaded.
 func PlanInstall(ctx context.Context, opts Options, runner Runner) (InstallPlan, error) {
 	return internal.PlanInstall(ctx, opts, runner)
+}
+
+// CheckTakeable says whether another program than the installed service is known to have
+// the state directory, Options.StateDir or the product's. It is for a program that is
+// about to stop the service and then needs the directory for itself, as one that
+// withdraws the device does, or one that installs for another account. Options are those
+// the service is installed with, of which it reads the product, StateDir and GOOS.
+//
+// It reads the system's lock table, asks systemd for the service's process, and reads
+// /proc. It takes no lock, and writes, starts and stops nothing. A daemon of the service
+// that runs is not taken as the one that has the directory: what counts is whom the table
+// names.
+//
+//   - nil: the table names nobody for the directory or for its lock file, or only
+//     processes of the service.
+//   - state.ErrBusy, with the exit code exitcodes.Temporary: it names a process that is
+//     none of the service's, which the error names too. A shared lock counts, and so does
+//     one that the calling process has itself. Where the service has no process, or there
+//     is no service, every process is another.
+//   - ErrTakeableUnknown: a lock whose process the table does not name, a process that
+//     may be the service's, a table that cannot be read, or a systemd that does not
+//     answer while the table names somebody. macOS has no such table, so there this is
+//     the answer for every directory, and errors.ErrUnsupported as well: only taking the
+//     lock tells.
+//   - fs.ErrNotExist: there is no such directory. state.ErrLinkedDir: it is named by a
+//     symbolic link. Any other error is the system's, about the directory: an account that
+//     may not read it is told so (fs.ErrPermission). Root is answered whoever's it is.
+//
+// The answer is a reading, as of that moment, and nil is no promise. A program may come
+// for the directory right after, and one may have it that the table does not show: one in
+// another process namespace, one on another machine that shares the file system, and any
+// at all on a file system that reports another device for a file than the one it is
+// locked by, such as btrfs. A program that must be sure still has to take the directory.
+func CheckTakeable(ctx context.Context, opts Options) error {
+	return internal.CheckTakeable(ctx, opts)
 }
 
 // Uninstall stops supervision and removes the unit without removing identity state.
