@@ -200,29 +200,35 @@ defmodule Sixnet.RuntimeConfigTest do
   # requests and the health check have. A queue's limit raised is a pool to
   # raise with it.
   test "the pool has connections to spare when every queue is full" do
-    required = %{
-      "DATABASE_URL" => "ecto://localhost/none",
-      "SECRET_KEY_BASE" => String.duplicate("k", 64),
-      "OVERLAY_INGRESS_SECRET" => String.duplicate("i", 32),
-      "OVERLAY_HEAD_SHARED_SECRET" => String.duplicate("h", 32)
-    }
-
-    names = ["POOL_SIZE" | Map.keys(required)]
-    before = Map.new(names, &{&1, System.get_env(&1)})
-    on_exit(fn -> System.put_env(before) end)
-
-    System.put_env(Map.put(required, "POOL_SIZE", nil))
-
-    production = fn path -> Config.Reader.read!(path, env: :prod)[:sixnet] end
-    queues = production.(@config)[Oban][:queues]
-    pool = fn -> production.(@runtime)[Sixnet.Repo][:pool_size] end
+    queues = Config.Reader.read!(@config, env: :prod)[:sixnet][Oban][:queues]
+    pool = &production(%{"POOL_SIZE" => &1})[Sixnet.Repo][:pool_size]
 
     assert Keyword.keys(queues) == [:overlay, :maintenance]
-    assert pool.() - Enum.sum(Keyword.values(queues)) >= 4
+    assert pool.(nil) - Enum.sum(Keyword.values(queues)) >= 4
 
     # One that is set is taken as it is.
-    System.put_env("POOL_SIZE", "7")
-    assert pool.() == 7
+    assert pool.("7") == 7
+  end
+
+  # What config/runtime.exs sets in production, given this environment and what
+  # it cannot do without.
+  defp production(env) do
+    env =
+      Map.merge(
+        %{
+          "DATABASE_URL" => "ecto://localhost/none",
+          "SECRET_KEY_BASE" => String.duplicate("k", 64),
+          "OVERLAY_INGRESS_SECRET" => String.duplicate("i", 32),
+          "OVERLAY_HEAD_SHARED_SECRET" => String.duplicate("h", 32)
+        },
+        env
+      )
+
+    before = Map.new(env, fn {name, _value} -> {name, System.get_env(name)} end)
+    on_exit(fn -> System.put_env(before) end)
+
+    System.put_env(env)
+    Config.Reader.read!(@runtime, env: :prod)[:sixnet]
   end
 
   # What the network's names are, given this environment.
@@ -250,6 +256,42 @@ defmodule Sixnet.RuntimeConfigTest do
                "OVERLAY_PLATFORM_HOSTNAME" => platform,
                "OVERLAY_PUBLIC_RECORDS" => public
              }) == {"example.test", "gw.example", records}
+    end
+  end
+
+  test "a piece of the public records is a name and an address, or empty" do
+    one = [{"a.example.test", "192.0.2.1"}]
+
+    for public <- [
+          "a.example.test=192.0.2.1,",
+          "a.example.test=192.0.2.1, ",
+          ", ,a.example.test=192.0.2.1"
+        ] do
+      assert {_base, _platform, ^one} = network(%{"OVERLAY_PUBLIC_RECORDS" => public})
+    end
+
+    assert {_base, _platform, []} = network(%{"OVERLAY_PUBLIC_RECORDS" => " , "})
+
+    for piece <- ["b.example.test", "b.example.test=192.0.2.2=192.0.2.3"] do
+      said = "OVERLAY_PUBLIC_RECORDS must be name=address,name=address, not #{inspect(piece)}"
+
+      assert_raise RuntimeError, said, fn ->
+        network(%{"OVERLAY_PUBLIC_RECORDS" => "a.example.test=192.0.2.1, #{piece}"})
+      end
+    end
+  end
+
+  test "the switch of the node listener is read as on by its two words, and kept as set" do
+    for {word, on?} <-
+          [{"true", true}, {"1", true}, {"false", false}, {"0", false}] ++
+            [{"TRUE", false}, {"yes", false}, {" true", false}] do
+      listener = production(%{"OVERLAY_ENABLED" => word})[:overlay]
+      assert {listener[:enabled], listener[:enabled_as_set]} == {on?, word}
+    end
+
+    for unset <- [nil, ""] do
+      listener = production(%{"OVERLAY_ENABLED" => unset})[:overlay]
+      assert {listener[:enabled], listener[:enabled_as_set]} == {false, nil}
     end
   end
 

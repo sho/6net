@@ -13,7 +13,6 @@ defmodule Sixnet.Release do
   alias Sixnet.Overlay.GrantWorker
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.OrgLinks
-  alias Sixnet.Overlay.PlatformName
   alias Sixnet.Overlay.Policies
   alias Sixnet.Overlay.ServiceKinds
   alias Sixnet.Overlay.TenantRevisions
@@ -33,8 +32,8 @@ defmodule Sixnet.Release do
   It reads the settings as a start does and runs the checks a start makes of
   them (`Sixnet.StartSettings`). It prints that they pass, or raises with each
   that is refused, so the command fails. A setting `config/runtime.exs` itself
-  refuses fails it too, before this is reached. It also refuses the one a start
-  only logs: `Sixnet.Overlay.PlatformName`.
+  refuses fails it too, before this is reached. It also refuses what a start
+  only logs: `Sixnet.StartSettings.gone_on_with/0`.
 
   It starts nothing, opens no connection to the database and migrates nothing.
   So it does not say what only the database can: whether `migrate/0` would go
@@ -56,7 +55,7 @@ defmodule Sixnet.Release do
 
   def migrate do
     load_app()
-    :ok = PlatformName.log_refusal()
+    :ok = StartSettings.log_gone_on_with()
 
     for repo <- repos() do
       {:ok, _, _} =

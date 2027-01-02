@@ -4,15 +4,18 @@ defmodule SixnetWeb.HealthController do
 
   200 when the database answers a query, 503 when it does not.
 
-  `settings` is `"ok"`, or `"refused"` where the service runs on settings
-  `Sixnet.Release.check_settings/0` refuses, for a monitor to alarm on. It does
+  `settings` is `"ok"`, or `"refused"` where the service was started on a
+  setting that a start logs as an error and goes on with
+  (`Sixnet.StartSettings.gone_on_with/0`), for a monitor to alarm on. It does
   not change the status, and which setting is in the log: anyone may ask here.
-  Its values may grow, so a reader takes any but `"ok"` as not ok.
+  Its values may grow, so a reader takes any but `"ok"` as not ok. What
+  `Sixnet.Release.check_settings/0` alone refuses, and a start takes without a
+  word, is not in it.
   """
 
   use SixnetWeb, :controller
 
-  alias Sixnet.Overlay.PlatformName
+  alias Sixnet.StartSettings
 
   def show(conn, _params) do
     case Ecto.Adapters.SQL.query(Sixnet.Repo, "SELECT 1", [], timeout: 2_000) do
@@ -26,7 +29,5 @@ defmodule SixnetWeb.HealthController do
   defp answer(conn, code, status),
     do: conn |> put_status(code) |> json(%{status: status, settings: settings()})
 
-  # The other settings that are refused stop a start, so a service that answers
-  # has none of them.
-  defp settings, do: if(PlatformName.refusal(), do: "refused", else: "ok")
+  defp settings, do: if(StartSettings.gone_on_with() == [], do: "ok", else: "refused")
 end

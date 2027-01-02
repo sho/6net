@@ -55,10 +55,17 @@ config :sixnet, Sixnet.Overlay,
   public_records:
     "OVERLAY_PUBLIC_RECORDS"
     |> text.("")
-    |> String.split(",", trim: true)
+    |> String.split(",")
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
     |> Enum.map(fn pair ->
-      [name, address] = pair |> String.split("=") |> Enum.map(&String.trim/1)
-      {name, address}
+      case pair |> String.split("=") |> Enum.map(&String.trim/1) do
+        [name, address] ->
+          {name, address}
+
+        _other ->
+          raise "OVERLAY_PUBLIC_RECORDS must be name=address,name=address, not #{inspect(pair)}"
+      end
     end),
   reconcile_slack_seconds: int.("OVERLAY_RECONCILE_SLACK_SECONDS", 300),
   reconcile_batch: int.("OVERLAY_RECONCILE_BATCH", 500)
@@ -317,9 +324,11 @@ if config_env() == :prod do
     raise "OVERLAY_INGRESS_SECRET must be at least 32 bytes. Make one with: openssl rand -base64 48"
   end
 
-  # The listener nodes reach through the gateway. Off unless turned on.
+  # The listener nodes reach through the gateway. Off unless turned on. Any
+  # other word is off too, and is kept for `Sixnet.StartSettings` to say so.
   config :sixnet, :overlay,
     enabled: bool.("OVERLAY_ENABLED", false),
+    enabled_as_set: text.("OVERLAY_ENABLED", nil),
     port: int.("OVERLAY_PORT", 24081),
     ip: text.("OVERLAY_BIND_IP", "0.0.0.0"),
     plug: SixnetWeb.OverlayRouter,
