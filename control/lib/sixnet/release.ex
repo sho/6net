@@ -1272,7 +1272,7 @@ defmodule Sixnet.Release do
         network <id>, closed
       2 networks of 1 tenants have a slug that is not one DNS label
 
-  `control/README.md` says what such a network goes without, and what to do.
+  `control/README.md` says what to do.
   """
   def slugs_not_one_label_report do
     with_services(&Network.with_slugs_not_one_label/0)

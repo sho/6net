@@ -59,6 +59,10 @@ defmodule Sixnet.Overlay.ReconcileWorker do
   the next one, and the order is stable, so the batch is a prefix that advances
   rather than a sample that reshuffles.
 
+  The question about slugs has no such cap. It reads the ids of the open
+  networks whose slug is not one label, which in a sound installation is none,
+  by a scan of `networks`.
+
   ## The discard ceiling
 
   A node whose LAST render was `discarded` inside the last hour is skipped.
@@ -160,7 +164,7 @@ defmodule Sixnet.Overlay.ReconcileWorker do
           Enum.join(named, ", ") <>
           if(more == [], do: "", else: " and #{length(more)} more") <>
           ". Sixnet.Release.slugs_not_one_label_report() lists them, and " <>
-          "control/README.md says what that means"
+          "control/README.md says what to do"
       )
     end
 

@@ -464,8 +464,10 @@ There is no migration.
 ### A slug that is not one DNS label
 
 A network's slug is one DNS label: not empty, without a dot, 63 bytes at most.
-A new network's always is, and an import refuses an organization whose slug is
-not. A row that is here already keeps the slug it has, and three things say so:
+The names its devices are given, `<label>.<slug>.<base domain>`, rest on that. The
+slug of a new network always is one, and an import refuses an organization whose
+slug is not. A row that is here already keeps the slug it has, and three things
+say so:
 
 - the log, once a minute and at error level while an open network has one:
   `<n> open networks have a slug that is not one DNS label:` and the first ten
@@ -485,16 +487,9 @@ WHERE slug = '' OR strpos(slug, '.') > 0 OR octet_length(slug) > 63;
 ```
 
 No rows, and `0 networks` in the report, is the answer to hope for. **Where a
-network is listed, report it, and do not edit the slug by hand:** it is stored in
-more places than that row. How urgent it is:
-
-- **What goes on working.** The network is read, renamed, closed and reopened as
-  any other, and its devices are still rendered. A device that has applied a
-  config document is unaffected.
-- **What may not.** A device that has applied none yet, which is one that is
-  joining, may wait and not finish, once its client is one that takes the
-  gateway's address from the network map. So settle it before such a client is
-  given to anybody who is to join that network, or before the next device joins.
+network is listed, report it, and edit nothing in the row by hand:** the slug is
+stored in more places than that one. The network is read, renamed, closed and
+reopened as any other, and its devices are still rendered.
 
 It does not hold up a deploy. There is no migration.
 
