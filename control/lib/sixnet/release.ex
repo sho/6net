@@ -469,8 +469,8 @@ defmodule Sixnet.Release do
       {:error, {:part_way, reason, ended}} ->
         raise "Node #{node_id} was not revoked. Its place was ended in " <>
                 places_ended(ended) <>
-                ", which stays so, and then this stopped. Run it again once the reason is " <>
-                "put right, and it ends the places that are left: " <> not_over(reason)
+                ", which stays so, and then this stopped. The next run, once the reason is " <>
+                "put right, ends the places that are left: " <> not_over(reason)
 
       {:error, reason} ->
         raise "Node #{node_id} was not revoked, and nothing was changed: " <> not_over(reason)
