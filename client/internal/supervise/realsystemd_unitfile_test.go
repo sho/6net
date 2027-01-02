@@ -152,6 +152,12 @@ func TestRealSystemdUninstallRemovesALinkAndNotWhatItLeadsTo(t *testing.T) {
 	if stop := (*StopError)(nil); err != nil && !errors.As(err, &stop) {
 		t.Errorf("Uninstall = %v", err)
 	}
+	// Where none was refused the daemon is gone.
+	if err == nil {
+		if state := is(t, "inactive"); state != "inactive" {
+			t.Errorf("the service is %s", state)
+		}
+	}
 	for _, path := range []string{m.unitPath, filepath.Join(filepath.Dir(m.unitPath), "multi-user.target.wants", realUnit)} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s is still there: %v", path, err)

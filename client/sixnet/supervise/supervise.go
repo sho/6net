@@ -459,9 +459,9 @@ const (
 // On Linux a service's file that is itself a mount point is refused, and the error matches
 // EBUSY. Do not take EBUSY for an install that changed nothing. The refusal made before
 // anything is written or stopped says "is itself a mount point" and that nothing was
-// stopped. Where /proc cannot be read the mount is not found then, and the file fails to
-// be replaced later, when the service may be stopped: that matches EBUSY as well, and says
-// neither.
+// stopped. Where /proc cannot be read, or the mount was made on the file by another path to
+// its directory, it is not found then, and the file fails to be replaced later, when the
+// service may be stopped: that matches EBUSY as well, and says neither.
 func Install(ctx context.Context, opts Options, runner Runner) error {
 	return internal.Install(ctx, opts, runner)
 }
@@ -478,8 +478,8 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 // be used. Options.CheckIPv6 is asked in its place where it is set.
 //
 // On Linux a service's file that is itself a mount point is refused with an error that
-// matches EBUSY. Where /proc cannot be read the mount is not found, and there is a plan:
-// EBUSY from the Install that follows may then come after the service was stopped.
+// matches EBUSY. Where the mount is not found (Install) there is a plan, and EBUSY from
+// the Install that follows may then come after the service was stopped.
 //
 // Only root is answered (ErrPlanNeedsRoot).
 //

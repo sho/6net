@@ -364,6 +364,7 @@ func TestWhatComesToBeAtTheServicesPathStays(t *testing.T) {
 					t.Fatalf("Install = %v, want %v", err, want)
 				}
 				says(t, err, "came to be there while this install ran, and was left as it is")
+				saysNoCommandToRunAgain(t, s.opts.withDefaults().meanwhile(s.unit, fs.ErrExist))
 				if strings.Contains(err.Error(), "nothing was stopped") {
 					t.Errorf("the refusal says what the install does not know: %v", err)
 				}
@@ -393,7 +394,13 @@ func TestAFirstServicesFileIsNeverRenamedIntoPlace(t *testing.T) {
 	}
 	must(t, os.Remove(path))
 	// One that was there when the install looked, and was taken away since.
+	was, linked := linkUnit, 0
+	t.Cleanup(func() { linkUnit = was })
+	linkUnit = func(from, to string) error { linked++; return was(from, to) }
 	must(t, placeUnit(path, []byte("new"), 0o644, true))
+	if linked != 1 {
+		t.Error("the file was renamed to a name that nothing had")
+	}
 	if got := read(t, path) + names(t, filepath.Dir(path)); got != "newa.service" {
 		t.Errorf("left: %s", got)
 	}
@@ -554,7 +561,7 @@ func TestWhatIsNoFileIsNotOpened(t *testing.T) {
 // asked has its own next step, which may not be the one it asked for.
 func saysNoCommandToRunAgain(t *testing.T, err error) {
 	t.Helper()
-	for _, phrase := range []string{"again", "run install", "run the install"} {
+	for _, phrase := range []string{" again", "run install", "run the install"} {
 		if strings.Contains(err.Error(), phrase) {
 			t.Errorf("it says %q: %v", phrase, err)
 		}
@@ -637,7 +644,15 @@ func TestADirectoryThatLinksAFileIsLeftAsItWas(t *testing.T) {
 	dir := t.TempDir()
 	was, linked := linkUnit, 0
 	t.Cleanup(func() { linkUnit = was })
-	linkUnit = func(from, to string) error { linked++; return was(from, to) }
+	linkUnit = func(from, to string) error {
+		linked++
+		for _, name := range []string{from, to} {
+			if !ours("a.service").MatchString(filepath.Base(name)) {
+				t.Errorf("killed here, it leaves %s, which no later install clears", name)
+			}
+		}
+		return was(from, to)
+	}
 	must(t, unitDirLinksAFile(filepath.Join(dir, "a.service")))
 	if all := names(t, dir); all != "" || linked != 1 {
 		t.Errorf("%d files were linked, and there is %s", linked, all)

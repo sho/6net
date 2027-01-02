@@ -4218,7 +4218,8 @@ writing it.
   say this one.
 - **A file that is itself a mount point is refused** (Linux), before anything is written
   or stopped, and by `supervise.PlanInstall` too: it cannot be replaced whole. The error
-  says so, and matches `EBUSY`. Where `/proc` cannot be read it is not found, and the
+  says so, and matches `EBUSY`. Where `/proc` cannot be read, or the mount was made on the
+  file by another path to its directory (a bind mount of it), it is not found, and the
   install fails when it gives the new file its name. On macOS, which mounts on
   directories alone, it is not checked.
 
