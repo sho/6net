@@ -114,6 +114,18 @@ defmodule Sixnet.StartSettingsTest do
                ctx.conn |> get("/healthz") |> json_response(200)
     end
 
+    test "migrations are reached, with the same one error" do
+      put_setting(:ecto_repos, [Repository])
+      put_listener(enabled: false, enabled_as_set: "TRUE")
+
+      log =
+        capture_log(fn ->
+          assert_raise RuntimeError, "the repository was asked", fn -> Release.migrate() end
+        end)
+
+      assert {times(log, @switch), times(log, "[error]")} == {1, 1}
+    end
+
     test "each of the two things a start goes on with is said" do
       put_overlay(@under)
       put_listener(enabled: false, enabled_as_set: "TRUE")
