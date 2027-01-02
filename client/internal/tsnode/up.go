@@ -461,7 +461,8 @@ var closeServer = closeOwn
 // An ephemeral node is the exception. It tells its head that it goes as it is
 // closed, for which it needs the head, and nobody comes back on its directory.
 func closeOwn(srv *tsnet.Server) {
-	if client, err := srv.LocalClient(); err == nil && !srv.Ephemeral {
+	// A server that a panic came through as it started says no error and has no client.
+	if client, err := srv.LocalClient(); err == nil && client != nil && !srv.Ephemeral {
 		ctx, cancel := context.WithTimeout(context.Background(), leaveLimit)
 		_ = client.DisconnectControl(ctx)
 		cancel()

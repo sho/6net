@@ -237,10 +237,10 @@ func bringHeld(ctx context.Context, env enroll.Env, stored state.Node, enrolled 
 		if made != nil {
 			return
 		}
+		defer letGo() // Also where the close panics, as it says something to logf.
 		if reterr == nil && tsNode != nil {
 			tsNode.Close() // A panic is passing, and nobody else has the node.
 		}
-		letGo()
 	}()
 	t0 := time.Now()
 	tsNode, addresses, err := join(ctx, env, logf)
