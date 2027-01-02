@@ -353,10 +353,16 @@ func (c Client) attach(ctx context.Context, nodeID string, e Enrollment, deps at
 // EnrollRefused, its status becomes StateRevoked, and its state directory
 // is kept.
 //
+// An error that is state.ErrBusy (errors.Is) says that another program has the
+// state directory, or may have it: at the start, or while the daemon ran, where it
+// had passed over another's lock on the directory (state.HeldDirError). Its exit code
+// is Temporary: start again. No other error of Run's is state.ErrBusy.
+//
 // As it ends, Run writes the daemon's last word into the status
 // (state.Stopped), which `6net status` then reads. The exit code in it is
 // the one `6net serve` ends with for the error Run returns
-// (exitcodes.Of), and not what the calling program goes on to exit with.
+// (exitcodes.Of), and not what the calling program goes on to exit with. It writes
+// none where the error is state.ErrBusy: the directory is the other program's to write.
 func (c Client) Run(ctx context.Context) error {
 	return c.run(ctx, serve.Default(c.Log))
 }
@@ -463,8 +469,8 @@ func (c Client) daemon(ctx context.Context, deps serve.Deps, said *bool) error {
 		}
 		defer release()
 	}
-	return c.hold(func(store *state.Store) (func(func()), error) {
-		ctx, taken := c.besideAnother(ctx, store)
+	return c.hold(func(store *state.Store, over *state.PassedOver) (func(func()), error) {
+		ctx, taken := c.besideAnother(ctx, over)
 		// The daemon before this one may have left its last word. It goes
 		// first, before anything that can fail: from here a daemon runs.
 		if err := store.ClearStopped(); err != nil && c.Log != nil {
@@ -496,12 +502,11 @@ func (c Client) daemon(ctx context.Context, deps serve.Deps, said *bool) error {
 	})
 }
 
-// besideAnother ends the daemon's context where a 6net that knows no lock file takes
-// the state directory's own lock, which this daemon passed over as it took the
-// directory (state.PassedOver). taken is asked once the daemon has ended, and answers
-// what it was ended for then, which is state.ErrBusy.
-func (c Client) besideAnother(ctx context.Context, store *state.Store) (_ context.Context, taken func() error) {
-	over := store.PassedOver()
+// besideAnother ends the daemon's context as what was passed over when the daemon took
+// its state directory says (state.PassedOver): another 6net may run there by then. over
+// is nil where nothing was. taken is asked once the daemon has ended, and answers what
+// it was ended for then, which is state.ErrBusy and the context's cause.
+func (c Client) besideAnother(ctx context.Context, over *state.PassedOver) (_ context.Context, taken func() error) {
 	if over == nil {
 		return ctx, func() error { return nil }
 	}
@@ -510,7 +515,7 @@ func (c Client) besideAnother(ctx context.Context, store *state.Store) (_ contex
 		say = func(string, ...any) {}
 	}
 	say("%s has a lock on the state directory. This daemon holds the directory's lock file, which decides, and runs.", over.Holder)
-	ctx, end := context.WithCancel(ctx)
+	ctx, end := context.WithCancelCause(ctx)
 	ended := make(chan error, 1)
 	go func() {
 		var err error
@@ -523,11 +528,11 @@ func (c Client) besideAnother(ctx context.Context, store *state.Store) (_ contex
 		}
 		ended <- err
 		if err != nil {
-			end()
+			end(err)
 		}
 	}()
 	return ctx, func() error {
-		end()
+		end(nil)
 		return <-ended
 	}
 }
@@ -537,18 +542,12 @@ func (c Client) besideAnother(ctx context.Context, store *state.Store) (_ contex
 // (ErrStateNotRoots). Where it is refused the directory for what that is itself,
 // the error has the code a supervisor does not start it again on
 // (state.ForSupervisor). What fn answers is as fn answers it.
-func (c Client) hold(fn func(*state.Store) (func(func()), error)) error {
+func (c Client) hold(fn func(*state.Store, *state.PassedOver) (func(func()), error)) error {
 	dir, held := c.store().Dir, false
-	daemon := func(store *state.Store) (func(func()), error) {
+	err := state.ExclusiveBeside(dir, c.Interface, supervise.InstallGivesRoot(c.Product, dir), func(store *state.Store, over *state.PassedOver) (func(func()), error) {
 		held = true
-		return fn(store)
-	}
-	var err error
-	if c.Interface {
-		err = state.ExclusiveForRoot(dir, supervise.InstallGivesRoot(c.Product, dir), daemon)
-	} else {
-		err = state.ExclusiveUntil(dir, daemon)
-	}
+		return fn(store, over)
+	})
 	if held {
 		return err
 	}

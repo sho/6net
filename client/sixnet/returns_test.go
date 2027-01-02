@@ -7,11 +7,14 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/sho/6net/client/internal/enroll"
 	"github.com/sho/6net/client/internal/exitcodes"
@@ -38,6 +41,87 @@ func TestAStartWithNoIdentityInTheEnginesStateIsReturned(t *testing.T) {
 	// The directory is let go, and the device is still in it.
 	if err := c.exclusive(func(store *state.Store) error { _, err := store.LoadNode(); return err }); err != nil {
 		t.Errorf("after the start: %v", err)
+	}
+}
+
+// Run is state.ErrBusy where another program has the state directory, and nowhere else:
+// a program that embeds the client ends for that one to be started again.
+func TestOnlyAHeldStateDirectoryIsBusy(t *testing.T) {
+	joining := func(err error) func(*testing.T, *Client, *serve.Deps) {
+		return func(_ *testing.T, _ *Client, deps *serve.Deps) {
+			deps.Join = func(context.Context, enroll.Env, func(context.Context) bool) (serve.Session, error) {
+				return serve.Session{}, err
+			}
+		}
+	}
+	attendingWith := func(err error) func(*testing.T, *Client, *serve.Deps) {
+		return func(_ *testing.T, _ *Client, deps *serve.Deps) {
+			deps.Attend = func(context.Context, serve.Options, serve.Attendance) error { return err }
+		}
+	}
+	locked := func(name string) func(*testing.T, *Client, *serve.Deps) {
+		return func(t *testing.T, c *Client, _ *serve.Deps) {
+			held, err := os.OpenFile(filepath.Join(c.Dir, name), os.O_RDONLY|os.O_CREATE, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { held.Close() })
+			if err := unix.Flock(int(held.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for name, c := range map[string]struct {
+		set  func(*testing.T, *Client, *serve.Deps)
+		busy bool
+		// code is what the error calls for, and -1 where it has none.
+		code int
+	}{
+		"the lock file is held": {locked(".lock"), true, exitcodes.Temporary},
+		"the directory is held": {func(t *testing.T, c *Client, _ *serve.Deps) {
+			held, err := os.Open(c.Dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { held.Close() })
+			if err := unix.Flock(int(held.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+				t.Fatal(err)
+			}
+		}, true, exitcodes.Temporary},
+		"the interface is another daemon's": {joining(exitcodes.Wrap(exitcodes.Temporary, ErrInterfaceBusy)), false, exitcodes.Temporary},
+		"an attach has its lock":            {joining(exitcodes.Wrap(exitcodes.Temporary, state.ErrAttachBusy)), false, exitcodes.Temporary},
+		"revoked at the join":               {joining(exitcodes.Wrap(exitcodes.EnrollRefused, tsnode.ErrNodeRevoked)), false, exitcodes.EnrollRefused},
+		"revoked while it runs":             {attendingWith(tsnode.ErrNodeRevoked), false, exitcodes.EnrollRefused},
+		"too old":                           {attendingWith(exitcodes.Wrap(exitcodes.CapverTooOld, errors.New("too old"))), false, exitcodes.CapverTooOld},
+		"the engine does not start":         {joining(errors.New("the engine did not start")), false, -1},
+		"no identity in the engine's state": {joining(exitcodes.Wrap(exitcodes.EnrollRefused, ErrEngineState)), false, exitcodes.EnrollRefused},
+		"the filter is lost":                {attendingWith(ErrIngressFilterLost), false, -1},
+		"flags that do not go together": {func(_ *testing.T, c *Client, _ *serve.Deps) {
+			c.ForwardShares, c.EgressPort = true, 1080
+		}, false, exitcodes.Usage},
+		"nothing to join with": {func(t *testing.T, c *Client, _ *serve.Deps) {
+			if err := os.Remove(filepath.Join(c.Dir, "node.json")); err != nil {
+				t.Fatal(err)
+			}
+		}, false, 0},
+		"a lock file of no use": {func(t *testing.T, c *Client, _ *serve.Deps) {
+			if err := os.Mkdir(filepath.Join(c.Dir, ".lock"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}, false, exitcodes.Usage},
+		"no locks there": {func(t *testing.T, _ *Client, _ *serve.Deps) { t.Cleanup(state.Answering(unix.ENOLCK)) }, false, exitcodes.Usage},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, deps := aDevice(t), attending(t, func(context.Context, *state.Store) error { return nil })
+			c.set(t, &client, &deps)
+			err := client.run(t.Context(), deps)
+			if err == nil || errors.Is(err, state.ErrBusy) != c.busy {
+				t.Fatalf("Run = %v, want an error that is state.ErrBusy: %t", err, c.busy)
+			}
+			if code, typed := exitcodes.Of(err); c.code > 0 && code != c.code || c.code < 0 && typed {
+				t.Errorf("its code is (%d, %t), want %d", code, typed, c.code)
+			}
+		})
 	}
 }
 

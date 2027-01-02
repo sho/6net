@@ -49,7 +49,7 @@ func TestAChangeDoesNotEndWithAFileOfTheServiceUsers(t *testing.T) {
 				t.Errorf("the lock file is %d, and the second name leads to %d, want another than %d and that one", is, fileAt(second).ino, was)
 			}
 			must(t, unix.Flock(int(theirs.Fd()), unix.LOCK_EX|unix.LOCK_NB))
-			must(t, state.ExclusiveForRoot(m.opts.StateDir, "", func(*state.Store) (func(func()), error) { return nil, nil }))
+			must(t, state.ExclusiveBeside(m.opts.StateDir, true, "", func(*state.Store, *state.PassedOver) (func(func()), error) { return nil, nil }))
 		})
 	}
 }

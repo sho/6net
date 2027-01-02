@@ -137,7 +137,7 @@ func TestCheckStartAnswersWhatTheDaemonsStartDoes(t *testing.T) {
 				t.Errorf("CheckStart = %v", asked)
 			}
 			ran := false
-			started := c.hold(func(*state.Store) (func(func()), error) { ran = true; return nil, nil })
+			started := c.hold(func(*state.Store, *state.PassedOver) (func(func()), error) { ran = true; return nil, nil })
 			if ran != (asked == nil) || (started == nil) != (asked == nil) || started != nil && started.Error() != asked.Error() {
 				t.Errorf("the start = %v, ran %t, and CheckStart = %v", started, ran, asked)
 			}
@@ -196,7 +196,10 @@ func TestADaemonIsNotStartedAgainOnADirectoryAPersonMends(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c := aDevice(t)
 			c.Dir, c.Interface = tc.prepare(t, c.Dir), tc.iface
-			err := c.hold(func(*state.Store) (func(func()), error) { t.Error("the daemon had the directory"); return nil, nil })
+			err := c.hold(func(*state.Store, *state.PassedOver) (func(func()), error) {
+				t.Error("the daemon had the directory")
+				return nil, nil
+			})
 			if code, fatal := exitcodes.Of(err); !tc.is(err) || fatal != tc.usage || fatal && code != exitcodes.Usage {
 				t.Errorf("the start = %v, with the code %d, %t", err, code, fatal)
 			}
@@ -212,7 +215,7 @@ func TestADaemonIsNotStartedAgainOnADirectoryAPersonMends(t *testing.T) {
 	// What the daemon ends with once it has the directory is its own.
 	c := aDevice(t)
 	for _, c.Interface = range []bool{false, true} {
-		if err := c.hold(func(*state.Store) (func(func()), error) { return nil, state.ErrOpenDir }); err != state.ErrOpenDir {
+		if err := c.hold(func(*state.Store, *state.PassedOver) (func(func()), error) { return nil, state.ErrOpenDir }); err != state.ErrOpenDir {
 			t.Errorf("what the daemon ended with came back as %#v", err)
 		}
 	}
@@ -223,7 +226,10 @@ func TestTheDaemonsRefusalNamesTheInstall(t *testing.T) {
 	c := aDevice(t)
 	theirs(t, filepath.Join(c.Dir, "node.json"))
 	c.Interface = true
-	never := func(*state.Store) (func(func()), error) { t.Error("the daemon had the directory"); return nil, nil }
+	never := func(*state.Store, *state.PassedOver) (func(func()), error) {
+		t.Error("the daemon had the directory")
+		return nil, nil
+	}
 	err := c.hold(never)
 	if err == nil || !strings.Contains(err.Error(), ". Run `sudo 6net install --state-dir "+c.Dir+"`, which gives it to root. ") {
 		t.Errorf("the refusal says %q", err)

@@ -199,6 +199,23 @@ func TestAnInstallWhoseDaemonIsKeptOutSaysSo(t *testing.T) {
 	}
 }
 
+// The end of the check is put off for a process of the service that has just come for
+// the lock file, and for no other.
+func TestTheCheckIsNotPutOffForAnother(t *testing.T) {
+	shortly(t)
+	startLast = 20 * time.Second
+	m := changesBack(t)
+	m.opts.Interface = true
+	table(m, func(n int) ([]state.LockHolder, error) {
+		return []state.LockHolder{{PID: 20 + n%2, UID: 998, Command: "other", Directory: true}}, nil
+	})
+	began := time.Now()
+	must(t, Install(t.Context(), m.opts, m.runner))
+	if took := time.Since(began); took >= startLast {
+		t.Errorf("it took %v", took)
+	}
+}
+
 // An install that is called off while it looks has done all there is to do.
 func TestAnInstallCalledOffWhileItLooksIsDone(t *testing.T) {
 	shortly(t)

@@ -217,7 +217,7 @@ func (s *Store) Lock() error {
 	if err != nil {
 		return err
 	}
-	taken, err := take(s.held, unix.LOCK_EX)
+	taken, err := take(s.held, unix.LOCK_EX, false)
 	if err != nil {
 		return which.holder(err)
 	}
@@ -250,7 +250,7 @@ func (s *Store) Free() (bool, error) {
 	}
 	f := os.NewFile(uintptr(d), s.held.Name())
 	defer f.Close()
-	switch taken, err := take(f, unix.LOCK_SH); {
+	switch taken, err := take(f, unix.LOCK_SH, false); {
 	case err == nil:
 		taken.release()
 		return true, nil

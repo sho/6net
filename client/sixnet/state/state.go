@@ -81,9 +81,12 @@ type (
 	// the one that took the directory's lock, where it gives one (PID,
 	// Command, UID; Linux). That process may have handed the directory on and
 	// ended, so it is a place to look and not a holder. Command has the
-	// terminal's controls taken out of it. UID is -1 where it is not known. To
-	// root on Linux a holder that can be no 6net is passed over instead, where
-	// the lock file decides for the directory (the client's README).
+	// terminal's controls taken out of it. UID is -1 where it is not known.
+	//
+	// Root's daemon on Linux (sixnet.Client.Run) passes a holder over that can
+	// be no 6net, where the lock file decides for the directory (the client's
+	// README). It ends with a HeldDirError where it finds later that the holder
+	// may be an older 6net, or that the lock file is gone or another one.
 	HeldDirError = internal.HeldDirError
 	// LockFileError is a state directory whose lock file is not one 6net
 	// made: a link, something that is not a regular file, a file its group

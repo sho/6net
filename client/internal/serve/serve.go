@@ -257,7 +257,13 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 	told := ctx
 	ctx, lost := context.WithCancelCause(ctx)
 	defer lost(nil)
+	// What is in the directory is another 6net's to write where this daemon ends for
+	// one (state.PassedOver).
+	anothers := func() bool { return errors.Is(context.Cause(told), state.ErrBusy) }
 	publish := func(in tsnode.Ingress) {
+		if anothers() {
+			return
+		}
 		if err := recordIngress(store, in, time.Now()); err != nil {
 			logf("could not write the overlay ingress filter's status: %v", err)
 		}
@@ -266,6 +272,9 @@ func Run(ctx context.Context, opts Options, deps Deps) error {
 		}
 	}
 	defer func() {
+		if anothers() {
+			return
+		}
 		if err := store.ClearIngress(); err != nil {
 			logf("%v", err)
 		}

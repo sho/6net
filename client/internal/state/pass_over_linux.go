@@ -44,14 +44,17 @@ func holderStands(d *os.File) (LockHolder, standing) {
 
 // processStands says whether the process pid, which took the lock on the directory dir,
 // can be a 6net that runs the device there. One takes that lock in the process that
-// runs the device, as root, and has the directory open for as long as it runs: nobody
+// runs the device, as root, and keeps what it took it by for as long as it runs: nobody
 // else can write in a directory of root's.
 //
 //   - Any of its accounts (the real, the effective, the saved, the file system's) is
 //     neither root nor one that is not known here: it is not.
-//   - It has ended, or does not have the directory open: it is not. Something else
+//   - It has ended, or none of its open files has the lock: it is not. Something else
 //     has what it opened, or its number is another process's by now.
 //   - Otherwise it may be, or it cannot be told.
+//
+// What its open files have is read from what the system keeps of them, and nothing is
+// asked of the file systems they are on, which may not answer.
 func processStands(pid int, dir *unix.Stat_t) standing {
 	of := filepath.Join(procDir, strconv.Itoa(pid))
 	status, err := os.ReadFile(filepath.Join(of, "status"))
@@ -95,7 +98,7 @@ func processStands(pid int, dir *unix.Stat_t) standing {
 		}
 		return unsure
 	}
-	open, err := os.ReadDir(filepath.Join(of, "fd"))
+	open, err := os.ReadDir(filepath.Join(of, "fdinfo"))
 	if gone(err) {
 		return passable
 	}
@@ -103,13 +106,19 @@ func processStands(pid int, dir *unix.Stat_t) standing {
 		return unsure
 	}
 	for _, entry := range open {
-		var st unix.Stat_t
-		err := unix.Stat(filepath.Join(of, "fd", entry.Name()), &st)
-		if err == nil && st.Dev == dir.Dev && st.Ino == dir.Ino {
-			return older
-		}
+		info, err := os.ReadFile(filepath.Join(of, "fdinfo", entry.Name()))
 		if err != nil && !gone(err) {
 			return unsure
+		}
+		for _, line := range strings.Split(string(info), "\n") {
+			// lock:	1: FLOCK  ADVISORY  WRITE 1234 fd:01:5678 0 EOF
+			has, ok := strings.CutPrefix(line, "lock:")
+			if !ok {
+				continue
+			}
+			if lock, ok := flockLine(has); ok && lock.on(dir) {
+				return older
+			}
 		}
 	}
 	return passable

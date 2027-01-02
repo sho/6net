@@ -317,7 +317,7 @@ func TestRealSystemdInstallIsBusyWhenTheStopDoesNotFreeTheDirectory(t *testing.T
 	}
 	says(t, err, "It is not the installed service, which had been stopped by then",
 		"Nothing in "+installDir+" was changed: the identity of node node_01 is whole",
-		"which this install had stopped, was told to start again. Its daemon cannot take the directory while that program holds it: it ends, and the supervisor starts it again, until the directory is free",
+		"which this install had stopped, was told to start again. Where its daemon cannot take the directory while that program holds it, it ends, and the supervisor starts it again, until the directory is free",
 		"Run install again once the directory is free")
 	if strings.Contains(err.Error(), "was started again by") {
 		t.Errorf("the refusal says the service is back on something, and its daemon cannot take the directory:\n%v", err)
@@ -446,7 +446,8 @@ func TestRealSystemdInstallLeavesTheOldDaemonUnderItsUnitWhenTheStopIsRefused(t 
 
 // The discard is refused at the first thing it would remove: nothing in the
 // directory can be changed by then. Nothing is gone, and the service is
-// started again on the identity it had.
+// started again on the identity it had. It needs a machine, or a virtual one: a
+// container without the capability (CAP_LINUX_IMMUTABLE) refuses the chattr.
 func TestRealSystemdInstallStartsTheServiceAgainWhenTheDiscardIsRefused(t *testing.T) {
 	m := machine(t).served(t, false)
 	before := everything(t, m.dir)

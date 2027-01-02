@@ -236,20 +236,21 @@ func everything(t *testing.T, dir string) string {
 	return strings.Join(kept, "\n")
 }
 
-// emptyLockFile fails unless dir holds the lock file as state makes it: an
-// empty file only its owner can open.
-func emptyLockFile(t *testing.T, dir, when string) {
+// lockFileIs fails unless dir holds the lock file as state makes it, a file that only
+// its owner can open: one that says that it decides, or one that says nothing.
+func lockFileIs(t *testing.T, marked bool, dir, when string) {
 	t.Helper()
 	info, err := os.Lstat(filepath.Join(dir, lockFile))
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Size() != 0 {
-		t.Errorf("%s the lock file is %v, %v, want an empty file with mode 0600", when, info, err)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Size() != 0 != marked {
+		t.Errorf("%s the lock file is %v, %v, want a file with mode 0600 that says it decides: %t", when, info, err, marked)
 	}
 }
 
-// What an install leaves of the lock file. One that is refused because another
-// program holds the directory leaves no file where it found none: a file that a
-// take has made itself decides nothing for it. One that discards an identity
-// leaves one.
+// What an install leaves of the lock file. One that is refused before
+// anything is written has still asked whether the directory is free, and
+// that leaves the file in a directory that had none, a daemon from before
+// the file's included: it is the one thing such a refusal leaves, and it
+// holds nothing. One that discards an identity keeps it.
 func TestAnInstallLeavesTheLockFileAndNothingElse(t *testing.T) {
 	all := func(t *testing.T, dir string) string {
 		t.Helper()
@@ -284,9 +285,10 @@ func TestAnInstallLeavesTheLockFileAndNothingElse(t *testing.T) {
 			t.Fatalf("Install = %v, want busy", err)
 		}
 		says(t, err, "Nothing of the installation was written, and nothing was stopped")
-		if got := all(t, opts.StateDir); got != before {
-			t.Errorf("after the refusal the directory holds:\n%s\nwant what it held:\n%s", got, before)
+		if got, want := all(t, opts.StateDir), before+"\n"+filepath.Join(opts.StateDir, lockFile); got != want {
+			t.Errorf("after the refusal the directory holds:\n%s\nwant what it held and the lock file:\n%s", got, want)
 		}
+		lockFileIs(t, false, opts.StateDir, "after the refusal")
 	})
 	t.Run("an identity discarded", func(t *testing.T) {
 		opts, runner, _ := replacing(t, "linux")
@@ -304,7 +306,7 @@ func TestAnInstallLeavesTheLockFileAndNothingElse(t *testing.T) {
 		if got := strings.Join(names, " "); got != ".lock enrollment.json" {
 			t.Errorf("after the install the directory holds %q, want the lock file and the enrollment", got)
 		}
-		emptyLockFile(t, opts.StateDir, "after the install")
+		lockFileIs(t, false, opts.StateDir, "after the install")
 	})
 }
 
@@ -710,7 +712,7 @@ func TestADirectoryStillHeldAfterTheStopIsBusyAndNothingIsDiscarded(t *testing.T
 			}
 			says(t, err, "It is not the installed service, which had been stopped by then",
 				"Nothing in "+opts.StateDir+" was changed: the identity of node node_01 is whole",
-				"which this install had stopped, was told to start again. Its daemon cannot take the directory while that program holds it: it ends, and the supervisor starts it again, until the directory is free",
+				"which this install had stopped, was told to start again. Where its daemon cannot take the directory while that program holds it, it ends, and the supervisor starts it again, until the directory is free",
 				"Run install again once the directory is free")
 			// The daemon that was started cannot take the directory, and
 			// the refusal does not say it is back on anything.

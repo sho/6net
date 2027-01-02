@@ -32,6 +32,8 @@ const (
 	Waits Way = "waits"
 	// Flaps takes the lock and lets it go, over and over.
 	Flaps Way = "flaps"
+	// Shares takes a shared lock, once.
+	Shares Way = "shares"
 )
 
 // Other is the program to run. It keeps every lock it gets until it is killed.
@@ -179,6 +181,9 @@ func init() {
 			fd := int(f.Fd())
 			for said := false; ; {
 				how := unix.LOCK_EX
+				if by == Shares {
+					how = unix.LOCK_SH
+				}
 				if by != Waits {
 					how |= unix.LOCK_NB
 				}
@@ -194,7 +199,7 @@ func init() {
 				case err == nil:
 					has <- n
 					return
-				case err == unix.EINTR || by != Once && err == unix.EWOULDBLOCK:
+				case err == unix.EINTR || by != Once && by != Shares && err == unix.EWOULDBLOCK:
 				default:
 					fail(err)
 				}

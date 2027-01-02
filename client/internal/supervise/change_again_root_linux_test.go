@@ -113,7 +113,7 @@ func TestRootGivesTheLockFileAfterTheDirectory(t *testing.T) {
 }
 
 // takes is what a daemon that runs as the account is answered as it takes its
-// directory: root's, which has an interface, by state.ExclusiveForRoot, and the
+// directory: root's, which has an interface, by state.ExclusiveBeside, and the
 // service user's by state.Exclusive.
 func takes(t *testing.T, uid int, dir string) error {
 	t.Helper()
@@ -128,7 +128,7 @@ func takes(t *testing.T, uid int, dir string) error {
 			return
 		}
 		if uid == 0 {
-			answer <- state.ExclusiveForRoot(dir, "", func(*state.Store) (func(func()), error) { return nil, nil })
+			answer <- state.ExclusiveBeside(dir, true, "", func(*state.Store, *state.PassedOver) (func(func()), error) { return nil, nil })
 			return
 		}
 		answer <- state.Exclusive(dir, func(*state.Store) error { return nil })
@@ -260,8 +260,8 @@ func TestRootGivesTheRestAfterADiscardWithNothingStaged(t *testing.T) {
 }
 
 // Where the new lock file has the name and the install is refused all the same, it is
-// the new one that goes back with the directory: the service user's daemon does not
-// start on one of root's.
+// the new one that goes back with the directory, and it says no more that it decides:
+// the service user's daemon does not start on one of root's.
 func TestRootGivesTheNewLockFileBack(t *testing.T) {
 	m := rootsChange(t, changes)
 	m.runner.letGo()
@@ -272,6 +272,9 @@ func TestRootGivesTheNewLockFileBack(t *testing.T) {
 	was := fileAt(lock)
 	took, err := m.opts.withDefaults().take(t.Context(), m.runner, held.Directory(), func() error {
 		must(t, held.LockAnew())
+		if has, err := os.ReadFile(lock); err != nil || len(has) == 0 {
+			t.Errorf("the new lock file holds %q, %v: the test set up something else", has, err)
+		}
 		return late
 	})
 	if took != nil || !errors.Is(err, late) {
@@ -284,6 +287,9 @@ func TestRootGivesTheNewLockFileBack(t *testing.T) {
 		if got := owner(t, filepath.Join(m.opts.StateDir, name)); got != [2]uint32{serviceUID, serviceGID} {
 			t.Errorf("%s is %v's, want the service user's", name, got)
 		}
+	}
+	if has, err := os.ReadFile(lock); err != nil || len(has) != 0 {
+		t.Errorf("the lock file holds %q, %v, want nothing", has, err)
 	}
 }
 

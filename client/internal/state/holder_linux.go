@@ -68,31 +68,39 @@ func readFlocks() ([]flockHeld, error) {
 	var all []flockHeld
 	lines := bufio.NewScanner(f)
 	for lines.Scan() {
-		// 1: FLOCK  ADVISORY  WRITE 1234 fd:01:5678 0 EOF
-		// A line with `->` after the number is one that waits, not one that
-		// holds.
-		fields := strings.Fields(lines.Text())
-		if len(fields) < 6 || fields[1] != "FLOCK" {
-			continue
+		if line, ok := flockLine(lines.Text()); ok {
+			all = append(all, line)
 		}
-		at := strings.Split(fields[5], ":")
-		if len(at) != 3 {
-			continue
-		}
-		// The device is written in hexadecimal with leading zeros.
-		major, err1 := strconv.ParseUint(at[0], 16, 64)
-		minor, err2 := strconv.ParseUint(at[1], 16, 64)
-		inode, err3 := strconv.ParseUint(at[2], 10, 64)
-		if err1 != nil || err2 != nil || err3 != nil {
-			continue
-		}
-		n, err := strconv.Atoi(fields[4])
-		if err != nil || n < 0 {
-			n = 0
-		}
-		all = append(all, flockHeld{pid: n, major: major, minor: minor, inode: inode})
 	}
 	return all, lines.Err()
+}
+
+// flockLine is a line of the system's lock table, where it says that a lock (flock) is
+// held.
+func flockLine(text string) (flockHeld, bool) {
+	// 1: FLOCK  ADVISORY  WRITE 1234 fd:01:5678 0 EOF
+	// A line with `->` after the number is one that waits, not one that
+	// holds.
+	fields := strings.Fields(text)
+	if len(fields) < 6 || fields[1] != "FLOCK" {
+		return flockHeld{}, false
+	}
+	at := strings.Split(fields[5], ":")
+	if len(at) != 3 {
+		return flockHeld{}, false
+	}
+	// The device is written in hexadecimal with leading zeros.
+	major, err1 := strconv.ParseUint(at[0], 16, 64)
+	minor, err2 := strconv.ParseUint(at[1], 16, 64)
+	inode, err3 := strconv.ParseUint(at[2], 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return flockHeld{}, false
+	}
+	n, err := strconv.Atoi(fields[4])
+	if err != nil || n < 0 {
+		n = 0
+	}
+	return flockHeld{pid: n, major: major, minor: minor, inode: inode}, true
 }
 
 // lockedBy is LockedBy on Linux.

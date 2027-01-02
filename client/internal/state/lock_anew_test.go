@@ -9,11 +9,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// A lock file that is made anew is another file, empty, its owner's alone and locked,
-// and the old one decides nothing any more: whoever has it open and locked keeps
-// nobody out, and a program that was about to lock it finds the new one held.
+// A lock file that is made anew is another file, its owner's alone, which is locked and
+// says that it decides before it has the name. The old one decides nothing any more:
+// whoever has it open and locked keeps nobody out, and a program that was about to lock
+// it finds the new one held.
 func TestTheLockFileIsMadeAnew(t *testing.T) {
-	_, dir := stateDir(t)
+	dir := rootsTest(t)
 	file := filepath.Join(dir, lockFile)
 	s, release, err := OccupyNamed(dir)
 	must(t, err)
@@ -29,18 +30,22 @@ func TestTheLockFileIsMadeAnew(t *testing.T) {
 	was, err := old.Stat()
 	must(t, err)
 	t.Cleanup(func() { flock = unix.Flock })
-	flock = func(fd, how int) error {
+	before := func(what string) {
 		if named, err := os.Lstat(file); err != nil || !os.SameFile(was, named) {
-			t.Errorf("the new file had the name before it was locked: %v", err)
+			t.Errorf("the new file had the name before it was %s: %v", what, err)
 		}
-		return unix.Flock(fd, how)
 	}
+	flock = func(fd, how int) error { before("locked"); return unix.Flock(fd, how) }
+	whose = func(string, uint32) uint32 { before("marked"); return 0 }
 	must(t, s.LockAnew())
-	flock = unix.Flock
+	flock, whose = unix.Flock, func(string, uint32) uint32 { return 0 }
 	is, err := os.Lstat(file)
 	must(t, err)
-	if os.SameFile(was, is) || !is.Mode().IsRegular() || is.Mode().Perm() != 0o600 || is.Size() != 0 {
-		t.Errorf("the lock file is %v, and the same: %t; want another, empty, with mode 0600", is, os.SameFile(was, is))
+	if os.SameFile(was, is) || !is.Mode().IsRegular() || is.Mode().Perm() != 0o600 {
+		t.Errorf("the lock file is %v, and the same: %t; want another, with mode 0600", is, os.SameFile(was, is))
+	}
+	if has, want := says(t, dir); has != want {
+		t.Errorf("the lock file holds %q, want %q", has, want)
 	}
 	if _, err := os.Lstat(left); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("%s: %v, want it gone", left, err)
@@ -62,10 +67,41 @@ func TestTheLockFileIsMadeAnew(t *testing.T) {
 	if err := unix.Flock(int(made.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != unix.EWOULDBLOCK {
 		t.Errorf("a lock on the new file = %v, want it held", err)
 	}
-	// Once more, over the one it has made itself.
+	// Once more, over the one it has made itself, and in a directory that is not root's.
+	whose = func(string, uint32) uint32 { return 4242 }
 	must(t, s.LockAnew())
+	if has, _ := says(t, dir); has != "" {
+		t.Errorf("in a directory that is not root's the lock file holds %q", has)
+	}
+	whose = func(string, uint32) uint32 { return 0 }
 	release()
 	must(t, Exclusive(dir, func(*Store) error { return nil }))
+}
+
+// A new lock file has the mode a lock file has under any mask, and one that does not get
+// the name leaves nothing there.
+func TestALockFileMadeAnewUnderAnyMask(t *testing.T) {
+	dir := rootsTest(t)
+	file := filepath.Join(dir, lockFile)
+	s, release, err := OccupyNamed(dir)
+	must(t, err)
+	defer release()
+	mask := unix.Umask(0o777)
+	err = s.LockAnew()
+	unix.Umask(mask)
+	must(t, err)
+	if is, err := os.Lstat(file); err != nil || is.Mode().Perm() != 0o600 {
+		t.Errorf("the lock file is %v, %v, want mode 0600", is, err)
+	}
+
+	must(t, os.Remove(file))
+	must(t, os.Mkdir(file, 0o700)) // No file takes a directory's name.
+	if err := s.LockAnew(); err == nil {
+		t.Error("a new lock file has the name of a directory")
+	}
+	if names, err := s.names(); err != nil || len(names) != 1 {
+		t.Errorf("there is %q, %v, want the directory alone", names, err)
+	}
 }
 
 // A program that opened the old lock file before the new one had the name does not go
@@ -89,7 +125,7 @@ func TestAProgramThatOpenedTheOldLockFileTakesTheNewOne(t *testing.T) {
 	d, err := os.Open(dir)
 	must(t, err)
 	defer d.Close()
-	h, err := take(d, unix.LOCK_EX)
+	h, err := take(d, unix.LOCK_EX, false)
 	must(t, err)
 	defer h.release()
 	if !made || !sameFileAt(d, h.file) {

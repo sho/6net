@@ -1110,10 +1110,10 @@ func (r *stagedRun) unchanged(cause error, advice string) error {
 		return fmt.Errorf("%w. %s %s was told to start again, in case the stop had ended its daemon.%s%s", cause, kept, r.opts.Label, r.w.stays(untouched), advice)
 	}
 	if errors.Is(cause, state.ErrBusy) {
-		// Started, and not running: the daemon takes the directory before it
-		// does anything else, finds it held, and ends as Temporary, which
-		// both supervisors start again.
-		return fmt.Errorf("%w. %s %s, which this install had stopped, was told to start again. Its daemon cannot take the directory while that program holds it: it ends, and the supervisor starts it again, until the directory is free.%s%s",
+		// Started, and not known to run: the daemon takes the directory before it
+		// does anything else. Where it finds it held it ends as Temporary, which
+		// both supervisors start again, and root's may pass the lock over.
+		return fmt.Errorf("%w. %s %s, which this install had stopped, was told to start again. Where its daemon cannot take the directory while that program holds it, it ends, and the supervisor starts it again, until the directory is free.%s%s",
 			cause, kept, r.opts.Label, r.w.stays(untouched), advice)
 	}
 	if notTheDirectory(cause) {

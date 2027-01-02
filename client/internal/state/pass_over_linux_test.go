@@ -18,7 +18,7 @@ import (
 )
 
 // decided is a state directory in which the lock file decides, as it is to root: the
-// directory and everything in it are root's, and the lock file is there. Another
+// directory and everything in it are root's, and the lock file says so. Another
 // program has the directory's own lock on a handle of its own, other, and the system
 // says of it what the test has it say.
 type decided struct {
@@ -32,8 +32,8 @@ func decidedDir(t *testing.T) *decided {
 	_, dir := stateDir(t)
 	c := &decided{dir: dir, proc: t.TempDir()}
 	must(t, os.Chmod(dir, 0o700))
-	must(t, os.WriteFile(filepath.Join(dir, lockFile), nil, 0o600))
 	t.Cleanup(AsRootOnLinux(func(string, uint32) uint32 { return 0 }))
+	must(t, Exclusive(dir, func(*Store) error { return nil }))
 
 	wasLocks, wasDir, wasUID, wasEvery := procLocks, procDir, overflowUID, passEvery
 	t.Cleanup(func() { procLocks, procDir, overflowUID, passEvery = wasLocks, wasDir, wasUID, wasEvery })
@@ -72,17 +72,27 @@ func (c *decided) named(t *testing.T, pids ...int) {
 }
 
 // process has the system say of a process whose it is, by its four uids, what state
-// it is in, and what it has open.
+// it is in, and what it has open: what is c.dir there has the lock on it.
 func (c *decided) process(t *testing.T, pid int, uids, state string, open ...string) {
 	t.Helper()
 	of := filepath.Join(c.proc, strconv.Itoa(pid))
 	must(t, os.RemoveAll(of))
-	must(t, os.MkdirAll(filepath.Join(of, "fd"), 0o755))
+	must(t, os.MkdirAll(filepath.Join(of, "fdinfo"), 0o755))
 	must(t, os.WriteFile(filepath.Join(of, "comm"), []byte("other\n"), 0o644))
 	must(t, os.WriteFile(filepath.Join(of, "status"), []byte("Name:\tother\nState:\t"+state+"\nUid:\t"+uids+"\nThreads:\t1\n"), 0o644))
 	for i, at := range open {
-		must(t, os.Symlink(at, filepath.Join(of, "fd", strconv.Itoa(i))))
+		info := "pos:\t0\nflags:\t0100000\nmnt_id:\t29\n"
+		if at == c.dir {
+			info += "lock:\t" + lineFor(t, "FLOCK", pid, at) + "\n"
+		}
+		must(t, os.WriteFile(filepath.Join(of, "fdinfo", strconv.Itoa(i)), []byte(info), 0o644))
 	}
+}
+
+// has has one of the files the process has open have this lock.
+func (c *decided) has(t *testing.T, pid int, line string) {
+	t.Helper()
+	must(t, os.WriteFile(filepath.Join(c.proc, strconv.Itoa(pid), "fdinfo", "9"), []byte("pos:\t0\n"+line+"\n"), 0o644))
 }
 
 // taken is the directory taken as a daemon takes it, until the test ends.
@@ -90,7 +100,7 @@ func (c *decided) taken(t *testing.T) (*held, error) {
 	t.Helper()
 	d, err := os.Open(c.dir)
 	must(t, err)
-	h, err := take(d, unix.LOCK_EX)
+	h, err := take(d, unix.LOCK_EX, true)
 	t.Cleanup(func() { h.release(); d.Close() })
 	return h, err
 }
@@ -130,9 +140,31 @@ func TestWhoIsPassedOver(t *testing.T) {
 			c.named(t, 7)
 			c.process(t, 7, roots, "Z (zombie)")
 		}},
-		"a process of root's that does not have the directory open": {passed: true, how: func(t *testing.T, c *decided) {
+		"a process of root's that has no lock on it": {passed: true, how: func(t *testing.T, c *decided) {
 			c.named(t, 7)
 			c.process(t, 7, roots, sleeping, c.proc, filepath.Join(c.dir, lockFile))
+		}},
+		"a process of root's with a lock of another kind": {passed: true, how: func(t *testing.T, c *decided) {
+			c.named(t, 7)
+			c.process(t, 7, roots, sleeping)
+			c.has(t, 7, "lock:\t"+lineFor(t, "POSIX", 7, c.dir))
+		}},
+		"a process of root's with a lock on the same inode of another device": {passed: true, how: func(t *testing.T, c *decided) {
+			c.named(t, 7)
+			c.process(t, 7, roots, sleeping)
+			line := strings.Fields(lineFor(t, "FLOCK", 7, c.dir))
+			line[5] = "fff:ff" + line[5][strings.LastIndex(line[5], ":"):]
+			c.has(t, 7, "lock:\t"+strings.Join(line, " "))
+		}},
+		"a process of root's that ends as its open files are read": {passed: true, how: func(t *testing.T, c *decided) {
+			c.named(t, 7)
+			c.process(t, 7, roots, sleeping)
+			must(t, os.Remove(filepath.Join(c.proc, "7", "fdinfo")))
+		}},
+		"a process of root's that closes a file as its open files are read": {passed: true, how: func(t *testing.T, c *decided) {
+			c.named(t, 7)
+			c.process(t, 7, roots, sleeping)
+			must(t, os.Symlink("closed", filepath.Join(c.proc, "7", "fdinfo", "3"))) // ENOENT, of a name that is listed.
 		}},
 		"two processes, neither a 6net": {passed: true, how: func(t *testing.T, c *decided) {
 			c.named(t, 7, 8)
@@ -162,6 +194,15 @@ func TestWhoIsPassedOver(t *testing.T) {
 			c.named(t, 7)
 			c.process(t, 7, "", sleeping)
 		}},
+		"a uid that is no number": {says: "process 7 (other)", how: func(t *testing.T, c *decided) {
+			c.named(t, 7)
+			c.process(t, 7, "x\t1000\t1000\t1000", sleeping)
+		}},
+		"no state in what the system says of it": {says: "process 7 (other), of uid 0,", how: func(t *testing.T, c *decided) {
+			c.named(t, 7)
+			c.process(t, 7, roots, sleeping)
+			must(t, os.WriteFile(filepath.Join(c.proc, "7", "status"), []byte("Uid:\t"+roots+"\nThreads:\t1\n"), 0o644))
+		}},
 		"three uids": {says: "process 7 (other), of uid 1000,", how: func(t *testing.T, c *decided) {
 			c.named(t, 7)
 			c.process(t, 7, "1000\t1000\t1000", sleeping)
@@ -176,13 +217,14 @@ func TestWhoIsPassedOver(t *testing.T) {
 		"its open files, not to be read": {says: "process 7 (other), of uid 0,", how: func(t *testing.T, c *decided) {
 			c.named(t, 7)
 			c.process(t, 7, roots, sleeping)
-			open := filepath.Join(c.proc, "7", "fd")
+			open := filepath.Join(c.proc, "7", "fdinfo")
 			must(t, os.Remove(open))
 			must(t, os.WriteFile(open, nil, 0o644)) // ENOTDIR.
 		}},
 		"one of its open files, not to be read": {says: "process 7 (other), of uid 0,", how: func(t *testing.T, c *decided) {
 			c.named(t, 7)
-			c.process(t, 7, roots, sleeping, filepath.Join(c.proc, "overflowuid", "not a directory"))
+			c.process(t, 7, roots, sleeping)
+			must(t, os.Mkdir(filepath.Join(c.proc, "7", "fdinfo", "3"), 0o755)) // EISDIR.
 		}},
 		"its first thread has ended, and others have not": {says: "process 7 (other), of uid 0,", how: func(t *testing.T, c *decided) {
 			c.named(t, 7)
@@ -194,6 +236,14 @@ func TestWhoIsPassedOver(t *testing.T) {
 		}},
 		"a lock whose process is not said": {says: "names no process for it", how: func(t *testing.T, c *decided) {
 			c.named(t, 0)
+		}},
+		"a lock whose process has a negative number": {says: "names no process for it", how: func(t *testing.T, c *decided) {
+			c.named(t, -7)
+		}},
+		"a lock whose process is no number": {says: "names no process for it", how: func(t *testing.T, c *decided) {
+			c.named(t, 7)
+			c.process(t, 7, "1000\t1000\t1000\t1000", sleeping)
+			must(t, os.WriteFile(procLocks, []byte(strings.Replace(lineFor(t, "FLOCK", 7, c.dir), " 7 ", " x ", 1)+"\n"), 0o644))
 		}},
 		"another account's process, and one that is not said": {says: "names no process for it", how: func(t *testing.T, c *decided) {
 			c.named(t, 7, 0)
@@ -280,7 +330,7 @@ func TestTheDirectorysLockIsPassedOverOnlyWhereTheLockFileDecides(t *testing.T) 
 			if !errors.Is(err, ErrBusy) {
 				t.Fatalf("take = %v, want busy", err)
 			}
-			if strings.Contains(err.Error(), "so whether it is an older 6net") {
+			if is := new(HeldDirError); !errors.As(err, &is) || is.of != notAsked || is.PID != 7 {
 				t.Errorf("it says what the lock file decides: %v", err)
 			}
 			// What names the process in the error is all that is read there.
@@ -311,9 +361,6 @@ func TestNothingIsAskedOfProcessesWhereTheDirectoryIsFree(t *testing.T) {
 		t.Errorf("Free = %t, %v", free, err)
 	}
 	must(t, s.Lock())
-	if s.PassedOver() != nil {
-		t.Error("something was passed over")
-	}
 	// And where the lock file is another's, which decides it before.
 	if _, err := c.taken(t); !errors.Is(err, ErrBusy) {
 		t.Errorf("take beside it = %v, want busy", err)
@@ -334,7 +381,7 @@ func (c *decided) opened(t *testing.T) func() string {
 	must(t, err)
 	t.Cleanup(func() { unix.Close(fd) })
 	at := map[int32]string{}
-	for _, name := range []string{"locks", "overflowuid", "7/status", "7/comm", "7/fd"} {
+	for _, name := range []string{"locks", "overflowuid", "7/status", "7/comm", "7/fdinfo"} {
 		wd, err := unix.InotifyAddWatch(fd, filepath.Join(c.proc, name), unix.IN_OPEN)
 		must(t, err)
 		at[int32(wd)] = name
@@ -383,77 +430,6 @@ func TestTwoCurrentDaemonsNeverRunOnOneDirectory(t *testing.T) {
 	}
 }
 
-// A lock file that is removed from under a daemon that passed the directory over does
-// not let a second one in: one that a take has made itself decides nothing for it,
-// and is removed again.
-func TestALockFileThatWasJustMadeDecidesNothing(t *testing.T) {
-	c := decidedDir(t)
-	c.named(t, 7)
-	c.process(t, 7, "1000\t1000\t1000\t1000", sleeping, c.dir)
-	h, err := c.taken(t)
-	if err != nil || h.over == nil {
-		t.Fatalf("take = %v: the test set up something else", err)
-	}
-	file := filepath.Join(c.dir, lockFile)
-	must(t, os.Remove(file))
-	for n := range 3 {
-		var is *HeldDirError
-		if _, err := c.taken(t); !errors.As(err, &is) || is.PID != 7 {
-			t.Errorf("start %d beside it = %v, want a HeldDirError that names process 7", n, err)
-		}
-		if _, err := os.Lstat(file); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("after start %d the lock file: %v, want none", n, err)
-		}
-	}
-	// Who only asks is told the same, and leaves none either.
-	s, err := Hold(c.dir)
-	must(t, err)
-	defer s.Close()
-	if free, err := s.Free(); free || err != nil {
-		t.Errorf("Free = %t, %v, want it held", free, err)
-	}
-	if _, err := os.Lstat(file); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("after who only asks the lock file: %v, want none", err)
-	}
-}
-
-// What is removed is the file this take has made, and not another by its name.
-func TestALockFileThatTookTheNameIsLeft(t *testing.T) {
-	c := decidedDir(t)
-	c.named(t, 7)
-	c.process(t, 7, "1000\t1000\t1000\t1000", sleeping, c.dir)
-	file, n := filepath.Join(c.dir, lockFile), 0
-	must(t, os.Remove(file))
-	t.Cleanup(func() { flock = unix.Flock })
-	flock = func(fd, how int) error {
-		if n++; n == 2 { // The directory's, with the file made and locked.
-			must(t, os.Rename(file, file+".old"))
-			must(t, os.WriteFile(file, nil, 0o600))
-		}
-		return unix.Flock(fd, how)
-	}
-	if _, err := c.taken(t); !errors.Is(err, ErrBusy) {
-		t.Errorf("take = %v, want busy", err)
-	}
-	if _, err := os.Lstat(file); err != nil {
-		t.Errorf("another's lock file: %v, want it left", err)
-	}
-}
-
-// A directory nothing holds keeps the lock file that was made for it.
-func TestALockFileThatWasJustMadeStaysWhereTheDirectoryIsFree(t *testing.T) {
-	c := decidedDir(t)
-	c.letsGo(t)
-	must(t, os.Remove(filepath.Join(c.dir, lockFile)))
-	h, err := c.taken(t)
-	if err != nil || h.over != nil {
-		t.Fatalf("take = %v", err)
-	}
-	if !sameFileAt(h.dir, h.file) {
-		t.Error("the lock file is not the one that is held")
-	}
-}
-
 // What was passed over is tried for until the daemon has it, which it keeps: an older
 // 6net that is started then is refused, as it is beside a daemon that passed nothing
 // over.
@@ -489,9 +465,50 @@ func TestNothingIsTriedForOnceTheDirectoryIsLetGo(t *testing.T) {
 	c.process(t, 7, "1000\t1000\t1000\t1000", sleeping, c.dir)
 	h, err := c.taken(t)
 	must(t, err)
+	over := h.over
 	h.release()
 	c.letsGo(t)
-	time.Sleep(10 * passEvery)
+	select {
+	case err := <-over.Ended:
+		t.Errorf("Ended = %v, of a daemon that let the directory go", err)
+	case <-time.After(10 * passEvery):
+	}
+	c.takes(t)
+}
+
+// Who lets the directory go waits for the try that is being made, and lets go of what it
+// got.
+func TestTheDirectoryIsLetGoAfterTheLastTry(t *testing.T) {
+	c := decidedDir(t)
+	c.named(t, 7)
+	c.process(t, 7, "1000\t1000\t1000\t1000", sleeping, c.dir)
+	d, err := os.Open(c.dir)
+	must(t, err)
+	defer d.Close()
+	tries, trying, goOn := 0, make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { flock = unix.Flock })
+	flock = func(fd, how int) error {
+		if fd == int(d.Fd()) && how&unix.LOCK_NB != 0 {
+			if tries++; tries == 3 { // The first after it was passed over.
+				close(trying)
+				<-goOn
+			}
+		}
+		return unix.Flock(fd, how)
+	}
+	h, err := take(d, unix.LOCK_EX, true)
+	must(t, err)
+	<-trying
+	c.letsGo(t)
+	released := make(chan struct{})
+	go func() { h.release(); close(released) }()
+	select {
+	case <-released:
+		t.Error("the directory was let go while it was tried for")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(goOn)
+	<-released
 	c.takes(t)
 }
 
@@ -565,7 +582,7 @@ func TestTwoLooksInARowSayWhoIsPassedOver(t *testing.T) {
 		}
 	})
 	var is *HeldDirError
-	if _, err := take(d, unix.LOCK_EX); !errors.As(err, &is) || is.PID != 8 {
+	if _, err := take(d, unix.LOCK_EX, true); !errors.As(err, &is) || is.PID != 8 {
 		t.Errorf("take, with an older 6net there by the second look = %v, want it to name process 8", err)
 	}
 
@@ -576,7 +593,7 @@ func TestTwoLooksInARowSayWhoIsPassedOver(t *testing.T) {
 			c.letsGo(t)
 		}
 	})
-	h, err := take(d, unix.LOCK_EX)
+	h, err := take(d, unix.LOCK_EX, true)
 	if err != nil || h.over != nil || tries != 2 {
 		t.Errorf("take, with the lock let go by the second try = %+v, %v after %d tries", h, err, tries)
 	}
@@ -592,65 +609,226 @@ func TestTwoLooksInARowSayWhoIsPassedOver(t *testing.T) {
 			c.named(t, 7)
 		}
 	})
-	if h, err := take(d, unix.LOCK_EX); !errors.As(err, &is) || tries != 1+passes {
+	if h, err := take(d, unix.LOCK_EX, true); !errors.As(err, &is) || tries != 1+passes {
 		t.Errorf("take = %+v, %v after %d tries, want it refused after %d", h, err, tries, 1+passes)
 		h.release()
 	}
-}
 
-// Who only asks whether the directory is in use is not told that it is by what a
-// daemon would pass over, and begins no tries.
-func TestWhatIsPassedOverIsNoUseOfTheDirectory(t *testing.T) {
-	c := decidedDir(t)
-	c.named(t, 7)
-	c.process(t, 7, "1000\t1000\t1000\t1000", sleeping, c.dir)
-	s, err := Hold(c.dir)
-	must(t, err)
-	defer s.Close()
-	if free, err := s.Free(); !free || err != nil {
-		t.Errorf("Free = %t, %v, want it free", free, err)
-	}
-	d, err := os.Open(c.dir)
-	must(t, err)
-	defer d.Close()
-	h, err := take(d, unix.LOCK_SH)
-	if err != nil || h.over != nil {
-		t.Errorf("take, by who only asks = %+v, %v, want no tries begun", h, err)
+	// Named in the second look and the third.
+	open()
+	between(func(try int) {
+		if try == 1 {
+			c.named(t)
+		} else {
+			c.named(t, 7)
+		}
+	})
+	if h, err = take(d, unix.LOCK_EX, true); err != nil || h.over == nil || tries != 3 {
+		t.Errorf("take = %+v, %v after %d tries, want the lock passed over after 3", h, err, tries)
 	}
 	h.release()
+}
+
+// The process the refusal names is the last that the table named, also where it names
+// none any more.
+func TestTheRefusalNamesWhoWasNamedLast(t *testing.T) {
+	c := decidedDir(t)
+	c.named(t, 7)
 	c.process(t, 7, roots, sleeping, c.dir)
-	if free, err := s.Free(); free || err != nil {
-		t.Errorf("Free beside an older 6net = %t, %v, want it held", free, err)
+	tries := 0
+	t.Cleanup(func() { flock = unix.Flock })
+	flock = func(fd, how int) error {
+		if tries++; tries == 3 { // The file, the directory, and the directory after the first look.
+			c.named(t)
+		}
+		return unix.Flock(fd, how)
+	}
+	var is *HeldDirError
+	if _, err := c.taken(t); !errors.As(err, &is) || is.PID != 7 || tries != 2+passes {
+		t.Errorf("take = %v after %d tries, want it to name process 7", err, tries)
 	}
 }
 
-// A store says what it passed over, by every way a daemon takes its directory, and
-// its end ends the tries.
-func TestAStoreSaysWhatItPassedOver(t *testing.T) {
+// Where the lock file does not decide and the table names nobody, no account is named.
+func TestNobodyIsOfNoAccount(t *testing.T) {
+	c := decidedDir(t)
+	c.named(t)
+	t.Cleanup(As(4242))
+	var is *HeldDirError
+	if _, err := c.taken(t); !errors.As(err, &is) || is.PID != 0 || is.UID != -1 {
+		t.Errorf("take = %+v, %v, want a HeldDirError that names nobody", is, err)
+	}
+}
+
+// What says that a process is there no more, and what does not.
+func TestWhatSaysThatAProcessIsGone(t *testing.T) {
+	for err, want := range map[error]bool{unix.ENOENT: true, unix.ESRCH: true, unix.EACCES: false, nil: false} {
+		if got := gone(err); got != want {
+			t.Errorf("gone(%v) = %t", err, got)
+		}
+	}
+}
+
+// A lock file that does not say that it decides, whole and of itself, decides nothing:
+// whoever has the directory's lock is busy. The start that has both writes it.
+func TestALockFileThatIsNotMarkedDecidesNothing(t *testing.T) {
+	for name, holds := range map[string]func(mark string, st *unix.Stat_t) string{
+		"nothing":            func(string, *unix.Stat_t) string { return "" },
+		"a part of the mark": func(mark string, _ *unix.Stat_t) string { return mark[:len(mark)-1] },
+		"the mark and more":  func(mark string, _ *unix.Stat_t) string { return mark + "\n" },
+		"another version's":  func(mark string, _ *unix.Stat_t) string { return strings.Replace(mark, "file 1 ", "file 2 ", 1) },
+		"that of another inode": func(_ string, st *unix.Stat_t) string {
+			return fmt.Sprintf("6net lock file 1 %d %d\n", st.Dev, st.Ino+1)
+		},
+		"that of another device": func(_ string, st *unix.Stat_t) string {
+			return fmt.Sprintf("6net lock file 1 %d %d\n", st.Dev+1, st.Ino)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := decidedDir(t)
+			c.named(t, 7)
+			c.process(t, 7, "1000\t1000\t1000\t1000", sleeping, c.dir)
+			_, mark := says(t, c.dir)
+			at := filepath.Join(c.dir, lockFile)
+			var st unix.Stat_t
+			must(t, unix.Stat(at, &st))
+			held := holds(mark, &st)
+			must(t, os.WriteFile(at, []byte(held), 0o600))
+			var is *HeldDirError
+			_, err := c.taken(t)
+			if !errors.As(err, &is) || is.PID != 7 || is.of != unmarked || !errors.Is(err, ErrBusy) || !temporary(err) {
+				t.Fatalf("take = %v, want it busy for a lock file that is not marked", err)
+			}
+			if !strings.Contains(err.Error(), "The lock file does not say that it alone decides") || !strings.HasSuffix(err.Error(), "Stop whatever holds the directory, and run this again") {
+				t.Errorf("it says %v", err)
+			}
+			if is, _ := says(t, c.dir); is != held {
+				t.Errorf("one that was refused wrote %q", is)
+			}
+			c.letsGo(t)
+			h, err := c.taken(t)
+			must(t, err)
+			h.release()
+			c.takes(t)
+			if h, err := c.taken(t); err != nil || h.over == nil {
+				t.Errorf("take, after a start that had both locks = %v, want the directory's passed over", err)
+			}
+		})
+	}
+}
+
+// The daemon alone passes a lock over, and is given what it passed over. To everything
+// else that takes the directory, or asks for it, the directory is held, and nothing is
+// read of a process but who it is.
+func TestOnlyTheDaemonPassesOver(t *testing.T) {
 	c := decidedDir(t)
 	c.named(t, 7)
 	c.process(t, 7, "1000\t1000\t1000\t1000", sleeping, c.dir)
-	want := "process 7 (other), of uid 1000,"
-	says := func(s *Store) error {
-		if over := s.PassedOver(); over == nil || over.Holder.String() != want {
-			return fmt.Errorf("PassedOver = %+v, want %s", over, want)
+	for _, iface := range []bool{false, true} {
+		ran := false
+		must(t, ExclusiveBeside(c.dir, iface, "", func(s *Store, over *PassedOver) (func(func()), error) {
+			ran = true
+			if want := "process 7 (other), of uid 1000,"; over == nil || over.Holder.String() != want {
+				t.Errorf("with an interface %t what was passed over is %+v, want %s", iface, over, want)
+			}
+			return nil, s.Held()
+		}))
+		if !ran {
+			t.Error("the daemon did not run")
 		}
-		return nil
 	}
-	must(t, Exclusive(c.dir, says))
-	must(t, ExclusiveForRoot(c.dir, "", func(s *Store) (func(func()), error) { return nil, says(s) }))
-	s, err := Hold(c.dir)
+	nothing := func(*Store) error { return nil }
+	held, err := Hold(c.dir)
 	must(t, err)
-	if s.PassedOver() != nil {
-		t.Error("a store that is not locked passed something over")
+	defer held.Close()
+	opens := c.opened(t)
+	for name, how := range map[string]func() error{
+		"Exclusive":      func() error { return Exclusive(c.dir, nothing) },
+		"ExclusiveUntil": func() error { return ExclusiveUntil(c.dir, func(*Store) (func(func()), error) { return nil, nil }) },
+		"Occupy":         func() error { _, err := Occupy(c.dir); return err },
+		"OccupyForRoot":  func() error { _, err := OccupyForRoot(c.dir, ""); return err },
+		"OccupyNamed":    func() error { _, _, err := OccupyNamed(c.dir); return err },
+		"Lock":           held.Lock,
+		"Free": func() error {
+			if free, err := held.Free(); free || err != nil {
+				return err
+			}
+			return ErrBusy
+		},
+		"Unoccupied": func() error {
+			if free, err := Unoccupied(c.dir); free || err != nil {
+				return err
+			}
+			return ErrBusy
+		},
+	} {
+		if err := how(); !errors.Is(err, ErrBusy) {
+			t.Errorf("%s = %v, want busy", name, err)
+		}
+		if got := opens(); strings.Contains(got, "fdinfo") || strings.Contains(got, "overflowuid") {
+			t.Errorf("%s opened %s", name, got)
+		}
 	}
-	must(t, s.Lock())
-	must(t, says(s))
-	must(t, s.Close())
-	named, release, err := OccupyNamed(c.dir)
-	must(t, err)
-	must(t, says(named))
-	release()
 	c.letsGo(t)
-	c.takes(t)
+	must(t, ExclusiveBeside(c.dir, false, "", func(_ *Store, over *PassedOver) (func(func()), error) {
+		if over != nil {
+			t.Errorf("with the directory free %+v was passed over", over)
+		}
+		return nil, nil
+	}))
+}
+
+// A daemon that passed the directory's lock over ends where the lock file is not the one
+// it has any more, whether or not the directory is free by then.
+func TestADaemonWhoseFileWasRemovedEnds(t *testing.T) {
+	for name, then := range map[string]func(t *testing.T, c *decided, file string){
+		"removed": func(t *testing.T, c *decided, file string) { must(t, os.Remove(file)) },
+		"replaced by a copy": func(t *testing.T, c *decided, file string) {
+			has, err := os.ReadFile(file)
+			must(t, err)
+			must(t, os.WriteFile(file+".x", has, 0o600))
+			must(t, os.Rename(file+".x", file))
+		},
+		"removed, and the other has let go": func(t *testing.T, c *decided, file string) {
+			must(t, os.Remove(file))
+			c.letsGo(t)
+		},
+		// The second daemon says in its own file that it decides, and the first was in
+		// no lock's way. The third passes the other over by that file.
+		"removed, with a second daemon come and gone in between": func(t *testing.T, c *decided, file string) {
+			must(t, os.Remove(file))
+			c.letsGo(t)
+			h, err := c.taken(t)
+			must(t, err)
+			h.release()
+			c.takes(t)
+			if h, err := c.taken(t); err != nil || h.over == nil {
+				t.Fatalf("the third = %v: the test set up something else", err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := decidedDir(t)
+			passEvery = time.Second // All of it is between two looks.
+			c.named(t, 7)
+			c.process(t, 7, "1000\t1000\t1000\t1000", sleeping, c.dir)
+			h, err := c.taken(t)
+			if err != nil || h.over == nil {
+				t.Fatalf("take = %v: the test set up something else", err)
+			}
+			time.Sleep(passEvery / 10) // The first look is at once.
+			then(t, c, filepath.Join(c.dir, lockFile))
+			select {
+			case err := <-h.over.Ended:
+				var is *HeldDirError
+				if !errors.As(err, &is) || is.of != replaced || is.PID != 7 || !errors.Is(err, ErrBusy) || !temporary(err) {
+					t.Errorf("Ended = %v, want a HeldDirError for the lock file", err)
+				} else if s := err.Error(); !strings.Contains(s, "is not the one that this daemon holds") || !strings.Contains(s, "process 7 (other)") || !strings.HasSuffix(s, "the next start puts this right") {
+					t.Errorf("it says %v", s)
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatal("the daemon was not told")
+			}
+		})
+	}
 }

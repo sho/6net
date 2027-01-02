@@ -274,12 +274,30 @@ func Exclusive(dir string, fn func(*Store) error) error {
 // Whoever wants the directory after fn has returned and before that finds it
 // held, and in this same program is told so, as by Occupy.
 func ExclusiveUntil(dir string, fn func(*Store) (after func(letGo func()), err error)) error {
-	return exclusiveUntil(dir, OpenFit, fn)
+	return exclusiveUntil(dir, OpenFit, false, func(store *Store, _ *PassedOver) (func(func()), error) { return fn(store) })
 }
 
-// exclusiveUntil is ExclusiveUntil with the directory opened by open, which
-// says what is refused of it: OpenFit, or what asks for more.
-func exclusiveUntil(dir string, open func(string) (*os.File, error), fn func(*Store) (after func(letGo func()), err error)) error {
+// ExclusiveBeside is ExclusiveUntil for the daemon, which passes over a lock on
+// root's directory itself where the lock file decides and what has that lock is no
+// 6net (passOver). fn is given what was passed over, or nil, and has to end as its
+// Ended says. Nothing else that takes a directory passes anything over.
+//
+// With an interface, root on Linux also refuses, with ErrStateNotRoots, a directory
+// in which something the client keeps is not as that says, before the lock file is
+// made and before anything there is written. remedy is the sentence that says what to
+// do about a thing of another account's.
+func ExclusiveBeside(dir string, iface bool, remedy string, fn func(*Store, *PassedOver) (after func(letGo func()), err error)) error {
+	open := OpenFit
+	if iface {
+		open = func(dir string) (*os.File, error) { return openForRoot(dir, remedy) }
+	}
+	return exclusiveUntil(dir, open, true, fn)
+}
+
+// exclusiveUntil is both, with the directory opened by open, which says what is
+// refused of it: OpenFit, or what asks for more. beside says that a lock may be passed
+// over (take).
+func exclusiveUntil(dir string, open func(string) (*os.File, error), beside bool, fn func(*Store, *PassedOver) (after func(letGo func()), err error)) error {
 	// Before anything is made: a path that is not plain may lead somewhere
 	// other than where the store's files would go.
 	if err := plain(dir); err != nil {
@@ -300,7 +318,7 @@ func exclusiveUntil(dir string, open func(string) (*os.File, error), fn func(*St
 		d.Close()
 		return err
 	}
-	taken, err := take(d, unix.LOCK_EX)
+	taken, err := take(d, unix.LOCK_EX, beside)
 	if err != nil {
 		d.Close()
 		return which.holder(err)
@@ -319,7 +337,7 @@ func exclusiveUntil(dir string, open func(string) (*os.File, error), fn func(*St
 	}()
 	// The store is told what it holds, so that a lock asked of it (Lock)
 	// is the one it has and not a second try for the same file.
-	after, err = fn(&Store{Dir: dir, held: d, taken: taken})
+	after, err = fn(&Store{Dir: dir, held: d, taken: taken}, taken.over)
 	return err
 }
 
@@ -422,7 +440,7 @@ func occupy(dir string, flags int, fit func(*os.File) error) (taken *held, relea
 		d.Close()
 		return nil, nil, err
 	}
-	taken, err = take(d, unix.LOCK_EX)
+	taken, err = take(d, unix.LOCK_EX, false)
 	if err != nil {
 		d.Close()
 		return nil, nil, which.holder(err)
@@ -458,7 +476,7 @@ func Unoccupied(dir string) (bool, error) {
 		return false, err
 	}
 	defer d.Close()
-	switch taken, err := take(d, unix.LOCK_SH); {
+	switch taken, err := take(d, unix.LOCK_SH, false); {
 	case err == nil:
 		taken.release()
 		return true, nil

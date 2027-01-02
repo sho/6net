@@ -141,6 +141,7 @@ func TestLockedBySaysWhatIsKnownOfEach(t *testing.T) {
 		"3: FLOCK  ADVISORY  WRITE 22 " + place(file) + " 0 EOF",
 		"4: POSIX  ADVISORY  WRITE 24 " + place(file) + " 0 EOF",
 		"5: FLOCK  ADVISORY  READ 23 " + place(dir) + " 0 EOF",
+		"6: FLOCK  ADVISORY  READ 0 " + place(dir) + " 0 EOF",
 		"5: -> FLOCK  ADVISORY  WRITE 25 " + place(dir) + " 0 EOF",
 	}, "\n")+"\n"), 0o644))
 	want := []LockHolder{

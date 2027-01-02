@@ -734,12 +734,16 @@ func (t *taking) locksAnew(anew func() error) error {
 
 // back gives the directory back to the service user where it was that
 // account's, so that the next look is told whose it was and asks the same of
-// what is in it.
+// what is in it. The lock file says no more that it decides there (state.Unmark).
 func (t *taking) back() error {
 	back := t.g
 	back.uid, back.gid = t.g.d.uid, t.g.d.gid
 	if t.from {
-		if err := back.give(t.dir); err != nil {
+		err := state.Unmark(t.dir)
+		if err == nil {
+			err = back.give(t.dir)
+		}
+		if err != nil {
 			return &notGivenBack{err}
 		}
 	}
@@ -889,7 +893,9 @@ func (l leftThere) says() string {
 //
 // But for the lock file, which goes after it: stopped between the two the other
 // way about, this would leave one of the service user's in root's directory, and
-// no install takes that (take).
+// no install takes that (take). Before anything is given, that file says no more that
+// it decides who runs the device (state.Unmark), which it does in root's directory
+// alone.
 func (g giving) toTheUser(dir *os.File) error {
 	if err := g.l.usersNames(dir, g.d); err != nil {
 		return err
@@ -901,10 +907,13 @@ func (g giving) toTheUser(dir *os.File) error {
 	if lock != nil {
 		defer lock.Close()
 	}
-	if err := g.clients(dir, lock != nil); err != nil {
-		return g.partWay(err)
-	}
 	changes, err := g.changes(dir)
+	if err == nil && changes {
+		err = state.Unmark(dir)
+	}
+	if err == nil {
+		err = g.clients(dir, lock != nil)
+	}
 	if err == nil && changes {
 		err = g.give(dir)
 	}

@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -8,36 +9,30 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/sho/6net/client/internal/exitcodes"
 )
 
 // In a directory that is root's on Linux, and that nobody else may write in, the lock
 // file decides who runs the device. The directory's own lock is anybody's who has the
-// directory open, and is there for a 6net that knows no lock file. So root passes it
-// over where the system's lock table shows that what has it is no such 6net.
+// directory open, and is there for a 6net that knows no lock file. So root's daemon
+// passes it over where the system's lock table shows that what has it is no such 6net.
+//
+// The lock file has to say itself that it decides (mark). A lock file is made by
+// whoever first asks for the lock, so that one is there says nothing of what ran on the
+// directory as it was made.
 
 // PassedOver is the lock on a state directory itself, which another process had as
-// this program took the directory. This program has the lock file, and tries for the
+// this daemon took the directory. The daemon has the lock file, and tries for the
 // other lock until it has that too.
 type PassedOver struct {
 	// Holder is the process the system's lock table named.
 	Holder LockHolder
-	// Ended answers once: nil as this program has the directory's lock too, and a
-	// HeldDirError as a process has it that may be another 6net, and is not passed
-	// over. Nothing is tried after that.
+	// Ended answers once: nil as this daemon has the directory's lock too, and a
+	// HeldDirError as the daemon has to end. That is where a process has the lock that
+	// may be a 6net that knows no lock file, and where the directory's lock file is not
+	// the one this daemon has. Nothing is tried after that.
 	Ended <-chan error
 
 	stop, done chan struct{}
-}
-
-// PassedOver is what was passed over as the store's directory was taken, and nil where
-// nothing was.
-func (s *Store) PassedOver() *PassedOver {
-	if s.taken == nil {
-		return nil
-	}
-	return s.taken.over
 }
 
 // passes is how often the lock table is read before a holder is not known, and
@@ -61,10 +56,11 @@ const (
 	older
 )
 
-// decides says whether the lock file f, which this program has the lock on, decides
-// for the open directory d: by root on Linux, where the directory is root's and
-// nobody else may write in it, and the file is root's and nobody else may open it.
-func decides(d, f *os.File) bool {
+// rootsOwn says whether the open directory d and its lock file f, which this program
+// has the lock on, are ones in which the file can decide: this is root on Linux, the
+// directory is root's and nobody else may write in it, and the file is root's and
+// nobody else may open it.
+func rootsOwn(d, f *os.File) bool {
 	if !rootsStart() {
 		return false
 	}
@@ -76,14 +72,81 @@ func decides(d, f *os.File) bool {
 		whose(filepath.Join(d.Name(), lockFile), file.Uid) == 0 && file.Mode&0o077 == 0
 }
 
+// markOf is what the lock file f says where it decides. It names the file, by device
+// and inode, so that a copy of it says nothing of itself.
+func markOf(f *os.File) ([]byte, error) {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+		return nil, err
+	}
+	return fmt.Appendf(nil, "6net lock file 1 %d %d\n", st.Dev, st.Ino), nil
+}
+
+// marked says whether the lock file f says that it decides. All it holds has to be
+// the mark: less is one that was being written as its writer ended.
+func marked(f *os.File) bool {
+	is, err := markOf(f)
+	if err != nil {
+		return false
+	}
+	has := make([]byte, len(is)+1)
+	n, _ := f.ReadAt(has, 0)
+	return bytes.Equal(has[:n], is)
+}
+
+// mark has the lock file f, in a directory where it can decide (rootsOwn), say that it
+// does. It is for one that has both locks, exclusive. No 6net ran on the directory then,
+// and from then on one that knows no lock file is root's, since nobody else can write
+// there, and is known by that (processStands). One that only asks has f open to be read
+// alone (openLockFile), and writes nothing.
+//
+// One that cannot be written says nothing, and no daemon passes a lock over by it. That
+// is no reason to refuse one that has both.
+func mark(f *os.File) {
+	is, err := markOf(f)
+	if err != nil || marked(f) {
+		return
+	}
+	if _, err := f.WriteAt(is, 0); err == nil {
+		f.Truncate(int64(len(is)))
+	}
+}
+
+// Unmark has the lock file in the open state directory d say no more that it decides.
+// It is for whoever gives the directory to another account, before anything in it is
+// given: a 6net of that account's may run there, and the directory be root's again. The
+// directory is root's as it is called, so that nobody puts another file in the place of
+// the one that is looked at. What is not there, or is empty, or is not a file with this
+// one name says nothing of this directory as it is, and is left.
+func Unmark(d *os.File) error {
+	var st unix.Stat_t
+	err := fstatat(int(d.Fd()), lockFile, &st)
+	if err == unix.ENOENT || err == nil && (st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 || st.Size == 0) {
+		return nil
+	}
+	fd := -1
+	if err == nil {
+		fd, err = openat(int(d.Fd()), lockFile, unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK)
+	}
+	if err == nil {
+		err = unix.Ftruncate(fd, 0)
+		unix.Close(fd)
+	}
+	if err != nil {
+		return &os.PathError{Op: "emptying", Path: filepath.Join(d.Name(), lockFile), Err: err}
+	}
+	return nil
+}
+
 // passOver asks who has the lock on the open directory d, which was refused to this
-// program. It answers what is passed over, with the tries for that lock begun, or nil
-// with the lock taken after all, or the error to refuse the directory with.
+// daemon. f is the lock file, which the daemon has and which decides. It answers what
+// is passed over, with the tries for that lock begun, or nil with the lock taken after
+// all, or the error to refuse the directory with.
 //
 // Two looks in a row have to say it, and the lock is tried again in between: what is
 // passed over has it still, and one that lets go and takes it again is met in one of
 // the two.
-func passOver(d *os.File, how int) (*PassedOver, error) {
+func passOver(d, f *os.File) (*PassedOver, error) {
 	seen := false
 	var who LockHolder
 	for range passes {
@@ -92,52 +155,45 @@ func passOver(d *os.File, how int) (*PassedOver, error) {
 			who = h
 		}
 		if is == passable && seen {
-			if how == unix.LOCK_SH {
-				return nil, nil // Who only asks lets go at once.
-			}
 			p := &PassedOver{Holder: who}
-			p.tries(d)
+			p.tries(d, f)
 			return p, nil
 		}
 		seen = is == passable
-		if err := lock(d, how); !errors.Is(err, ErrBusy) {
+		if err := lock(d, unix.LOCK_EX); !errors.Is(err, ErrBusy) {
 			return nil, err
 		}
 	}
-	return nil, heldBy(d, who)
+	return nil, heldBy(d, who, notPassable)
 }
 
-// heldBy is a HeldDirError in a directory where the lock file decides. who is the
-// process the lock table names, and the zero one where it names none.
-func heldBy(d *os.File, who LockHolder) error {
-	e := &HeldDirError{Dir: d.Name(), PID: who.PID, UID: who.UID, Command: who.Command, decides: true}
-	if who.PID == 0 {
-		e.UID = -1
-	}
-	return exitcodes.Wrap(exitcodes.Temporary, e)
-}
-
-// tries tries for the lock on the open directory d until it has it, until a 6net that
-// knows no lock file has, or until end is called. A holder that cannot be told from
-// one is no reason to stop a program that runs: any account can come and go there.
-func (p *PassedOver) tries(d *os.File) {
+// tries tries for the lock on the open directory d until it has it, until the daemon
+// has to end, or until end is called. The daemon has to end where a 6net that knows no
+// lock file has the lock, and where the name of the lock file no longer leads to f: what
+// it leads to is another program's to take. A holder that cannot be told from an older
+// 6net is no reason to end a daemon that runs: any account can come and go there.
+func (p *PassedOver) tries(d, f *os.File) {
 	ended := make(chan error, 1)
 	p.Ended, p.stop, p.done = ended, make(chan struct{}), make(chan struct{})
 	every := passEvery
 	go func() {
 		defer close(p.done)
-		for wait := time.Duration(0); ; wait = every {
+		for {
 			select {
 			case <-p.stop:
 				return
-			case <-time.After(wait):
+			case <-time.After(every):
+			}
+			if !sameFileAt(d, f) {
+				ended <- heldBy(d, holderOf(d), replaced)
+				return
 			}
 			if lock(d, unix.LOCK_EX) == nil {
 				ended <- nil
 				return
 			}
 			if who, is := holderStands(d); is == older {
-				ended <- heldBy(d, who)
+				ended <- heldBy(d, who, notPassable)
 				return
 			}
 		}
@@ -154,7 +210,7 @@ func (p *PassedOver) end() {
 // no other program can have open. It is for root's install, with the directory
 // root's and the service stopped. The new file is locked before it has the name, and
 // the old one is let go after that: whoever has the old one open finds that the name
-// leads elsewhere, and opens it again (take).
+// leads elsewhere, and opens it again (take). So is it marked before it has the name.
 func (s *Store) LockAnew() error {
 	if s.taken == nil || s.taken.file == nil {
 		return errNotHeld
@@ -183,6 +239,9 @@ func (s *Store) LockAnew() error {
 		err = lock(f, unix.LOCK_EX)
 	}
 	if err == nil {
+		if rootsOwn(s.held, f) {
+			mark(f)
+		}
 		err = unix.Renameat(dir, name, dir, lockFile)
 	}
 	if err != nil {
@@ -192,5 +251,5 @@ func (s *Store) LockAnew() error {
 	}
 	s.taken.file.Close()
 	s.taken.file = f
-	return s.held.Sync()
+	return nil
 }

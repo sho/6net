@@ -670,13 +670,13 @@ func TestTheLockFileIsOpenedForWritingWhenTheLockIsExclusive(t *testing.T) {
 				t.Cleanup(func() { d.Close() })
 				return d
 			}
-			taken, err := take(fresh(), unix.LOCK_EX)
+			taken, err := take(fresh(), unix.LOCK_EX, false)
 			must(t, err)
 			if got := access(t, taken.file); got != unix.O_RDWR {
 				t.Errorf("for an exclusive lock the file is open with access %#o, want reading and writing, %#o", got, unix.O_RDWR)
 			}
 			taken.release()
-			taken, err = take(fresh(), unix.LOCK_SH)
+			taken, err = take(fresh(), unix.LOCK_SH, false)
 			must(t, err)
 			if got := access(t, taken.file); got != unix.O_RDONLY {
 				t.Errorf("for a shared lock the file is open with access %#o, want reading, %#o", got, unix.O_RDONLY)
@@ -695,7 +695,7 @@ func TestTheLockFileIsOpenedForWritingWhenTheLockIsExclusive(t *testing.T) {
 		d, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY, 0)
 		must(t, err)
 		defer d.Close()
-		taken, err := take(d, unix.LOCK_EX)
+		taken, err := take(d, unix.LOCK_EX, false)
 		must(t, err)
 		if got := access(t, taken.file); got != unix.O_RDONLY {
 			t.Errorf("the file is open with access %#o, want reading, %#o", got, unix.O_RDONLY)
@@ -744,7 +744,7 @@ func TestALockFileMayBeTheDirectoryOwnersRootsOrThisAccounts(t *testing.T) {
 	release()
 }
 
-// The file this makes: empty, owner-only whatever the mask, and the
+// The file this makes: owner-only whatever the mask, and the
 // directory owner's when root makes it in another account's directory.
 func TestTheLockFileIsMadeOwnerOnlyAndGivenToTheDirectorysOwner(t *testing.T) {
 	t.Run("the mode, under any mask", func(t *testing.T) {
@@ -756,8 +756,8 @@ func TestTheLockFileIsMadeOwnerOnlyAndGivenToTheDirectorysOwner(t *testing.T) {
 			must(t, err)
 			release()
 			info, err := os.Lstat(filepath.Join(dir, lockFile))
-			if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Size() != 0 {
-				t.Errorf("under the mask %04o the lock file is %v, %v, want an empty file with mode 0600", mask, info, err)
+			if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+				t.Errorf("under the mask %04o the lock file is %v, %v, want a file with mode 0600", mask, info, err)
 			}
 		}
 	})

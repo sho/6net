@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -64,8 +65,8 @@ func TestAnInstallForRootMakesTheLockFileAnew(t *testing.T) {
 			if is := fileAt(at); !looked || is == was {
 				t.Errorf("the lock file is %v, and was %v; want another", is, was)
 			}
-			emptyLockFile(t, m.opts.StateDir, "after the install")
-			must(t, state.ExclusiveForRoot(m.opts.StateDir, "", func(*state.Store) (func(func()), error) { return nil, nil }))
+			lockFileIs(t, true, m.opts.StateDir, "after the install")
+			must(t, state.ExclusiveBeside(m.opts.StateDir, true, "", func(*state.Store, *state.PassedOver) (func(func()), error) { return nil, nil }))
 		})
 	}
 }
@@ -159,4 +160,95 @@ func TestALockFileThatCannotBeMadeAnewIsARefusal(t *testing.T) {
 	if is := fileAt(was.path); is != was || whose(t, m.opts, was.path) != m.from {
 		t.Errorf("the lock file is %v, of uid %d, want the service user's that was there", is, whose(t, m.opts, was.path))
 	}
+}
+
+// The lock file in root's directory says no more that it decides before anything there is
+// given to the service user, by an install or by what makes the directories alone. One
+// in that account's own directory is not written to: it may have put another file there.
+func TestTheLockFileSaysNothingBeforeTheDirectoryIsGiven(t *testing.T) {
+	prepares := func(t *testing.T) (*changing, func() error) {
+		opts, _ := onLinux(t, false)
+		must(t, os.RemoveAll(opts.StateDir))
+		must(t, os.Mkdir(opts.StateDir, 0o700))
+		m := &changing{opts: opts}
+		return m, func() error { return PrepareDirectories(t.Context(), m.opts, &fakeRunner{}) }
+	}
+	installs := func(t *testing.T) (*changing, func() error) {
+		m := changesBack(t)
+		return m, func() error { return Install(t.Context(), m.opts, m.runner) }
+	}
+	for name, c := range map[string]struct {
+		how    func(*testing.T) (*changing, func() error)
+		theirs bool
+	}{
+		"an install":                            {how: installs},
+		"the directories alone":                 {how: prepares},
+		"an install, in the account's own":      {how: installs, theirs: true},
+		"the directories, in the account's own": {how: prepares, theirs: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, run := c.how(t)
+			at := filepath.Join(m.opts.StateDir, state.LockFile)
+			must(t, os.WriteFile(at, []byte("it decides"), 0o600))
+			if c.theirs {
+				belongs(serviceUID, m.opts.StateDir)
+			}
+			names := gives(t, &m.opts)
+			give := m.opts.look.give
+			m.opts.look.give = func(f *os.File, uid, gid int) error {
+				if f.Name() == m.opts.LogDir {
+					return give(f, uid, gid)
+				}
+				if has, err := os.ReadFile(at); err != nil || (len(has) != 0) != c.theirs {
+					t.Errorf("as %s is given the lock file holds %q, %v", f.Name(), has, err)
+				}
+				return give(f, uid, gid)
+			}
+			must(t, run())
+			if !c.theirs && len(*names) == 0 {
+				t.Error("nothing was given: the test set up something else")
+			}
+			lockFileIs(t, c.theirs, m.opts.StateDir, "after it")
+		})
+	}
+}
+
+// Where the lock file cannot be made to say nothing, the directory is not given: an
+// install for the service user gives nothing, and one for root does not give it back.
+func TestADirectoryWhoseLockFileStaysMarkedIsNotGiven(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes what a mode forbids")
+	}
+	t.Run("to the service user", func(t *testing.T) {
+		m := changesBack(t)
+		must(t, os.WriteFile(filepath.Join(m.opts.StateDir, state.LockFile), []byte("it decides"), 0o400))
+		names := gives(t, &m.opts)
+		err := Install(t.Context(), m.opts, m.runner)
+		if !errors.Is(err, os.ErrPermission) || slices.ContainsFunc(*names, func(name string) bool { return name != "../log" }) {
+			t.Errorf("Install = %v, and gave %q", err, *names)
+		}
+		m.asItWas(t)
+		if got := ranLast(m.runner); got != m.c.resume {
+			t.Errorf("the last command was %q", got)
+		}
+	})
+	t.Run("back to the service user", func(t *testing.T) {
+		m := changes(t)
+		m.runner.letGo()
+		held, release, err := state.OccupyNamed(m.opts.StateDir)
+		must(t, err)
+		defer release()
+		late := errors.New("later")
+		_, err = m.opts.withDefaults().take(t.Context(), m.runner, held.Directory(), func() error {
+			must(t, os.Remove(filepath.Join(m.opts.StateDir, state.LockFile)))
+			must(t, os.WriteFile(filepath.Join(m.opts.StateDir, state.LockFile), []byte("it decides"), 0o400))
+			return late
+		})
+		if !errors.Is(err, late) || !strings.Contains(err.Error(), "could not be given back") {
+			t.Errorf("take = %v", err)
+		}
+		if got := whose(t, m.opts, m.opts.StateDir); got != 0 {
+			t.Errorf("the state directory is uid %d's, want root's", got)
+		}
+	})
 }
