@@ -726,6 +726,23 @@ In the API, `hostname` in `GET …/networks/:id/map` follows the rule from this
 release's first answer, and the names in `GET …/nodes/:node_id/world` from that
 node's next render.
 
+### A gateway's certificate names what a gateway holds, at the deploy that first has that rule
+
+A gateway asks for its certificate by its overlay addresses. The certificate
+names those of them that a gateway holds, and where none is held the answer is
+422 `invalid_address` and there is no certificate.
+
+**Deploy the gateways first**, each with a release that asks again after that
+answer, and then this service. A gateway of an earlier release stops on it at a
+start, with exit code 75, and comes up when it is started again once its address
+is on record. A gateway that runs keeps the certificate it has, and asks again
+after five minutes. There is no migration.
+
+A node is a gateway here if it joined with the key of `bootstrap_gateway/1` or
+`gateway_move_key/1`, or if it is a machine of the platform's that has, or had,
+a gateway's listener in any network. One set up by hand in another way is given
+no certificate until its listener is declared.
+
 ### A machine's node is replaced when the new one joins, at the deploy that first has that rule
 
 [Replacing a machine's node](#replacing-a-machines-node) revokes the older

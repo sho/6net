@@ -40,6 +40,7 @@ defmodule SixnetWeb.Api.GatewayCertificateTest do
   alias Sixnet.Overlay.Prefix
   alias Sixnet.Overlay.RenderWorker
   alias Sixnet.Repo
+  alias Sixnet.Tenants
   alias SixnetWeb.OverlayRouter
 
   setup do
@@ -82,6 +83,12 @@ defmodule SixnetWeb.Api.GatewayCertificateTest do
     )
   end
 
+  # Another server's place in the network.
+  defp place!(ctx, network) do
+    node = machine_node!(ctx.credential, network)
+    Repo.get_by!(NodeGrant, organization_id: network, node_id: node)
+  end
+
   # The addresses the head gives the gateway's node.
   defp world(%Node{id: id}),
     do: as_head(:get, "/world/#{Repo.get!(Node, id).head_node_id}")["addresses"]
@@ -122,6 +129,17 @@ defmodule SixnetWeb.Api.GatewayCertificateTest do
         from(s in NodeService, where: s.organization_id == ^network and s.kind == :gateway),
         set: [status: status]
       )
+  end
+
+  # The row alone.
+  defp listener!(node, network, kind, status \\ :approved) do
+    Repo.insert!(%NodeService{
+      node_id: node,
+      organization_id: network,
+      kind: kind,
+      port: 7470,
+      status: status
+    })
   end
 
   defp named(addresses) do
@@ -256,6 +274,17 @@ defmodule SixnetWeb.Api.GatewayCertificateTest do
     attrs = %{name: "host", machine_id: machine.id, head_node_id: "hn-host"}
     {:ok, host} = Overlay.enroll_node(platform, attrs)
     {:ok, place} = Overlay.grant_address(platform, host, system_org_fixture())
+    listener!(host.id, Network.platform_id(), :vmrunner)
+    kept = address!(ctx.one, ctx.gateway.id)
+
+    assert named([grant_address_string(place), kept]) == [kept]
+  end
+
+  # `Sixnet.Overlay.Services.declare/3` refuses a tenant's node the kind. A row
+  # written past it makes no gateway of the node either.
+  test "leaves out a tenant's node that has a gateway's listener", ctx do
+    place = server(ctx.one, ctx.gateway)
+    listener!(place.node_id, ctx.one, :gateway, :removed)
     kept = address!(ctx.one, ctx.gateway.id)
 
     assert named([grant_address_string(place), kept]) == [kept]
@@ -461,14 +490,33 @@ defmodule SixnetWeb.Api.GatewayCertificateTest do
     lapsed = server(ctx.one, ctx.gateway)
     ended = server(ctx.two, ctx.gateway)
     closed = server(ctx.three, ctx.gateway)
+    [revoked, shared] = for _node <- 1..2, do: place!(ctx, ctx.one)
 
     addresses =
-      Enum.map([lapsed, ended, closed], &grant_address_string/1) ++
+      Enum.map([lapsed, ended, closed, revoked, shared], &grant_address_string/1) ++
         [never_issued(ctx.one) | world(ctx.gateway)]
 
     Repo.update_all(from(claim in NodeClaim, where: claim.node_id == ^lapsed.node_id),
       set: [expires_at: ~U[2020-01-01 00:00:00.000000Z]]
     )
+
+    # Revoked, and its place not ended; and lapsed in another tenant alone.
+    Repo.update_all(from(node in Node, where: node.id == ^revoked.node_id),
+      set: [status: :revoked]
+    )
+
+    claim = Repo.get_by!(NodeClaim, node_id: shared.node_id)
+    {:ok, other, _credential} = Tenants.create("another-tenant")
+
+    Repo.insert!(%NodeClaim{
+      id: UUIDv7.generate(),
+      node_id: shared.node_id,
+      tenant_id: other.id,
+      name: "shared",
+      machine_id: claim.machine_id,
+      claimed_at: claim.claimed_at,
+      expires_at: ~U[2020-01-01 00:00:00.000000Z]
+    })
 
     end_place!(ctx.two, ended.node_id)
     close!(ctx, ctx.three)
@@ -492,6 +540,7 @@ defmodule SixnetWeb.Api.GatewayCertificateTest do
                :claim_expired,
                :organization_closed,
                :organization_closed,
+               :unknown_peer,
                :unknown_peer,
                :unknown_peer
              ]
