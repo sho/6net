@@ -2,10 +2,13 @@ package sixnet
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/sho/6net/client/internal/serve"
 	"github.com/sho/6net/client/internal/state"
 )
 
@@ -42,6 +45,41 @@ func TestADaemonSaysThatItCannotTellWhoHasTheLock(t *testing.T) {
 	if err := taken(); err != nil {
 		t.Errorf("it was ended for %v", err)
 	}
+}
+
+// What ends the daemon for another 6net is the cause of its context, by a type of its own.
+func TestTheCauseSaysThatTheDaemonEndedForAnother(t *testing.T) {
+	ended := make(chan error, 1)
+	ctx, taken := Client{}.besideAnother(t.Context(), &state.PassedOver{Ended: ended})
+	held := &state.HeldDirError{Dir: "/var/lib/6net", PID: 9}
+	ended <- held
+	select {
+	case <-ctx.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the daemon was not ended")
+	}
+	if cause := new(serve.ForAnother); !errors.As(context.Cause(ctx), cause) || cause.Err != error(held) {
+		t.Errorf("the cause is %#v, want a serve.ForAnother with what was found", context.Cause(ctx))
+	}
+	if err := taken(); err != error(held) {
+		t.Errorf("it was ended for %v, want %v", err, held)
+	}
+}
+
+// Another 6net that is found as the daemon is stopped has the directory all the same.
+func TestWhatIsFoundBesideAStopCounts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ended := make(chan error, 1)
+		ctx, stop := context.WithCancel(t.Context())
+		_, taken := Client{}.besideAnother(ctx, &state.PassedOver{Ended: ended})
+		stop()
+		synctest.Wait() // The stop has been seen.
+		held := &state.HeldDirError{Dir: "/var/lib/6net", PID: 9}
+		ended <- held
+		if err := taken(); err != error(held) {
+			t.Errorf("it was ended for %v, want %v", err, held)
+		}
+	})
 }
 
 // tells gives the daemon what one of the channels it listens on says.

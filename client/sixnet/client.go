@@ -507,7 +507,7 @@ func (c Client) daemon(ctx context.Context, deps serve.Deps, said *bool) error {
 // its state directory says (state.PassedOver): another 6net may run there by then. over
 // is nil where nothing was. What could not be told of who has the lock is logged, and
 // ends nothing. taken is asked once the daemon has ended, and answers what it was ended
-// for then, which is state.ErrBusy.
+// for then, which is state.ErrBusy, or what was found beside a stop.
 func (c Client) besideAnother(ctx context.Context, over *state.PassedOver) (_ context.Context, taken func() error) {
 	if over == nil {
 		return ctx, func() error { return nil }
@@ -548,7 +548,17 @@ func (c Client) besideAnother(ctx context.Context, over *state.PassedOver) (_ co
 	}()
 	return ctx, func() error {
 		end(nil)
-		return <-ended
+		if err := <-ended; err != nil {
+			return err
+		}
+		// A stop may have come first, or at the same time. What was found before the
+		// daemon writes its last word still says whose the directory is.
+		select {
+		case err := <-over.Ended:
+			return err
+		default:
+			return nil
+		}
 	}
 }
 
