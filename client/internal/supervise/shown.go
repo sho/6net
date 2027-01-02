@@ -195,13 +195,18 @@ const unprintable = "[unprintable]"
 
 // show asks systemd about unit: Options.Show, or systemctl itself.
 func (o Options) show(unit string) (string, error) {
+	return o.ask(unit, shownProperties)
+}
+
+// ask asks systemd for properties of a unit: Options.Show, or systemctl itself.
+func (o Options) ask(unit string, properties []string) (string, error) {
 	if o.Show != nil {
-		return o.Show(unit, shownProperties)
+		return o.Show(unit, properties)
 	}
 	if err := o.onThisMachine(); err != nil {
 		return "", err
 	}
-	return systemctlShow(unit, shownProperties)
+	return systemctlShow(unit, properties)
 }
 
 // onThisMachine is an error for a root that is not the machine's own. The
@@ -542,7 +547,7 @@ func agrees(answer string, want loaded, typed func(property string) (string, err
 // install puts the unit. systemd looks in a dozen (unitLoadPath). A unit by
 // the same name in any of the others is one systemd runs and this program
 // did not write, so what directory it runs cannot be read, and `systemctl
-// disable --now` would stop it all the same. So a caller that found no unit
+// stop` would stop it all the same. So a caller that found no unit
 // installed asks this before it concludes that the machine has no service.
 //
 // The files are looked for, and then systemd is asked whether it knows the
@@ -626,7 +631,7 @@ func (o Options) leftover(unit, unitPath string) error {
 // stillRuns is nil when a service that has no unit file has no process
 // either, and nothing on its way to starting one. One that runs, from, is
 // an error that says how to stop it: nothing says which state directory it
-// runs on, and `systemctl disable --now` would stop it by its name whatever
+// runs on, and `systemctl stop` would stop it by its name whatever
 // that is.
 func (o Options) stillRuns(unit, from string) error {
 	active, pid, err := o.running(unit)
@@ -658,12 +663,7 @@ var runningProperties = []string{"ActiveState", "MainPID"}
 // running asks systemd whether the service has a daemon now: its
 // ActiveState and its MainPID.
 func (o Options) running(unit string) (active string, pid int, err error) {
-	var answer string
-	if o.Show != nil {
-		answer, err = o.Show(unit, runningProperties)
-	} else if err = o.onThisMachine(); err == nil {
-		answer, err = systemctlShow(unit, runningProperties)
-	}
+	answer, err := o.ask(unit, runningProperties)
 	if err != nil {
 		return "", 0, err
 	}

@@ -283,7 +283,9 @@ type Supervisor interface {
 // uninstalled says whether the service's unit was removed, and that is so
 // whenever it was, error or no error. An uninstall that removed the unit and
 // then failed, because the supervisor would not stop the daemon, is an
-// error that says what was done and what was not, with uninstalled true.
+// error that says what was done and what was not, with uninstalled true. So
+// is one that found another service's unit at the service's name
+// (supervise.OtherUnitError): nothing is withdrawn.
 //
 // One error is not a reason to stop: a ResolverError, which is the service
 // stopped and removed and the system's resolver configuration not restored
@@ -336,6 +338,15 @@ func Release(ctx context.Context, d *Departure, service Supervisor, out io.Write
 				return true, fmt.Errorf("The installed service's unit was removed, and %w.\n"+
 					"The daemon may still be running. This machine's identity was kept, and it is still on 6net.\n"+
 					"Stop the daemon, then run leave again: it withdraws the machine and deletes its key", err)
+			}
+			var other *supervise.OtherUnitError
+			var short *supervise.OtherUnitFailure
+			if errors.As(err, &other) || errors.As(err, &short) {
+				// Another service's, and not this one's, was at the service's
+				// name: nothing says that the daemon is gone.
+				return true, fmt.Errorf("%w.\n"+
+					"Nothing was withdrawn. This machine's identity was kept, with its key, and it is still on 6net.\n"+
+					"See that no daemon runs on the state directory: the machine cannot be withdrawn while one does", err)
 			}
 			return true, Unfinished(err)
 		}
@@ -440,7 +451,7 @@ func (s Service) uninstall(ctx context.Context, goos, root string, euid int, run
 	// a directory they found to be the service's is one this then removes,
 	// and nothing is stopped that could not be tied to the directory given:
 	// not a unit that does not read back, and not one systemd runs from
-	// somewhere `install` does not put it, which `disable --now` would stop
+	// somewhere `install` does not put it, which `systemctl stop` would stop
 	// by its name all the same.
 	p := s.Product.Resolve()
 	ours, err := s.supervises(goos, root)
@@ -461,6 +472,8 @@ func (s Service) uninstall(ctx context.Context, goos, root string, euid int, run
 	removing := s.unit(goos, root)
 	removing.Out = s.Output
 	if err := supervise.Uninstall(ctx, removing, runner); err != nil {
+		// Beside another unit (supervise.OtherUnitError) no cleanup is run either:
+		// that service was left as it was, and the resolver may be its own.
 		var unstopped *supervise.StopError
 		if iface && errors.As(err, &unstopped) {
 			// The cleanup below is for a daemon that is gone, and this one

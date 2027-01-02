@@ -313,7 +313,7 @@ func TestUninstallWithNoUnitStopsNothingAndSaysSo(t *testing.T) {
 		if err := Uninstall(context.Background(), o, runner); err != nil {
 			t.Fatalf("Uninstall = %v", err)
 		}
-		runner.wants(t, "systemctl disable --now 6net-connector", "systemctl daemon-reload", "systemctl reset-failed 6net-connector")
+		runner.wants(t, "systemctl stop 6net-connector", "systemctl disable 6net-connector", "systemctl daemon-reload", "systemctl reset-failed 6net-connector")
 		if strings.Contains(out.String(), "no service is installed") {
 			t.Errorf("it says no service was installed:\n%s", out.String())
 		}
