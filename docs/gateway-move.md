@@ -281,14 +281,15 @@ removed before, by somebody's act, and a placement does not put it back. The
 old node's listener is left, since removing it would leave the network with
 no gateway.
 
-**`gateway_move_end/2` ends with an error.** It says in how many networks the
-node's place had ended by then, which stays so, and why it stopped. Another
-placement in a network that held the lock for five seconds, and an error of the
-database's, are put right by running it again. It stops at the first network it
-is refused in, and the next run goes on from there.
+**`gateway_move_end/2` ends with an error.** It stops at the first network it
+is refused in or fails in. Where it stopped part way, it says in how many
+networks the node's place had ended by then, which stays so, and why it stopped.
+Otherwise nothing was changed. Run it again where another placement held a
+network's lock for five seconds, and after an error of the database's: it goes
+on from there. Where the same error comes back, put right what it names first.
 
-**`gateway_move_out_of/2` is stopped part way.** Each network is either moved or as it
-was. Run it again: it moves the ones that are left.
+**`gateway_move_out_of/2` is stopped part way.** Each network is either moved or
+as it was. Run it again: it moves the ones that are left.
 
 ## Going back
 

@@ -269,8 +269,9 @@ defmodule Sixnet.Overlay.GatewayMove do
     * `{:error, :no_gateway}`: the installation has no gateway. A listener that
       was removed can be put back, and a node that was revoked cannot.
     * `{:error, {:part_way, reason, ended}}`: it stopped for `reason`, any of
-      these or another, and `ended` are the places it had ended by then. A
-      `reason` the database raised is its exception, and is always told so.
+      these or another, and `ended` are the places it had ended by then. An
+      error the database raised at a place or in the revocation is told so
+      where no place had ended too, and `reason` is its exception.
 
   All of it is asked before the first place, under the locks of each place that
   is ended, and under `discard/1`'s for the revocation.
