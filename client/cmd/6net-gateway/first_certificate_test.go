@@ -26,8 +26,6 @@ import (
 	"github.com/sho/6net/client/internal/state"
 	"github.com/sho/6net/client/internal/tsnode"
 	"github.com/sho/6net/client/internal/tsnode/tsnodetest"
-	"tailscale.com/tsnet"
-	"tailscale.com/types/logger"
 )
 
 var (
@@ -372,14 +370,7 @@ func TestAGatewayStartsBeforeItsAddressIsKnown(t *testing.T) {
 			if c.then != nil {
 				c.then(t, head, change, stop)
 			} else {
-				device := &tsnet.Server{
-					Dir: t.TempDir(), Hostname: "device", ControlURL: head.URL,
-					AuthKey: "test", Logf: logger.Discard, UserLogf: logger.Discard,
-				}
-				defer device.Close()
-				if _, err := device.Up(ctx); err != nil {
-					t.Fatal(err)
-				}
+				device := head.Device(t, ctx)
 				doorsAt := func(addresses ...netip.Addr) map[string]func() (net.Conn, error) {
 					doors := map[string]func() (net.Conn, error){
 						"the lease port": func() (net.Conn, error) { return net.Dial("tcp", leases) },
@@ -388,7 +379,7 @@ func TestAGatewayStartsBeforeItsAddressIsKnown(t *testing.T) {
 						doors["the inbound door at "+address.String()] = func() (net.Conn, error) {
 							ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 							defer cancel()
-							return device.Dial(ctx, "tcp", netip.AddrPortFrom(address, gateway.Port).String())
+							return device(ctx, netip.AddrPortFrom(address, gateway.Port))
 						}
 					}
 					return doors
