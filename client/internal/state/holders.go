@@ -29,6 +29,9 @@ type LockHolder struct {
 	// nobody that only asks (Unoccupied). LockedBy and LocksOn answer it, and Holders
 	// does not.
 	Shared bool
+	// Waits says that it is named for waiting, and has the lock as soon as whoever holds
+	// it lets go. LocksOn answers it, and Holders and LockedBy leave such a process out.
+	Waits bool
 }
 
 // String is how a sentence names it.
@@ -54,11 +57,12 @@ func (h LockHolder) String() string {
 // Nobody is still no proof: see Holders for what the table leaves out.
 func LockedBy(dir string) ([]LockHolder, error) {
 	all, err := LocksOn(dir)
-	return slices.DeleteFunc(all, func(h LockHolder) bool { return h.PID == 0 }), err
+	return slices.DeleteFunc(all, func(h LockHolder) bool { return h.PID == 0 || h.Waits }), err
 }
 
-// LocksOn is LockedBy with the locks of which the table does not say who took them: they
-// are a holder that is process 0.
+// LocksOn is LockedBy with the locks of which the table does not say who took them, which
+// are a holder that is process 0, and with every process that waits for a lock there
+// (LockHolder.Waits), which is named for that apart from a lock it has.
 func LocksOn(dir string) ([]LockHolder, error) { return locksOn(dir) }
 
 // ErrNoLockTable is a system that keeps no table of locks, or one that cannot be read.

@@ -1341,14 +1341,16 @@ func TestAFailureBeforeTheStopStopsNothing(t *testing.T) {
 
 	t.Run("systemd cannot be asked", func(t *testing.T) {
 		opts, runner, node := replacing(t, "linux")
-		// It answered about the mask and the drop-ins, which are asked
-		// first, and not after.
+		// It answered about the mask, the drop-ins and what it has loaded,
+		// which are asked first, and not after.
 		opts.Show = func(unit string, properties []string) (string, error) {
 			switch strings.Join(properties, ",") {
 			case "LoadState,FragmentPath":
 				return "LoadState=loaded\nFragmentPath=/etc/systemd/system/" + unit + "\n", nil
 			case "DropInPaths":
 				return "DropInPaths=\n", nil
+			case strings.Join(loadedProperties, ","):
+				return "LoadState=loaded\nUser=6net\nNeedDaemonReload=no\n", nil
 			}
 			return "", errors.New("Failed to connect to bus")
 		}

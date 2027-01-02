@@ -116,6 +116,17 @@ func notAFile(path string, info fs.FileInfo) error {
 	return fmt.Errorf("%w: %s is %s. The service's file has to be a regular file at that path itself", ErrUnitNotAFile, terminal.Text(path), is)
 }
 
+// openNow opens the file at path to read it, with the flags how besides, and waits for
+// nobody: not for who would write to a pipe, and not for a program that has a lease on the
+// file (fcntl(2), F_SETLEASE), which the system asks to let go.
+func openNow(path string, how int) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY|how, 0)
+	if errors.Is(err, unix.EAGAIN) {
+		return nil, fmt.Errorf("another program has a lease on it, and has been asked to let go of it. Try again in a moment: %w", err)
+	}
+	return f, err
+}
+
 // readUnit reads the service's file. It follows no link at path, and where something
 // other than a regular file is there it is ErrUnitNotAFile, with nothing opened that
 // waits for another program.
@@ -134,7 +145,7 @@ func readUnitBy(path string, look func(string) (fs.FileInfo, error), how int) ([
 	if !info.Mode().IsRegular() {
 		return nil, notRead(path, info)
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY|how, 0)
+	f, err := openNow(path, how)
 	if errors.Is(err, unix.ELOOP) {
 		return nil, fmt.Errorf("%w: %s has become a link since it was looked at. Take away what is there", ErrUnitNotAFile, terminal.Text(path))
 	}

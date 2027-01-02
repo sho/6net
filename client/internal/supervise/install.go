@@ -779,7 +779,7 @@ func untrusted(p product.ProductConfig, err error) error {
 
 // hashOf is the SHA-256 of the file at path.
 func hashOf(path string) ([sha256.Size]byte, error) {
-	f, err := os.Open(path)
+	f, err := openNow(path, 0)
 	if err != nil {
 		return [sha256.Size]byte{}, err
 	}
@@ -1242,7 +1242,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 		return fmt.Errorf("supervise: not starting %s on %s: %w. The daemon does not start on a state directory that is named by a link. Nothing was stopped.%s",
 			opts.Label, opts.StateDir, state.ErrLinkedDir, wrote.stays(untouched))
 	}
-	activate, wedged, err := activateUnit(ctx, runner, p, opts.Label, changed, placed, opts.Out)
+	activate, wedged, err := activateUnit(ctx, runner, p, opts.Label, changed || d.behind(), placed, opts.Out)
 	if err != nil {
 		return err
 	}
@@ -1262,7 +1262,7 @@ func Install(ctx context.Context, opts Options, runner Runner) error {
 	if placed {
 		fmt.Fprintf(opts.Out, "restarted %s, so it runs the binary just placed rather than the one it was started from\n", opts.Label)
 	}
-	if changed {
+	if changed || d.behind() {
 		fmt.Fprintf(opts.Out, "restarted %s, so it runs as the unit just written says rather than as the one it was started under\n", opts.Label)
 	}
 	if wedged {
@@ -1532,6 +1532,9 @@ func (o Options) notLoadedMasked(unitPath string) error {
 // none, or is one systemd does not enable the unit with: no file, or a file
 // with a section heading that does not end. It is
 // refused before anything is written or stopped (dropInsLeaveCommand).
+//
+// So is any install by root for which a drop-in of the unit sets another User
+// than the daemon is to run as (dropInsLeaveUser).
 var ErrUnitDropIn = errors.New("a drop-in of the unit is in the way of the install")
 
 // dropInsLeaveCommand is nil unless a drop-in of the unit sets ExecStart, one
@@ -2166,9 +2169,19 @@ func (o Options) daemonHasIt(p platform, free bool) error {
 
 // anothersBeside is the refusal for a directory that is held while the service has a
 // daemon, main: nil unless every process the lock table names for it is known to be none
-// of the service's. It reads, and takes nothing. nothing is what it says was done.
+// of the service's, or another program waits for it (waiting). It reads, and takes nothing.
+// nothing is what it says was done.
 func (o Options) anothersBeside(unit string, main int, nothing string) error {
-	holders, fileAlone := o.onTheDirectory(unit, main)
+	var locks []state.LockHolder
+	if o.Holders == nil { // What stands in for the table does not tell one lock from another.
+		locks, _ = o.locksOn(o.StateDir)
+	}
+	if who := o.waiting(locks, unit, main); len(who) > 0 {
+		return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. The system's lock table names %s as waiting for its lock, and that is no process of the installed service: "+
+			"it has the directory as soon as the service lets go of it, and an install takes the directory once it has stopped the service. %s. Stop what waits for the directory, and run install again",
+			o.StateDir, state.ErrBusy, strings.Join(who, " and "), nothing))
+	}
+	holders, fileAlone := o.onTheDirectory(locks, unit, main)
 	if len(holders) == 0 {
 		holders = o.holders(o.StateDir)
 	}
@@ -2205,15 +2218,15 @@ func (o Options) anothersBeside(unit string, main int, nothing string) error {
 	return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. %s", o.StateDir, state.ErrBusy, said))
 }
 
-// onTheDirectory are the processes the system's lock table names for the lock on the
-// state directory itself, and not for its lock file alone. fileAlone says that a process
-// of the service, whose main process is main, has the file and not the directory.
-func (o Options) onTheDirectory(unit string, main int) (on []state.LockHolder, fileAlone bool) {
-	if o.Holders != nil {
-		return nil, false // What stands in for the table does not tell the two apart.
-	}
-	holders, _ := o.lockedBy(o.StateDir)
-	for _, h := range holders {
+// onTheDirectory are the processes that locks, which is what the system's lock table has,
+// names for the lock on the state directory itself, and not for its lock file alone.
+// fileAlone says that a process of the service, whose main process is main, has the file
+// and not the directory.
+func (o Options) onTheDirectory(locks []state.LockHolder, unit string, main int) (on []state.LockHolder, fileAlone bool) {
+	for _, h := range locks {
+		if h.PID == 0 || h.Waits {
+			continue
+		}
 		if h.Directory {
 			on = append(on, h)
 		} else if o.belongs(unit, main, h.PID) == theServices {
@@ -2226,9 +2239,22 @@ func (o Options) onTheDirectory(unit string, main int) (on []state.LockHolder, f
 // lockedBy is state.LockedBy, or what stands in for it.
 func (o Options) lockedBy(dir string) ([]state.LockHolder, error) {
 	if locked := o.looks().locked; locked != nil {
-		return locked(dir)
+		all, err := locked(dir)
+		return slices.DeleteFunc(slices.Clone(all), func(h state.LockHolder) bool { return h.Waits }), err
 	}
 	return state.LockedBy(dir)
+}
+
+// waiting are the processes that locks has as waiting for a lock on the state directory,
+// and that are known to be none of the service's, whose main process is main.
+// They have the directory as soon as the service lets go of it.
+func (o Options) waiting(locks []state.LockHolder, unit string, main int) (who []string) {
+	for _, h := range locks {
+		if h.Waits && h.PID != 0 && o.belongs(unit, main, h.PID) == notTheServices {
+			who = append(who, holderNamed(h).String())
+		}
+	}
+	return who
 }
 
 // holders are the processes the system's lock table names as holding the
@@ -2292,13 +2318,14 @@ func probe(ctx context.Context, runner Runner, argv []string) loadedState {
 	return loadedLive
 }
 
-// StopError is an Uninstall whose supervisor refused to stop the daemon. It is
-// returned after everything else Uninstall does has been done, so `uninstall`
-// can read it as the note it has always printed. `leave` reads it as a reason
-// not to forget an identity a daemon that may still be running holds.
+// StopError is an Uninstall whose supervisor refused to stop the daemon. Where the
+// error itself is a *StopError, it was returned after everything else Uninstall does had
+// been done, so `uninstall` can read it as the note it has always printed. Where the unit
+// could not be removed either, the error is that one, with this wrapped in it: that
+// errors.As finds a *StopError does not say that the file is gone.
 //
-// Where the unit could not be removed either, the error is that one, and this is in
-// it (errors.As).
+// `leave` reads either as a reason not to forget an identity a daemon that may still be
+// running holds.
 type StopError struct {
 	// Failures are the supervisor's own answers, one per command it refused.
 	Failures []error

@@ -19,7 +19,7 @@ import (
 func asRunning(o Options, running func() (string, error), process func(pid int) ([]string, error)) Options {
 	loaded := systemdtest.AsWritten(o.Root)
 	o.Show = func(unit string, properties []string) (string, error) {
-		if len(properties) == 2 && properties[0] == "ActiveState" {
+		if slices.Equal(properties, runningProperties) {
 			return running()
 		}
 		return loaded(unit, properties)
@@ -313,7 +313,7 @@ func TestAUnitSystemdStillHoldsAfterItsFileWasRemovedIsNoService(t *testing.T) {
 				t.Fatal(err)
 			}
 			o.Show = func(unit string, properties []string) (string, error) {
-				if len(properties) == 2 && properties[0] == "ActiveState" {
+				if slices.Equal(properties, runningProperties) {
 					return c.running()
 				}
 				return systemdtest.Answer{Unit: unit, LoadState: "loaded", FragmentPath: p.unitPath, Commands: [][]string{strings.Fields(argv)}}.Show(properties), nil
@@ -347,7 +347,7 @@ func TestAUnitSystemdStillHoldsAfterItsFileWasRemovedIsNoService(t *testing.T) {
 	o := Options{GOOS: "linux", Root: t.TempDir()}
 	startedBySystemd(t, o.Root)
 	o.Show = func(unit string, properties []string) (string, error) {
-		if len(properties) == 2 && properties[0] == "ActiveState" {
+		if slices.Equal(properties, runningProperties) {
 			return "MainPID=0\nActiveState=failed\n", nil
 		}
 		return systemdtest.Answer{Unit: unit, LoadState: "loaded", FragmentPath: "/etc/systemd/system/" + unit}.Show(properties), nil

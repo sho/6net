@@ -33,7 +33,7 @@ func locksIn(info []byte) (all []flockHeld) {
 	for _, line := range strings.Split(string(info), "\n") {
 		// lock:	1: FLOCK  ADVISORY  WRITE 1234 fd:01:5678 0 EOF
 		if has, ok := strings.CutPrefix(line, "lock:"); ok {
-			if lock, ok := flockLine(has); ok {
+			if lock, ok := flockLine(has); ok && !lock.waits {
 				all = append(all, lock)
 			}
 		}

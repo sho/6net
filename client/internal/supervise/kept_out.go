@@ -103,13 +103,9 @@ var startWait, startLast, startStep = 3 * time.Second, time.Second, 100 * time.M
 // lets the file go at once. The end is put off for one that has just come for the file,
 // by startLast at most. What could not be read is said on Out and is no error.
 func (o Options) keptOut(ctx context.Context, unit string) error {
-	locked := o.looks().locked
-	if locked == nil {
-		// What stands in for the system's answers (Show) has none to this.
-		if o.GOOS != "linux" || o.Show != nil || o.onThisMachine() != nil || !o.booted() {
-			return nil
-		}
-		locked = state.LockedBy
+	// What stands in for the system's answers (Show) has none to this.
+	if o.looks().locked == nil && (o.GOOS != "linux" || o.Show != nil || o.onThisMachine() != nil || !o.booted()) {
+		return nil
 	}
 	unknown := func(why error) error {
 		fmt.Fprintf(o.Out, "note: whether %s has its state directory could not be checked: %s\n", o.Label, terminal.Text(why.Error()))
@@ -120,7 +116,7 @@ func (o Options) keptOut(ctx context.Context, unit string) error {
 	var until time.Time
 	since := map[int]time.Time{} // since when each process was named at every look
 	for {
-		holders, err := locked(o.StateDir)
+		holders, err := o.lockedBy(o.StateDir)
 		if err != nil {
 			return unknown(err)
 		}

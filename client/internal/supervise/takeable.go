@@ -84,10 +84,14 @@ func (o Options) takeable(ctx context.Context) error {
 			fileAlone = true
 		}
 	}
-	var others, unsure []string
+	var others, wait, unsure []string
 	here := false
 	for _, h := range holders {
 		who := holderNamed(h).String()
+		if h.PID == 0 && h.Waits {
+			unsure = append(unsure, "the system's lock table has a program waiting for a lock on it, and does not say which")
+			continue
+		}
 		if h.PID == 0 {
 			unsure = append(unsure, "the system's lock table has a lock on it, and does not say whose")
 			continue
@@ -96,7 +100,17 @@ func (o Options) takeable(ctx context.Context) error {
 			others, here = append(others, who+" which is this one,"), true
 			continue
 		}
-		switch its, why := whose(h); {
+		its, why := whose(h)
+		if h.Waits {
+			switch its {
+			case notTheServices:
+				wait = append(wait, who)
+			case mayBeTheServices:
+				unsure = append(unsure, fmt.Sprintf("%s waits for a lock on it, and may be the installed service's: %v", who, why))
+			}
+			continue
+		}
+		switch {
 		case its == notTheServices, h.Ended && fileAlone:
 			others = append(others, who)
 		case its == mayBeTheServices:
@@ -111,6 +125,9 @@ func (o Options) takeable(ctx context.Context) error {
 			err = fmt.Errorf("%w: %w", err, state.ErrHeldHere)
 		}
 		return exitcodes.Wrap(exitcodes.Temporary, err)
+	case len(wait) > 0:
+		return exitcodes.Wrap(exitcodes.Temporary, fmt.Errorf("supervise: %s: %w. The system's lock table names %s as waiting for a lock on it, and has it as soon as the installed service lets go",
+			terminal.Text(dir), state.ErrBusy, strings.Join(wait, " and ")))
 	case len(unsure) > 0:
 		return unknown(strings.Join(unsure, ", and "))
 	}
@@ -153,6 +170,10 @@ func (o Options) ofTheService() func(state.LockHolder) (belonging, error) {
 			// the directory taken.
 			return o.ofService(unit, h)
 		}
-		return o.belongs(unit, main, h.PID), errors.New("what it was started by, or its control group, cannot be read")
+		its := o.belongs(unit, main, h.PID)
+		if its == theServices && o.left(unit, main, h.PID) {
+			return mayBeTheServices, errors.New("the service's daemon started it, and it has left the service's control group, so stopping the service need not end it")
+		}
+		return its, errors.New("what it was started by, or its control group, cannot be read")
 	}
 }

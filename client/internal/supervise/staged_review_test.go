@@ -270,7 +270,7 @@ func masked(fragment string) func(string, []string) (string, error) {
 		switch strings.Join(properties, ",") {
 		case "LoadState,FragmentPath":
 			return "LoadState=masked\nFragmentPath=" + fragment + "\n", nil
-		case "ActiveState,MainPID":
+		case strings.Join(runningProperties, ","):
 			return "ActiveState=active\nMainPID=4242\n", nil
 		}
 		return "", errors.New("the test's systemd was asked something else: " + strings.Join(properties, ","))

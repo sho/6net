@@ -43,7 +43,7 @@ func PrepareDirectories(ctx context.Context, opts Options, runner Runner) error 
 	}
 	// The directory goes from one account to another with no daemon running on
 	// it, which is an install's to see to.
-	c, err := opts.change(ctx, p, "")
+	c, err := opts.change(ctx, p, "", "")
 	if err != nil {
 		return err
 	}

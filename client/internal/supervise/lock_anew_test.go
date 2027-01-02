@@ -181,7 +181,12 @@ func TestTheLockFileSaysNothingBeforeTheDirectoryIsGiven(t *testing.T) {
 		how    func(*testing.T) (*changing, func() error)
 		theirs bool
 	}{
-		"an install":                            {how: installs},
+		"an install": {how: installs},
+		"an install that may be unenrolled": {how: func(t *testing.T) (*changing, func() error) {
+			m, run := installs(t)
+			unenrolled(t, &m.opts)
+			return m, run
+		}},
 		"the directories alone":                 {how: prepares},
 		"an install, in the account's own":      {how: installs, theirs: true},
 		"the directories, in the account's own": {how: prepares, theirs: true},

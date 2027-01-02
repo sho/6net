@@ -25,7 +25,10 @@ type decision struct {
 	text             string
 	previous         []byte
 	hadUnit, changed bool
-	goes             change
+	// notLoaded and otherwise say that what systemd has loaded, and the daemon that runs,
+	// are of another unit than the one that is installed (daemonBehind).
+	notLoaded, otherwise bool
+	goes                 change
 	// staged is nil until settles has found something to stage.
 	staged *staging
 }
@@ -40,7 +43,7 @@ func (d *decision) way(placed bool) InstallWay {
 	switch {
 	case d.stops():
 		return InstallStops
-	case d.changed || placed:
+	case d.changed || d.behind() || placed:
 		return InstallRestarts
 	}
 	return InstallLeaves
@@ -148,15 +151,28 @@ func (o Options) looksFirst(ctx context.Context) (*decision, error) {
 	}
 	hadUnit := err == nil
 	changed := hadUnit && string(previous) != text
-	goes, err := o.change(ctx, p, string(previous))
+	now, err := o.loadedUnit(ctx, filepath.Base(p.unitPath), hadUnit)
+	if err != nil {
+		return nil, fmt.Errorf("%w. Nothing was written, and nothing was stopped", err)
+	}
+	goes, err := o.change(ctx, p, string(previous), now.user)
 	if o.Euid() != 0 {
 		// Only root gives anything. Anyone else's install is a test.
 		goes.gives, goes.unit = false, false
 	} else if err != nil {
 		return nil, fmt.Errorf("%w. Nothing was written, and nothing was stopped", err)
 	}
+	if o.GOOS == "linux" && o.Euid() == 0 {
+		if err := o.dropInsLeaveUser(ctx, filepath.Base(p.unitPath), goes.to, now); err != nil {
+			return nil, err
+		}
+	}
 	o.rewrites = goes.gives && o.Interface
-	return &decision{opts: o, p: p, unit: unit, text: text, previous: previous, hadUnit: hadUnit, changed: changed, goes: goes}, nil
+	d := &decision{opts: o, p: p, unit: unit, text: text, previous: previous, hadUnit: hadUnit, changed: changed, goes: goes}
+	if err := d.daemonBehind(ctx, now); err != nil {
+		return nil, err
+	}
+	return d, nil
 }
 
 // interfaceMode refuses what no daemon in interface mode can do: run only behind the

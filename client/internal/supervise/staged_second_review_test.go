@@ -244,8 +244,9 @@ func TestADirectoryHeldUnderAServiceThatCannotBeAskedAboutIsBusy(t *testing.T) {
 		counted, asked := 0, 0
 		answers := saysRunning("active", "4242", &counted)
 		opts.Show = func(unit string, properties []string) (string, error) {
-			if strings.Join(properties, ",") == "ActiveState,MainPID" {
-				if asked++; asked > 1 {
+			if slices.Equal(properties, runningProperties) {
+				// What runs is asked about twice before this question.
+				if asked++; asked > 2 {
 					return "", errors.New("Failed to connect to bus")
 				}
 			}
@@ -537,8 +538,10 @@ func TestAUnitThatDoesNotReadBackUnderAServiceThatCannotBeAskedAboutIsRefused(t 
 			case "LoadState,FragmentPath":
 				return "LoadState=loaded\nFragmentPath=/etc/systemd/system/" + unit + "\n", nil
 			case "DropInPaths":
-				// It answers the two questions put before the unit is read.
+				// It answers the three questions put before the unit is read.
 				return "DropInPaths=\n", nil
+			case strings.Join(loadedProperties, ","):
+				return "LoadState=loaded\nUser=6net\nNeedDaemonReload=no\n", nil
 			}
 			return "", errors.New("Failed to connect to bus")
 		}

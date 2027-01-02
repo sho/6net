@@ -83,6 +83,16 @@ func (o Options) belongs(unit string, main, pid int) belonging {
 	return notTheServices
 }
 
+// left says whether pid, a process of the service whose main process is main (belongs),
+// is known to be in another control group than the service's. systemd ends what is in the
+// service's when it stops the service, and nothing else.
+func (o Options) left(unit string, main, pid int) bool {
+	_, group, err := o.kin(pid)
+	_, mainGroup, mainErr := o.kin(main)
+	service := unitGroup(mainGroup, unit)
+	return err == nil && mainErr == nil && service != "" && group != service && !strings.HasPrefix(group, service+"/")
+}
+
 // unitGroup is the unit's control group, found in the group its main
 // process is in: that path up to the element that is the unit's name, or ""
 // when the path has no such element. A service that delegates has its

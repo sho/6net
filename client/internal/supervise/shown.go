@@ -657,11 +657,17 @@ func (o Options) booted() bool {
 }
 
 // runningProperties is the second thing systemd is asked about a unit: what
-// state the service is in, and which process is its daemon, 0 for none.
-var runningProperties = []string{"ActiveState", "MainPID"}
+// state the service is in, which process is its daemon, 0 for none, and which
+// job it has for the unit that is not done. It names no Job where there is none.
+var runningProperties = []string{"ActiveState", "MainPID", "Job"}
 
-// running asks systemd whether the service has a daemon now: its
-// ActiveState and its MainPID.
+// queued is running's word for a service that is inactive, or has failed, and that
+// systemd has a job for: one that is being restarted, or is started once what it waits
+// for is there. It is on its way to a daemon.
+const queued = "queued"
+
+// running asks systemd whether the service has a daemon now: its ActiveState, or queued,
+// and its MainPID.
 func (o Options) running(unit string) (active string, pid int, err error) {
 	answer, err := o.ask(unit, runningProperties)
 	if err != nil {
@@ -675,7 +681,7 @@ func (o Options) running(unit string) (active string, pid int, err error) {
 		}
 		values[name] = append(values[name], value)
 	}
-	for _, name := range runningProperties {
+	for _, name := range runningProperties[:2] {
 		if len(values[name]) != 1 {
 			return "", 0, fmt.Errorf("systemd's answer has %s %d times, and it is asked for once", name, len(values[name]))
 		}
@@ -684,7 +690,11 @@ func (o Options) running(unit string) (active string, pid int, err error) {
 	if err != nil || pid < 0 {
 		return "", 0, fmt.Errorf("systemd's answer has a MainPID that is no process: %q", values["MainPID"][0])
 	}
-	return values["ActiveState"][0], pid, nil
+	active = values["ActiveState"][0]
+	if job := strings.Join(values["Job"], " "); (active == "inactive" || active == "failed") && job != "" && job != "0" {
+		active = queued
+	}
+	return active, pid, nil
 }
 
 // programWait is how long a process of the service that does not run the

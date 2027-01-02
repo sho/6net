@@ -56,6 +56,9 @@ func AsWritten(root string) func(unit string, properties []string) (string, erro
 			if value, ok := strings.CutPrefix(line, "ExecStart="); ok {
 				answer.Commands = append(answer.Commands, words(value))
 			}
+			if value, ok := strings.CutPrefix(line, "User="); ok {
+				answer.User = value
+			}
 			if value, ok := strings.CutPrefix(line, "PrivateTmp="); ok {
 				switch strings.ToLower(value) {
 				case "1", "yes", "y", "true", "t", "on":
@@ -123,6 +126,8 @@ type Answer struct {
 	DropInPaths []string
 	// PrivateTmp is whether the service is given a /tmp of its own.
 	PrivateTmp bool
+	// User is the account the unit names, and "" for none.
+	User string
 	// ActiveState is the state the service is in, "inactive" when empty, and
 	// MainPID its daemon's process, 0 for none.
 	ActiveState string
@@ -145,6 +150,7 @@ func (a Answer) Show(properties []string) string {
 	for _, name := range []string{"RootDirectory", "RootImage", "ExtensionDirectories", "ExtensionImages", "MountImages", "LogNamespace"} {
 		put(name, "")
 	}
+	put("User", a.User)
 	put("DynamicUser", "no")
 	put("PAMName", "")
 	put("InaccessiblePaths", "")
