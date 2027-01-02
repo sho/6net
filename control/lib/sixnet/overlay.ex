@@ -289,6 +289,7 @@ defmodule Sixnet.Overlay do
   alias Sixnet.Overlay.EnrollmentFlow
   alias Sixnet.Overlay.Enrollments
   alias Sixnet.Overlay.FirstClient
+  alias Sixnet.Overlay.GatewayBootstrap
   alias Sixnet.Overlay.Grants
   alias Sixnet.Overlay.Ingress
   alias Sixnet.Overlay.Health
@@ -2837,17 +2838,20 @@ defmodule Sixnet.Overlay do
   @doc """
   A TLS certificate for the gateway: its addresses, and the platform's name.
 
-  The one door for `POST /internal/gateway/cert`. `addresses` are the
-  gateway's own overlay addresses, and this is where they are checked: each has
-  to be an address **this scheme could have issued** (`Sixnet.Overlay.Prefix`
-  locates it), so a caller holding the internal bearer cannot have a
-  certificate minted for an address outside the overlay. A node dials its
-  gateway at an address and verifies that address against this root. The
-  hostname is not the caller's to choose at all: it is `platform_hostname`.
+  The one door for `POST /internal/gateway/cert`. It names those of
+  `addresses` that a gateway node holds, in the order asked, and leaves the
+  rest out. An address is held while the config channel would admit its node
+  there (`Sixnet.Overlay.Ingress.admissible/1`), and a gateway node is one of
+  `Sixnet.Overlay.GatewayBootstrap.gateways/1`. The request does not say which
+  node asks, so the addresses may be of more than one.
 
-  `{:error, :invalid_address}` for an address that is not a well-formed overlay
-  address, and `{:error, :no_addresses}` for none at all: a certificate with no
-  address SANs is one the gateway asked for by mistake.
+  A node dials its gateway at an address and verifies that address against this
+  root, so what is named here is who may answer there. The hostname is not the
+  caller's to choose either: it is `platform_hostname`.
+
+  `{:error, :invalid_address}` where any is not a well-formed overlay address,
+  and where none is held. `{:error, :no_addresses}` for none at all: a
+  certificate with no address SANs is one the gateway asked for by mistake.
 
   Ungated in the `Sixnet.Access` sense and deliberately so, like
   `head_register/1`: the caller is a container holding a shared secret, not a
@@ -2858,26 +2862,18 @@ defmodule Sixnet.Overlay do
   def issue_gateway_cert([]), do: {:error, :no_addresses}
 
   def issue_gateway_cert(addresses) when is_list(addresses) do
-    if Enum.all?(addresses, &overlay_address?/1) do
-      CA.issue_gateway_cert(hostname: platform_hostname(), addresses: addresses)
+    with {:ok, peers} <- Ingress.admissible(addresses),
+         [_ | _] = held <- held_by_a_gateway(peers) do
+      CA.issue_gateway_cert(hostname: platform_hostname(), addresses: held)
     else
-      {:error, :invalid_address}
+      _none_or_invalid -> {:error, :invalid_address}
     end
   end
 
-  # An address this scheme could have issued: well-formed, inside the overlay's
-  # own ULA, locatable by `Prefix`.
-  defp overlay_address?(address) when is_binary(address) do
-    with {:ok, tuple} <- address |> String.to_charlist() |> :inet.parse_ipv6strict_address(),
-         {:ok, _prefix, _host_index} <-
-           Prefix.locate(%Postgrex.INET{address: tuple, netmask: 128}) do
-      true
-    else
-      _not_an_overlay_address -> false
-    end
+  defp held_by_a_gateway(peers) do
+    gateways = peers |> Enum.map(& &1.node) |> GatewayBootstrap.gateways()
+    for %{address: address, node: %{id: id}} <- peers, id in gateways, do: address
   end
-
-  defp overlay_address?(_address), do: false
 
   defp platform_hostname do
     :sixnet

@@ -20,6 +20,7 @@ defmodule SixnetWeb.GatewayMoveTest do
   import Ecto.Query
   import ExUnit.CaptureIO
   import ExUnit.CaptureLog
+  import Sixnet.CertificateAssertions, only: [named_addresses: 1]
   import SixnetWeb.ApiHelpers
 
   alias Sixnet.Actor
@@ -35,6 +36,7 @@ defmodule SixnetWeb.GatewayMoveTest do
   alias Sixnet.Overlay.NodeEvent
   alias Sixnet.Overlay.NodeGrant
   alias Sixnet.Overlay.NodeGrantEvent
+  alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Overlay.NodeServiceEvent
   alias Sixnet.Overlay.Platform
@@ -436,6 +438,57 @@ defmodule SixnetWeb.GatewayMoveTest do
       assert out_of(one) =~ "0 listeners removed"
       assert ledgers() == before
     end
+  end
+
+  # Both gateways run through a move, and each asks for a certificate of its own,
+  # for the addresses in its own map.
+  test "each node of a move is given a certificate for the addresses in its map, until it is " <>
+         "revoked",
+       %{path: path, old: old, one: one, two: two} do
+    everywhere = [Network.platform_id(), one, two]
+    of_old = Enum.map(everywhere, &address!(&1, old))
+    assert mapped(old) == Enum.sort(of_old)
+
+    # Joined, and not yet named the gateway anywhere.
+    new = joined!(path)
+    of_new = [address!(Network.platform_id(), new)]
+    assert mapped(new) == of_new
+    assert mapped(old) == Enum.sort(of_old)
+    assert certified(of_new ++ of_old) == of_new ++ of_old
+
+    begin()
+    out_of(one)
+    run_jobs()
+
+    of_new = Enum.map([Network.platform_id(), one], &address!(&1, new))
+    assert mapped(new) == Enum.sort(of_new)
+    assert mapped(old) == Enum.sort(of_old)
+    assert certified(of_new ++ of_old) == of_new ++ of_old
+
+    out_of(:all)
+    run_jobs()
+
+    of_new = Enum.map(everywhere, &address!(&1, new))
+    assert mapped(new) == Enum.sort(of_new)
+    assert mapped(old) == Enum.sort(of_old)
+    assert certified(of_new ++ of_old) == of_new ++ of_old
+
+    {:ok, _revoked} = Nodes.revoke(Actor.system(:test), Repo.get!(Node, old), "the move is over")
+    run_jobs()
+    assert {:error, :removed} = Overlay.head_world(Repo.get!(Node, old).head_node_id)
+    assert mapped(new) == Enum.sort(of_new)
+    assert certified(of_new ++ of_old) == of_new
+  end
+
+  # The addresses in a node's map, as the head is given them.
+  defp mapped(node) do
+    {:ok, world} = Overlay.head_world(Repo.get!(Node, node).head_node_id)
+    Enum.sort(world.rendered["addresses"])
+  end
+
+  defp certified(addresses) do
+    assert {200, %{"certificate_pem" => pem}} = gateway_certificate(addresses)
+    named_addresses(pem)
   end
 
   describe "a second move" do

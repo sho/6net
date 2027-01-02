@@ -27,6 +27,7 @@ defmodule Sixnet.Overlay.GatewayBootstrap do
   alias Sixnet.Overlay.Network
   alias Sixnet.Overlay.Node
   alias Sixnet.Overlay.NodeClaim
+  alias Sixnet.Overlay.NodeClaims
   alias Sixnet.Overlay.Nodes
   alias Sixnet.Overlay.NodeService
   alias Sixnet.Repo
@@ -185,6 +186,41 @@ defmodule Sixnet.Overlay.GatewayBootstrap do
       %Subject{id: machine_id} ->
         Enum.any?(Nodes.active_for_machine(machine_id), &(&1.id == node_id))
     end
+  end
+
+  @doc """
+  Those of these nodes that are a gateway, by id: a machine of the platform's
+  that has been declared a network's gateway, in any network and whether or not
+  the listener still stands, or that joined as the gateway's machine.
+
+  So both nodes of a move are, from the new one's joining until the old one is
+  revoked, and the host of a runner is not.
+  """
+  @spec gateways([Node.t()]) :: MapSet.t(Ecto.UUID.t())
+  def gateways(nodes) do
+    nodes = Map.new(nodes, &{&1.id, &1})
+
+    platforms =
+      Repo.all(
+        from(claim in NodeClaims.of_platform_machines(),
+          where: claim.node_id in ^Map.keys(nodes),
+          distinct: true,
+          select: claim.node_id
+        )
+      )
+
+    declared =
+      Repo.all(
+        from(service in NodeService,
+          where: service.node_id in ^platforms and service.kind == :gateway,
+          distinct: true,
+          select: service.node_id
+        )
+      )
+
+    joined = Enum.filter(platforms -- declared, &joined?(Map.fetch!(nodes, &1)))
+
+    MapSet.new(declared ++ joined)
   end
 
   # Ends the keys minted for the machine that nobody has joined with.

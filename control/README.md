@@ -726,6 +726,23 @@ In the API, `hostname` in `GET …/networks/:id/map` follows the rule from this
 release's first answer, and the names in `GET …/nodes/:node_id/world` from that
 node's next render.
 
+### A gateway's certificate names what a gateway holds, at the deploy that first has that rule
+
+A gateway asks for its certificate by its overlay addresses. The certificate
+names those of them that a gateway holds, and where none is held the answer is
+422 `invalid_address` and there is no certificate.
+
+**Deploy the gateways first, and then this service.** Every gateway runs a
+release that asks again after that answer, which is a client release after
+`client/v0.3.3`, before this service is deployed. One that does not may not come
+up at a start until its address is on record. A gateway that runs keeps the
+certificate it has, and asks again after five minutes. There is no migration.
+
+A node is a gateway here if it joined with the key of `bootstrap_gateway/1` or
+`gateway_move_key/1`, or if it is a machine of the platform's that has, or had,
+a gateway's listener in any network. One set up by hand in another way is given
+no certificate until its listener is declared.
+
 ### A machine's node is replaced when the new one joins, at the deploy that first has that rule
 
 [Replacing a machine's node](#replacing-a-machines-node) revokes the older
@@ -782,11 +799,14 @@ release's rules, and the node's stored World is the later release's.
 
     bin/sixnet eval 'Sixnet.Release.restored()'
 
-It must be run before the service starts, when the restore and any migration
-are done: a configuration that is stored before it is run is not covered by it.
-Configuration numbers then continue past any given out before. It stores one
-number, the seconds since the start of 2026 by the database server's clock, and
-prints it. Every config stored from then on is numbered past it. The number is
+Run `ANALYZE` in the restored database first, since a restored one may have no
+statistics to plan a query by.
+
+The command must be run before the service starts, when the restore and any
+migration are done: a configuration that is stored before it is run is not
+covered by it. Configuration numbers then continue past any given out before. It
+stores one number, the seconds since the start of 2026 by the database server's
+clock, and prints it. Every config stored from then on is numbered past it. The number is
 only ever raised, so running it twice does no harm.
 
 It fails, with nothing changed, where the clock gives less than the number that

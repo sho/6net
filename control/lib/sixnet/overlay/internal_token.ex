@@ -36,7 +36,7 @@ defmodule Sixnet.Overlay.InternalToken do
   minute fetches a certificate: a *new* ninety-day leaf with a *new* key,
   signed by the only trust anchor the fleet has. It does not hand over the key
   the gateway is using and it does not touch the root — but the leaf it does
-  hand over is a mothership TLS identity at the addresses it names, and every
+  hand over is a mothership TLS identity at addresses a gateway holds, and every
   node verifies the gateway against exactly that root and the address it dials.
   Whoever holds it can be the gateway, to any node, for ninety days.
 

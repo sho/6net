@@ -136,8 +136,22 @@ defmodule Sixnet.Overlay.ClaimExpiry do
   call a device makes, so that it refuses by the clock the render is made by.
   """
   @spec lapsed_place?(Ecto.UUID.t(), Network.t()) :: boolean()
-  def lapsed_place?(node_id, %Network{tenant_id: tenant_id}),
-    do: MapSet.member?(lapsed_claims([node_id], :database), {node_id, tenant_id})
+  def lapsed_place?(node_id, %Network{tenant_id: tenant_id} = network),
+    do: MapSet.member?(lapsed([{node_id, network}]), {node_id, tenant_id})
+
+  @doc """
+  Those of these places, each a node's id and the network it is in, that
+  `lapsed_place?/2` says have lapsed, as `{node_id, tenant_id}`.
+  """
+  @spec lapsed([{Ecto.UUID.t(), Network.t()}]) :: MapSet.t({Ecto.UUID.t(), Ecto.UUID.t() | nil})
+  def lapsed(places) do
+    asked =
+      MapSet.new(places, fn {node_id, %Network{tenant_id: tenant_id}} -> {node_id, tenant_id} end)
+
+    node_ids = places |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+
+    node_ids |> lapsed_claims(:database) |> MapSet.intersection(asked)
+  end
 
   # `{node_id, tenant_id}` for each lapsed claim on these nodes.
   defp lapsed_claims(node_ids, now) do

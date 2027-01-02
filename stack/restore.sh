@@ -80,8 +80,8 @@ up_again() {
   done
 }
 
-# restores PART SET: a new database is made from that backup, and the service
-# is given its address. The one it had is left as it is.
+# restores PART SET: a new database is made from that backup and analyzed, and
+# the service is given its address. The one it had is left as it is.
 restores() {
   local file env=$RUN/secrets/$1.env name=restored_$1_$2
   file=$(url_file "$1")
@@ -92,6 +92,8 @@ restores() {
   pg "$file" pg_restore --no-owner --no-acl --exit-on-error --dbname "$name" \
     "$RUN/backup/$2/$1.dump" > "$RUN/log/restore.log" 2>&1 ||
     fail "the $1 database was not restored: $(tail -n 2 "$RUN/log/restore.log" | cut -c1-260)"
+  pg "$file" psql -XqAt -v ON_ERROR_STOP=1 -c ANALYZE > "$RUN/log/restore.log" 2>&1 ||
+    fail "the restored $1 database was not analyzed: $(tail -n 2 "$RUN/log/restore.log" | cut -c1-260)"
   awk -v file="$file" '/^DATABASE_URL=/ { getline url < file; printf "DATABASE_URL=\047%s\047\n", url; next } 1' \
     "$env" > "$env.new"
   mv "$env.new" "$env"
