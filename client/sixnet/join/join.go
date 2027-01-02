@@ -112,7 +112,9 @@ type Options struct {
 	// overlay ingress filter has to say in interface mode on Linux, which
 	// then goes to the process's standard logger.
 	Log func(format string, args ...any)
-	// LibraryLog receives verbose overlay library logs. Nil is quiet.
+	// LibraryLog receives verbose overlay library logs. Nil is quiet. The library calls it
+	// on goroutines of its own, where a panic of it ends the process, as one of Log does on
+	// those that this package starts.
 	LibraryLog func(format string, args ...any)
 }
 
@@ -184,20 +186,22 @@ func Run(ctx context.Context, opts Options) error {
 
 	store := &state.Store{Dir: env.StateDir}
 	env = enroll.WithLastMode(env, store)
+	// A panic in the join gives neither a node nor an error, and may leave an engine
+	// that is closing.
+	free := release
+	release = func() { enroll.AfterClosing(env.StateDir, free) }
 	node, addresses, err := joinOverlay(ctx, env, opts.LibraryLog, opts.Log)
 	if err != nil {
 		if errors.Is(err, tsnode.ErrNodeRevoked) {
 			enroll.MarkRevoked(store, say)
 		}
 		// The engine of a join that failed may still be closing too.
-		free := release
 		release = func() { tsnode.AfterFailed(err, free) }
 		return err
 	}
 	node.SayClosed(say)
 	// The engine may still be closing when Close returns, and the directory is
 	// its own until it is down.
-	free := release
 	release = func() { node.AfterClose(free) }
 	defer node.Close()
 	say("joined as %s with %d address(es)", env.Hostname, len(addresses))

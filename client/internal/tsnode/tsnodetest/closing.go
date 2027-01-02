@@ -2,6 +2,7 @@ package tsnodetest
 
 import (
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -33,6 +34,26 @@ func HeldAfterFailing(t *testing.T, dir string, joining error, run func(failed e
 	t.Helper()
 	down := make(chan struct{})
 	run(tsnode.SeamedGivenUp(joining, func() { <-down }, 10*time.Millisecond))
+	heldUntil(t, dir, down)
+}
+
+// HeldAfterPanicking is HeldWhileClosing for something whose join panics and so gives
+// neither a node nor an error. run is given such a join, which panics with what and whose
+// engine is still closing by then, and has to let the panic through.
+func HeldAfterPanicking(t *testing.T, dir string, what any, run func(join func())) {
+	t.Helper()
+	down := make(chan struct{})
+	func() {
+		defer func() {
+			if got := recover(); got != what {
+				t.Errorf("what came through was %v, want the panic as it was", got)
+			}
+		}()
+		run(func() {
+			tsnode.SeamedPanic(what, filepath.Join(dir, state.TSNetDir), func() { <-down }, 10*time.Millisecond)
+		})
+		t.Error("it returned")
+	}()
 	heldUntil(t, dir, down)
 }
 

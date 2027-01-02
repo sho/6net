@@ -181,6 +181,85 @@ func TestAPanicThatPassesThroughUpFindsTheEngineClosed(t *testing.T) {
 	t.Fatalf("Up returned (%v)", err)
 }
 
+// An engine that does not end as the panic passes is known to AfterClosing until it is
+// down, also where the caller's own Warnf panics as it is told of that.
+func TestAPanicThatPassesThroughUpLeavesWordOfAnEngineThatDoesNotEnd(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	head, dir := tsnodetest.NewHead(t), t.TempDir()
+	head.Enroll(t, ctx, dir)
+	head.NoAddress()
+
+	ending, ended := make(chan struct{}), make(chan struct{})
+	defer tsnode.WatchClosing(func(_ *tsnet.Server, closes func()) {
+		defer close(ended)
+		<-ending
+		closes()
+	})()
+	end := sync.OnceFunc(func() { close(ending); <-ended })
+	defer end()
+	func() {
+		defer func() {
+			if got := recover(); got != "as it is told" {
+				t.Errorf("what came through Up was %v, want the last panic as it was", got)
+			}
+		}()
+		node, err := tsnode.Up(ctx, tsnode.Options{
+			ControlURL: head.URL, Hostname: "device", Dir: dir,
+			NoAddress: func(context.Context) bool { panic("the caller's own") },
+			Warnf:     func(string, ...any) { panic("as it is told") },
+		})
+		if node != nil {
+			node.Close()
+		}
+		t.Errorf("Up returned (%v)", err)
+	}()
+
+	down := make(chan struct{})
+	tsnode.AfterClosing(dir, func() { close(down) })
+	select {
+	case <-down:
+		t.Fatal("the engine was taken for down while it was closing")
+	case <-time.After(50 * time.Millisecond):
+	}
+	end()
+	select {
+	case <-down:
+	case <-time.After(10 * time.Second):
+		t.Fatal("never told that the engine was down")
+	}
+}
+
+// AfterClosing waits for every engine that is closing in the directory, also where the
+// node panics as it says that its engine is not waited for any longer.
+func TestAfterClosingWaitsForEveryEngineOfTheDirectory(t *testing.T) {
+	dir := t.TempDir()
+	engines := []chan struct{}{make(chan struct{}), make(chan struct{})}
+	for _, ending := range engines {
+		node := tsnode.SeamedClosing(func() { <-ending }, time.Millisecond)
+		node.SayClosed(func(string, ...any) { panic("as it is told") })
+		func() {
+			defer func() { recover() }()
+			node.CloseInPanic(dir)
+		}()
+	}
+	free := make(chan struct{})
+	tsnode.AfterClosing(dir, func() { close(free) })
+	for i, ending := range engines {
+		select {
+		case <-free:
+			t.Fatalf("let go after %d of %d engines", i, len(engines))
+		case <-time.After(50 * time.Millisecond):
+		}
+		close(ending)
+	}
+	select {
+	case <-free:
+	case <-time.After(10 * time.Second):
+		t.Fatal("never told that the engines were down")
+	}
+}
+
 // So does one of the caller's own Logf while the engine is being started, with nothing
 // of it made yet or with its backend starting: the panic is the caller's to recover, and
 // the close of what there is brings no other.

@@ -200,3 +200,24 @@ func TestTheModesHoldTheirStateDirectoryUntilTheEngineOfAFailedJoinIsDown(t *tes
 		})
 	}
 }
+
+// So they do where the join panics, for a program that recovers and goes on.
+func TestTheModesHoldTheirStateDirectoryUntilTheEngineOfAJoinThatPanickedIsDown(t *testing.T) {
+	for name, run := range modes(t) {
+		t.Run(name, func(t *testing.T) {
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			join := joinOverlay
+			t.Cleanup(func() { joinOverlay = join })
+			tsnodetest.HeldAfterPanicking(t, dir, "in the join", func(panics func()) {
+				joinOverlay = func(context.Context, enroll.Env, func(string, ...any), func(string, ...any)) (*tsnode.Node, []netip.Addr, error) {
+					panics()
+					return nil, nil, nil
+				}
+				run(dir)
+			})
+		})
+	}
+}

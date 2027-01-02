@@ -3,6 +3,7 @@ package enroll
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -119,10 +120,18 @@ func TestAPanicThatPassesThroughAJoinFindsTheNodeClosed(t *testing.T) {
 
 // It waits no longer than CloseLimit for that, also for a node with an interface,
 // whose Close waits for as long as it takes.
+// AfterClosing waits for that engine.
 func TestAPanicThatPassesThroughAJoinIsNotKeptByAnEngineThatDoesNotClose(t *testing.T) {
-	closing, ending := make(chan struct{}), make(chan struct{})
-	defer close(ending)
-	node := tsnode.SeamedPlaceless(tsnode.SeamedClosing(func() { close(closing); <-ending }, 0))
+	for name, within := range map[string]time.Duration{"userspace": 10 * time.Millisecond, "an interface": 0} {
+		t.Run(name, func(t *testing.T) { panicsOverAnEngine(t, within) })
+	}
+}
+
+func panicsOverAnEngine(t *testing.T, within time.Duration) {
+	dir, closing, ending := t.TempDir(), make(chan struct{}), make(chan struct{})
+	end := sync.OnceFunc(func() { close(ending) })
+	defer end()
+	node := tsnode.SeamedPlaceless(tsnode.SeamedClosing(func() { close(closing); <-ending }, within))
 	real := up
 	t.Cleanup(func() { up = real })
 	up = func(context.Context, tsnode.Options) (*tsnode.Node, error) { return node, nil }
@@ -130,7 +139,7 @@ func TestAPanicThatPassesThroughAJoinIsNotKeptByAnEngineThatDoesNotClose(t *test
 	through := make(chan any, 1)
 	go func() {
 		defer func() { through <- recover() }()
-		_, _, err := JoinOrWait(t.Context(), Env{StateDir: t.TempDir()}, nil, func(context.Context) bool {
+		_, _, err := JoinOrWait(t.Context(), Env{StateDir: dir}, nil, func(context.Context) bool {
 			panic("the caller's own")
 		})
 		t.Errorf("the join returned (%v)", err)
@@ -147,5 +156,29 @@ func TestAPanicThatPassesThroughAJoinIsNotKeptByAnEngineThatDoesNotClose(t *test
 	case <-closing:
 	default:
 		t.Error("the node was not closed")
+	}
+
+	elsewhere := false
+	AfterClosing(t.TempDir(), func() { elsewhere = true })
+	if !elsewhere {
+		t.Error("another directory is kept too")
+	}
+	down := make(chan struct{})
+	AfterClosing(dir, func() { close(down) })
+	select {
+	case <-down:
+		t.Fatal("the engine was taken for down while it was closing")
+	case <-time.After(50 * time.Millisecond):
+	}
+	end()
+	select {
+	case <-down:
+	case <-time.After(10 * time.Second):
+		t.Fatal("never told that the engine was down")
+	}
+	now := false
+	AfterClosing(dir, func() { now = true })
+	if !now {
+		t.Error("with the engine down the directory is still kept")
 	}
 }

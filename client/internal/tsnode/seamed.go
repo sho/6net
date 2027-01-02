@@ -82,6 +82,13 @@ func SeamedGivenUp(err error, closeEngine func(), within time.Duration) error {
 	return whileClosing(err, giveUpOn(closeEngine, within, nil))
 }
 
+// SeamedPanic panics with what as Up does where a panic passes through it, in dir, with
+// an engine that takes closeEngine to close and is waited for no longer than within.
+func SeamedPanic(what any, dir string, closeEngine func(), within time.Duration) {
+	giveUpIn(dir, closeEngine, within, nil)
+	panic(what)
+}
+
 // SeamedRule is one rule a SeamedRuled node is given: TCP from the one
 // address to the one port of the other. It is this package's own, so that a
 // test elsewhere says a rule without the engine's types.

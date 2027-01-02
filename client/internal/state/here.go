@@ -10,11 +10,14 @@ import (
 
 // hereHeld is what this program holds of one directory. Its mutex is had for as long as
 // a lock of that directory is taken or let go (take, held.release), so that locks is
-// what this program has at every other moment: a refusal is its own doing where locks is
-// not 0, and another's where it is. The system may have less than that (refusal).
+// what this program has at every other moment: a refusal is its own doing where there
+// are locks, and another's where there are none. The system may have less than that (refusal).
 type hereHeld struct {
 	sync.Mutex
-	locks int
+	// locks are kept here and not only counted. An open file that nothing refers to is
+	// closed as it is collected, and its lock goes with it: a node that its program
+	// dropped without closing it has an engine that is still running in the directory.
+	locks map[*held]struct{}
 	// alone counts those of them that are exclusive.
 	alone int
 }
@@ -29,7 +32,7 @@ func hereOf(d *os.File) (*hereHeld, error) {
 	if err := unix.Fstat(int(d.Fd()), &st); err != nil {
 		return nil, err
 	}
-	here, _ := hereDirs.LoadOrStore([2]uint64{uint64(st.Dev), uint64(st.Ino)}, new(hereHeld))
+	here, _ := hereDirs.LoadOrStore([2]uint64{uint64(st.Dev), uint64(st.Ino)}, &hereHeld{locks: map[*held]struct{}{}})
 	return here.(*hereHeld), nil
 }
 
@@ -47,7 +50,7 @@ func (h *hereHeld) refusal(d *os.File) error {
 // holder is err, a lock that was not to be had, with who holds it where that is this
 // same program. The mutex is the caller's.
 func (h *hereHeld) holder(err error) error {
-	if h.locks > 0 && errors.Is(err, ErrBusy) {
+	if len(h.locks) > 0 && errors.Is(err, ErrBusy) {
 		return &heldHere{err}
 	}
 	return err

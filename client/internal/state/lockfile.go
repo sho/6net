@@ -150,7 +150,7 @@ func (h *held) release() {
 	if h.here != nil {
 		h.here.Lock()
 		defer h.here.Unlock()
-		h.here.locks--
+		delete(h.here.locks, h)
 		if h.alone {
 			h.here.alone--
 		}
@@ -232,7 +232,7 @@ func take(d *os.File, how int, beside bool) (*held, error) {
 	if err != nil {
 		return nil, here.holder(err)
 	}
-	here.locks++
+	here.locks[h] = struct{}{}
 	if h.here, h.alone = here, how == unix.LOCK_EX; h.alone {
 		here.alone++
 	}

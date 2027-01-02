@@ -2049,15 +2049,23 @@ In userspace mode `Run` waits for its engine to close, but not for as long as th
 may take. An engine that is not down when `Run` returns keeps the directory, and lets
 it go as soon as it is down. Until then another `Run` in that process ends with
 `state.ErrHeldHere`. So does one beside a `Run` that has not returned, beside a node of `embedded` that has not
-been closed, and beside a call that is changing the directory. A `Run` that panicked
-once its node had joined, in a program that recovers, keeps the directory until its
-engine is down too. One that panicked while its node was joining, as from a `Log` of
-the program's own, keeps it until the engine is down or for as long as `Run` waits
-for an engine, whichever is shorter.
+been closed, and beside a call that is changing the directory. A `Run` that panicked,
+as from a `Log` of the program's own, in a program that recovers, keeps the directory
+until its engine is down too, whether its node had joined or not. `Log` is also called
+on goroutines that the client starts, and no program recovers from a panic there.
+A panic that comes while the engine is being made may leave goroutines of it, which
+nothing waits for.
+
+A node of `embedded` that the program lets go of without closing it keeps the
+directory for as long as the process runs.
 
 With an interface, `Run` takes the interface's lock before the directory's. Where a
 daemon has that one, this program's or another's, `Run` ends with
 `sixnet.ErrInterfaceBusy`, 75, and with neither of these.
+It lets the interface go as it ends where it was refused the directory. Where it had
+the directory it keeps the interface for its engine as it keeps the directory. A start
+with an interface that fails, and then panics as what it did is undone, keeps both
+until the process ends.
 
 Nothing tells an engine that will be down late from one that never will. One that
 never is keeps the directory until the process ends, and only a new process is
