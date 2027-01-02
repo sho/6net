@@ -73,13 +73,13 @@ func main() {
 // underSignals runs f on a context that SIGINT or SIGTERM ends, and answers
 // what f answers.
 //
-// The signals stay taken until f has returned. A second one, from whoever
+// The signals stay taken until the process is gone. A second one, from whoever
 // tired of waiting, therefore ends nothing: f is on its way out already, its
-// way out is bounded (drain), and it ends with the node being closed. What
+// way out is bounded (drain), and it ends with the node being closed. Nor does
+// one that comes once f has returned, and the gateway ends with f's code. What
 // stops a gateway that will not stop is SIGKILL, as it always was.
 func underSignals(f func(context.Context) int) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	ctx, _ := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 
 	return f(ctx)
 }

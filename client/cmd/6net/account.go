@@ -455,6 +455,12 @@ func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, l
 
 	tok, err := client.WaitForToken(ctx, auth)
 	if err != nil {
+		// Called off with a poll on its way that got no answer: whether that gave a
+		// token, and ended the login that is saved here, is not known.
+		var answer *accountscli.APIError
+		if ctx.Err() != nil && err != ctx.Err() && !errors.As(err, &answer) {
+			return fmt.Errorf("the login was called off: %w; the accounts service did not say whether it had been approved. If it had, run `6net login` again", ctx.Err())
+		}
 		return err
 	}
 
@@ -586,9 +592,10 @@ func cmdLogin(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag, l
 }
 
 // afterCallOff is ctx for what a login still has to ask of the account when it was
-// called off, which is not for long.
+// called off, which is not for long: ten seconds, with what the answer to its
+// approval may have taken.
 func afterCallOff(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	return context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second-accountscli.PollSettles)
 }
 
 // endLogin ends a new login that nothing has written down, creds, and says what
@@ -1432,8 +1439,9 @@ func cmdLink(ctx context.Context, p sixnet.ProductConfig, accountsOriginFlag str
 
 // namedReader is a file that its first read opens, for until: the name may be a
 // pipe's, as a shell's <(command) is, and to open one waits for its writer. Or it
-// is a terminal's, as /dev/stdin may be, and that may be gone. The file is closed
-// at its end, or with the program.
+// is a terminal's, as /dev/stdin may be, and that may be gone. It is read and no
+// more: it does not become the program's own terminal, whose closing ends it. The
+// file is closed at its end, or with the program.
 type namedReader struct {
 	path     string
 	file     *os.File
@@ -1442,7 +1450,7 @@ type namedReader struct {
 
 func (n *namedReader) Read(p []byte) (int, error) {
 	if n.file == nil {
-		file, err := os.Open(n.path)
+		file, err := os.OpenFile(n.path, os.O_RDONLY|unix.O_NOCTTY, 0)
 		if err != nil {
 			return 0, err
 		}
