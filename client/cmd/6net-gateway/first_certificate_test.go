@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -35,12 +36,25 @@ var (
 	high   = netip.MustParseAddr("fd06:6e7:0:3::a")
 )
 
-// waits sets how long a gateway waits to ask again, and how often it says so.
+// waits sets how long a gateway waits to ask again, whatever it waits for, and how
+// often it says so.
 func waits(t *testing.T, again, still time.Duration) {
 	t.Helper()
-	wasAgain, wasStill := certAgain, certStill
-	t.Cleanup(func() { certAgain, certStill = wasAgain, wasStill })
-	certAgain, certStill = again, still
+	was := []time.Duration{certAgain, controlFirst, controlMost, certStill}
+	t.Cleanup(func() { certAgain, controlFirst, controlMost, certStill = was[0], was[1], was[2], was[3] })
+	certAgain, controlFirst, controlMost, certStill = again, again, again, still
+}
+
+// pauses has every wait end at once, and answers how long each was to be.
+func pauses(t *testing.T) *[]time.Duration {
+	t.Helper()
+	t.Cleanup(func() { waited = time.After })
+	var all []time.Duration
+	waited = func(d time.Duration) <-chan time.Time {
+		all = append(all, d)
+		return time.After(0)
+	}
+	return &all
 }
 
 // declines is a control plane's refusal to issue, and issues a certificate for
@@ -61,7 +75,12 @@ func issues(knows ...netip.Addr) func(*testing.T, http.ResponseWriter, []netip.A
 	}
 }
 
-var unknown = declines(http.StatusUnprocessableEntity, "invalid_address")
+var (
+	unknown = declines(http.StatusUnprocessableEntity, "invalid_address")
+	// A control plane that is not up: nothing in it answers, or what stands before it does.
+	absent = func(*testing.T, http.ResponseWriter, []netip.Addr) { panic(http.ErrAbortHandler) }
+	down   = declines(http.StatusServiceUnavailable, "")
+)
 
 // controlPlane answers the requests for a certificate in turn, and the last of
 // its answers from then on. asked is what each request named.
@@ -119,7 +138,7 @@ func first(t *testing.T, ctx context.Context, c *controlPlane, lists ...any) (se
 			return list.([]netip.Addr), nil
 		}
 	}
-	leaf, self, err := firstCertificate(ctx, certs, lists[0].([]netip.Addr), held, say)
+	leaf, self, err := firstCertificate(ctx, &asking{control: upstream.Host, say: say}, certs, lists[0].([]netip.Addr), held)
 	if (leaf == nil) != (err != nil) {
 		t.Errorf("firstCertificate = %v, %v", leaf, err)
 	}
@@ -215,8 +234,129 @@ func TestAGatewayWaitsBeforeItAsksAgain(t *testing.T) {
 	}
 }
 
-// Any other answer, and none, is the end of it at once: at the first request and
-// in the wait.
+// A control plane that does not answer, or answers with a 5xx, is asked until it does,
+// with longer waits each time. It is another wait than the one for its addresses: the
+// one may turn into the other, and each is said as it begins.
+func TestAGatewayWaitsForAControlPlaneThatIsNotUp(t *testing.T) {
+	const s = time.Second
+	fails := declines(http.StatusInternalServerError, "")
+	for what, c := range map[string]struct {
+		answers []func(*testing.T, http.ResponseWriter, []netip.Addr)
+		waits   []time.Duration
+		says    []string
+	}{
+		"for long": {
+			[]func(*testing.T, http.ResponseWriter, []netip.Addr){absent, down, fails, absent, down, down, down, issues()},
+			[]time.Duration{2 * s, 4 * s, 8 * s, 16 * s, 30 * s, 30 * s, 30 * s},
+			[]string{"does not answer yet: ", "certificate issued"},
+		},
+		"as it waits for its addresses": {
+			[]func(*testing.T, http.ResponseWriter, []netip.Addr){unknown, unknown, down, down, unknown, absent, issues()},
+			[]time.Duration{5 * s, 5 * s, 2 * s, 4 * s, 5 * s, 2 * s},
+			[]string{"422 invalid_address; asking", "does not answer yet: ", "422 invalid_address; asking", "does not answer yet: ", "certificate issued"},
+		},
+	} {
+		t.Run(what, func(t *testing.T) {
+			took := pauses(t)
+			control := answering(t, c.answers...)
+			self, lines, err := first(t, t.Context(), control, []netip.Addr{low}, []netip.Addr{low}, []netip.Addr{high, middle})
+			if err != nil || self != middle || !slices.Equal(*took, c.waits) {
+				t.Errorf("names itself %s, want %s of the last list, after %v, want %v: %v", self, middle, *took, c.waits, err)
+			}
+			if !slices.EqualFunc(lines, c.says, strings.Contains) {
+				t.Errorf("said %q, want %q", lines, c.says)
+			}
+			for _, line := range lines {
+				if strings.Contains(line, "does not answer") && !strings.Contains(line, strings.TrimPrefix(control.URL, "http://")) {
+					t.Errorf("does not say whom it asks: %q", line)
+				}
+			}
+		})
+	}
+}
+
+// While it stays away that is said now and then, as the other wait is.
+func TestAControlPlaneThatIsNotUpIsSaidNowAndThen(t *testing.T) {
+	waits(t, time.Millisecond, 0)
+	_, lines, err := first(t, t.Context(), answering(t, down, absent, down, issues()), []netip.Addr{low})
+	if err != nil || !slices.EqualFunc(lines, []string{"does not answer yet: ", "still no certificate after ", "still no certificate after ", "certificate issued"}, strings.Contains) ||
+		!strings.Contains(lines[1], "EOF") || !strings.Contains(lines[2], "503") {
+		t.Errorf("said %q (%v), want the first, two lines that say why, and the certificate", lines, err)
+	}
+}
+
+// Told to stop while it asks, it ends there, and does not say that it asks again.
+func TestAStopEndsTheWaitForTheControlPlane(t *testing.T) {
+	waits(t, time.Hour, time.Hour)
+	ctx, stop := context.WithCancel(t.Context())
+	control := answering(t, func(*testing.T, http.ResponseWriter, []netip.Addr) { stop(); panic(http.ErrAbortHandler) })
+	began := time.Now()
+	_, lines, err := first(t, ctx, control, []netip.Addr{low})
+	_, exchange := identity(ctx, &asking{say: func(string, ...any) { lines = append(lines, "the exchange") }}, func() (state.Node, error) {
+		return state.Node{}, &url.Error{Op: "Post", URL: control.URL, Err: ctx.Err()}
+	})
+	if !errors.Is(err, context.Canceled) || !errors.Is(exchange, context.Canceled) || len(lines) != 0 || time.Since(began) > 5*time.Second {
+		t.Errorf("ends with %v and %v after %s, and said %q", err, exchange, time.Since(began), lines)
+	}
+}
+
+// The first start's exchange is asked again while the control plane does not answer,
+// and every refusal of it is the answer at once, with its own code.
+func TestTheExchangeWaitsForAControlPlaneThatIsNotUp(t *testing.T) {
+	for what, c := range map[string]struct {
+		answers []int // 0 is none
+		code    int
+		waits   int
+	}{
+		"up":                     {[]int{200}, exitcodes.OK, 0},
+		"up later":               {[]int{0, 503, 500, 0, 200}, exitcodes.OK, 4},
+		"refused":                {[]int{403}, exitcodes.EnrollRefused, 0},
+		"refused later":          {[]int{503, 0, 403}, exitcodes.EnrollRefused, 2},
+		"expired":                {[]int{0, 410}, exitcodes.MaterialExpired, 1},
+		"an older one":           {[]int{426}, exitcodes.CapverTooOld, 0},
+		"malformed":              {[]int{422}, exitcodes.Usage, 0},
+		"not read":               {[]int{400}, exitcodes.Usage, 0},
+		"a peer not established": {[]int{401}, exitcodes.Temporary, 0},
+		"no such path":           {[]int{503, 404}, exitcodes.Temporary, 1},
+	} {
+		t.Run(what, func(t *testing.T) {
+			took := pauses(t)
+			requests := 0
+			control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				switch status := c.answers[min(requests, len(c.answers))-1]; status {
+				case 0:
+					panic(http.ErrAbortHandler)
+				case http.StatusOK:
+					fmt.Fprint(w, `{"node_id":"the-node","node_credential":"the-credential"}`)
+				default:
+					w.WriteHeader(status)
+				}
+			}))
+			defer control.Close()
+			store := &state.Store{Dir: t.TempDir()}
+			stored, err := identity(t.Context(), &asking{control: control.URL, say: func(string, ...any) {}}, func() (state.Node, error) {
+				return enroll.Exchange(t.Context(), http.DefaultClient, control.URL, enroll.Env{EnrollmentID: "one", Nonce: "two"}, store)
+			})
+			if len(*took) != c.waits || requests != len(c.answers) {
+				t.Errorf("waited %v over %d requests, want %d over %d", *took, requests, c.waits, len(c.answers))
+			}
+			kept, unkept := store.LoadNode()
+			if c.code == exitcodes.OK {
+				if err != nil || unkept != nil || stored.NodeID != "the-node" || kept.NodeID != "the-node" {
+					t.Errorf("answers %+v (%v), and kept %+v (%v)", stored, err, kept, unkept)
+				}
+				return
+			}
+			_, complain := narrate(&strings.Builder{}, &strings.Builder{})
+			if err == nil || complain(err) != c.code || !state.IsNotEnrolled(unkept) {
+				t.Errorf("%v, want code %d, and nothing kept: %v", err, c.code, unkept)
+			}
+		})
+	}
+}
+
+// Any other answer is the end of it at once: at the first request and in the wait.
 func TestAnyOtherAnswerEndsTheWaitForACertificate(t *testing.T) {
 	waits(t, time.Millisecond, time.Hour)
 	for what, c := range map[string]struct {
@@ -229,15 +369,13 @@ func TestAnyOtherAnswerEndsTheWaitForACertificate(t *testing.T) {
 		"422 no_addresses":          {declines(http.StatusUnprocessableEntity, "no_addresses"), exitcodes.Temporary},
 		"422 with no known reason":  {declines(http.StatusUnprocessableEntity, "something else"), exitcodes.Temporary},
 		"400 invalid_address":       {declines(http.StatusBadRequest, "invalid_address"), exitcodes.Temporary},
-		"503":                       {declines(http.StatusServiceUnavailable, ""), exitcodes.Temporary},
+		"404":                       {declines(http.StatusNotFound, ""), exitcodes.Temporary},
+		"429":                       {declines(http.StatusTooManyRequests, ""), exitcodes.Temporary},
 		"no certificate in the 200": {declines(http.StatusOK, ""), exitcodes.Temporary},
-		"no answer": {func(*testing.T, http.ResponseWriter, []netip.Addr) {
-			panic(http.ErrAbortHandler)
-		}, exitcodes.Temporary},
 	} {
-		for _, waited := range []int{0, 2} {
+		for waited, before := range [][]func(*testing.T, http.ResponseWriter, []netip.Addr){{}, {unknown}, {unknown, down}} {
 			t.Run(fmt.Sprintf("%s, after %d", what, waited), func(t *testing.T) {
-				answers := append(slices.Repeat([]func(*testing.T, http.ResponseWriter, []netip.Addr){unknown}, waited), c.answer)
+				answers := append(slices.Clone(before), c.answer)
 				control := answering(t, answers...)
 				_, _, err := first(t, t.Context(), control, []netip.Addr{low})
 				if err == nil || len(control.requests()) != waited+1 {
@@ -253,7 +391,7 @@ func TestAnyOtherAnswerEndsTheWaitForACertificate(t *testing.T) {
 }
 
 // The gateway itself, started where the control plane knows none of its
-// addresses. Neither of its doors accepts a connection while it waits, and both
+// addresses, or is not up. Neither of its doors accepts a connection while it waits, and both
 // do once it has its certificate. It asks for its document by an address that
 // the certificate names.
 // What ends a gateway ends one that waits, with the code it has always had.
@@ -274,186 +412,286 @@ func TestAGatewayStartsBeforeItsAddressIsKnown(t *testing.T) {
 			answer(declines(http.StatusUnauthorized, "invalid_bearer"))
 		}, exitcodes.Usage, gateway.VarIngressSecret},
 	} {
-		t.Run(what, func(t *testing.T) {
-			waits(t, 20*time.Millisecond, time.Hour)
-			t.Cleanup(func() { trafficAfter = nil })
-			trafficAfter = func(time.Duration) <-chan time.Time { return time.After(20 * time.Millisecond) }
-			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-			defer cancel()
-			var mu sync.Mutex
-			answer := unknown
-			change := func(to func(*testing.T, http.ResponseWriter, []netip.Addr)) {
-				mu.Lock()
-				defer mu.Unlock()
-				answer = to
-			}
-			asked, document, beat, counted := make(chan []netip.Addr, 1024), make(chan string, 1), make(chan string, 1), make(chan string, 1)
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case gateway.CertPath:
-					var body struct {
-						Addresses []netip.Addr `json:"addresses"`
-					}
-					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-						t.Error(err)
-					}
+		for why, answer := range map[string]func(*testing.T, http.ResponseWriter, []netip.Addr){"unknown": unknown, "not up": down} {
+			t.Run(what+", "+why, func(t *testing.T) {
+				waits(t, 20*time.Millisecond, time.Hour)
+				t.Cleanup(func() { trafficAfter = nil })
+				trafficAfter = func(time.Duration) <-chan time.Time { return time.After(20 * time.Millisecond) }
+				ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+				defer cancel()
+				var mu sync.Mutex
+				change := func(to func(*testing.T, http.ResponseWriter, []netip.Addr)) {
 					mu.Lock()
-					now := answer
-					mu.Unlock()
-					now(t, w, body.Addresses)
-					select {
-					case asked <- body.Addresses:
-					default:
-					}
-				case config.Path:
-					select {
-					case document <- r.Header.Get(gateway.PeerHeader):
-					default:
-					}
-					if r.URL.Query().Has("since") {
-						<-r.Context().Done()
-						return
-					}
-					json.NewEncoder(w).Encode(config.Document{
-						RendererVersion: config.RendererVersion, Revision: 1, NodeID: "gateway",
-						Grants: []tsnode.ConfigGrant{{Org: "acme", Address: r.Header.Get(gateway.PeerHeader)}},
-					})
-				case report.Path:
-					select {
-					case beat <- r.Header.Get(gateway.PeerHeader):
-					default:
-					}
-					w.WriteHeader(http.StatusNoContent)
-				case traffic.Path:
-					select {
-					case counted <- r.Header.Get(gateway.PeerHeader):
-					default:
-					}
-					w.WriteHeader(http.StatusNoContent)
-				default:
-					w.WriteHeader(http.StatusNoContent)
+					defer mu.Unlock()
+					answer = to
 				}
-			}))
-			defer upstream.Close()
-
-			head := tsnodetest.NewHead(t)
-			store := &state.Store{Dir: t.TempDir()}
-			head.Enroll(t, ctx, filepath.Join(store.Dir, state.TSNetDir))
-			seedNode(t, store.Dir)
-			restartEnvironment(t, store.Dir)
-			free, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			leases := free.Addr().String()
-			free.Close()
-			t.Setenv(gateway.VarLeaseAddr, leases)
-			t.Setenv(enroll.VarHeadURL, head.URL)
-			t.Setenv(gateway.VarUpstream, upstream.URL)
-
-			running, stop := context.WithCancel(ctx)
-			defer stop()
-			var stdout, stderr lockedBuffer
-			done := make(chan int, 1)
-			go func() { done <- run(running, nil, &stdout, &stderr) }()
-			// asks waits until the gateway has asked three times more for a
-			// certificate for these addresses, and for any where there are none, and
-			// answers the last it asked for.
-			asks := func(addresses ...netip.Addr) (last []netip.Addr) {
-				t.Helper()
-				for left := 3; left > 0; {
-					select {
-					case by := <-asked:
-						if addresses == nil || slices.Equal(slices.SortedFunc(slices.Values(by), netip.Addr.Compare), addresses) {
-							left--
+				asked, document, beat, counted := make(chan []netip.Addr, 1024), make(chan string, 1), make(chan string, 1), make(chan string, 1)
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case gateway.CertPath:
+						var body struct {
+							Addresses []netip.Addr `json:"addresses"`
 						}
-						last = by
-					case code := <-done:
-						t.Fatalf("exit %d, want it to ask again:\n%s%s", code, stdout.String(), stderr.String())
-					}
-				}
-				return last
-			}
-			first := asks()
-
-			if c.then != nil {
-				c.then(t, head, change, stop)
-			} else {
-				device := head.Device(t, ctx)
-				doorsAt := func(addresses ...netip.Addr) map[string]func() (net.Conn, error) {
-					doors := map[string]func() (net.Conn, error){
-						"the lease port": func() (net.Conn, error) { return net.Dial("tcp", leases) },
-					}
-					for _, address := range addresses {
-						doors["the inbound door at "+address.String()] = func() (net.Conn, error) {
-							ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-							defer cancel()
-							return device(ctx, netip.AddrPortFrom(address, gateway.Port))
+						if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+							t.Error(err)
 						}
+						mu.Lock()
+						now := answer
+						mu.Unlock()
+						now(t, w, body.Addresses)
+						select {
+						case asked <- body.Addresses:
+						default:
+						}
+					case config.Path:
+						select {
+						case document <- r.Header.Get(gateway.PeerHeader):
+						default:
+						}
+						if r.URL.Query().Has("since") {
+							<-r.Context().Done()
+							return
+						}
+						json.NewEncoder(w).Encode(config.Document{
+							RendererVersion: config.RendererVersion, Revision: 1, NodeID: "gateway",
+							Grants: []tsnode.ConfigGrant{{Org: "acme", Address: r.Header.Get(gateway.PeerHeader)}},
+						})
+					case report.Path:
+						select {
+						case beat <- r.Header.Get(gateway.PeerHeader):
+						default:
+						}
+						w.WriteHeader(http.StatusNoContent)
+					case traffic.Path:
+						select {
+						case counted <- r.Header.Get(gateway.PeerHeader):
+						default:
+						}
+						w.WriteHeader(http.StatusNoContent)
+					default:
+						w.WriteHeader(http.StatusNoContent)
 					}
-					return doors
-				}
-				shut := func(addresses ...netip.Addr) {
+				}))
+				defer upstream.Close()
+
+				head := tsnodetest.NewHead(t)
+				store := &state.Store{Dir: t.TempDir()}
+				head.Enroll(t, ctx, filepath.Join(store.Dir, state.TSNetDir))
+				seedNode(t, store.Dir)
+				restartEnvironment(t, store.Dir)
+				leases := freePort(t)
+				t.Setenv(gateway.VarLeaseAddr, leases)
+				t.Setenv(enroll.VarHeadURL, head.URL)
+				t.Setenv(gateway.VarUpstream, upstream.URL)
+
+				running, stop := context.WithCancel(ctx)
+				defer stop()
+				var stdout, stderr lockedBuffer
+				done := make(chan int, 1)
+				go func() { done <- run(running, nil, &stdout, &stderr) }()
+				// asks waits until the gateway has asked three times more for a
+				// certificate for these addresses, and for any where there are none, and
+				// answers the last it asked for.
+				asks := func(addresses ...netip.Addr) (last []netip.Addr) {
 					t.Helper()
-					for door, dial := range doorsAt(addresses...) {
-						// Refused, and not merely unanswered: the dial reached the gateway.
-						conn, err := dial()
-						for ; err != nil && !refusedByPeer(err) && ctx.Err() == nil; conn, err = dial() {
-						}
-						if err == nil {
-							conn.Close()
-							t.Errorf("%s accepts while the gateway waits", door)
-						} else if !refusedByPeer(err) {
-							t.Errorf("%s does not refuse while the gateway waits: %v", door, err)
+					for left := 3; left > 0; {
+						select {
+						case by := <-asked:
+							if addresses == nil || slices.Equal(slices.SortedFunc(slices.Values(by), netip.Addr.Compare), addresses) {
+								left--
+							}
+							last = by
+						case code := <-done:
+							t.Fatalf("exit %d, want it to ask again:\n%s%s", code, stdout.String(), stderr.String())
 						}
 					}
+					return last
 				}
-				// At the addresses it has had since it joined, where a door that was
-				// open would be by now: one at an address it is given comes later.
-				shut(first...)
-				head.Give(t, high, low, middle)
-				asks(low, middle, high)
-				shut(low, middle, high)
-				asks(low, middle, high)
+				first := asks()
 
-				change(issues(middle, high))
-				for what, requests := range map[string]chan string{"asks for its document": document, "beats": beat, "reports its traffic": counted} {
-					select {
-					case by := <-requests:
-						if by != middle.String() {
-							t.Errorf("%s as %s, want %s", what, by, middle)
+				if c.then != nil {
+					c.then(t, head, change, stop)
+				} else {
+					doors := doorsOf{leases, head.Device(t, ctx)}
+					// At the addresses it has had since it joined, where a door that was
+					// open would be by now: one at an address it is given comes later.
+					doors.shut(t, ctx, first...)
+					head.Give(t, high, low, middle)
+					asks(low, middle, high)
+					doors.shut(t, ctx, low, middle, high)
+					asks(low, middle, high)
+
+					change(issues(middle, high))
+					for what, requests := range map[string]chan string{"asks for its document": document, "beats": beat, "reports its traffic": counted} {
+						select {
+						case by := <-requests:
+							if by != middle.String() {
+								t.Errorf("%s as %s, want %s", what, by, middle)
+							}
+						case code := <-done:
+							t.Fatalf("exit %d:\n%s%s", code, stdout.String(), stderr.String())
 						}
-					case code := <-done:
-						t.Fatalf("exit %d:\n%s%s", code, stdout.String(), stderr.String())
 					}
+					for door, dial := range doors.at(ctx, low, middle, high) {
+						conn, err := dial()
+						for ; err != nil && ctx.Err() == nil; conn, err = dial() {
+							time.Sleep(10 * time.Millisecond)
+						}
+						if err != nil {
+							t.Errorf("%s of a gateway with its certificate: %v", door, err)
+							continue
+						}
+						conn.Close()
+					}
+					stop()
 				}
-				for door, dial := range doorsAt(low, middle, high) {
-					conn, err := dial()
-					for ; err != nil && ctx.Err() == nil; conn, err = dial() {
-						time.Sleep(10 * time.Millisecond)
-					}
-					if err != nil {
-						t.Errorf("%s of a gateway with its certificate: %v", door, err)
-						continue
-					}
-					conn.Close()
+				if code := <-done; code != c.code || !strings.Contains(stderr.String(), c.says) {
+					t.Errorf("exit %d, want %d and %q:\n%s", code, c.code, c.says, stderr.String())
 				}
-				stop()
-			}
-			if code := <-done; code != c.code || !strings.Contains(stderr.String(), c.says) {
-				t.Errorf("exit %d, want %d and %q:\n%s", code, c.code, c.says, stderr.String())
-			}
-			if n := strings.Count(stdout.String(), "asking again"); n != 1 {
-				t.Errorf("the refusal is said %d times:\n%s", n, stdout.String())
-			}
-			if c.then == nil && strings.Count(stdout.String(), "does not name "+low.String()+", which") != 1 {
-				t.Errorf("the address the certificate leaves out is not said once:\n%s", stdout.String())
-			}
-			if issued := strings.Contains(stdout.String(), "certificate issued"); issued != (c.then == nil) {
-				t.Errorf("a certificate issued: %t:\n%s", issued, stdout.String())
-			}
-		})
+				if n := strings.Count(stdout.String(), "asking again"); n != 1 {
+					t.Errorf("the refusal is said %d times:\n%s", n, stdout.String())
+				}
+				if c.then == nil && strings.Count(stdout.String(), "does not name "+low.String()+", which") != 1 {
+					t.Errorf("the address the certificate leaves out is not said once:\n%s", stdout.String())
+				}
+				if issued := strings.Contains(stdout.String(), "certificate issued"); issued != (c.then == nil) {
+					t.Errorf("a certificate issued: %t:\n%s", issued, stdout.String())
+				}
+			})
+		}
 	}
+}
+
+// doorsOf is a gateway's two doors: its lease port, and what dials the other.
+type doorsOf struct {
+	leases string
+	device func(context.Context, netip.AddrPort) (net.Conn, error)
+}
+
+func (d doorsOf) at(ctx context.Context, addresses ...netip.Addr) map[string]func() (net.Conn, error) {
+	doors := map[string]func() (net.Conn, error){
+		"the lease port": func() (net.Conn, error) { return net.Dial("tcp", d.leases) },
+	}
+	for _, address := range addresses {
+		doors["the inbound door at "+address.String()] = func() (net.Conn, error) {
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			return d.device(ctx, netip.AddrPortFrom(address, gateway.Port))
+		}
+	}
+	return doors
+}
+
+// shut holds both doors to refusing a connection, which is not merely to leave it
+// unanswered: the dial reached the gateway.
+func (d doorsOf) shut(t *testing.T, ctx context.Context, addresses ...netip.Addr) {
+	t.Helper()
+	for door, dial := range d.at(ctx, addresses...) {
+		conn, err := dial()
+		for ; err != nil && !refusedByPeer(err) && ctx.Err() == nil; conn, err = dial() {
+		}
+		if err == nil {
+			conn.Close()
+			t.Errorf("%s accepts while the gateway waits", door)
+		} else if !refusedByPeer(err) {
+			t.Errorf("%s does not refuse while the gateway waits: %v", door, err)
+		}
+	}
+}
+
+// A first start, with an enrollment and no identity, waits for a control plane that is
+// not up, with both doors shut, and then goes on to serve on the one identity it was
+// given.
+func TestAFirstStartWaitsForTheControlPlane(t *testing.T) {
+	waits(t, 20*time.Millisecond, time.Hour)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	var up atomic.Bool
+	asked, served := make(chan netip.Addr, 1024), make(chan struct{}, 1)
+	var exchanged, certificates atomic.Int32
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case enroll.Path:
+			if !up.Load() {
+				asked <- netip.MustParseAddr(r.Header.Get(gateway.PeerHeader))
+				panic(http.ErrAbortHandler)
+			}
+			exchanged.Add(1)
+			fmt.Fprint(w, `{"node_id":"the-node","node_credential":"the-credential"}`)
+		case gateway.CertPath:
+			// Away again, as a control plane that restarts is.
+			if certificates.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			var body struct {
+				Addresses []netip.Addr `json:"addresses"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			json.NewEncoder(w).Encode(selfSigned(t, body.Addresses))
+		case config.Path:
+			select {
+			case served <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer control.Close()
+	store := &state.Store{Dir: t.TempDir()}
+	head := tsnodetest.NewHead(t)
+	firstBootEnvironment(t, store.Dir)
+	leases := freePort(t)
+	t.Setenv(gateway.VarLeaseAddr, leases)
+	t.Setenv(enroll.VarHeadURL, head.URL)
+	t.Setenv(gateway.VarUpstream, control.URL)
+
+	running, stop := context.WithCancel(ctx)
+	defer stop()
+	var stdout, stderr lockedBuffer
+	done := make(chan int, 1)
+	go func() { done <- run(running, nil, &stdout, &stderr) }()
+	var own netip.Addr
+	for range 3 {
+		select {
+		case own = <-asked:
+		case code := <-done:
+			t.Fatalf("exit %d, want it to ask again:\n%s%s", code, stdout.String(), stderr.String())
+		}
+	}
+	doors := doorsOf{leases, head.Device(t, ctx)}
+	doors.shut(t, ctx, own)
+	if _, err := store.LoadNode(); !state.IsNotEnrolled(err) {
+		t.Errorf("an identity is kept before the exchange was answered: %v", err)
+	}
+	up.Store(true)
+	select {
+	case <-served:
+	case code := <-done:
+		t.Fatalf("exit %d:\n%s%s", code, stdout.String(), stderr.String())
+	}
+	stop()
+	if code := <-done; code != exitcodes.OK || exchanged.Load() != 1 || strings.Count(stdout.String(), "does not answer yet") != 2 {
+		t.Errorf("exit %d after %d exchanges:\n%s%s", code, exchanged.Load(), stdout.String(), stderr.String())
+	}
+	if kept, err := store.LoadNode(); err != nil || kept.NodeID != "the-node" {
+		t.Errorf("kept %+v: %v", kept, err)
+	}
+}
+
+// freePort is an address that nothing listens on.
+func freePort(t *testing.T) string {
+	t.Helper()
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer free.Close()
+	return free.Addr().String()
 }
 
 // refusedByPeer says whether the far end answered a dial that it listens on

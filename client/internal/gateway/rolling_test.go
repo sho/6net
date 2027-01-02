@@ -85,11 +85,12 @@ func rolling(t *testing.T, upstream string) gatewayUnderTest {
 }
 
 // nodeTLS is what a joined node verifies the gateway with: the pinned root from
-// its config document, and the one hostname the leaf is issued for.
+// its config document, and the address it dials. It is an overlay address, which
+// the leaf names, and the dial here goes to loopback in its place.
 func nodeTLS(roots *x509.CertPool) *tls.Config {
 	return &tls.Config{
 		RootCAs:    roots,
-		ServerName: "gentility-overlay.internal",
+		ServerName: testAddresses[0].String(),
 		MinVersion: tls.VersionTLS13,
 	}
 }

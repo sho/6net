@@ -3832,9 +3832,20 @@ The gateway asks the control plane for its certificate before it serves, and
 names every overlay address it holds. Where the control plane answers that it
 issues for none of them (`422 invalid_address`), or with a certificate that names
 none of them, the gateway reads its addresses again and asks again every five
-seconds, for as long as it takes. It logs the first refusal, a line every five
-minutes, and the certificate. Told to stop while it waits, it exits 75. Any other
-answer ends it with one of the exit codes below.
+seconds, for as long as it takes.
+
+A control plane that does not answer, or answers with a 5xx, is asked again too, for
+as long as it takes: after two seconds, then after twice as long each time, and after
+thirty seconds at most. That goes for the certificate, and for the exchange of the
+enrollment that a first start makes before it. A wrong address in `OVERLAY_UPSTREAM`
+is therefore waited for, and not refused: the log names the address that is asked, and
+what it met there. A head that cannot be reached at a start is not waited for in this
+way.
+
+The gateway logs each of the two waits as it begins, a line every five minutes, and the
+certificate. Told to stop while it waits, it exits 75. Any other answer ends it with
+one of the exit codes below.
+
 Once it has a certificate, the gateway signs its own requests to the control
 plane with the lowest of its addresses that the certificate names. Where a
 certificate it fetches does not name every address it asked for, the gateway
@@ -3842,8 +3853,8 @@ logs in one line which are left out: when they change, and while they stay the
 same no more than once every five minutes.
 
 **Neither the inbound door (443 on the overlay) nor the lease port accepts a
-connection before the gateway holds its certificate**, however long it waits for
-one. A lease port that accepts says that the gateway has its certificate, not
+connection before the gateway holds its certificate**, whatever it waits for and
+however long. A lease port that accepts says that the gateway has its certificate, not
 that it grants leases yet: until the gateway has applied its first config
 document it answers a lease request with a 503, and the request is to be tried
 again.

@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -262,7 +263,7 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 
 	client := gateway.SelfClient(cfg.Secret, self)
 
-	stored, err := gatewayIdentity(ctx, cfg, store, client)
+	stored, err := identity(ctx, &asking{control: cfg.Upstream.Host, say: say}, func() (state.Node, error) { return gatewayIdentity(ctx, cfg, store, client) })
 	if err != nil {
 		return refuse(err)
 	}
@@ -270,7 +271,7 @@ func runGateway(ctx context.Context, verbose bool, stdout, stderr io.Writer) int
 
 	certs := gateway.NewCerts(cfg.Upstream, cfg.Secret, nil, say)
 
-	_, named, err := firstCertificate(ctx, certs, addresses, node.Addresses, say)
+	_, named, err := firstCertificate(ctx, &asking{control: cfg.Upstream.Host, say: say}, certs, addresses, node.Addresses)
 	if err != nil {
 		return refuse(firstCertFailure(err))
 	}
@@ -431,78 +432,150 @@ func gatewayIdentity(ctx context.Context, cfg gateway.Config, store *state.Store
 	return enroll.Exchange(ctx, client, cfg.Upstream.String(), cfg.Join, store)
 }
 
-// certAgain is the wait between two requests for the first certificate, and
-// certStill how often a gateway that goes on asking says so.
+// certAgain is the wait between two requests for the first certificate where the
+// control plane declines the addresses. Where it does not answer the waits are
+// controlFirst, twice as long each time, and controlMost at most. certStill is how
+// often a gateway that goes on asking says so.
 var (
-	certAgain = 5 * time.Second
-	certStill = gateway.SayEvery
+	certAgain    = 5 * time.Second
+	controlFirst = 2 * time.Second
+	controlMost  = 30 * time.Second
+	certStill    = gateway.SayEvery
 )
+
+// waited is what a wait ends with. The tests stand in for it.
+var waited = time.After
 
 // trafficAfter stands in for the wait between two traffic reports in the tests.
 var trafficAfter func(time.Duration) <-chan time.Time
+
+// unanswered says whether err, of a request to the control plane, is that there was no
+// answer, or a 5xx: that the control plane is not up yet, and nothing about this gateway.
+func unanswered(err error) bool {
+	var certificate *gateway.RefusedError
+	if errors.As(err, &certificate) {
+		return certificate.StatusCode >= http.StatusInternalServerError
+	}
+	var exchange *enroll.HTTPError
+	if errors.As(err, &exchange) {
+		return exchange.StatusCode >= http.StatusInternalServerError
+	}
+	var none *url.Error
+	return errors.As(err, &none)
+}
+
+// asking is a gateway that waits for what it needs of the control plane before it can
+// serve. control is the address it asks.
+type asking struct {
+	control string
+	say     func(string, ...any)
+
+	began, said time.Time
+	// Whether the last wait was for a control plane that did not answer, and how long
+	// the next such wait is.
+	away bool
+	next time.Duration
+}
+
+// wait waits before the next request, and says why: at once where it is the first wait or
+// another kind than the last, and now and then while it stays the same. ctx ends it, and
+// what a request met once ctx was over is not said.
+func (a *asking) wait(ctx context.Context, away bool, why error) error {
+	now := time.Now()
+	if a.began.IsZero() {
+		a.began = now
+	}
+	other := a.said.IsZero() || away != a.away
+	if a.away = away; other {
+		a.next = controlFirst
+	}
+	pause := certAgain
+	if away {
+		pause, a.next = a.next, min(2*a.next, controlMost)
+	}
+
+	switch {
+	case ctx.Err() != nil:
+	case other && away:
+		a.say("the control plane at %s does not answer yet: %v; asking again until it does, every %s at the latest, and listening on nothing until there is a certificate", a.control, why, controlMost)
+		a.said = now
+	case other:
+		a.say("no certificate for this gateway's addresses yet: %v; asking again every %s, and listening on nothing until there is one", why, certAgain)
+		a.said = now
+	case now.Sub(a.said) >= certStill:
+		a.say("still no certificate after %s: %v", now.Sub(a.began).Round(time.Second), why)
+		a.said = now
+	}
+
+	select {
+	case <-ctx.Done():
+		return fmt.Errorf("waiting for a certificate: %w", ctx.Err())
+	case <-waited(pause):
+		return nil
+	}
+}
+
+// identity is gatewayIdentity, asked again for as long as the control plane does not
+// answer. That decides nothing about an enrollment, and the same exchange may be
+// repeated. Every refusal is the answer, at once.
+func identity(ctx context.Context, a *asking, ask func() (state.Node, error)) (state.Node, error) {
+	for {
+		stored, err := ask()
+		if err == nil || !unanswered(err) {
+			return stored, err
+		}
+		if err := a.wait(ctx, true, err); err != nil {
+			return state.Node{}, err
+		}
+	}
+}
 
 // firstCertificate asks for the gateway's first certificate, and answers it
 // with the address the gateway names itself by from then on: the lowest of the
 // addresses asked for that the certificate names (enroll.SelfPeer).
 //
-// Where the control plane declines the addresses (gateway.InvalidAddress), they
-// are read again and asked for again, for as long as it takes. A certificate
-// that names none of them leaves the gateway no address to name itself by, and
-// is taken the same way. Any other failure is the answer, at once. ctx ends the
-// wait.
+// Where the control plane does not answer (unanswered), or declines the addresses
+// (gateway.InvalidAddress), they are read again and asked for again, for as long as
+// it takes. A certificate that names none of them leaves the gateway no address to
+// name itself by, and is taken as the addresses declined. Any other failure is the
+// answer, at once. ctx ends the wait.
 func firstCertificate(
 	ctx context.Context,
+	a *asking,
 	certs *gateway.Certs,
 	addresses []netip.Addr,
 	held func(context.Context) ([]netip.Addr, error),
-	say func(string, ...any),
 ) (*gateway.Leaf, netip.Addr, error) {
-	began := time.Now()
-	var said time.Time
-
+	var unread error
 	for {
 		// There is nothing to ask for while the node holds no address, or
 		// while its addresses cannot be read.
-		why := errors.New("this node holds no overlay address")
-		if len(addresses) > 0 {
+		why, away := errors.New("this node holds no overlay address"), false
+		if unread != nil {
+			why = fmt.Errorf("reading this node's addresses: %w", unread)
+		} else if len(addresses) > 0 {
 			leaf, err := certs.Fetch(ctx, addresses)
 			switch {
 			case err == nil:
 				if self, err := enroll.SelfPeer(leaf.Named(addresses)); err == nil {
-					say("certificate issued, good until %s", leaf.NotAfter.Format("2006-01-02"))
+					a.say("certificate issued, good until %s", leaf.NotAfter.Format("2006-01-02"))
 					certs.SayUnnamed(leaf, addresses)
 					return leaf, self, nil
 				}
 				why = errors.New("the certificate names none of this node's addresses")
-			case !gateway.InvalidAddress(err):
-				return nil, netip.Addr{}, err
-			default:
+			case unanswered(err):
+				why, away = err, true
+			case gateway.InvalidAddress(err):
 				why = err
+			default:
+				return nil, netip.Addr{}, err
 			}
 		}
 
-		for {
-			switch {
-			case said.IsZero():
-				say("no certificate for this gateway's addresses yet: %v; asking again every %s, and listening on nothing until there is one", why, certAgain)
-				said = time.Now()
-			case time.Since(said) >= certStill:
-				say("still no certificate after %s: %v", time.Since(began).Round(time.Second), why)
-				said = time.Now()
-			}
-
-			select {
-			case <-ctx.Done():
-				return nil, netip.Addr{}, fmt.Errorf("waiting for a certificate: %w", ctx.Err())
-			case <-time.After(certAgain):
-			}
-
-			var err error
-			if addresses, err = held(ctx); err == nil {
-				break
-			}
-			why = fmt.Errorf("reading this node's addresses: %w", err)
+		if err := a.wait(ctx, away, why); err != nil {
+			return nil, netip.Addr{}, err
 		}
+		addresses, unread = held(ctx)
 	}
 }
 
@@ -511,9 +584,9 @@ func firstCertificate(
 // A 401 from the cert endpoint means the control plane and this container do
 // not hold the same OVERLAY_INGRESS_SECRET, and that is not a state that
 // improves by starting again: the same mismatch would refuse every peer header
-// too. Everything else that ends the first request (firstCertificate), such as
-// the control plane not being up yet, is retryable, and a supervisor restarting
-// into it is the retry.
+// too. Everything else that ends the first request (firstCertificate) is
+// retryable, and a supervisor restarting into it is the retry. A control plane
+// that does not answer does not end it.
 func firstCertFailure(err error) error {
 	var refused *gateway.RefusedError
 	if errors.As(err, &refused) && refused.StatusCode == http.StatusUnauthorized {
